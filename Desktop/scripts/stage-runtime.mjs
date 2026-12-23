@@ -149,6 +149,8 @@ for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(joi
 await cp('../LICENSE', join(runtime, 'DESKTOP-LICENSE'));
 let windowsResidentJobSha256;
 const windowsHookJobSha256 = sshHost ? await stageSshHelpers(runtime, stagedNode) : await stageDesktopHelpers();
+await build({ entryPoints: ['electron/project-instructions-extension.ts'], outfile: join(runtime, 'project-instructions.mjs'),
+  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
 
 async function stageDesktopHelpers() {
   await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
@@ -195,8 +197,6 @@ async function stageDesktopHelpers() {
   await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
   await cp('electron/native-step-search.mjs', join(runtime, 'native-step-search.mjs'));
   await cp('electron/runtime-compile-cache.mjs', join(runtime, 'runtime-compile-cache.mjs'));
-  await build({ entryPoints: ['electron/project-instructions-extension.ts'], outfile: join(runtime, 'project-instructions.mjs'),
-    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
   await buildRemoteAdapter(upstream, runtime, integrationManifest);
   return hookJobSha256;
 }

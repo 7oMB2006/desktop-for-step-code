@@ -129,6 +129,30 @@ export class SshHostWorkspaces {
     return { path, entries, truncated };
   }
 
+  async reference(id: string, path: string) {
+    const target = await this.locate(id, path);
+    if (!path || !(await lstat(target)).isFile()) throw new Error('Choose a regular project file');
+    return target;
+  }
+
+  async search(id: string, query: string) {
+    const pending = [''], matches: string[] = [];
+    const needle = query.toLowerCase();
+    for (let i = 0; i < pending.length && i < 128 && matches.length < 32; i++) {
+      const result = await this.list(id, pending[i]).catch(() => undefined);
+      for (const entry of result?.entries ?? []) {
+        const path = pending[i] ? `${pending[i]}/${entry.name}` : entry.name;
+        if (entry.kind === 'directory') {
+          if (pending.length < 128 && !['node_modules', '.git'].includes(entry.name)) pending.push(path);
+        } else if (path.toLowerCase().includes(needle)) {
+          matches.push(path);
+          if (matches.length === 32) break;
+        }
+      }
+    }
+    return matches;
+  }
+
   async read(id: string, path: string) {
     if (!path) throw new Error('Choose a regular workspace file');
     const target = await this.locate(id, path);

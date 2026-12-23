@@ -1,6 +1,6 @@
 import { sshId, type SshActionReceipt, type SshSessionState } from './ssh-workspace';
 
-export type SshActionIntent = { kind: 'submit' } | { kind: 'stop' } | { kind: 'plan'; enabled: boolean } |
+export type SshActionIntent = { kind: 'submit' } | { kind: 'stop' } | { kind: 'model' | 'configure' } | { kind: 'plan'; enabled: boolean } |
   { kind: 'approve'; requestId: string; approvalTurnId: string };
 export type SshPendingAction = {
   id: string; epoch: string; intent: SshActionIntent; turnId: string | null; revision: number;
@@ -12,7 +12,7 @@ export const sshActionKey = (scope: string, kind: SshActionIntent['kind']) => `$
 
 function intent(value: unknown): SshActionIntent | undefined {
   if (!value || typeof value !== 'object' || !('kind' in value)) return;
-  if (value.kind === 'submit' || value.kind === 'stop') return { kind: value.kind };
+  if (value.kind === 'submit' || value.kind === 'stop' || value.kind === 'model' || value.kind === 'configure') return { kind: value.kind };
   if (value.kind === 'plan' && 'enabled' in value && typeof value.enabled === 'boolean') return { kind: value.kind, enabled: value.enabled };
   if (value.kind === 'approve' && 'requestId' in value && typeof value.requestId === 'string' && sshId.test(value.requestId)
     && 'approvalTurnId' in value && typeof value.approvalTurnId === 'string' && sshId.test(value.approvalTurnId))
@@ -66,8 +66,9 @@ export function sshActionProgress(pending: SshPendingAction, receipt: SshActionR
     return gone && (pending.result === 'received' || delivered || receipt?.status === 'dispatched') ? 'settled' : 'waiting';
   }
   if (pending.result !== 'received' && !delivered) return 'waiting';
+  if (intent.kind === 'model' || intent.kind === 'configure') return state.revision > pending.revision ? 'settled' : 'waiting';
   if (intent.kind === 'stop') return !sshTurnBusy(state) || state.turnId !== pending.turnId ? 'settled' : 'waiting';
-  return Boolean(state.launch?.plan) === intent.enabled ? 'settled' : 'waiting';
+  return intent.kind === 'plan' && Boolean(state.launch?.plan) === intent.enabled ? 'settled' : 'waiting';
 }
 
 // These errors precede the corresponding mutation. Other failures need a receipt or explicit acknowledgement.

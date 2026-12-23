@@ -51,6 +51,7 @@ export function searchSettings(query: string, categories: readonly SettingsCateg
   return categories.flatMap(([category, categoryLabel, otherCategoryLabel]) =>
     [{ category, categoryLabel, anchor: '', label: categoryLabel, text: category === 'device-storage'
       ? `${otherCategoryLabel} 本机数据 磁盘 缓存 清理 缓存清理 清理缓存 存储位置 本地插件目录 local data disk cache cleanup storage locations local plugins`
+      : category === 'ssh' ? `${otherCategoryLabel} 远端主机 远端宿主 管理设备 远端项目 远端模型服务 remote host device project model services`
       : otherCategoryLabel },
       ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution))
         .map(([, anchor, zh, en, aliases]) => ({

@@ -3,6 +3,7 @@ import type { ButtonHTMLAttributes, MouseEvent } from 'react';
 import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
 import { filterSessions } from './session-search';
+import { initialRows, pageSize, sessionPage } from './session-page';
 import { orderSessions } from './sidebar-order';
 import { normalizedWorkspaceKey } from './workspace-key';
 import { SessionSearchText } from './SessionSearchText';
@@ -22,7 +23,7 @@ type Actions = {
   moveWorkspace: (id: string, target: string, after: boolean) => void;
   create: (path: string) => void;
   createIndependent: () => void;
-  openProject: () => void;
+  openProject: (trigger?: HTMLButtonElement) => void;
 };
 type Props = {
   sshMount?: (element: HTMLDivElement | null) => void;
@@ -59,7 +60,7 @@ export function SidebarTree({ actions, ...props }: Props) {
     moveWorkspace: (id, target, after) => handlers.current.moveWorkspace(id, target, after),
     create: path => handlers.current.create(path),
     createIndependent: () => handlers.current.createIndependent(),
-    openProject: () => handlers.current.openProject(),
+    openProject: trigger => handlers.current.openProject(trigger),
   }), []);
   return <MemoizedTree {...props} actions={callbacks}/>;
 }
@@ -121,9 +122,6 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
   </div>;
 });
 
-const initialRows = 5;
-const pageSize = 10;
-
 const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const { sessions, preferences, platform, activities, disclosure, query, labelFilter = '', highlightQuery, selected, slow,
     available, loading, navigating, drag, actions } = props;
@@ -162,20 +160,9 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const tree = useSidebarMotion(motionKey, limits);
   const rows = (all: Session[], group: string) => {
     const limit = limits.get(group) ?? initialRows;
-    let hidden = 0, nextLimit = limit, canCollapse = false;
-    let firstHidden: string | undefined;
-    const items = searching ? all : all.filter(({ id }, index) => {
-      if (index < initialRows) return true;
+    const { items, hidden, firstHidden, nextLimit, canCollapse } = sessionPage(all, limit, searching, ({ id }) => {
       const activity = activities.get(id);
-      if (id === selected || activity === 'running' || activity === 'waiting') return true;
-      if (index < limit) {
-        canCollapse = true;
-        return true;
-      }
-      // Already visible exceptions must not consume slots in the next batch.
-      firstHidden ??= id;
-      if (++hidden <= pageSize) nextLimit = index + 1;
-      return false;
+      return id === selected || activity === 'running' || activity === 'waiting';
     });
     const changePage = (event: MouseEvent<HTMLButtonElement>) => {
       const button = event.currentTarget;
@@ -265,7 +252,8 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
       {[...pinned].flatMap(id => groups.has(id) ? [[id, groups.get(id)!] as [string, { path: string; sessions: Session[] }]] : []).map(renderWorkspace)}
     </div>}
     {(!searching || [...groups].some(([id, group]) => !pinned.has(id) && group.sessions.length > 0)) && <div className="section-label">{t('项目', 'Projects')}
-      <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} onClick={() => actions.openProject()}><Plus size={15}/></IconButton></div>}
+      <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} aria-haspopup={props.sshMount ? 'menu' : undefined}
+        onClick={event => actions.openProject(event.currentTarget)}><Plus size={15}/></IconButton></div>}
     {[...groups].filter(([id]) => !pinned.has(id)).map(renderWorkspace)}
     {!searching && !groups.size && <button disabled={!available || loading} onClick={() => actions.openProject()}><FolderOpen size={15}/>{t('打开项目', 'Open project')}</button>}
     {props.sshMount && <div ref={props.sshMount} hidden={Boolean(labelFilter)}/>}

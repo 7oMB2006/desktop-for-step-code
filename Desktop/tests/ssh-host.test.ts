@@ -8,11 +8,13 @@ import { setTimeout as wait } from 'node:timers/promises';
 import type { HistoryEntry } from '../electron/session-branching';
 import type { WorkerTransport } from '../electron/session-runtimes';
 import { SshWorkspaceHost } from '../electron/ssh-host-core';
+import { projectSshCommands, projectSshSummary } from '../electron/ssh-host-projection';
 import { SshHostHistory } from '../electron/ssh-host-history';
 import { SshHostWorkspaces } from '../electron/ssh-host-workspaces';
 import type { Message, RuntimeEvent } from '../src/contracts';
 import { pendingPlanReview, planReview } from '../src/plan-review';
 import type { SshArgs, SshOperation, SshValue, SshWireReply } from '../src/ssh-workspace';
+import { sshSessionTitle } from '../src/ssh-workspace';
 
 type Entry = HistoryEntry & { customType?: string; data?: unknown };
 class Transport implements WorkerTransport {
@@ -28,7 +30,10 @@ class Transport implements WorkerTransport {
   beforeAbort?: () => Promise<void>;
   beforeState?: () => Promise<void>;
   nativeState: Record<string, unknown> = {};
+  models: Record<string, unknown>[] = [];
+  ignoreSelection = false;
   supportsAsk = true;
+  commands: Record<string, unknown>[] = [];
   constructor(readonly receive: (event: RuntimeEvent) => void, root: string) {
     this.sessionFile = join(root, `${this.sessionId}.jsonl`);
   }
@@ -41,9 +46,12 @@ class Transport implements WorkerTransport {
         isCompacting: false, pendingMessageCount: 0, desktopBackgroundCommands: { version: 1, count: 0 }, ...this.nativeState };
     }
     if (type === 'get_entries') return { entries: this.entries.slice(), leafId: this.entries.at(-1)?.id ?? null };
-    if (type === 'get_available_models') return { models: [] };
-    if (type === 'get_commands') return { commands: ['plan', ...(this.supportsAsk ? ['permissions'] : [])]
-      .map(name => ({ name, source: 'extension' })) };
+    if (type === 'get_available_models') return { models: this.models };
+    if (type === 'set_model' && !this.ignoreSelection)
+      this.nativeState.model = this.models.find(model => model.provider === args?.provider && model.id === args?.modelId);
+    if (type === 'set_thinking_level') this.nativeState.thinkingLevel = args?.level;
+    if (type === 'get_commands') return { commands: [...['plan', ...(this.supportsAsk ? ['permissions'] : [])]
+      .map(name => ({ name, source: 'extension' })), ...this.commands] };
     if (type === 'switch_session') {
       this.sessionFile = String(args?.sessionPath);
       const saved = JSON.parse(await readFile(this.sessionFile, 'utf8'));
@@ -51,7 +59,7 @@ class Transport implements WorkerTransport {
       this.entries = saved.entries;
     }
     if (type === 'prompt') {
-      if (args?.message === '/permissions ask') {
+      if (args?.message === '/permissions ask --session') {
         this.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'step-permission', statusText: 'Mode: Ask' });
       } else if (args?.message === '/plan') {
         const previous = [...this.entries].reverse().find(item => item.customType === 'step-plan')?.data as { enabled?: boolean } | undefined;
@@ -86,7 +94,7 @@ class Transport implements WorkerTransport {
   respond(value: Record<string, unknown>) { this.answers.push(value); }
   async stop() { this.stopped = true; }
 }
-async function fixture(t: TestContext, options: { terminal?: boolean; supportsAsk?: boolean } = {}) {
+async function fixture(t: TestContext, options: { terminal?: boolean; supportsAsk?: boolean; models?: Record<string, unknown>[] } = {}) {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'dfsc-ssh-host-'));
   const profile = join(root, 'private'), storage = join(profile, 'step');
@@ -110,6 +118,10 @@ async function fixture(t: TestContext, options: { terminal?: boolean; supportsAs
       terminalHost: options.terminal ? resolve('tests/fixtures/terminal-host.cjs') : undefined,
       transport: receive => {
         const transport = new Transport(receive, history.sessionRoot);
+        if (options.models) {
+          transport.models = options.models;
+          transport.nativeState = { model: options.models[0], thinkingLevel: 'off' };
+        }
         transport.supportsAsk = options.supportsAsk ?? true;
         transports.push(transport);
         return transport;
@@ -175,6 +187,150 @@ function deferred() {
   return { promise, resolve };
 }
 
+test('SSH slash projection excludes shadowed, reserved and malformed commands and private summary data', () => {
+  const prompts = ['brief', 'brief', '摘要', 'permissions', 'clear', 'clm', 'skill:fake', '_desktop_goal_input', 'bad name', 'a/b', 'shadow']
+    .map(name => ({ name, source: 'prompt', description: 'token=private-description', sourceInfo: { path: 'private-file' } }));
+  const catalog = projectSshCommands([...prompts, { name: 'shadow', source: 'extension' },
+    { name: 'skill:check', source: 'skill' }, { name: 'other', source: 'skill' }], false);
+  assert.deepEqual(catalog.filter(c => c.source !== 'desktop').map(c => c.name), ['brief', '摘要', 'skill:check']);
+  assert.doesNotMatch(JSON.stringify(catalog), /private-|sourceInfo/);
+  const summary = projectSshSummary({ sessionId: 's', status: { agents: ['private-path'], endpoint: 'https://private-host' },
+    tasks: { tasks: [{ id: '1', subject: 'Task', description: 'secret=private-token', status: 'completed' }] },
+    mcp: [{ name: 'docs', status: 'connected', toolCount: 4, command: 'private-config' }] }, 's', 145);
+  assert.equal(summary.totalTokens, 145);
+  assert.deepEqual(summary.mcp, [{ name: 'docs', status: 'connected', toolCount: 4 }]);
+  assert.doesNotMatch(JSON.stringify(summary), /private-/);
+  assert.throws(() => projectSshSummary({ sessionId: 'other' }, 's'));
+});
+
+test('SSH templates use live command identity, native receipts and unexpanded transcript text', async t => {
+  const { host, epoch, projectId, transports, otherProject } = await fixture(t);
+  const opened = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  const worker = transports[0], scope = { epoch, projectId, sessionId: opened.session.id };
+  const submit = { ...scope, actionId: randomUUID(), turnId: null, message: '/brief 变更' };
+  worker.commands = [{ name: 'brief', source: 'prompt' }];
+  await failure(request(host, 'session.commands', { ...scope, projectId: otherProject }), 'unknown-session');
+  await call(host, 'session.commands', scope);
+  for (const message of ['/permissions full-access', '/_desktop_goal_input {}', '/init', '/unknown', ' /brief'])
+    await failure(request(host, 'session.submit', { ...submit, actionId: randomUUID(), message }), 'invalid');
+  const started = await call(host, 'session.submit', submit);
+  await until(() => worker.calls.some(c => c.args?.message === submit.message));
+  assert.equal((await call(host, 'operation.status', submit))?.status, 'dispatched');
+  worker.receive({ type: 'agent_start' });
+  worker.message({ role: 'user', desktopInput: { version: 1, text: submit.message },
+    content: [{ type: 'text', text: 'private-expanded-prompt' }] }, 'start');
+  worker.finish('done');
+  assert.equal((await call(host, 'operation.status', submit))?.status, 'completed');
+  assert.deepEqual(await call(host, 'session.submit', submit), started);
+  const current = await call(host, 'session.state', scope);
+  assert.equal(current?.messages[0].desktopInput?.text, submit.message);
+  assert.doesNotMatch(JSON.stringify(current), /private-expanded-prompt/);
+  worker.commands.push({ name: 'brief', source: 'extension' });
+  const stale = { ...submit, ...started, actionId: randomUUID() };
+  await call(host, 'session.submit', stale);
+  await until(async () => (await call(host, 'operation.status', stale))?.status === 'rejected');
+  assert.equal(worker.calls.filter(c => c.args?.message === submit.message).length, 1);
+});
+
+test('SSH compaction locks an idle session, uses native compact once and does not invent a turn', async t => {
+  const { host, epoch, projectId, transports } = await fixture(t);
+  const opened = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  const scope = { epoch, projectId, sessionId: opened.session.id, turnId: null };
+  const worker = transports[0], started = deferred(), resume = deferred();
+  t.after(resume.resolve);
+  worker.beforeState = async () => { started.resolve(); await resume.promise; };
+  const args = { ...scope, actionId: randomUUID(), expected: 'ask' as const, setting: { type: 'compact' as const, instructions: '保留边界' } };
+  const pending = call(host, 'session.configure', args);
+  await started.promise;
+  await failure(request(host, 'session.submit', { ...scope, actionId: randomUUID(), message: 'Wait' }), 'busy');
+  resume.resolve();
+  await pending;
+  await call(host, 'session.configure', args);
+  assert.deepEqual(worker.calls.filter(c => c.type === 'compact'), [{ type: 'compact', args: { customInstructions: '保留边界' } }]);
+  assert.equal((await call(host, 'operation.status', args))?.status, 'completed');
+  assert.equal((await call(host, 'session.state', scope))?.turnId, null);
+});
+
+test('remote model choices redact native settings and apply once, before the next turn', async t => {
+  const provider = 'example';
+  const models = ['alpha', 'beta'].map(id => ({ id, provider, name: 'private-name', baseUrl: 'private-url',
+    headers: { Authorization: 'private-token' }, thinkingLevels: ['off', 'high', 'private-extra'] }));
+  const { host, epoch, projectId, transports } = await fixture(t, { models });
+  const opened = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  assert(!JSON.stringify(opened).includes('private-'));
+  assert.deepEqual(opened.models?.map(m => m.id), ['alpha', 'beta']);
+  const worker = transports[0], scope = { epoch, projectId, sessionId: opened.session.id };
+  const choice = { ...scope, provider, modelId: 'beta', level: 'high', actionId: randomUUID(), turnId: null };
+  await failure(request(host, 'session.model', { ...choice, modelId: 'not-listed', actionId: randomUUID() }), 'invalid');
+  await failure(request(host, 'session.model', { ...choice, level: 'ultra', actionId: randomUUID() }), 'invalid');
+  const { turnId } = await call(host, 'session.submit', { ...scope, actionId: randomUUID(), turnId: null, message: 'First' });
+  await until(() => worker.calls.some(c => c.args?.message === 'First'));
+  worker.begin('First');
+  await failure(request(host, 'session.model', { ...choice, actionId: randomUUID() }), 'stale-turn');
+  await call(host, 'session.model', { ...choice, turnId });
+  await call(host, 'session.model', { ...choice, turnId });
+  const queued = await call(host, 'session.state', scope);
+  assert.equal(queued?.model?.id, 'alpha');
+  assert.deepEqual(queued?.nextModel, { provider, id: 'beta', level: 'high' });
+  assert(!worker.calls.some(c => c.type === 'set_model'));
+  worker.finish('Done');
+  await call(host, 'session.submit', { ...scope, actionId: randomUUID(), turnId, message: 'Second' });
+  await until(() => worker.calls.some(c => c.args?.message === 'Second'));
+  assert.equal(worker.calls.filter(c => c.type === 'set_model').length, 1);
+  const applied = await call(host, 'session.state', scope);
+  assert.equal(applied?.model?.id, 'beta');
+  assert.equal(applied?.thinkingLevel, 'high');
+  assert.equal(applied?.nextModel, undefined);
+  worker.begin('Second');
+  worker.finish('Done');
+  worker.ignoreSelection = true;
+  await failure(request(host, 'session.model', { ...choice, turnId: applied!.turnId, modelId: 'alpha', actionId: randomUUID() }), 'unconfirmed');
+  const actionId = randomUUID();
+  await call(host, 'session.submit', { ...scope, actionId, turnId: applied!.turnId, message: 'Blocked' });
+  await until(async () => (await call(host, 'operation.status', { epoch, actionId }))?.status === 'rejected');
+  assert(!worker.calls.some(c => c.args?.message === 'Blocked'));
+});
+
+test('SSH metrics track native phases, expose only counters and reset for each submission', async t => {
+  const { host, epoch, projectId, transports } = await fixture(t);
+  const opened = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  assert.equal(opened.performance, undefined);
+  assert.equal(sshSessionTitle(opened.session, 'zh'), '新会话');
+  const worker = transports[0], scope = { epoch, projectId, sessionId: opened.session.id };
+  const state = () => call(host, 'session.state', scope);
+  const { turnId } = await call(host, 'session.submit', { ...scope, turnId: null, actionId: randomUUID(), message: 'New session' });
+  await until(() => worker.calls.some(c => c.args?.message === 'New session'));
+  worker.begin('New session');
+  const usage = { input: 30, output: 8, cacheRead: 12, cacheWrite: 2, providerSecret: 'private-detail' };
+  worker.receive({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'checking' }, usage });
+  const live = await state();
+  assert.ok(live?.performance);
+  assert.equal(sshSessionTitle(live.session, 'zh'), 'New session', 'A real title is not a placeholder');
+  assert.equal(live.performance.phase, 'thinking');
+  assert.equal(live.performance.finished, false);
+  assert.deepEqual(live.performance.usage, { input: 30, output: 8, cacheRead: 12, cacheWrite: 2 });
+  await wait(120);
+  worker.receive({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done' } });
+  worker.message({ role: 'assistant', content: 'done', usage });
+  worker.receive({ type: 'agent_end' });
+  worker.settle();
+  const complete = (await state())?.performance;
+  assert.ok(complete?.finished && complete.usageReported);
+  assert.equal(complete.measuredOutputTokens, 8);
+  assert.ok(complete.measuredOutputMs! >= 100);
+  assert.deepEqual(complete.usage, live.performance.usage);
+  assert.doesNotMatch(JSON.stringify(complete), /private-|startedAt|activeTools/);
+  assert.deepEqual((await state())?.performance, complete);
+  await call(host, 'session.submit', { ...scope, turnId, actionId: randomUUID(), message: 'Next' });
+  await until(() => worker.calls.some(c => c.args?.message === 'Next'));
+  assert.equal((await state())?.performance, undefined);
+  worker.begin('Next');
+  worker.message({ role: 'assistant', content: 'done', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+  worker.receive({ type: 'agent_end' });
+  worker.settle();
+  assert.equal((await state())?.performance?.usageReported, false);
+});
+
 test('session and prompt receipts recover lost replies and reject conflicting actions', async t => {
   const { host, epoch, projectId, otherProject, transports } = await fixture(t);
   const scope = { epoch, projectId }, openId = randomUUID();
@@ -197,7 +353,9 @@ test('session and prompt receipts recover lost replies and reject conflicting ac
   assert.ok(reconnected?.mounted && reconnected.revision > before.revision);
   assert.equal(reconnected.turnId, receipt?.turnId);
   assert.equal(reconnected.messages[0]?.content, payload.message);
-  assert.deepEqual(await call(host, 'session.open', { ...scope, actionId: openId }), reconnected);
+  const reopened = await call(host, 'session.open', { ...scope, actionId: openId });
+  assert.ok(reopened.performance && reconnected.performance && reopened.performance.elapsedMs >= reconnected.performance.elapsedMs);
+  assert.deepEqual(reopened, { ...reconnected, performance: { ...reconnected.performance, elapsedMs: reopened.performance.elapsedMs } });
   assert.equal(transports.length, 1, 'A new client read cannot remount the session');
   assert.equal(worker.stopped, false);
   assert.deepEqual(await call(host, 'session.submit', payload), { turnId: reconnected.turnId });
@@ -211,6 +369,113 @@ test('session and prompt receipts recover lost replies and reject conflicting ac
   const complete = await call(host, 'operation.status', { epoch, actionId: payload.actionId });
   assert.equal(complete?.status, 'completed');
   assert.equal((await call(host, 'session.state', session))?.status, 'idle');
+});
+
+test('Remote rename and archive survive catalog reload, and archived sessions are read-only', async t => {
+  const { host, epoch, projectId, otherProject, start } = await fixture(t);
+  const open = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  const scope = { epoch, projectId, sessionId: open.session.id };
+  await failure(request(host, 'session.organize', { ...scope, projectId: otherProject, name: 'Wrong', actionId: randomUUID() }), 'unknown-session');
+  await call(host, 'session.organize', { ...scope, name: 'Release notes', actionId: randomUUID() });
+  await call(host, 'session.organize', { ...scope, archived: true, actionId: randomUUID() });
+  await failure(request(host, 'session.submit', { ...scope, turnId: null, message: 'Archived', actionId: randomUUID() }), 'permission');
+  await host.shutdown();
+  const next = await start();
+  const sessions = await call(next.host, 'session.list', { epoch: next.epoch, projectId });
+  assert.equal(sessions[0].name, 'Release notes');
+  assert.equal(sessions[0].archived, true);
+  await call(next.host, 'session.organize', { ...scope, epoch: next.epoch, archived: false, actionId: randomUUID() });
+  assert.equal((await call(next.host, 'session.list', { epoch: next.epoch, projectId }))[0].archived, false);
+});
+
+test('SSH attachment handles cannot be reused by another session or connection', async t => {
+  const { host, epoch, projectId, transports } = await fixture(t);
+  const open = async () => (await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() })).session.id;
+  const sessionId = await open(), other = await open();
+  const scope = { epoch, projectId, sessionId };
+  const owner = new AbortController(), upload = randomUUID();
+  const chunk = { ...scope, upload, name: 'note.txt', size: 3, data: 'YWJj', offset: 0 };
+  const write = (name: string) => host.invoke({ id: randomUUID(), op: 'attachment.write', args: { ...chunk, name } }, owner.signal);
+  await failure(write('../note.txt'), 'host-failed');
+  assert.ok((await write(chunk.name)).ok);
+  const submit = (sessionId: string, signal: AbortSignal) => host.invoke({ id: randomUUID(), op: 'session.submit',
+    args: { ...scope, sessionId, turnId: null, actionId: randomUUID(), message: 'Look', attachments: [{ upload }] } }, signal);
+  await failure(submit(other, owner.signal), 'host-failed');
+  await failure(submit(sessionId, new AbortController().signal), 'host-failed');
+  owner.abort();
+  await failure(submit(sessionId, owner.signal), 'host-failed');
+  assert.ok(transports.every(worker => !worker.calls.some(c => String(c.args?.message).includes('note.txt'))));
+});
+
+async function queueFixture(t: TestContext) {
+  const { host, epoch, projectId, transports } = await fixture(t);
+  const open = await call(host, 'session.open', { epoch, projectId, actionId: randomUUID() });
+  const scope = { epoch, projectId, sessionId: open.session.id };
+  const { turnId } = await call(host, 'session.submit', { ...scope, turnId: null, actionId: randomUUID(), message: 'First' });
+  const worker = transports[0];
+  await until(() => worker.calls.some(c => c.args?.message === 'First'));
+  worker.begin('First');
+  const state = () => call(host, 'session.state', scope);
+  const queued = { ...scope, turnId, message: 'Second', queue: true, actionId: randomUUID() };
+  return { host, worker, scope, state, queued, turnId };
+}
+
+test('Queued image rejected by model preflight remains visible and removable', async t => {
+  const { host, worker, scope, state, queued } = await queueFixture(t);
+  const upload = randomUUID();
+  const image = await readFile(resolve('build/icon.png'));
+  assert.equal(await call(host, 'attachment.write', { ...scope, upload, offset: 0, name: 'icon.png', mime: 'image/png',
+    size: image.length, data: image.toString('base64') }), image.length);
+  await call(host, 'session.submit', { ...queued, attachments: [{ upload }] });
+  worker.finish('Done');
+  await until(async () => (await state())?.queue?.[0]?.retry === 'rejected');
+  const current = (await state())!;
+  const row = current.queue![0];
+  assert.equal(row.message, 'Second');
+  assert.equal(row.attachmentCount, 1);
+  assert.equal(worker.calls.some(c => c.args?.message === 'Second'), false);
+  await call(host, 'session.configure', { ...scope, turnId: current.turnId, expected: 'ask', actionId: randomUUID(),
+    setting: { type: 'queue', action: 'queue_remove', id: row.id, version: row.version } });
+  assert.deepEqual((await state())?.queue, []);
+});
+
+test('Steer ACK is not consumption: Stop preserves the uncertain draft without replay', async t => {
+  const { host, worker, scope, state, queued, turnId } = await queueFixture(t);
+  await call(host, 'session.submit', queued);
+  const row = (await state())!.queue![0];
+  const steer = { ...scope, turnId, expected: 'ask' as const, actionId: randomUUID(),
+    setting: { type: 'queue' as const, action: 'queue_steer' as const, id: row.id, version: row.version } };
+  await call(host, 'session.configure', steer);
+  assert.equal((await state())!.queue![0]?.sending, true);
+  await call(host, 'session.stop', { ...scope, turnId, actionId: randomUUID() });
+  const held = (await state())!.queue![0];
+  assert.equal(held.retry, 'unknown');
+  await failure(request(host, 'session.configure', { ...steer, actionId: randomUUID(),
+    setting: { ...steer.setting, version: held.version } }), 'permission');
+  assert.equal(worker.calls.filter(c => c.args?.message === 'Second').length, 1);
+});
+
+test('A queued draft survives a worker crash and is not replayed on remount', async t => {
+  const { host, worker, scope, queued } = await queueFixture(t);
+  await call(host, 'session.submit', queued);
+  await worker.save();
+  worker.receive({ type: 'desktop_exit', code: 1 });
+  const reopened = await call(host, 'session.open', { ...scope, actionId: randomUUID() });
+  assert.equal(reopened.permission, 'ask');
+  assert.equal(reopened.queue?.[0].message, 'Second');
+  assert.equal(reopened.queue?.[0].retry, 'rejected');
+});
+
+test('Queued input advances only after native settlement and consumption', async t => {
+  const { host, worker, state, queued } = await queueFixture(t);
+  await call(host, 'session.submit', queued);
+  worker.finish('Done');
+  await until(() => worker.calls.some(c => c.args?.message === 'Second'));
+  assert.equal((await state())!.queue![0].sending, true);
+  worker.begin('Second');
+  assert.deepEqual((await state())!.queue, []);
+  worker.finish('Done again');
+  assert.equal((await state())!.status, 'idle');
 });
 
 test('Stop clears only the target native turn and a lost Stop reply is idempotent', async t => {
@@ -347,7 +612,7 @@ test('a worker crash is not a client disconnect; a fresh epoch restores only sav
   assert.ok(restored.mounted);
   assert.notEqual(restored.turnId, turn.turnId);
   assert.deepEqual(restored.messages.map(message => message.content), ['First task', 'Saved response']);
-  assert.deepEqual(transports[2].calls.filter(call => call.type === 'prompt').map(call => call.args?.message), ['/permissions ask']);
+  assert.deepEqual(transports[2].calls.filter(call => call.type === 'prompt').map(call => call.args?.message), ['/permissions ask --session']);
   const emptyScope = { ...newScope, sessionId: empty.session.id };
   const emptyArchived = await call(next.host, 'session.state', emptyScope);
   assert.equal(emptyArchived?.mounted, false);
@@ -409,7 +674,7 @@ test('capacity releases a least-recently viewed saved idle worker and remount re
   assert.equal(restored.session.id, second.session.id);
   assert.notEqual(restored.turnId, previous.turnId);
   assert.deepEqual(restored.messages.map(message => message.content), ['Second saved', 'Second result']);
-  assert.deepEqual(transports[33].calls.filter(item => item.type === 'prompt').map(item => item.args?.message), ['/permissions ask']);
+  assert.deepEqual(transports[33].calls.filter(item => item.type === 'prompt').map(item => item.args?.message), ['/permissions ask --session']);
 });
 
 test('concurrent allocation cannot reclaim busy, waiting, ambiguous, unsaved or native background sessions', async t => {

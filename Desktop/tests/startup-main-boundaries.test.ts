@@ -39,7 +39,8 @@ function startupLaunches() {
     'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
     'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, taskPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+  return ({ preview = false, taskPreview = false, sshPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+    sshPreview?: boolean;
     taskPreview?: boolean;
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
     resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
@@ -63,7 +64,7 @@ function startupLaunches() {
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
       if (path.endsWith('package.json'))
-        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate });
+        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscSshPreview: sshPreview, dfscResidentCandidate: candidate });
       setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
       return Buffer.from(staged);
@@ -121,6 +122,21 @@ test('only a marked task preview with its verified overlay can provision a separ
     assert.throws(launch({ ...options, ...change }).result, /exit 1/);
 });
 
+test('SSH preview isolates interactive and automated profiles before logging or locking', () => {
+  const launch = startupLaunches();
+  const options = { sshPreview: true, staged: '{"patches":[]}' };
+  const interactive = launch(options);
+  interactive.result();
+  assert.deepEqual(interactive.events, ['mkdir:daily/DFSC SSH Preview Data', 'profile:daily/DFSC SSH Preview Data',
+    'shell:community.stepcode.desktop.ssh-preview', 'install crash log']);
+  const automated = launch({ ...options, requested: 'fixture' });
+  automated.result();
+  assert.equal(automated.events[0], 'profile:fixture');
+  assert.ok(automated.setup.includes('install background guards'));
+  for (const change of [{ requested: 'daily' }, { requested: '' }, { staged: stagedResident }, { resident: '1' }])
+    assert.throws(launch({ ...options, ...change }).result, /exit 1/);
+});
+
 test('daily candidate validates its overlay and launch mode before setting up any profile', () => {
   const launch = startupLaunches();
   const valid = { candidate: candidateProof, staged: stagedResident };
@@ -175,11 +191,12 @@ test('background acceptance, Windows previews and the daily candidate skip the s
   const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
-    'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance',
+    'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance', 'sshPreview',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, background, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, sshPreview, expected } of [
+    { platform: 'win32', preview: false, request: false, sshPreview: true, expected: [] },
     { platform: 'win32', preview: false, request: false, background: true, expected: [] },
     { platform: 'win32', preview: true, request: false, expected: [] },
     { platform: 'win32', preview: true, request: true, expected: [] },
@@ -195,7 +212,7 @@ test('background acceptance, Windows previews and the daily candidate skip the s
       constructor(received: unknown) { calls.push(received); }
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
-      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path, background)(options);
+      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path, background, sshPreview)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }

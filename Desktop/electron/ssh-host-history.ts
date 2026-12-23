@@ -21,6 +21,9 @@ function record(value: unknown): value is SshSessionRecord {
   return typeof item.session?.id === 'string' && item.session.id.length > 0 && item.session.id.length <= 128
     && typeof item.session.projectId === 'string' && /^[a-f0-9]{32}$/.test(item.session.projectId)
     && typeof item.session.name === 'string' && item.session.name.length <= 256
+    && (item.session.untitled === undefined || typeof item.session.untitled === 'boolean')
+    && (item.session.customName === undefined || typeof item.session.customName === 'string' && item.session.customName.length <= 200)
+    && (item.session.archived === undefined || typeof item.session.archived === 'boolean')
     && typeof item.sessionFile === 'string' && item.sessionFile.length <= 4096 && isAbsolute(item.sessionFile)
     && typeof item.modifiedAt === 'number' && Number.isSafeInteger(item.modifiedAt)
     && item.status !== undefined && statuses.has(item.status);

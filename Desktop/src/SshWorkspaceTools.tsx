@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowUp, ExternalLink, FileText, Folder, Link2, Plus, RefreshCw, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUp, ExternalLink, FileText, Folder, Globe, Link2, Plus, RefreshCw, X } from 'lucide-react';
 import type { FilePreviewData, Message, TerminalSnapshot } from './contracts';
 import { FilePreviewPanel } from './FilePreviewPanel';
+import { MAX_FILE_PREVIEW_TABS, type FilePreviewTab } from './file-preview-interaction';
+import type { SshWorkbench } from './ssh-workbench';
 import { ReviewPanel } from './ReviewPanel';
 import { TerminalPanel, type RemoteTerminalTransport } from './TerminalPanel';
 import type { PanelPreferences } from './panel-preferences';
@@ -14,6 +16,7 @@ export const sshToolIds: Record<SshTool, string> = {
   file: 'ssh-file-panel', changes: 'ssh-review-panel', terminal: 'ssh-terminal-panel', preview: 'ssh-preview-panel',
 };
 type ToolProps = {
+  fileMemory: SshWorkbench['fileMemory'];
   bridge: SshWorkspaceBridge; connection: SshConnection; project: SshProject; tool: SshTool;
   live: (connectionId: string, projectId: string) => boolean; language: 'zh' | 'en';
   messages: Message[]; busy: boolean; onClose: () => void; report: (error: unknown) => void;
@@ -21,6 +24,7 @@ type ToolProps = {
   width: 'standard' | 'wide'; onWidthChange: (width: 'standard' | 'wide') => void;
   preferences: PanelPreferences; onPreference: (value: Partial<PanelPreferences>) => void;
   onBlocked: (blocked: boolean) => void;
+  openBrowser: (forward: string) => Promise<void>;
   bottomHost: React.RefObject<HTMLDivElement | null>; rightHost: React.RefObject<HTMLDivElement | null>;
 };
 type ProjectOp = Extract<SshOperation, `file.${string}` | `git.${string}` | `terminal.${string}`>;
@@ -86,10 +90,17 @@ const fileLanguages: Record<string, string> = {
   json: 'json', jsx: 'javascript', md: 'markdown', mjs: 'javascript', py: 'python', rb: 'ruby',
   rs: 'rust', sh: 'shell', sql: 'sql', ts: 'typescript', tsx: 'typescript', xml: 'xml', yaml: 'yaml', yml: 'yaml',
 };
-function RemoteFilePanel({ call, project, language, report, onClose, overlay, expanded, setExpanded, width, onWidthChange }: ToolProps & { call: ProjectCall }) {
+function RemoteFilePanel({ call, project, fileMemory, language, report, onClose, overlay, expanded, setExpanded, width, onWidthChange }: ToolProps & { call: ProjectCall }) {
   const [file, setFile] = useState<FilePreviewData>();
-  const [directory, setDirectory] = useState('');
-  const [showTree, setShowTree] = useState(true);
+  const [tabs, setTabs] = useState(fileMemory.tabs);
+  const [active, setActive] = useState(fileMemory.active);
+  const [directory, setDirectory] = useState(fileMemory.directory);
+  const [showTree, setShowTree] = useState(fileMemory.showTree);
+  const [failed, setFailed] = useState(false);
+  const request = useRef(0);
+  useLayoutEffect(() => {
+    Object.assign(fileMemory, { tabs, active, directory, showTree });
+  }, [fileMemory, tabs, active, directory, showTree]);
   const [rows, setRows] = useState<SshDirectoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [reading, setReading] = useState(false);
@@ -107,10 +118,50 @@ function RemoteFilePanel({ call, project, language, report, onClose, overlay, ex
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [call, directory, showTree, reload, report]);
-  const read = async (path: string) => {
-    const value = await call('file.read', { path });
-    const hint = value.name.split('.').at(-1)?.toLowerCase() ?? '';
-    setFile({ ...value, id: path, mode: 'text', language: fileLanguages[hint] });
+  const read = async (path: string, fromPicker = false) => {
+    const existing = tabs.find(tab => tab.key === path);
+    if (!existing && tabs.length >= MAX_FILE_PREVIEW_TABS) {
+      report(t('文件标签已满，请先关闭一个标签。', 'File tab limit reached. Close a tab first.'));
+      return;
+    }
+    const token = ++request.current;
+    setReading(true);
+    if (!fromPicker) { setActive(path); setFile(undefined); setFailed(false); }
+    try {
+      const value = await call('file.read', { path });
+      if (token !== request.current) return;
+      const hint = value.name.split('.').at(-1)?.toLowerCase() ?? '';
+      if (!existing) setTabs(current => [...current, { key: path, name: value.name, path,
+        target: { runtimeId: project.id, path } }]);
+      setFile({ ...value, id: path, mode: 'text', language: fileLanguages[hint] });
+      setActive(path); setFailed(false); setShowTree(false);
+    } catch (error) {
+      if (token !== request.current) return;
+      if (fromPicker) report(error);
+      else setFailed(true);
+    } finally { if (token === request.current) setReading(false); }
+  };
+  useLayoutEffect(() => {
+    if (active && !showTree) void read(active);
+    return () => { request.current++; };
+  }, [call]);
+  const browse = () => {
+    request.current++;
+    setReading(false);
+    if (showTree && active && file?.id !== active) void read(active);
+    setShowTree(!showTree);
+  };
+  const close = (key: string) => {
+    const index = tabs.findIndex(tab => tab.key === key);
+    const remaining = tabs.filter(tab => tab.key !== key);
+    setTabs(remaining);
+    if (key !== active) return;
+    const next = remaining[index] ?? remaining[index - 1];
+    if (next) void read(next.key);
+    else {
+      request.current++;
+      setActive(undefined); setFile(undefined); setReading(false); setFailed(false);
+    }
   };
   const picker = showTree && <section className="ssh-remote-files" aria-label={t('远端文件', 'Remote files')}>
       <header className="right-panel-header"><h2>{t('远端文件', 'Remote files')}</h2>
@@ -119,31 +170,29 @@ function RemoteFilePanel({ call, project, language, report, onClose, overlay, ex
         <button className="icon-button" type="button" aria-label={t('刷新目录', 'Refresh folder')} disabled={loading || reading}
           onClick={() => setReload(value => value + 1)}><RefreshCw size={15}/></button>
         <button className="icon-button" type="button" aria-label={t('关闭文件列表', 'Close file list')}
-          onClick={() => setShowTree(false)}><X size={15}/></button>
+          onClick={browse}><X size={15}/></button>
       </header>
       <code className="ssh-file-directory" title={directory}>{directory || project.cwd}</code>
       <ul aria-busy={loading || reading}>{rows.map(row => {
         const Icon = row.kind === 'directory' ? Folder : FileText;
         return <li key={row.path}><button type="button" disabled={loading || reading} title={row.path} onClick={() => {
           if (row.kind === 'directory') setDirectory(row.path);
-          else {
-            setReading(true);
-            void read(row.path).then(() => setShowTree(false)).catch(report).finally(() => setReading(false));
-          }
+          else void read(row.path, true);
         }}><Icon size={15}/><span>{row.name}</span></button></li>;
       })}</ul>
       {loading && <p className="muted" role="status">{t('正在读取目录', 'Reading folder')}</p>}
       {loaded && !rows.length && <p className="muted">{t('空目录', 'Empty folder')}</p>}
     </section>;
-  return <FilePreviewPanel file={file} owner={project.id}
-    tabs={file ? [{ key: file.id, name: file.name, path: file.path, target: { runtimeId: project.id, path: file.path } }] : []}
-    active={file?.id} open replaced={false} overlay={overlay} expanded={expanded} language={language}
-    onSelectTab={async () => {}} onCloseTab={() => setFile(undefined)} clearDropIssues={() => {}}
+  return <FilePreviewPanel file={file} owner={project.id} tabs={tabs} active={active} loading={reading}
+    loadError={failed ? t('无法读取远端文件。', 'Could not read the remote file.') : undefined}
+    open replaced={false} overlay={overlay} expanded={expanded} language={language}
+    onSelectTab={async (tab: FilePreviewTab) => { if (tab.key !== active || failed) await read(tab.key); }}
+    onCloseTab={close} clearDropIssues={() => {}}
     width={width} onWidthChange={onWidthChange} onClose={onClose} onToggleExpanded={() => setExpanded(!expanded)}
-    onError={report} remote={{ picker, browse: () => setShowTree(value => !value), refresh: value => read(value.id) }}/>;
+    onError={report} remote={{ picker, memory: fileMemory, browse, refresh: value => read(value.id) }}/>;
 }
 
-function PortForwardPanel({ bridge, connection, live, project, language, report, onClose }: ToolProps) {
+function PortForwardPanel({ bridge, connection, live, project, language, report, onClose, openBrowser }: ToolProps) {
   const [forwards, setForwards] = useState<SshForward[]>([]);
   const [port, setPort] = useState('');
   const [pending, setPending] = useState(false);
@@ -181,7 +230,9 @@ function PortForwardPanel({ bridge, connection, live, project, language, report,
     </form>
     <ul className="ssh-forward-list">{forwards.map(item => <li className="resource-row" key={item.id}>
       <Link2 size={16}/><div><strong>{`127.0.0.1:${item.remotePort}  \u2192  127.0.0.1:${item.localPort}`}</strong><small>{item.url}</small></div>
-      <button className="icon-button" type="button" aria-label={t('打开预览', 'Open preview')} data-tooltip={t('打开预览', 'Open preview')}
+      <button className="icon-button" type="button" aria-label={t('在内置浏览器打开', 'Open in built-in browser')} data-tooltip={t('在内置浏览器打开', 'Open in built-in browser')}
+        disabled={pending} onClick={() => void run(() => openBrowser(item.id))}><Globe size={15}/></button>
+      <button className="icon-button" type="button" aria-label={t('打开预览', 'Open preview')} data-tooltip={t('在外部浏览器打开', 'Open in external browser')}
         disabled={pending} onClick={() => void run(() => bridge.openPreview(connection.id, item.id))}><ExternalLink size={15}/></button>
       <button className="icon-button" type="button" aria-label={t('停止转发', 'Stop forward')} data-tooltip={t('停止转发', 'Stop forward')}
         disabled={pending} onClick={() => void run(() => bridge.unforward(connection.id, item.id))}><X size={15}/></button>

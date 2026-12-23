@@ -41,22 +41,44 @@ export function sshHostInput(value: unknown): SshHostInput {
   return { label: label.trim(), hostname: hostname.toLowerCase(), port: port!, username, identityFile };
 }
 
-export function unsupportedWindowsKeyscan(error: unknown) {
-  const failure = error as { code?: number; stdout?: string; stderr?: string } | null;
-  return failure?.code === 1 && failure.stdout === ''
-    && /^choose_kex: unsupported KEX method /m.test(failure.stderr ?? '');
+function runKeyscan(exe: string, host: SshHostInput, seconds: number) {
+  return exec(exe, ['-T', String(seconds), '-p', String(host.port), '-t', 'ed25519', '--', host.hostname],
+    { windowsHide: true, timeout: (seconds + 2) * 1000, maxBuffer: 16 * 1024, encoding: 'utf8' });
 }
 
-export async function scanSshKey(host: SshHostInput) {
+function scanFailure(error: unknown, elapsed: number, seconds: number) {
+  const failure = error as { code?: number | string; stdout?: string; stderr?: string; killed?: boolean } | null;
+  if (failure?.code === 'ENOENT') return 'SSH_OPENSSH_MISSING';
+  if (failure?.stdout === '' && failure.code === 1 && /^choose_kex: unsupported KEX method /m.test(failure.stderr ?? ''))
+    return 'SSH_KEYSCAN_INCOMPATIBLE';
+  // OpenSSH can print the server identification before timing out, on either stream.
+  const noKey = (text?: string) => text === '' || !!text && /^# \S+:\d+ SSH-[\d.]+-[^\r\n]+\r?\n?$/.test(text);
+  if ((failure?.code === 1 || failure?.killed) && elapsed >= seconds * 1000 - 100
+    && noKey(failure.stdout) && noKey(failure.stderr)) return 'SSH_KEYSCAN_TIMEOUT';
+  return 'SSH_HOST_KEY_UNAVAILABLE';
+}
+
+const programFiles = process.platform === 'win32' ? process.env.ProgramFiles : undefined;
+const gitKeyscan = programFiles && isAbsolute(programFiles) ? join(programFiles, 'Git', 'usr', 'bin', 'ssh-keyscan.exe') : undefined;
+
+export async function scanSshKey(host: SshHostInput, {
+  run = runKeyscan, fallback = gitKeyscan, now = () => performance.now(),
+}: {
+  run?: (exe: string, host: SshHostInput, seconds: number) => Promise<{ stdout: string }>;
+  fallback?: string | null;
+  now?: () => number;
+} = {}) {
+  const scan = async (exe: string, seconds: number) => {
+    const started = now();
+    try { return await run(exe, host, seconds); }
+    catch (error) { throw new Error(scanFailure(error, now() - started, seconds)); }
+  };
+  const { stdout } = await scan(sshExecutable('ssh-keyscan'), 5).catch(async error => {
+    if (!fallback || !['SSH_KEYSCAN_INCOMPATIBLE', 'SSH_KEYSCAN_TIMEOUT'].includes(error.message)) throw error;
+    // Only retry a failed probe with no key. Never replace ambiguous or malformed output.
+    return scan(fallback, 16).catch(retry => { throw retry.message === 'SSH_OPENSSH_MISSING' ? error : retry; });
+  });
   try {
-    const scan = (exe: string) => exec(exe, ['-T', '5', '-p', String(host.port), '-t', 'ed25519', '--', host.hostname],
-      { windowsHide: true, timeout: 7000, maxBuffer: 16 * 1024, encoding: 'utf8' });
-    const { stdout } = await scan(sshExecutable('ssh-keyscan')).catch(async error => {
-      // Some Windows keyscan builds fail negotiation even when system ssh works.
-      const root = process.env.ProgramFiles;
-      if (process.platform !== 'win32' || !root || !isAbsolute(root) || !unsupportedWindowsKeyscan(error)) throw error;
-      return scan(join(root, 'Git', 'usr', 'bin', 'ssh-keyscan.exe')).catch(() => { throw error; });
-    });
     const keys = new Set(stdout.split(/\r?\n/).filter(line => line && !line.startsWith('#')).map(line => {
       const fields = line.trim().split(/\s+/);
       if (fields.length !== 3 || fields[1] !== 'ssh-ed25519') throw new Error('invalid key');
@@ -65,8 +87,7 @@ export async function scanSshKey(host: SshHostInput) {
     }));
     if (keys.size !== 1) throw new Error('expected a single key');
     return [...keys][0];
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('SSH_OPENSSH_MISSING');
+  } catch {
     throw new Error('SSH_HOST_KEY_UNAVAILABLE');
   }
 }
@@ -77,45 +98,72 @@ const displayHost = ({ publicKey: _publicKey, ...host }: PinnedSshHost): SshHost
 // Suggestions only. Do not invoke ssh -G (Match exec), resolve Include, or
 // silently turn a proxied alias into a direct connection.
 export function sshCandidates(text: string, home: string): SshHostInput[] {
-  const results: SshHostInput[] = [];
-  const seen = new Set<string>();
-  let current: SshHostInput | undefined;
-  const finish = () => {
-    if (!current || results.length >= maxHosts) return;
-    try {
-      const host = sshHostInput(current);
-      if (!seen.has(host.label.toLowerCase())) results.push(host);
-      seen.add(host.label.toLowerCase());
-    } catch { /* Incomplete or dynamic entries require manual input. */ }
-  };
+  type Options = { hostname?: string; user?: string; port?: string; identityfile?: string; skip?: boolean };
+  const defaults: Options = {};
+  const aliases = new Map<string, { label: string; options: Options }>();
+  let current = defaults;
+  // Unknown Match/pattern blocks may apply to any alias. Never execute them or
+  // use their values as defaults; mark only options they might have supplied.
+  let conditional = false;
+  const unknown = '\0';
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const match = /^(\w+)(?:\s*=\s*|\s+)(.+)$/.exec(line);
-    if (!match) { current = undefined; continue; }
+    if (!match) { current.skip = true; continue; }
     const key = match[1].toLowerCase(), value = match[2].replace(/\s+#.*$/, '').replace(/^"([^"]+)"$/, '$1');
     if (key === 'host' || key === 'match') {
-      finish();
-      current = key === 'host' && hostName.test(value) ? { label: value, hostname: value, username: '', port: 22 } : undefined;
-    } else if (['include', 'proxyjump', 'proxycommand', 'localcommand', 'remotecommand'].includes(key)) {
-      if (!current) return [];
-      current = undefined;
-    } else if (current) {
-      if (key === 'hostname') current.hostname = value;
-      if (key === 'user') current.username = value;
-      if (key === 'port') current.port = /^\d+$/.test(value) ? Number(value) : 0;
-      if (key === 'identityfile') current.identityFile = /^~[/\\]/.test(value) ? join(home, value.slice(2)) : value;
+      conditional = key === 'match' || (value !== '*' && !hostName.test(value));
+      current = defaults;
+      if (!conditional && value !== '*') {
+        const id = value.toLowerCase();
+        current = { ...defaults, ...aliases.get(id)?.options };
+        if (defaults.identityfile && defaults.identityfile !== current.identityfile) current.skip = true;
+        aliases.set(id, { label: aliases.get(id)?.label ?? value, options: current });
+      }
+      continue;
+    }
+    if (key === 'include') return [];
+    if ((key === 'canonicalizehostname' && value.toLowerCase() !== 'no')
+      || ['proxyjump', 'proxycommand', 'localcommand', 'remotecommand', 'identityagent', 'certificatefile'].includes(key)) {
+      current.skip = true;
+    } else if (key === 'identityfile') {
+      // OpenSSH accumulates identities. The editor can only represent one.
+      const path = /^~[/\\]/.test(value) ? join(home, value.slice(2)) : value;
+      if (conditional || (current.identityfile !== undefined && current.identityfile !== path)) current.skip = true;
+      current.identityfile = path;
+    } else if (key === 'hostname' || key === 'port' || key === 'user') {
+      current[key] ??= conditional ? unknown : value;
     }
   }
-  finish();
+
+  const results: SshHostInput[] = [];
+  for (const { label, options } of aliases.values()) {
+    if (results.length >= maxHosts) break;
+    if (defaults.skip || options.skip || (defaults.identityfile && options.identityfile
+      && defaults.identityfile !== options.identityfile)) continue;
+    // Earlier defaults were copied when the alias appeared. Later defaults
+    // fill only fields still unset, including between repeated Host blocks.
+    const { hostname = label, port = '22', user, identityfile } = { ...defaults, ...options };
+    if (!/^\d+$/.test(port)) continue;
+    try {
+      results.push(sshHostInput({ label, hostname, username: user, port: Number(port),
+        identityFile: identityfile?.toLowerCase() === 'none' ? undefined : identityfile }));
+    } catch { /* Incomplete or dynamic entries require manual input. */ }
+  }
   return results;
 }
 
-export async function readSshCandidates() {
-  const path = join(homedir(), '.ssh', 'config');
-  const info = await lstat(path).catch(() => undefined);
-  if (!info?.isFile() || info.size > 256 * 1024) return [];
-  return sshCandidates(await readFile(path, 'utf8'), homedir());
+export async function readSshCandidates(home = homedir()) {
+  const path = join(home, '.ssh', 'config');
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.size > 256 * 1024) throw new Error();
+    return sshCandidates(await readFile(path, 'utf8'), home);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error('SSH_CONFIG_UNAVAILABLE');
+  }
 }
 
 export class SshHosts {
@@ -190,21 +238,25 @@ export class SshHosts {
     } finally { this.scanning = false; }
   }
 
+  verifiedProbe(probeId: string, expected: string): PinnedSshHost {
+    const probe = this.probes.get(probeId);
+    if (!probe || probe.expires < Date.now()) throw new Error('SSH_HOST_PROBE_EXPIRED');
+    if (typeof expected !== 'string' || !fingerprint.test(expected) || expected !== probe.fingerprint)
+      throw new Error('SSH_FINGERPRINT_MISMATCH');
+    return { ...probe.input, id: probeId, fingerprint: probe.fingerprint, publicKey: probe.key };
+  }
+
   saveHost(probeId: string, expected: string, replaceId?: string) {
     return this.mutate(async () => {
-      const probe = this.probes.get(probeId);
-      if (!probe || probe.expires < Date.now()) throw new Error('SSH_HOST_PROBE_EXPIRED');
-      if (typeof expected !== 'string' || !fingerprint.test(expected) || expected !== probe.fingerprint)
-        throw new Error('SSH_FINGERPRINT_MISMATCH');
+      const probe = this.verifiedProbe(probeId, expected);
       const hosts = await this.read();
       const replacing = hosts.find(host => host.id === replaceId);
       if (replaceId !== undefined && !replacing) throw new Error('SSH_HOST_NOT_FOUND');
-      if (hosts.some(host => host.id !== replaceId && sameEndpoint(host, probe.input))) throw new Error('SSH_HOST_ALREADY_SAVED');
+      if (hosts.some(host => host.id !== replaceId && sameEndpoint(host, probe))) throw new Error('SSH_HOST_ALREADY_SAVED');
       if (!replacing && hosts.length >= maxHosts) throw new Error('SSH_HOST_LIMIT');
-      const unchanged = replacing && sameEndpoint(replacing, probe.input) && replacing.publicKey === probe.key;
+      const unchanged = replacing && sameEndpoint(replacing, probe) && replacing.publicKey === probe.publicKey;
       // A different endpoint or key must not inherit the old host's session bookmarks.
-      const host = { ...probe.input, id: unchanged ? replacing.id : randomUUID(),
-        fingerprint: probe.fingerprint, publicKey: probe.key };
+      const host = { ...probe, id: unchanged ? replacing.id : randomUUID() };
       await this.write([...hosts.filter(prior => prior.id !== replaceId), host]);
       this.probes.delete(probeId);
       return displayHost(host);

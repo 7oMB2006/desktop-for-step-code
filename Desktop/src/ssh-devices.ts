@@ -15,9 +15,14 @@ type Device = {
   stale?: boolean;
   managed?: boolean;
 };
-const backoff = [2000, 5000, 15000];
+const backoff = [2000, 5000, 15000, 30000, 60000];
 export function retryDelay(code: string, attempt: number) {
-  return ['SSH_DISCONNECTED', 'SSH_UNREACHABLE', 'SSH_REQUEST_TIMEOUT'].includes(code) ? backoff[attempt] : undefined;
+  if (!['SSH_DISCONNECTED', 'SSH_UNREACHABLE', 'SSH_REQUEST_TIMEOUT'].includes(code)) return undefined;
+  return backoff[Math.min(attempt, backoff.length - 1)];
+}
+
+export function needsHostStart(device?: Device) {
+  return device?.managed && device.error === 'SSH_HOST_NOT_RUNNING';
 }
 
 export function useSshDevices(bridge: SshWorkspaceBridge | undefined) {
@@ -57,7 +62,7 @@ export function useSshDevices(bridge: SshWorkspaceBridge | undefined) {
   }, [bridge, update]);
   const connect = useCallback(async function attach(hostId: string, attempt = 0) {
     const device = current.current.get(hostId);
-    if (!bridge || !hostId || device?.connecting || device?.connection) return;
+    if (!bridge || !hostId || device?.connecting || device?.connection || (attempt > 0 && !device?.retry)) return;
     clearTimeout(timers.current.get(hostId));
     const token = Symbol();
     update(hostId, { token, connecting: true, retry: undefined, error: undefined });
@@ -74,16 +79,23 @@ export function useSshDevices(bridge: SshWorkspaceBridge | undefined) {
       if (current.current.get(hostId)?.token !== token) return;
       const code = sshErrorCode(error);
       const delay = attempt ? retryDelay(code, attempt) : undefined;
-      update(hostId, { connecting: false, error: code, retry: delay });
+      update(hostId, { connecting: false, error: delay ? undefined : code, retry: delay });
       if (delay) timers.current.set(hostId, setTimeout(() => void attach(hostId, attempt + 1), delay));
     }
   }, [bridge, refreshCatalog, update]);
-  const disconnect = useCallback(async (hostId: string) => {
+  const disconnect = useCallback(async (hostId: string, expectedId?: string) => {
     const device = current.current.get(hostId);
+    if (expectedId && device?.connection?.id !== expectedId) return false;
     clearTimeout(timers.current.get(hostId));
     clearTimeout(polls.current.get(hostId)?.timer);
-    update(hostId, { token: undefined, connection: undefined, lost: false, connecting: false, retry: undefined, error: undefined });
-    if (device?.connection) await bridge?.disconnect(device.connection.id);
+    update(hostId, { token: undefined, connection: undefined, lost: false, connecting: false, retry: undefined, error: undefined, stale: false });
+    try {
+      if (device?.connection) await bridge?.disconnect(device.connection.id);
+      return true;
+    } catch (error) {
+      if (!current.current.get(hostId)?.token) update(hostId, { error: sshErrorCode(error) });
+      return false;
+    }
   }, [bridge, update]);
   useEffect(() => {
     if (!bridge) return;
@@ -93,7 +105,7 @@ export function useSshDevices(bridge: SshWorkspaceBridge | undefined) {
         clearTimeout(polls.current.get(hostId)?.timer);
         const attempts = !device.stale && Date.now() - (device.since ?? 0) >= 30000 ? 0 : device.attempts ?? 0;
         const delay = retryDelay(reason, attempts);
-        update(hostId, { connection: undefined, lost: true, retry: delay, error: delay ? undefined : reason });
+        update(hostId, { connection: undefined, stale: false, lost: true, retry: delay, error: delay ? undefined : reason });
         if (delay) timers.current.set(hostId, setTimeout(() => void connect(hostId, attempts + 1), delay));
       }
     });

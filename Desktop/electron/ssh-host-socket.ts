@@ -61,18 +61,19 @@ export async function bridgeHostSocket(profile: string, input: Readable, output:
   }
 }
 
-export async function listenHostSocket(profile: string, receive: (envelope: unknown) => Promise<unknown>, maxResponse: number) {
+export async function listenHostSocket(profile: string, receive: (envelope: unknown, lifetime: AbortSignal) => Promise<unknown>, maxResponse: number) {
   const clients = new Set<Socket>();
   const server = createServer(socket => {
     socket.on('error', () => {});
     if (clients.size >= maxConnections) { socket.destroy(); return; }
     clients.add(socket);
-    socket.once('close', () => { clients.delete(socket); });
+    const lifetime = new AbortController();
+    socket.once('close', () => { clients.delete(socket); lifetime.abort(); });
     let pending = 0;
     const decoder = new JsonLines(envelope => {
       if (pending >= maxPending) throw new Error('Too many simultaneous SSH host requests');
       pending++;
-      void receive(envelope).then(response => {
+      void receive(envelope, lifetime.signal).then(response => {
         if (socket.destroyed || !socket.writable) return;
         const data = JSON.stringify(response) + '\n';
         if (Buffer.byteLength(data) > maxResponse || socket.writableLength > maxResponse) {

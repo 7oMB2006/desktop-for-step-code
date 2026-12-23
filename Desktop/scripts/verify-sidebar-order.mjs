@@ -235,7 +235,10 @@ try {
   // Reopening a remembered project cannot promote it above its saved siblings.
   await app.evaluate(({ dialog }, path) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); }, projects[0]);
   await page.locator('.workspace-tree > .section-label').hover();
-  await page.getByRole('button', { name: '添加工作区', exact: true }).click();
+  const addWorkspace = page.getByRole('button', { name: '添加工作区', exact: true });
+  await addWorkspace.click();
+  if (await addWorkspace.getAttribute('aria-haspopup') === 'menu')
+    await page.getByRole('menuitem', { name: '添加本机项目', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.new-chat')?.disabled);
   assert.deepEqual((await page.evaluate(() => window.desktop.snapshot())).preferences.workspaces.map(key), [key(projects[2]), key(projects[0]), key(projects[1])]);
   await openProjectMenu(page, project(page, 0));

@@ -97,6 +97,7 @@ async function serve(settings: Awaited<ReturnType<typeof config>>, profile: stri
   }
   await privateFile(join(storage, 'auth.json'), true);
   await privateFile(join(storage, 'legacy-auth.json'), true);
+  await privateFile(join(storage, 'step-login.json'), true);
   const node = await file(settings.node ?? join(settings.runtime, 'node/node'));
   const entry = await file(join(settings.runtime, 'step/dist/bundle/step.js'));
   const terminalHost = await file(settings.terminalHost ?? join(settings.runtime, 'terminal-runtime/host.cjs'));
@@ -107,11 +108,13 @@ async function serve(settings: Awaited<ReturnType<typeof config>>, profile: stri
     } : undefined),
     history: await SshHostHistory.create(profile, storage),
     node, entry, terminalHost, platform, arch,
+    goalInput: await file(join(settings.runtime, 'ssh-goal-input.mjs')),
+    projectRules: await file(join(settings.runtime, 'project-instructions.mjs')),
+    modelAdmin: settings.managed ? await file(join(settings.runtime, 'ssh-model-admin.mjs')) : undefined,
     environment: { ...isolatedEnvironment(storage, terminalEnvironment(process.env)),
-      STEP_PERMISSION_PRESET: 'ask', STEP_DISABLE_CRON: '1', STEP_DISABLE_GOAL: '1',
-      STEP_DISABLE_WORKFLOW: '1', STEP_DISABLE_SUBAGENT_BACKGROUND: '1' },
+      STEP_PERMISSION_PRESET: 'ask', STEP_DISABLE_CRON: '1', STEP_DISABLE_SUBAGENT_BACKGROUND: '1' },
   });
-  const listener = await listenHostSocket(profile, request => host.invoke(request), sshReplyLimit);
+  const listener = await listenHostSocket(profile, (request, lifetime) => host.invoke(request, lifetime), sshReplyLimit);
   const onSignal = () => { void stop(); };
   let stopping = false;
   async function stop() {

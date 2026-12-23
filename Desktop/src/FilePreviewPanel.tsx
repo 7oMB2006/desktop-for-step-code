@@ -23,7 +23,8 @@ type PanelProps = {
   dropIssues?: FilePreviewDropIssue[]; clearDropIssues: () => void;
   width: 'standard' | 'wide'; onWidthChange: (value: 'standard' | 'wide') => void;
   onClose: () => void; onToggleExpanded: () => void; onError: (error: string) => void;
-  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void>; picker?: ReactNode };
+  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void>; picker?: ReactNode;
+    memory: { readings: Map<string, FilePreviewReading>; zoom: number } };
 };
 type Translate = (cn: string, en: string) => string;
 
@@ -49,10 +50,11 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
   onClose, onToggleExpanded, onError, onSelectTab, onCloseTab, loading, loadError, dropIssues, clearDropIssues, remote }:
   PanelProps & { present: boolean; chooseWidth: (value: RightPanelWidth) => void }) {
   const [busy, setBusy] = useState(false);
-  const [zoom, setZoom] = useState(100);
+  const [zoom, setZoom] = useState(remote?.memory.zoom ?? 100);
+  useLayoutEffect(() => { if (remote) remote.memory.zoom = zoom; }, [remote?.memory, zoom]);
   const [dragging, setDragging] = useState(false);
   const [svgSource, setSvgSource] = useState(false);
-  const readings = useRef(new Map<string, FilePreviewReading>());
+  const readings = useRef(remote?.memory.readings ?? new Map<string, FilePreviewReading>());
   const panelRef = useRef<HTMLElement>(null);
   const chooser = useRef<HTMLButtonElement>(null);
   const tabPanelId = useId();

@@ -5,6 +5,8 @@ import { build } from 'esbuild';
 
 export async function stageSshHelpers(runtime, node) {
   await chmod(node, 0o755);
+  await cp('electron/ssh-model-admin.mjs', join(runtime, 'ssh-model-admin.mjs'));
+  await cp('electron/ssh-goal-input.mjs', join(runtime, 'ssh-goal-input.mjs'));
   await build({
     entryPoints: {
       'ssh-host': 'electron/ssh-host.ts',

@@ -10,7 +10,7 @@ const preamble = `set -eu
 umask 077
 PATH=/usr/bin:/bin
 export PATH
-test "$(id -u)" != 0
+test "$(id -u)" != 0 || exit 70
 base="$HOME/.local/share/dfsc-ssh"
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64) target=linux-x64 ;;
@@ -29,7 +29,7 @@ printf '%s %s\\n' "$target" "$installed"`;
 
 export function parseDeployment(result: string): SshDeployment {
   const match = /^(linux-x64|darwin-arm64) (manual|none|release-([a-f0-9]{64}))\r?\n$/.exec(result);
-  if (!match) throw new Error('SSH_DEPLOY_UNSUPPORTED');
+  if (!match) throw new Error('SSH_HOST_CHECK_OUTPUT');
   const target = match[1] as SshDeployment['target'];
   return { target, digest: digests[target], current: match[3],
     installed: match[3] ? 'managed' : match[2] === 'manual' ? 'manual' : 'none' };

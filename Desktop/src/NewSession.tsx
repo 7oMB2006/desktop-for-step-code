@@ -20,7 +20,7 @@ interface Props {
   taskWorkspace?: { isolated: boolean; disabled: boolean; onChange: (isolated: boolean) => void };
   onSelect: (path?: string) => void;
   onOpenProject: () => void;
-  onSettings: () => void;
+  onSettings?: () => void;
   onOpenChange: (open: boolean) => void;
 }
 
@@ -170,7 +170,7 @@ export function NewSession({ remote, active = true, emblem, renderGreeting, lang
       {taskWorkspace.isolated && <p id={worktreeHint}>{zh ? '从项目当前提交创建独立工作区，未提交的改动不会带入。工具仍可访问现有权限允许的路径。'
         : 'The isolated worktree starts at the project’s current commit. Uncommitted changes aren’t copied. Tools can still access paths allowed by their current permissions.'}</p>}
     </div>}
-    <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>
-      {remote ? zh ? '设备设置' : 'Device settings' : zh ? '账户设置' : 'Account settings'}</button>
+    {onSettings && <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>
+      {zh ? '账户设置' : 'Account settings'}</button>}
   </section>;
 }

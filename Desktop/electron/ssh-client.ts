@@ -25,7 +25,7 @@ export function sshClientArgs(host: PinnedSshHost, pin: string, forwardPort?: nu
     '-o', 'PermitLocalCommand=no', '-o', 'ClearAllForwardings=yes',
     '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no',
     '-o', 'KbdInteractiveAuthentication=no', '-o', 'NumberOfPasswordPrompts=0',
-    '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
+    '-o', 'ConnectTimeout=16', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
     ...(host.identityFile ? ['-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', host.identityFile] : ['-o', 'IdentityFile=none']),
     '-p', String(host.port), '-l', host.username,
     ...(forwardPort === undefined ? [] : ['-W', `127.0.0.1:${forwardPort}`]),
@@ -38,8 +38,15 @@ function failure(stderr: string) {
   if (/permission denied|authentication failed/i.test(stderr)) return 'SSH_AUTH_FAILED';
   if (/no such file or directory|not found/i.test(stderr) && /dfsc-ssh\/connect|ssh-host/i.test(stderr)) return 'SSH_HOST_NOT_INSTALLED';
   if (/dfsc-ssh: SSH_HOST_NOT_RUNNING/.test(stderr)) return 'SSH_HOST_NOT_RUNNING';
-  if (/timed out|connection refused|could not resolve|no route to host|network is unreachable/i.test(stderr)) return 'SSH_UNREACHABLE';
+  if (/timed out|connection refused|could not resolve|no route to host|network is unreachable|connection reset|connection closed by|broken pipe|connection abort/i.test(stderr)) return 'SSH_UNREACHABLE';
   return 'SSH_DISCONNECTED';
+}
+
+export function sshExitReason(stderr: string, exit: number | null, opening: boolean) {
+  const reason = failure(stderr);
+  // A remote command that exits before hello is not an established link going offline.
+  if (opening && reason === 'SSH_DISCONNECTED' && exit !== 255 && exit !== null) return 'SSH_HOST_START_FAILED';
+  return reason;
 }
 
 function hello(value: unknown): SshHello {
@@ -49,8 +56,18 @@ function hello(value: unknown): SshHello {
     || !(platform === 'linux' && arch === 'x64' || platform === 'darwin' && arch === 'arm64')
     || typeof root !== 'string' || !root.startsWith('/') || root.length > 4096 || /[\x00-\x1f\x7f]/.test(root))
     throw new Error('SSH_INCOMPATIBLE_HOST');
-  const { managed, catalog } = value as SshHello;
-  return { version, epoch, platform, arch, root, managed: managed === true, catalog: catalog === true };
+  const { managed, catalog, modelServices, organize } = value as SshHello;
+  return { version, epoch, platform, arch, root, managed: managed === true, catalog: catalog === true,
+    ...(organize === true ? { organize } : {}),
+    ...(managed === true && modelServices === true ? { modelServices: true } : {}) };
+}
+
+// A host can supply a flow identifier, never an arbitrary browser destination.
+export function stepLoginUrl(region: unknown, flowId: unknown) {
+  if ((region !== 'step_plan' && region !== 'step_plan_oversea') || typeof flowId !== 'string'
+    || !/^[A-Za-z0-9._-]{1,128}$/.test(flowId)) throw new Error('SSH_INVALID_REQUEST');
+  const domain = region === 'step_plan' ? 'platform.stepfun.com' : 'platform.stepfun.ai';
+  return `https://${domain}/cli-login-remote?flow_id=${flowId}`;
 }
 
 class RpcConnection {
@@ -58,6 +75,7 @@ class RpcConnection {
     timer: NodeJS.Timeout; resolve: (value: unknown) => void; reject: (error: Error) => void;
   }>();
   private line = '';
+  private opening = true;
   private closed = false;
   private stderr = '';
   constructor(private child: ChildProcessWithoutNullStreams, private onClose: (code: string) => void) {
@@ -66,7 +84,7 @@ class RpcConnection {
       this.stderr = (this.stderr + chunk).slice(-4096);
     });
     child.once('error', (error: NodeJS.ErrnoException) => this.close(error.code === 'ENOENT' ? 'SSH_OPENSSH_MISSING' : 'SSH_UNREACHABLE'));
-    child.once('close', () => this.close(failure(this.stderr)));
+    child.once('close', code => this.close(sshExitReason(this.stderr, code, this.opening)));
     child.stdin.on('error', () => {
       // Exit classification comes from close, not from a write racing with it.
     });
@@ -91,6 +109,7 @@ class RpcConnection {
           throw new Error();
         this.pending.delete(reply.id);
         clearTimeout(wait.timer);
+        this.opening = false;
         if (reply.ok) wait.resolve(reply.value);
         else wait.reject(new Error(reply.error.code));
       } catch { return this.close('SSH_INVALID_REPLY'); }
@@ -104,11 +123,12 @@ class RpcConnection {
     const id = randomUUID();
     const line = JSON.stringify({ id, op, args });
     if (Buffer.byteLength(line) > sshRequestLimit) return Promise.reject(new Error('SSH_REQUEST_TOO_LARGE'));
+    const compact = op === 'session.configure' && (args as SshArgs<'session.configure'>)?.setting?.type === 'compact';
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error('SSH_REQUEST_TIMEOUT'));
-      }, op === 'session.open' ? 90_000 : 25_000);
+      }, compact ? 610_000 : op === 'session.open' ? 90_000 : 25_000);
       timer.unref();
       this.pending.set(id, { timer, resolve, reject });
       this.child.stdin.write(`${line}\n`);
@@ -141,6 +161,7 @@ export class SshWorkspaceClient {
   private opening = new Map<string, { rpc?: RpcConnection }>();
   private editing = new Set<string>();
   private transfers = new Set<ChildProcessWithoutNullStreams>();
+  private testing = false;
   private generation = 0;
   constructor(private directory: string, private onDisconnected: (id: string, code: string) => void = () => {}) {
     this.hostsStore = new SshHosts(directory);
@@ -148,6 +169,15 @@ export class SshWorkspaceClient {
 
   hosts() { return this.hostsStore.hosts(); }
   inspectHost(input: SshHostInput) { return this.hostsStore.inspectHost(input); }
+  async testHost(probeId: string, expectedFingerprint: string) {
+    if (this.testing) throw new Error('SSH_HOST_PROBE_BUSY');
+    const host = this.hostsStore.verifiedProbe(probeId, expectedFingerprint);
+    this.testing = true;
+    try {
+      const result = await this.runPinned(host, this.generation, probeDeployment);
+      return parseDeployment(result);
+    } finally { this.testing = false; }
+  }
   async saveHost(probeId: string, expectedFingerprint: string, replaceId?: string) {
     if (!replaceId) return this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId);
     return this.edit(replaceId, () => this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId));
@@ -170,9 +200,9 @@ export class SshWorkspaceClient {
       { cwd: this.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   }
 
-  private async deployCommand(hostId: string, generation: number, command: string, payload?: { header: string; archive: Buffer }) {
-    const host = await this.hostsStore.require(hostId);
+  private async runPinned(host: PinnedSshHost, generation: number, command: string, payload?: { header: string; archive: Buffer }) {
     const id = randomUUID(), pin = join(this.directory, pinName(id));
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await writeFile(pin, `${pinAlias} ssh-ed25519 ${host.publicKey}\n`, { flag: 'wx', mode: 0o600 });
     try {
       if (generation !== this.generation) throw new Error('SSH_DISCONNECTED');
@@ -180,17 +210,26 @@ export class SshWorkspaceClient {
       args[args.length - 1] = `exec /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
       const child = spawn(sshExecutable('ssh'), args, { cwd: this.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       this.transfers.add(child);
-      const timer = setTimeout(() => child.kill(), payload ? 300000 : 20000);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill(); }, payload ? 300000 : 20000);
       try {
         return await new Promise<string>((resolve, reject) => {
           let text = '', stderr = '';
-          child.stdout.setEncoding('utf8').on('data', chunk => { text += chunk; if (text.length > 4096) child.kill(); });
+          child.stdout.setEncoding('utf8').on('data', chunk => {
+            if (text.length > 4096) return;
+            text += chunk;
+            if (text.length > 4096) child.kill();
+          });
           child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
           child.once('error', () => reject(new Error('SSH_OPENSSH_MISSING')));
           child.once('close', code => {
+            if (generation !== this.generation) return reject(new Error('SSH_DISCONNECTED'));
+            if (timedOut && !payload) return reject(new Error('SSH_REQUEST_TIMEOUT'));
+            if (text.length > 4096) return reject(new Error(payload ? 'SSH_DEPLOY_FAILED' : 'SSH_HOST_CHECK_OUTPUT'));
             if (code === 0) return resolve(text);
             const reason = failure(stderr);
-            reject(new Error(reason !== 'SSH_DISCONNECTED' ? reason : code === 70 ? 'SSH_DEPLOY_UNSUPPORTED' : 'SSH_DEPLOY_FAILED'));
+            reject(new Error(reason !== 'SSH_DISCONNECTED' ? reason : code === 70 ? 'SSH_DEPLOY_UNSUPPORTED'
+              : payload ? 'SSH_DEPLOY_FAILED' : 'SSH_HOST_CHECK_FAILED'));
           });
           child.stdin.on('error', () => {});
           if (payload) child.stdin.write(payload.header);
@@ -201,15 +240,19 @@ export class SshWorkspaceClient {
   }
 
   deployment(hostId: string) {
-    return this.edit(hostId, async () => parseDeployment(await this.deployCommand(hostId, this.generation, probeDeployment)));
+    return this.edit(hostId, async () => {
+      const generation = this.generation;
+      return parseDeployment(await this.runPinned(await this.hostsStore.require(hostId), generation, probeDeployment));
+    });
   }
 
   install(hostId: string, digest: string, previous: string | undefined, path: string) {
     return this.edit(hostId, async () => {
       const generation = this.generation;
-      const info = parseDeployment(await this.deployCommand(hostId, generation, probeDeployment));
+      const host = await this.hostsStore.require(hostId);
+      const info = parseDeployment(await this.runPinned(host, generation, probeDeployment));
       const data = await deploymentPayload(info, digest, previous, path);
-      await this.deployCommand(hostId, generation, data.command, data);
+      await this.runPinned(host, generation, data.command, data);
     });
   }
 
@@ -238,6 +281,7 @@ export class SshWorkspaceClient {
         void unlink(pin).catch(() => {});
       });
       const info = { ...hello(await rpc.request('hello', {})), id, hostId };
+      if (attachOnly && !info.managed) throw new Error('SSH_INCOMPATIBLE_HOST');
       if (!rpc.alive || this.opening.get(hostId) !== opening) throw new Error('SSH_DISCONNECTED');
       this.attached.set(hostId, { info, host, rpc, forwards: new Map() });
       return info;
@@ -253,6 +297,11 @@ export class SshWorkspaceClient {
   private require(connectionId: string) {
     for (const value of this.attached.values()) if (value.info.id === connectionId && value.rpc.alive) return value;
     throw new Error('SSH_DISCONNECTED');
+  }
+  attachmentScope(connectionId: string, args: SshArgs<'session.state'>) {
+    const { info } = this.require(connectionId);
+    if (args.epoch !== info.epoch || !args.projectId || !args.sessionId) throw new Error('SSH_INVALID_REQUEST');
+    return JSON.stringify([info.hostId, args.projectId, args.sessionId]);
   }
   disconnect(connectionId: string) {
     this.require(connectionId).rpc.close();

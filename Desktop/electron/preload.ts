@@ -44,10 +44,19 @@ const bridge: DesktopBridge = {
     install: (id, digest, previous, path) => invokeSsh('install', id, digest, previous, path),
     chooseIdentity: () => invokeSsh('chooseIdentity'),
     inspectHost: input => invokeSsh('inspectHost', input),
+    testHost: (probeId, fingerprint) => invokeSsh('testHost', probeId, fingerprint),
     saveHost: (probeId, fingerprint, replaceId) => invokeSsh('saveHost', probeId, fingerprint, replaceId),
     removeHost: id => invokeSsh('removeHost', id),
     connect: (id, attachOnly) => invokeSsh('connect', id, attachOnly),
     disconnect: id => invokeSsh('disconnect', id),
+    loginStep: (id, args) => invokeSsh('loginStep', id, args),
+    chooseAttachments: (id, scope) => invokeSsh('chooseAttachments', id, scope),
+    importFile: (id, scope, file) => {
+      const path = webUtils.getPathForFile(file);
+      if (!path) return Promise.reject(new Error('This file has no local path'));
+      return invokeSsh('importFile', id, scope, path);
+    },
+    upload: (id, args, files) => invokeSsh('upload', id, args, files),
     onDisconnected: receive => {
       const listener = (_event: Electron.IpcRendererEvent, id: string, reason: string) => receive(id, reason);
       ipcRenderer.on('desktop-ssh:disconnected', listener);
@@ -58,6 +67,8 @@ const bridge: DesktopBridge = {
     forward: (id, port) => invokeSsh('forward', id, port),
     unforward: (id, forwardId) => invokeSsh('unforward', id, forwardId),
     openPreview: (id, forwardId) => invokeSsh('openPreview', id, forwardId),
+    browserScope: (id, scope) => invokeSsh('browserScope', id, scope),
+    previewInPanel: (id, scope, forwardId) => invokeSsh('previewInPanel', id, scope, forwardId),
   },
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),

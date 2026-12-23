@@ -11,8 +11,9 @@ import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-vie
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
 import { revealFocusedTextField } from './form-focus';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
-import { RemoteFolderIcon, SshWorkspace } from './SshWorkspace';
-import { sshRailTools, useSshWorkbench } from './ssh-workbench';
+import { SshSettings, SshSettingsIcon, SshWorkspace } from './SshWorkspace';
+import { AppMenu } from './AppMenu';
+import { sshRailTools, useSshWorkbench, type SshSettingsTarget } from './ssh-workbench';
 import { SshWorkspaceTools } from './SshWorkspaceTools';
 import { sshTurnBusy } from './ssh-workspace-state';
 import { Link2 } from 'lucide-react';
@@ -56,9 +57,10 @@ import { ConversationDisclosureMemory, type ConversationDisclosureState } from '
 import { useWindowComposer } from './use-window-composer';
 import { usePastedText } from './use-pasted-text';
 import { pasteExceedsPromptLimit, savePasteOriginal } from './composer-paste';
-import { PastedTextAttachment, pastedTextName } from './PastedTextAttachment';
+import { pastedTextName } from './PastedTextAttachment';
+import { ComposerAttachments, importComposerFiles } from './ComposerAttachments';
 import { composerErrorText, composerKey, composerOwner, type ComposerOwner, type ComposerReceipt, type WindowPresentation } from './window-conversation';
-import { imageBatchTooLarge, MAX_ATTACHMENTS, MAX_CLIPBOARD_TEXT_LENGTH, MAX_IMAGE_BYTES } from './attachment-limits';
+import { imageBatchTooLarge, MAX_ATTACHMENTS, MAX_CLIPBOARD_TEXT_LENGTH } from './attachment-limits';
 import { accountRemoteError, type AccountRemoteReason } from './account-remote';
 import './session-navigation.css';
 import { startupBlocked, startupNeedsAttention, startupWaiting } from './runtime-startup';
@@ -517,8 +519,8 @@ function App() {
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [sshOpen, setSshOpen] = useState(false);
+  const [sshSettingsTarget, setSshSettingsTarget] = useState<SshSettingsTarget>();
   const [sshMount, setSshMount] = useState<HTMLDivElement | null>(null);
-  const sshEntry = useRef<HTMLButtonElement>(null);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
@@ -549,6 +551,10 @@ function App() {
   const settingsSearchInput = useRef<HTMLInputElement>(null);
   const settingsContent = useRef<HTMLDivElement>(null);
   const settingsReady = Boolean(settings);
+  useLayoutEffect(() => {
+    if (settingsOpen && tab === 'ssh')
+      settingsDialog.current?.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
+  }, [settingsOpen, tab, data.preferences.language]);
   const [routeReady, setRouteReady] = useState(false);
   useLayoutEffect(() => {
     if (!settingsOpen || settingsClosing || !settingsReady || settingsLocation?.category !== tab) return;
@@ -614,7 +620,7 @@ function App() {
   useEffect(() => {
     if (!bridge || isMini) return;
     return bridge.onBrowserEvent(event => {
-      if (event.type !== 'open-preview') return;
+      if (event.type !== 'open-preview' || event.owner.startsWith('ssh:')) return;
       const { owner } = event;
       const visibleOwner = composerKey(composerOwner(latestData.current));
       if (visibleOwner === owner && !navigationPending.current && !switching.current) {
@@ -1009,13 +1015,13 @@ function App() {
     after: sessionDrag.after, workspaceTarget: sessionDrag.workspaceTarget } : null,
   [sessionDrag?.id, sessionDrag?.target, sessionDrag?.after, sessionDrag?.workspaceTarget]);
   const sidebarPreferences = useMemo<SidebarPreferences>(() => ({
-    language: data.preferences.language, workspace: data.projectPath ?? (data.independent ? undefined : data.preferences.workspace),
+    language: data.preferences.language, workspace: sshOpen ? undefined : data.projectPath ?? (data.independent ? undefined : data.preferences.workspace),
     workspaces: data.preferences.workspaces,
     workspaceNames: data.preferences.workspaceNames, archivedSessionIds: data.preferences.archivedSessionIds,
     sessionSort: data.preferences.sessionSort, sessionOrder: data.preferences.sessionOrder,
     pinnedWorkspaces: data.preferences.pinnedWorkspaces, collapsedWorkspaces: data.preferences.collapsedWorkspaces,
     sessionLabels: data.preferences.sessionLabels,
-  }), [data.preferences.language, data.preferences.workspace, data.projectPath, data.independent, data.preferences.workspaces, data.preferences.workspaceNames,
+  }), [sshOpen, data.preferences.language, data.preferences.workspace, data.projectPath, data.independent, data.preferences.workspaces, data.preferences.workspaceNames,
     data.preferences.archivedSessionIds, data.preferences.sessionSort, data.preferences.sessionOrder,
     data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces, data.preferences.sessionLabels]);
   const readSidebarActivities = useMemo(createSidebarActivityReader, []);
@@ -1310,6 +1316,8 @@ function App() {
     terminalDock, terminalOpen, bottomTerminalExpanded, closeTerminal]);
   const zh = data.preferences.language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
+  const sshConnecting = remote.connecting || remote.retry || remote.devices.get(remote.route.hostId)?.stale;
+  const sshStatus = sshConnecting ? t('连接中', 'Connecting') : remote.connection ? t('已连接', 'Connected') : t('未连接', 'Disconnected');
   const connected = data.status === 'connected' || data.status === 'ready';
   const composerOwnerBlocked = Boolean(navigationTarget || !connected || loading);
   const startup = data.state?.desktopStartup;
@@ -2077,6 +2085,7 @@ function App() {
   const finishSettingsClose = useCallback(() => {
     closeMcpEdit();
     setSettingsOpen(false);
+    setSshSettingsTarget(undefined);
     setSettingsClosing(false);
     setSettingsQuery('');
     setSettingsLocation(undefined);
@@ -2147,10 +2156,20 @@ function App() {
     setPluginsOpen(false); setRemoteOpen(false); setSitesOpen(false); setCompactSidebarOpen(false); setContextMenu(null);
     setDetails(''); setSshOpen(true);
   };
+  const manageSsh = (target?: SshSettingsTarget) => {
+    if (!sshBridge) return;
+    setCompactSidebarOpen(false);
+    selectSettingsTab('ssh');
+    setSshSettingsTarget(target);
+    void openSettings();
+  };
+  const addSshProject = () => manageSsh(sshOpen && remote.host ? {
+    hostId: remote.host.id, browseConnection: remote.connection?.managed ? remote.connection.id : undefined,
+  } : undefined);
   const closeSsh = () => {
     setSshOpen(false);
     requestAnimationFrame(() => {
-      const target = sshEntry.current;
+      const target = document.querySelector<HTMLElement>('main[data-environment="local"] .composer-input:not([aria-disabled="true"])');
       if (target?.getClientRects().length && !target.closest('[inert]')) target.focus();
       else document.querySelector<HTMLButtonElement>('.window-sidebar-toggle')?.focus();
     });
@@ -2170,6 +2189,7 @@ function App() {
     ['model-routing', Route, '模型路由', 'Model routing'],
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
+    ...(sshBridge ? [['ssh', SshSettingsIcon, 'SSH 连接', 'SSH connections'] as const] : []),
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
     ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
@@ -2188,6 +2208,7 @@ function App() {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
     if (id === 'device-storage') { openDeviceStorage(); return; }
+    if (id !== 'ssh') setSshSettingsTarget(undefined);
     mcpEditRequestRevision.current++;
     setCapabilityTarget(undefined);
     setTab(id);
@@ -2308,23 +2329,7 @@ function App() {
   const importFiles = async (files: File[]) => run(async () => {
     const id = view.current.sessionId ?? view.current.draftId;
     if (!files.length) return;
-    if (files.length + attachmentsRef.current.length > MAX_ATTACHMENTS) throw new Error(t('最多添加 10 个附件', 'Maximum 10 attachments'));
-    const added: ComposerAttachment[] = [];
-    for (const file of files) {
-      if (file.size > 50 * 1024 * 1024) throw new Error(t('文件不能超过 50 MiB', 'File exceeds 50 MiB'));
-      try {
-        added.push(await bridge!.importFile(file));
-      } catch (error) {
-        if (!file.type.startsWith('image/') || !String(error).includes('no local path')) throw error;
-        if (file.size > MAX_IMAGE_BYTES) throw new Error(t('图片不能超过 10 MiB', 'Image exceeds 10 MiB'));
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        let binary = '';
-        for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-        added.push(await bridge!.importClipboardImage(btoa(binary), file.type, file.name || 'clipboard.png'));
-      }
-      if (imageBatchTooLarge(added.flatMap(item => item.kind === 'image' ? [item.content] : [])))
-        throw new Error(t('图片合计不能超过 20 MiB', 'Total image size exceeds 20 MiB'));
-    }
+    const added = await importComposerFiles(bridge!, files, attachmentsRef.current.length, data.preferences.language);
     addAttachments(added, id);
   });
   const canDropFiles = !composerToolsBlocked && !settingsOpen && !preview
@@ -2899,7 +2904,15 @@ function App() {
     workspaceDisclosureSave.current = pending.catch(() => {});
     return pending;
   };
-  const toggleWorkspace = (key: string) => { void run(() => setWorkspaceExpanded(key)); };
+  const toggleWorkspace = (key: string) => {
+    const localKey = data.independent ? '__independent__' : workspaceKey(data.projectPath ?? current?.workspacePath ?? data.preferences.workspace ?? '');
+    if (sshOpen && key === localKey) {
+      closeSsh();
+      setCompactSidebarOpen(false);
+      if (workspaceDisclosureRef.current.get(key)?.open ?? !data.preferences.collapsedWorkspaces?.includes(key)) return;
+    }
+    void run(() => setWorkspaceExpanded(key));
+  };
   const createInWorkspace = async (path: string) => {
     setSshOpen(false);
     setRemoteOpen(false);
@@ -2913,7 +2926,7 @@ function App() {
     if (sshOpen) {
       setCompactSidebarOpen(false);
       if (ssh.canCreate) return remote.open();
-      ssh.manage();
+      manageSsh();
       return;
     }
     setSshOpen(false);
@@ -2942,11 +2955,15 @@ function App() {
     ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
       onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
     : undefined;
-  const openProject = () => {
-    if (sshOpen) { ssh.manage(); setCompactSidebarOpen(false); return; }
+  const openLocalProject = () => {
     setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
-    return applySnapshot(() => bridge!.chooseSessionProject());
+    return applySnapshot(async () => {
+      const result = await bridge!.chooseSessionProject();
+      if (result) setSshOpen(false);
+      return result;
+    });
   };
+  const openProject = () => sshOpen ? addSshProject() : openLocalProject();
   const repairProject = async (path: string) => {
     if (loading) return;
     setLoading(true);
@@ -3008,9 +3025,10 @@ function App() {
   const menus: WindowMenu[] = [
     { id: 'file', label: t('文件', 'File'), items: [
       { label: t('新建会话', 'New session'), shortcut: keyLabel('new-session'), disabled: !bridge || loading, action: () => void newSession() },
-      { label: t('新建独立会话', 'New independent session'), disabled: sshOpen || !bridge || loading, action: () => void openIndependentDraft() },
+      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => void openIndependentDraft() },
       { label: t('打开项目…', 'Open project...'), shortcut: keyLabel('open-project'), disabled: !bridge || loading, action: () => void openProject() },
-      { label: t('SSH 工作区…', 'SSH workspace...'), disabled: !sshBridge, action: openSsh },
+      { label: t('SSH 连接…', 'SSH connections...'), disabled: !sshBridge, action: () => manageSsh() },
+      ...(sshOpen ? [{ label: t('返回本机会话', 'Return to local conversation'), action: closeSsh }] : []),
       { label: t('打开会话文件夹', 'Open session folder'), disabled: sshOpen || !bridge || !data.runtimeId || loading || Boolean(navigationTarget), action: () => void run(() => bridge!.openSessionFolder()) },
       { label: t('退出应用', 'Quit application'), disabled: !bridge, action: () => void run(() => bridge!.windowControl('quit')) },
     ] },
@@ -3052,7 +3070,7 @@ function App() {
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
     || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
     || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
-    || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
+    || Boolean(contextMenu || ssh.projectMenu || ssh.editTarget) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
   const railTool = (id: RightRailBuiltin, title: string, panel: string, icon: React.ReactNode) => ({
     title, panel, icon, pressed: !details && visibleRightPanel === id,
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
@@ -3400,8 +3418,13 @@ function App() {
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) { setSshOpen(false); void navigateSession(session); } },
           context: setContextMenu, toggle: toggleWorkspace, moveSession: reorderSession, moveWorkspace: reorderWorkspace,
           create: path => { void createInWorkspace(path); }, createIndependent: () => { void openIndependentDraft(); },
-          openProject: () => { void openProject(); },
+          openProject: trigger => trigger && sshBridge ? ssh.setProjectMenu({ trigger }) : void openLocalProject(),
         }}/>
+      {ssh.projectMenu && !ssh.projectMenu.target && <AppMenu open commands anchor={ssh.menuAnchor}
+        label={t('添加工作区', 'Add workspace')} onClose={ssh.closeProjectMenu}
+        items={[{ id: 'local', label: t('添加本机项目', 'Add local project'), icon: <Folder size={15}/> },
+          { id: 'remote', label: t('添加远端项目', 'Add remote project'), icon: <Globe size={15}/> }]}
+        onSelect={id => { if (id === 'local') void openLocalProject(); else addSshProject(); }}/>}
       <div className="sidebar-bottom"><div className="sidebar-remote-utilities">
         <button className="icon-button sidebar-settings" aria-label={updateAvailable ? t('设置，有更新', 'Settings, update available') : t('设置', 'Settings')}
           data-tooltip={t('设置', 'Settings')} onClick={() => { if (updateAvailable) setTab('about'); void openSettings(); }} disabled={!bridge}><SettingsIcon size={17}/>{updateAvailable && <i className="update-dot update-indicator"/>}</button>
@@ -3409,16 +3432,24 @@ function App() {
           target={navigationTarget ? sessionTitle(navigationTarget.session, t('会话', 'Conversation')) : ''}
           language={data.preferences.language} hidden={settingsOpen || Boolean(removeProject) || !sidebarVisible}
           disabled={!bridge} open={remoteOpen} onClick={() => remoteOpen ? setRemoteOpen(false) : openRemote()}/>
-        {sshBridge && <button ref={sshEntry} type="button" className="icon-button remote-entry" data-testid="ssh-workspace-entry"
-          aria-label={t('SSH 工作区', 'SSH workspace')} data-tooltip={t('SSH 工作区', 'SSH workspace')}
-          aria-controls="ssh-workspace" aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><RemoteFolderIcon size={17} expanded={sshOpen}/></button>}
-      </div><div className="connection remote-footer-status"><span><i className={connected ? 'online' : ''}/>{sshOpen ? t('本机 · ', 'Local: ') : ''}{connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>
+      </div><div className="connection remote-footer-status">{sshOpen && remote.host ?
+        <button type="button" className="ssh-footer-status" data-connected={!!remote.connection && !sshConnecting}
+          data-tooltip={`${remote.host.label} · ${sshStatus}`} aria-haspopup="menu"
+          aria-expanded={!!ssh.projectMenu?.target && !ssh.projectMenu.target.projectId}
+          onClick={event => ssh.setProjectMenu({ trigger: event.currentTarget, target: {
+            hostId: remote.route.hostId, connectionId: remote.connection?.id,
+          } })}>
+          <i className={remote.connection && !sshConnecting ? 'online' : ''}/>
+          <span>{remote.host.label}</span>{sshStatus}</button>
+        : <span><i className={connected ? 'online' : ''}/>{sshOpen
+          ? connected ? t('本机已连接', 'Local: connected') : loading ? t('本机连接中', 'Local: connecting') : t('本机未连接', 'Local: offline')
+          : connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>}
         <small>{appUpdate?.currentVersion ? `v${appUpdate.currentVersion}` : ''}</small></div></div>
     </aside>}
     {sessionDrag && <div className="session-drag-preview" aria-hidden="true" style={{ left: sessionDrag.x + 12, top: sessionDrag.y + 10 }}>{sessionDrag.title}</div>}
     {sitesOpen && bridge && <main inert={settingsOpen || Boolean(removeProject)}>
       <SitesWorkbench bridge={bridge} language={data.preferences.language} busy={anyBusy || busy || loading}
-        blocked={settingsOpen || Boolean(removeProject || editProject || sessionMove || preview || renaming || contextMenu || imageMenu
+        blocked={settingsOpen || Boolean(removeProject || editProject || sessionMove || preview || renaming || contextMenu || ssh.projectMenu || ssh.editTarget || imageMenu
           || quitReview.request || mcpEdit || feedbackTarget) || windowMenuOpen || compactSidebar && compactSidebarOpen || approvalOpen && requests.length > 0}
         workspaces={data.preferences.workspaces.map(path => ({ path, label: workspaceTitle(path) }))}
         onClose={() => setSitesOpen(false)} onMcp={() => { setTab('mcp'); void openSettings(); }} onDraft={openSiteDraft}
@@ -3742,14 +3773,8 @@ function App() {
             else requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(action === 'model' ? '.model-effort-trigger' : '.permission-trigger')?.click());
           }}>
         <div className={`composer ${draggingFiles ? 'composer-file-drop' : ''}`} {...fileDropHandlers}>
-          {!navigationTarget && attachments.length > 0 && <div className="attachments" aria-label={t('待发送附件', 'Pending attachments')}>{attachments.map((item, i) => <div className={`attachment-card ${item.kind}`} key={item.kind === 'file' ? item.id : `${item.name}-${i}`}>
-            {item.kind === 'image' ? <button type="button" className="attachment-open" aria-label={t(`预览 ${item.name}`, `Preview ${item.name}`)} onClick={e => openImage(`data:${item.content.mimeType};base64,${item.content.data}`, item.name, e.currentTarget)}><img src={`data:${item.content.mimeType};base64,${item.content.data}`} alt={item.name}/></button>
-              : item.source === 'paste' ? <PastedTextAttachment id={item.id} owner={pasteOwner} language={data.preferences.language} size={item.size}/>
-              : <div className="attachment-file"><FileText size={27}/><span>{item.name}</span><small>{t('本地文件引用', 'Local file reference')}</small></div>}
-            <IconButton title={t('移除附件', 'Remove attachment')} tooltip={false} className="attachment-remove"
-              disabled={item.kind === 'file' && pasteRecovery?.phase === 'saving' && pasteRecovery.file?.id === item.id}
-              onClick={() => removeAttachment(item, i)}><X size={13}/></IconButton>
-          </div>)}</div>}
+          {!navigationTarget && <ComposerAttachments items={attachments} language={data.preferences.language} owner={pasteOwner}
+            openImage={openImage} onRemove={removeAttachment} savingId={pasteRecovery?.phase === 'saving' ? pasteRecovery.file?.id : undefined}/>}
           {pasteRecovery && <div className="composer-paste-recovery">
             <span role="status">{pasteRecovery.phase === 'saving' ? t('正在保存粘贴文本…', 'Saving pasted text\u2026')
               : pasteRecovery.phase === 'size' ? t('粘贴文本超过 1 MiB，未添加附件', 'Pasted text exceeds the 1 MiB attachment limit')
@@ -3861,17 +3886,18 @@ function App() {
     {sshBridge && <div className="conversation-environment" hidden={!sshOpen} inert={!sshOpen || ssh.expanded}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('本机会话有待确认的操作', 'A local conversation is awaiting approval')}</span>
         <button onClick={() => { closeSsh(); setApprovalOpen(true); }}>{t('返回本机会话', 'Return to local conversation')}</button></div>}
-      <SshWorkspace bridge={sshBridge} workbench={ssh} active={sshActive} language={data.preferences.language}
+      <SshWorkspace onManage={manageSsh} workbench={ssh} active={sshActive} language={data.preferences.language} openImage={openImage}
         newSession={<NewSession remote active={sshActive && !ssh.expanded} {...greeting(sshActive)} language={data.preferences.language}
           workspace={remote.project?.id} workspaces={remote.projects.map(item => item.id)}
           title={id => remote.projects.find(item => item.id === id)?.name ?? id}
           directory={id => remote.projects.find(item => item.id === id)?.cwd ?? id}
-          disabled={!ssh.canCreate} composing={!!remote.draft} onOpenChange={setProjectPickerOpen}
+          disabled={!ssh.canCreate} composing={!!remote.draft || !!remote.files.length || !!remote.quotes.length} onOpenChange={setProjectPickerOpen}
           onSelect={projectId => {
             if (projectId && projectId !== remote.route.projectId && ssh.canCreate)
               void remote.open(undefined, { hostId: remote.route.hostId, projectId });
-          }} onOpenProject={ssh.manage} onSettings={ssh.manage}/>}
-        sidebar={sshMount} query={sessionQuery} onShow={openSsh} interfaceSettings={interfaceSettings} onBack={closeSsh}/>
+          }} onOpenProject={addSshProject}/>}
+        sidebar={sessionLabelFilter ? null : sshMount} query={sessionQuery} onShow={openSsh}
+        interfaceSettings={interfaceSettings} onBack={closeSsh}/>
     </div>}
     </main>
     <QuoteAnnotations root={transcript} scope={quoteScope} language={data.preferences.language}
@@ -3920,10 +3946,16 @@ function App() {
       onClose={sshOpen ? ssh.close : closeRightPanel}
       onSelect={sshOpen ? ssh.navigateTurn : index => { handleScrollIntent('backward'); scrollToTurn(scroll.current, index); if (window.innerWidth <= 900) closeRightPanel(); }}/>
     <div ref={ssh.rightHost} className="terminal-right-slot"/>
-    {sshOpen && sshBridge && remote.connection && remote.project && ssh.panel && ssh.panel !== 'turns' && ssh.panel !== 'summary' &&
+    {sshOpen && sshBridge && remote.connection && remote.project && ssh.panel && ssh.panel !== 'turns' && ssh.panel !== 'summary' && ssh.panel !== 'browser' &&
       <FileOpeningContext.Provider value={ssh.files}>
-        <SshWorkspaceTools key={`${remote.connection.id}:${remote.scope}:${ssh.panel}`} bridge={sshBridge} tool={ssh.panel}
+        <SshWorkspaceTools key={`${remote.connection.id}:${remote.connection.epoch}:${remote.scope}:${ssh.panel}`} bridge={sshBridge} tool={ssh.panel}
+          fileMemory={ssh.fileMemory}
           connection={remote.connection} project={remote.project} live={remote.isProjectCurrent} report={remote.report}
+          openBrowser={async id => {
+            const connection = remote.connection!;
+            await sshBridge.previewInPanel(connection.id, remote.scope, id);
+            if (remote.isSelected(connection.hostId, connection.id)) ssh.choose('browser');
+          }}
           messages={remote.state?.messages ?? []} busy={sshTurnBusy(remote.state)} language={data.preferences.language}
           overlay={!summarySpace} expanded={ssh.expanded} setExpanded={value => ssh.choose(ssh.panel, value)}
           bottomHost={ssh.bottomHost} rightHost={ssh.rightHost} onClose={ssh.close} onBlocked={setHandleBlocked}
@@ -3958,12 +3990,16 @@ function App() {
       onToggleExpanded={() => setExpandedRightPanel(expandedRightPanel === 'terminal' ? null : 'terminal')}
       overlay={!summarySpace} runtimeId={data.runtimeId} cwd={data.preferences.workspace} language={data.preferences.language}
       onClose={closeTerminal} onError={setError}/>
-    <BrowserPanel owner={data.browserOwner} open={visibleRightPanel === 'browser' && !details}
+    <BrowserPanel owner={ssh.browserOwner ?? data.browserOwner} open={sshOpen ? !!ssh.browserOwner : visibleRightPanel === 'browser' && !details}
       width={browserWidth} onWidthChange={setBrowserWidth}
-      replaced={desktopSideOpen || Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'browser')}
-      expanded={inspectorExpanded && visibleRightPanel === 'browser'} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'browser')}
-      blocked={nativePanelBlocked}
-      overlay={!summarySpace} language={data.preferences.language} onClose={closeRightPanel}/>
+      replaced={sshOpen ? !ssh.browserOwner : desktopSideOpen || Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'browser')}
+      expanded={sshOpen ? ssh.expanded : inspectorExpanded && visibleRightPanel === 'browser'}
+      onToggleExpanded={() => sshOpen ? ssh.choose('browser', !ssh.expanded) : setExpandedRightPanel(inspectorExpanded ? null : 'browser')}
+      blocked={nativePanelBlocked || !!(sshOpen && remote.state?.approvals.length)}
+      overlay={!summarySpace} language={data.preferences.language} onClose={sshOpen ? ssh.close : closeRightPanel}/>
+    {ssh.browserOwner && <RightPanelHandle panel="browser" language={data.preferences.language} onClose={ssh.close}
+      onBlocked={setHandleBlocked} standard={620} wide value={ssh.expanded ? 'fullscreen' : browserWidth}
+      onChange={value => { if (value !== 'fullscreen') setBrowserWidth(value); ssh.choose('browser', value === 'fullscreen'); }}/>}
     <PluginSidebarPanel snapshot={pluginSidebar} open={visibleRightPanel === 'plugin-sidebar' && !details}
       replaced={desktopSideOpen || Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'plugin-sidebar')}
       expanded={inspectorExpanded && visibleRightPanel === 'plugin-sidebar'} overlay={!summarySpace} blocked={nativePanelBlocked}
@@ -4039,6 +4075,7 @@ function App() {
       {ssh.panel === 'summary' && <div className="summary-region">
         <aside className="summary-board" aria-label={t('摘要', 'Summary')} id="summary-board">
           <SummaryBoard key={`ssh:${remote.connection?.id}:${remote.scope}`} sessionId={remote.route.sessionId}
+            remoteSummary={ssh.summary} remoteState={remote.state} remoteSection={ssh.section}
             language={data.preferences.language} reading={remote.state ? 'available' : remote.readIssue ? 'unavailable' : 'loading'}
             remoteRepository={ssh.repository} messages={remote.state?.messages} busy={remote.fresh && sshTurnBusy(remote.state)}
             onClose={ssh.close} onOpenChanges={() => ssh.choose('changes')}/>
@@ -4217,7 +4254,7 @@ function App() {
           <nav aria-label={t('设置分类', 'Settings categories')}>{settingsCategories.map(([id, Icon, zh, en]) =>
             <button key={id} type="button" aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined}
               className={`${tab === id ? 'selected' : ''}${id === 'device-storage' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`}
-              data-tooltip={id === 'device-storage' && compactSidebar ? t(zh, en) : undefined}
+              data-tooltip={(id === 'device-storage' || id === 'ssh') && compactSidebar ? t(zh, en) : undefined}
               onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
           )}</nav>
           {searchingSettings && <div className="settings-content settings-search-results">
@@ -4239,7 +4276,8 @@ function App() {
           </div>}
       <div key={tab} ref={settingsContent} hidden={searchingSettings} className={`settings-content${tab === 'skills' ? ' is-skills' : tab === 'subagents' ? ' is-subagents' : ''}`}
         onFocusCapture={revealFocusedTextField}>
-      {tab === 'model-routing' && bridge ? <ModelRoutingSettings bridge={bridge} language={data.preferences.language}
+      {tab === 'ssh' && sshBridge ? <SshSettings workspace={remote} bridge={sshBridge} language={data.preferences.language} target={sshSettingsTarget}/>
+        : tab === 'model-routing' && bridge ? <ModelRoutingSettings bridge={bridge} language={data.preferences.language}
         favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
         location={settingsLocation} onReady={setRouteReady} onProviders={() => selectSettingsTab('providers')}/>
         : tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>

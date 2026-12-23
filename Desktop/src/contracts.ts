@@ -1,3 +1,5 @@
+import type { GitHubBridge } from './github-contract';
+import type { GitLabBridge } from './gitlab-contract';
 import type { WorkflowState } from './workflow-state';
 import type { SessionImportBridge } from './session-import';
 import type { SkillMigrationBridge } from './skill-migration';
@@ -98,12 +100,26 @@ export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
 export interface Snapshot { providerApplyFailed?: boolean; providerUpdate?: import('./runtime-tasks').ProviderUpdate }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
+export interface ProjectTaskWorktree extends Pick<TaskWorkspaceInfo, 'path' | 'branch'> {
+  sessionId: string;
+  title?: string;
+  session: 'available' | 'missing' | 'unknown';
+  activity: 'running' | 'waiting' | 'idle' | 'not-open' | 'unknown';
+  git: { state: 'ready'; dirty: boolean; uniqueCommits: number } | { state: 'unavailable' };
+}
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
 export interface Preferences {
   workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
   workspaceSessionProjects?: Record<string, string | null>;
+  workspaceSessionWorktrees?: Record<string, { project: string; path: string; identity: string }>;
 }
-export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
+export type DraftWorkspaceChoices = {
+  branches: { name: string; sha: string }[];
+  worktrees: { path: string; branch: string; identity: string }[];
+};
+export type DraftWorkspaceTarget = ({ kind: 'existing' } & DraftWorkspaceChoices['worktrees'][number])
+  | ({ kind: 'base' } & DraftWorkspaceChoices['branches'][number]);
+export interface Snapshot { draftTaskWorkspace?: boolean; draftWorkspaceTarget?: DraftWorkspaceTarget; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
 export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
@@ -137,6 +153,7 @@ export interface Model { capabilitySources?: CapabilitySources; officialDocument
 export interface NetworkConfig { mode: 'system' | 'direct' | 'manual'; proxyUrl: string }
 export interface NetworkProbe { outcome: 'reachable' | 'timeout' | 'network'; status?: number; route: 'direct' | 'proxy' | 'unknown'; elapsedMs: number }
 export interface Preferences { network?: NetworkConfig }
+export interface Preferences { git?: import('./git-preferences').GitPreferences }
 export interface DesktopBridge {
   networkSettings(): Promise<NetworkConfig>;
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
@@ -206,7 +223,7 @@ export interface PluginWindowSnapshot {
   };
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
-  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, WorkerBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, WorkerBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge, GitLabBridge {
   modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
   promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
   cancelPromptSuggestion(requestId: string): Promise<void>;
@@ -328,6 +345,18 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   terminalPasteText(): Promise<string>;
   onTerminalEvent(callback: (event: TerminalEvent) => void): () => void;
   reviewMenu(runtimeId: string | undefined, kind: 'source' | 'base', selected: string, position: { x: number; y: number }): Promise<string | undefined>;
+  repositoryStatus(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<RepositoryWorkbenchStatus>;
+  repositoryUntrackedChildren(scope: import('./git-workbench-scope').GitWorkbenchScope, path: string, offset: number):
+    Promise<{ entries: RepositoryStatusEntry[]; next?: number }>;
+  repositoryGitGuidance(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-scope').GitRepositoryGuidance>;
+  repositoryGitDetails(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-contracts').GitWorkbenchDetails>;
+  repositoryGitDiff(scope: import('./git-workbench-scope').GitWorkbenchScope, group: RepositoryStatusGroup, path: string): Promise<import('./git-workbench-contracts').GitWorkbenchDiff>;
+  repositoryGitPrepare(scope: import('./git-workbench-scope').GitWorkbenchScope, operation: import('./git-workbench-contracts').GitWorkbenchOperation): Promise<import('./git-workbench-contracts').GitWorkbenchApproval>;
+  repositoryGitPreviewDiff(scope: import('./git-workbench-scope').GitWorkbenchScope, id: string, path: string): Promise<RepositoryFileDiff>;
+  repositoryGitApply(scope: import('./git-workbench-scope').GitWorkbenchScope, id: string): Promise<import('./git-workbench-contracts').GitWorkbenchResult>;
+  repositoryGitHistory(scope: import('./git-workbench-scope').GitWorkbenchScope, cursor?: import('./git-history').GitHistoryCursor): Promise<import('./git-history').GitHistoryPage>;
+  repositoryGitCommit(scope: import('./git-workbench-scope').GitWorkbenchScope, sha: string, parent?: string, path?: string): Promise<import('./git-history').GitHistoryChanges>;
+  saveGitTemplates(project: string | null, templates: import('./git-preferences').GitTemplateValues): Promise<Preferences>;
   repositoryDiff(runtimeId: string, base?: string): Promise<RepositoryDiff>;
   repositoryFileDiff(runtimeId: string, base: string, path: string): Promise<RepositoryFileDiff>;
   turnUndo(runtimeId: string, toolIds: string[], action: 'status' | 'prepare' | 'undo', token?: string): Promise<TurnUndoState>;
@@ -351,11 +380,14 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   editProjectSources(project: string): Promise<import('./project-source-folders').ProjectSourceEditorState>;
   chooseProjectSourceFolder(editId: string): Promise<string | null>;
   saveProjectSources(editId: string, folders: import('./project-source-folders').ProjectSourceFolders): Promise<Preferences>;
-  setDraftTaskWorkspace(draftId: string, isolated: boolean): Promise<Snapshot>;
+  draftWorkspaceChoices(draftId: string): Promise<DraftWorkspaceChoices>;
+  setDraftTaskWorkspace(draftId: string, isolated: boolean, target?: DraftWorkspaceTarget): Promise<Snapshot>;
   createDraftSession(draftId: string): Promise<Snapshot>;
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
   newIndependentSession(): Promise<Snapshot>;
   openSessionFolder(): Promise<void>;
+  projectTaskWorktrees(project: string): Promise<ProjectTaskWorktree[]>;
+  openProjectTaskWorktreeFolder(project: string, sessionId: string): Promise<void>;
   openTaskWorkspaceFolder(sessionId: string): Promise<void>;
   openWorkspaceFolder(path: string): Promise<void>;
   chooseWorkspace(): Promise<Snapshot | null>;
@@ -512,6 +544,29 @@ export type TerminalEvent = { type: 'state'; terminal: TerminalInfo } | { type: 
 export interface RepositoryFile {
   path: string; status: 'M' | 'A' | 'D' | '?'; added: number; removed: number; binary: boolean; unavailable?: boolean;
 }
+export interface RepositoryStatusEntry {
+  path: string;
+  code: string;
+  originalPath?: string;
+}
+
+export interface RepositoryStatusSnapshot {
+  branch: string | null;
+  head: string | null;
+  upstream: string | null;
+  ahead: number | null;
+  behind: number | null;
+  staged: RepositoryStatusEntry[];
+  unstaged: RepositoryStatusEntry[];
+  untracked: RepositoryStatusEntry[];
+  conflicts: RepositoryStatusEntry[];
+}
+
+export type RepositoryStatusGroup = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
+export type RepositoryWorkbenchStatus =
+  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; hosting?: 'github' | 'gitlab'; grouped?: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
+  | { state: 'not-git' | 'unavailable' | 'failed' };
+
 export interface RepositoryDiff {
   state: 'ready' | 'not-git' | 'unborn' | 'unavailable';
   root?: string; branch?: string; bases: string[]; base?: string; revision?: string;

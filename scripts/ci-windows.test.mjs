@@ -29,9 +29,6 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   assert.ok(acceptanceGroups.interface.includes('verify-selection-inheritance.mjs'));
   assert.ok(acceptanceGroups.interface.includes('verify-notice-toast.mjs'),
     'Notice component timing needs the interface job that provisions Playwright Chromium');
-  assert.ok(acceptanceGroups.runtime.includes('verify-plugin-update-electron.mjs'),
-    'Plugin update release and restoration must run in Windows runtime acceptance');
-  assert.ok(!localOnly.includes('verify-plugin-update-electron.mjs'));
   assert.ok(acceptanceGroups.runtime.includes('verify-plugin-reload-electron.mjs'));
   assert.ok(localOnly.includes('verify-plugin-reload-web.mjs'));
   assert.ok(acceptanceGroups.runtime.includes('verify-profile-lifecycle.mjs'));
@@ -39,6 +36,7 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   assert.ok(acceptanceGroups.interface.includes('verify-runtime-startup-status.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-optional-mcp-loop.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-task-workspaces.mjs'));
+  assert.ok(acceptanceGroups.sessions.includes('verify-draft-worktrees.mjs'));
   assert.ok(acceptanceGroups.runtime.includes('verify-task-workspace-hooks.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-conversation-media.mjs'));
   assert.ok(localOnly.includes('verify-tool-status-web.mjs'));
@@ -51,6 +49,15 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   for (const [script, timeout] of Object.entries(acceptanceTimeouts)) {
     assert.ok(Object.values(acceptanceGroups).flat().includes(script));
     if (script !== 'verify-workers-electron.mjs') assert.equal(timeout, 300000);
+  }
+});
+
+test('Windows sessions takes the two long upgrade checks off the runtime critical path', () => {
+  const upgrades = ['verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs'];
+  assert.deepEqual(groupScripts('sessions').slice(-upgrades.length), upgrades);
+  for (const script of upgrades) {
+    assert.equal(windowsGroups.flatMap(groupScripts).filter(name => name === script).length, 1);
+    assert.ok(!localOnly.includes(script));
   }
 });
 

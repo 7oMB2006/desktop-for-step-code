@@ -115,7 +115,8 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
     const pathKey = value => value, workspaceDirectory = async value => value;
     const managedSessionFile = async (_root, value) => 'managed/' + value;
     const join = (...values) => values.join('/');
-    const authEnvironment = () => ({}), movedSessionEnvironment = () => ({ remote: true });
+    const sessionEnvironment = () => ({}), movedSessionEnvironment = () => ({ remote: true });
+    const sessionProject = (_preferences, _id, fallback) => fallback;
     const emit = () => {}, text = value => value, isChildSession = id => id === 'child';
     const listSessions = cachedSessions, verifyTaskSession = async () => undefined;
     const navigationSnapshot = worker => worker.state.sessionId;

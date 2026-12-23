@@ -69,7 +69,6 @@ try {
     // Stress the real file components with offline metadata, never native files.
     await page.evaluate(() => {
       const open = window.desktop.fileOpen, diff = window.desktop.repositoryDiff;
-      window.desktop.reviewMenu = async () => 'branch';
       window.desktop.fileOpen = async (...args) => {
         const value = await open(...args);
         if (value?.file) {
@@ -96,6 +95,7 @@ try {
     await shot('empty-file');
     await panel('变更');
     await page.getByRole('button', { name: '变更来源', exact: true }).click();
+    await page.getByRole('menu', { name: '变更来源', exact: true }).getByRole('menuitemradio', { name: '分支', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.review-file-row').length === 8);
     await metric('fileRow', page.locator('.review-file-row').first());
     await metric('path', page.locator('.review-file-name small').first());

@@ -1,0 +1,22 @@
+name: Verify packaged GitHub marketplace installation
+description: Run the reviewed official HTTPS marketplace verifier in an isolated DFSC profile
+inputs:
+  app-sha:
+    description: Full SHA of the checked-out source used to build the verified package
+    required: true
+  executable:
+    description: Absolute path to the verified, packaged DFSC executable
+    required: true
+  output:
+    description: Absolute directory for the marketplace acceptance receipt and screenshots
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Run the native official HTTPS marketplace verifier
+      shell: bash
+      env:
+        DFSC_MARKET_VERIFY_APP_SHA: ${{ inputs.app-sha }}
+        DFSC_MARKET_VERIFY_EXE: ${{ inputs.executable }}
+        DFSC_MARKET_VERIFY_OUTPUT: ${{ inputs.output }}
+      run: node "$GITHUB_ACTION_PATH/verify.mjs"

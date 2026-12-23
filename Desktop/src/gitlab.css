@@ -1,0 +1,56 @@
+.gitlab-workspace, .gitlab-settings { color: var(--ink); font-size: 14px; }
+.gitlab-workspace :is(h2, h3, p), .gitlab-settings :is(h3, h4, p) { margin: 0; }
+.gitlab-workspace h2 { font-size: 17px; font-weight: 600; }
+.gitlab-workspace h3, .gitlab-settings h3, .gitlab-settings h4 { font-size: 14px; font-weight: 600; }
+.gitlab-workspace [hidden] { display: none; }
+.gitlab-workspace :is(button, a, input, textarea, select) { scroll-margin: 4px; }
+.gitlab-workspace :is(button, a):focus-visible, .gitlab-settings :is(button, a):focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 2px;
+}
+.gitlab-button > svg, .gitlab-link > svg { flex: none; }
+.gitlab-stack { display: grid; align-content: start; min-width: 0; gap: 12px; }
+.gitlab-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.gitlab-grow { flex: 1 1 130px; min-width: 0; }
+.gitlab-muted { color: var(--muted); overflow-wrap: anywhere; }
+.gitlab-error { color: var(--danger); overflow-wrap: anywhere; }
+.gitlab-section { border-block-start: 1px solid var(--border); padding-block: 12px 4px; }
+.gitlab-pair, .gitlab-facts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.gitlab-field { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.gitlab-field .disclosure-select { display: block; min-width: 0; }
+.gitlab-field :is(input, select, textarea) {
+  width: 100%; min-width: 0; min-height: 34px; padding: 7px 9px; border: 1px solid var(--border);
+  border-radius: 5px; background: var(--bg); color: var(--ink); font: inherit;
+}
+.gitlab-field select { padding-inline-end: 32px; text-overflow: ellipsis; }
+.gitlab-field textarea { resize: vertical; }
+.gitlab-field input[readonly] { color: var(--muted); }
+.gitlab-form { padding: 4px; }
+.gitlab-settings { padding: 4px; overflow-wrap: anywhere; }
+.gitlab-account-row { padding-block: 10px; }
+.gitlab-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 5px; color: var(--ink);
+  background: var(--bg); font: inherit; font-size: 13px;
+}
+.gitlab-button:hover:not(:disabled) { background: var(--surface); }
+.gitlab-button.is-primary { border-color: var(--primary); color: var(--on-primary); background: var(--primary); }
+.gitlab-button.is-primary:hover:not(:disabled) { background: var(--primary); filter: brightness(1.08); }
+.gitlab-button:disabled { opacity: .55; }
+.gitlab-link { display: inline; color: var(--primary); overflow-wrap: anywhere; }
+.gitlab-link > svg { margin-inline-start: 4px; vertical-align: -1px; }
+.gitlab-facts { margin: 0; }
+.gitlab-facts > div { min-width: 0; }
+.gitlab-facts dt { color: var(--muted); font-size: 12px; }
+.gitlab-facts dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.gitlab-preview-lines > li { white-space: pre-wrap; padding-block: 7px; }
+.gitlab-state {
+  display: inline-flex; align-items: center; gap: 5px; color: var(--muted);
+  font-size: 12px; line-height: 1.5; white-space: normal;
+}
+.gitlab-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.gitlab-state:is([data-state="opened"], [data-state="success"]) { color: var(--green); }
+.gitlab-state[data-state="failed"] { color: var(--danger); }
+.gitlab-state:is([data-state="merged"], [data-state="running"], [data-state="pending"]) { color: var(--primary); }
+.gitlab-list-item { display: grid; gap: 6px; padding-block: 10px; }
+.gitlab-list-item > p, .gitlab-prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.gitlab-pipeline { gap: 4px; }

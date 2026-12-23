@@ -91,6 +91,10 @@ async function openProjectMenu(page, group) {
   await trigger.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
   await settleLayout(page.locator('.workspace-tree'));
   await trigger.click({ button: 'right' });
+  assert.ok(await page.locator('.sidebar-context.project-context').evaluate(menu => {
+    const box = menu.getBoundingClientRect();
+    return box.top >= 7 && box.left >= 7 && box.bottom <= innerHeight - 7 && box.right <= innerWidth - 7;
+  }), 'project menu stays within the viewport');
 }
 async function drag(page, from, to, after = false, cancel = false) {
   const scrollArea = page.locator('.workspace-tree');

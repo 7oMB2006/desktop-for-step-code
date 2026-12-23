@@ -53,7 +53,7 @@ try {
   await resize(1180);
   assert.equal(await home.locator('[draggable=true]').count(), 3);
   assert.doesNotMatch(await page.locator('.new-session').innerText(), /账户设置|独立工作区/);
-  await page.getByRole('switch', { name: '独立工作区', exact: true }).waitFor();
+  await page.locator('.composer-workspace button[aria-haspopup="menu"]').filter({ hasText: '当前工作区' }).waitFor();
   assert.equal(await page.locator('.composer-tools [aria-label="快捷指令"]').count(), 0);
   const greeting = () => page.waitForFunction(() => {
     const heading = document.querySelector('.new-session h1');

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Columns2, FileCode2, GitBranch, RefreshCw, Rows2, X } from 'lucide-react';
 import type { DiffLayout } from './panel-preferences';
 import type { Message, RepositoryDiff, RepositoryFile, RepositoryFileDiff } from './contracts';
@@ -7,6 +7,7 @@ import { lastCompletedResponse, redactDiffText, sensitiveDiffPath } from './revi
 import { FilePreview } from './TurnChanges';
 import { DiffCount } from './DiffCount';
 import { DisclosureChevron } from './DisclosureChevron';
+import { AppMenu } from './AppMenu';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { turnTime } from './ConversationNavigation';
@@ -101,6 +102,24 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
+  const sourceTrigger = useRef<HTMLButtonElement>(null);
+  const baseTrigger = useRef<HTMLButtonElement>(null);
+  const sourceMenuId = useId();
+  const baseMenuId = useId();
+  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
+  const [baseOptions, setBaseOptions] = useState<string[]>();
+  const baseRequest = useRef<symbol | undefined>(undefined);
+  const closeSourceMenu = useCallback(() => setSourceMenuOpen(false), []);
+  const closeBaseMenu = useCallback(() => {
+    baseRequest.current = undefined;
+    setBaseOptions(undefined);
+  }, []);
+  const showBase = source === 'branch' && repository?.state === 'ready';
+  useLayoutEffect(() => {
+    if (!active) closeSourceMenu();
+    if (!active || !showBase) closeBaseMenu();
+    return () => { baseRequest.current = undefined; };
+  }, [active, showBase, closeSourceMenu, closeBaseMenu]);
   const read = useMemo(() => createTurnChangesReader(window.desktop?.platform ?? 'win32'), []);
   const last = useMemo(() => lastCompletedResponse(messages, busy), [messages, busy]);
   const changes = read(last?.items ?? []);
@@ -124,17 +143,28 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const removed = source === 'turn' ? changes.removed : repository?.removed ?? 0;
   const partial = source === 'turn' ? changes.incomplete : repository?.truncated || repository?.files.some(file => file.unavailable);
   const time = last?.timestamp ? turnTime(last.timestamp, language) : '';
-  const choose = async (kind: 'source' | 'base', button: HTMLButtonElement) => {
-    if (!service) return;
-    const box = button.getBoundingClientRect();
+  const selectedBase = base || repository?.base;
+  const openBaseMenu = async () => {
+    if (baseOptions || baseRequest.current) { closeBaseMenu(); return; }
+    if (!service || !runtimeId || !selectedBase) return;
+    const request = Symbol();
+    baseRequest.current = request;
     try {
-      const value = await service.reviewMenu(runtimeId, kind, kind === 'source' ? source : base || repository?.base || '',
-        { x: box.left, y: box.bottom });
-      if (value === undefined) return;
-      if (kind === 'source' && (value === 'turn' || value === 'branch')) setSource(value);
-      else if (kind === 'base') { setBase(value); setRevision(value => value + 1); }
-    } catch { onError(t('无法打开变更菜单', 'Could not open the changes menu')); }
+      // Refresh ref names on every opening, including branches added outside Desktop.
+      const result = await service.repositoryDiff(runtimeId, selectedBase);
+      if (baseRequest.current !== request) return;
+      if (result.state !== 'ready' || !result.bases.includes(selectedBase)) throw new Error('Comparison base unavailable');
+      closeSourceMenu();
+      setBaseOptions(result.bases);
+    } catch {
+      if (baseRequest.current === request) onError(t('无法打开变更菜单', 'Could not open the changes menu'));
+    } finally {
+      if (baseRequest.current === request) baseRequest.current = undefined;
+    }
   };
+  const sourceLabel = t('变更来源', 'Change source');
+  const baseLabel = t('对比基线', 'Comparison base');
+  const sources = [{ id: 'turn', label: t('上一轮', 'Last turn') }, { id: 'branch', label: t('分支', 'Branch') }];
   const empty = source === 'turn' ? t('上一轮没有已记录的文件变更', 'No recorded file changes in the last turn')
     : loading ? t('读取中', 'Loading')
     : failed ? t('仓库读取失败，请刷新重试', 'Could not read the repository. Refresh to retry.')
@@ -163,21 +193,37 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
       <button type="button" className="icon-button" aria-label={t('关闭变更', 'Close changes')} onClick={onClose}><X size={16}/></button>
     </header>
     <div className="review-toolbar">
-      <button type="button" className="review-select" aria-label={t('变更来源', 'Change source')} aria-haspopup="menu"
-        onClick={event => void choose('source', event.currentTarget)}>
-      {source === 'turn' ? t('上一轮', 'Last turn') : t('分支', 'Branch')}
-      <DisclosureChevron/>
+      <button ref={sourceTrigger} type="button" className="review-select" aria-label={sourceLabel} aria-haspopup="menu"
+        aria-expanded={active && sourceMenuOpen} aria-controls={sourceMenuId}
+        onClick={() => { closeBaseMenu(); setSourceMenuOpen(open => !open); }}>
+        {source === 'turn' ? sources[0].label : sources[1].label}
+        <DisclosureChevron/>
       </button>
+      <AppMenu id={sourceMenuId} anchor={sourceTrigger} open={active && sourceMenuOpen} label={sourceLabel}
+        items={sources} selected={source} onClose={closeSourceMenu}
+        onSelect={id => { if (id === 'turn' || id === 'branch') setSource(id); }}/>
       {(source === 'turn' || repository?.state === 'ready') &&
         <span className="review-totals"><DiffCount value={added} kind="added"/><DiffCount value={removed} kind="removed"/></span>}
     </div>
-    {source === 'branch' && repository?.state === 'ready' ? <div className="review-base">
+    {showBase ? <div className="review-base">
       <GitBranch size={14}/><span className="review-current-branch" title={repository?.branch}>{repository?.branch}</span><span>←</span>
-      <button type="button" className="review-select" aria-label={t('对比基线', 'Comparison base')} aria-haspopup="menu"
-        onClick={event => void choose('base', event.currentTarget)}>
-      <span>{base || repository.base}</span>
-      <DisclosureChevron/>
+      <button ref={baseTrigger} type="button" className="review-select" aria-label={baseLabel} aria-haspopup="menu"
+        aria-expanded={active && Boolean(baseOptions)} aria-controls={baseMenuId} title={selectedBase}
+        onClick={() => void openBaseMenu()}
+        onBlur={() => { baseRequest.current = undefined; }}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && baseRequest.current) { event.stopPropagation(); closeBaseMenu(); }
+        }}>
+        <span>{selectedBase}</span>
+        <DisclosureChevron/>
       </button>
+      <AppMenu id={baseMenuId} anchor={baseTrigger} open={active && Boolean(baseOptions)} label={baseLabel}
+        items={(baseOptions ?? []).map(id => ({ id, label: id }))} selected={selectedBase} onClose={closeBaseMenu}
+        maxVisibleItems={8} onSelect={id => {
+          if (!baseOptions?.includes(id)) return;
+          setBase(id);
+          setRevision(value => value + 1);
+        }}/>
     </div> : null}
     <div className="review-scope">
       <span>{source === 'turn' ? `${t('工具记录', 'Tool records')}${last ? ` · ${t(`第 ${last.number} 轮`, `Turn ${last.number}`)}` : ''}`

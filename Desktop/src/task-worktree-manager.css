@@ -1,0 +1,100 @@
+.task-worktree-manager {
+  --task-worktree-warning: oklch(.49 .11 70);
+}
+:root[data-theme="dark"] .task-worktree-manager { --task-worktree-warning: oklch(.79 .13 80); }
+
+.task-worktree-manager-refresh[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.task-worktree-manager-refresh[aria-disabled="true"]:hover { background: transparent; }
+.task-worktree-manager-refresh[aria-disabled="true"] svg { animation: task-worktree-refresh 950ms linear 160ms infinite; }
+@keyframes task-worktree-refresh { to { transform: rotate(360deg); } }
+
+.task-worktree-manager-content { padding-bottom: 16px; }
+.task-worktree-manager-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-height: 38px;
+  padding: 8px 4px;
+  overflow-wrap: anywhere;
+}
+.task-worktree-manager-meta h2 { margin: 0; font-size: 14px; line-height: 1.5; font-weight: 600; }
+.task-worktree-manager-meta [role="status"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.task-worktree-manager-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.task-worktree-manager-error svg { margin-top: 2px; color: var(--danger); }
+.task-worktree-manager-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 40px 4px;
+  color: var(--muted);
+  text-align: center;
+  font-size: 13px;
+}
+.task-worktree-manager-empty p { margin: 0; }
+.task-worktree-manager-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 174px auto;
+  align-items: start;
+  gap: 8px 18px;
+  padding: 13px 4px;
+}
+.task-worktree-manager-identity { display: grid; gap: 4px; min-width: 0; }
+.task-worktree-manager-row-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.task-worktree-manager-row-heading strong { min-width: 0; font-size: 14px; line-height: 1.45; font-weight: 600; overflow-wrap: anywhere; }
+.task-worktree-manager-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.task-worktree-manager-activity i { width: 6px; height: 6px; flex: 0 0 6px; border: 1px solid currentColor; border-radius: 50%; }
+.task-worktree-manager-activity[data-state="running"] i { color: var(--green); background: currentColor; }
+.task-worktree-manager-activity[data-state="waiting"] i { color: var(--task-worktree-warning); background: currentColor; }
+.task-worktree-manager-activity[data-state="idle"] i { background: currentColor; }
+.task-worktree-manager-branch { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.task-worktree-manager-branch svg { align-self: flex-start; margin-top: 2px; color: var(--muted); }
+.task-worktree-manager-branch code, .task-worktree-manager-path {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.task-worktree-manager-row-heading .task-worktree-manager-branch { font-weight: 600; }
+.task-worktree-manager-path { color: var(--muted); }
+.task-worktree-manager-history { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.task-worktree-manager-git { display: grid; gap: 4px; padding-top: 2px; min-width: 0; font-size: 12px; line-height: 1.5; }
+.task-worktree-manager-git > span:first-child { display: flex; align-items: flex-start; gap: 6px; }
+.task-worktree-manager-git svg { margin-top: 2px; color: var(--green); }
+.task-worktree-manager-git:is([data-state="dirty"], [data-state="unavailable"]) svg { color: var(--task-worktree-warning); }
+.task-worktree-manager-commits { color: var(--muted); overflow-wrap: anywhere; }
+.task-worktree-manager-actions { display: flex; gap: 4px; }
+.task-worktree-manager-actions .icon-button { width: 28px; height: 28px; min-height: 28px; }
+
+@container workbench (max-width: 560px) {
+  .task-worktree-manager-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 9px; }
+  .task-worktree-manager-git { grid-row: 2; grid-column: 1 / -1; }
+  .task-worktree-manager-actions { grid-row: 1; grid-column: 2; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .task-worktree-manager-refresh[aria-disabled="true"] svg { animation: none; }
+}

@@ -177,12 +177,14 @@ const sharedAcceptanceGroups = {
   ],
 };
 
-// Windows runtime also owns the full protocol suite; sessions has room for
-// these two long, independent upgrade checks. Keep the macOS order unchanged.
-const windowsSessionMoves = new Set(['verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs']);
+// These isolated Electron checks don't require the interface job's Chromium install.
+// Keep the shared ordering intact for macOS.
+const windowsSessionMoves = new Set(['verify-first-run.mjs', 'verify-device-storage-electron.mjs',
+  'verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs']);
 export const acceptanceGroups = {
-  ...sharedAcceptanceGroups,
+  interface: sharedAcceptanceGroups.interface.filter(script => !windowsSessionMoves.has(script)),
   sessions: [...sharedAcceptanceGroups.sessions,
+    ...sharedAcceptanceGroups.interface.filter(script => windowsSessionMoves.has(script)),
     ...sharedAcceptanceGroups.runtime.filter(script => windowsSessionMoves.has(script))],
   runtime: sharedAcceptanceGroups.runtime.filter(script => !windowsSessionMoves.has(script)),
 };

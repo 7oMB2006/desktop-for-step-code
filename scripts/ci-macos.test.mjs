@@ -31,7 +31,10 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
   const expected = Object.values(acceptanceGroups).flat().filter(script => !(script in macosExclusions));
   assert.deepEqual([...scripts].sort(), [...expected, 'verify-macos-updater.mjs', 'verify-turn-undo.mjs'].sort());
   const cronUpgrade = 'verify-cron-v018-upgrade.mjs';
-  const sessions = acceptanceGroups.sessions.filter(script => !(script in macosExclusions) && script !== cronUpgrade);
+  const windowsOnlyMoves = ['verify-first-run.mjs', 'verify-device-storage-electron.mjs'];
+  for (const script of windowsOnlyMoves) assert.ok(macosGroupScripts('interface').includes(script));
+  const sessions = acceptanceGroups.sessions.filter(script => !(script in macosExclusions)
+    && script !== cronUpgrade && !windowsOnlyMoves.includes(script));
   assert.deepEqual(macosGroupScripts('sessions').slice(0, sessions.length), sessions);
   const runtime = acceptanceGroups.runtime.filter(script => !(script in macosExclusions));
   runtime.splice(runtime.indexOf('verify-cron-transcript-electron.mjs'), 0, cronUpgrade);

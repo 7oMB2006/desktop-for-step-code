@@ -175,6 +175,13 @@ two upgrade checks accounted for 4m18s of runtime acceptance, while the
 sessions job finished in 21m01s. Reassigning them preserves every check and
 deadline and does not change the macOS schedule.
 
+Windows `sessions` also runs the isolated first-run and device-storage Electron
+checks. In run `51372542766` the interface job hit its 45-minute limit twice
+while sessions finished in 28m56s. These checks took 380s together on attempt 3
+and 372s in run `51298981436`. Neither needs the separate Chromium installation.
+Both still run serially with their original deadlines; macOS keeps both in
+`interface` for source and packaged acceptance.
+
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. The default deadline is
 five minutes. `verify-workers-electron.mjs` has twelve minutes for its full

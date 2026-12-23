@@ -36,7 +36,7 @@ export function PluginConfigurationFields({ saved, draft, setDraft, language, lo
   const field = (field: PluginConfigurationField) => {
     const value = draft.values[field.id], secret = draft.secrets[field.id];
     return <div className="pc-field" key={field.id}>
-      {field.type === 'boolean' ? <label className="pc-checkbox"><input type="checkbox" checked={value === true}
+      {field.type === 'boolean' ? <label className="pc-checkbox"><input type="checkbox" role="switch" checked={value === true}
         onChange={event => update(field, event.target.checked)}/>{field.label}</label>
         : field.type === 'enum' ? <div><span className="pc-generic-label">{field.label}</span>
           <PluginConfigurationEnumField field={field} value={String(value ?? '')} disabled={locked} onChange={value => update(field, value)}/></div>

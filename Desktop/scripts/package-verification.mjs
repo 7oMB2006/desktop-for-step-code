@@ -179,7 +179,8 @@ const receipt = {
   kind: releaseRehearsal ? 'local-background-release-rehearsal' : dedicated ? 'local-background-runtime-candidate' : evaluation ? 'local-background-runtime-evaluation' :
     candidate ? 'local-unpublished-unsigned-resident-candidate' : 'local-unpublished-unsigned-verification',
   builtAt: new Date().toISOString(),
-  desktopBase: git('rev-parse', 'HEAD'), includesUncommittedChanges: !resident,
+  desktopBase: git('rev-parse', 'HEAD'),
+  includesUncommittedChanges: git('status', '--porcelain=v1', resident ? '--untracked-files=no' : '--untracked-files=all') !== '',
   runtime: manifest, desktopRuntimeHelpers: helpers, stepBundleTreeSha256, runtimeTreeSha256,
   ...(candidate ? { residentCandidate: candidateMetadata } : {}), runtimeCandidate: runtimeProof, runtimeRelease: releaseProof,
   sourceHashes, distHashes: built,

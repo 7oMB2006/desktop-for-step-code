@@ -1,6 +1,6 @@
 {
   "name": "desktop-for-step-code",
-  "version": "2.0.0-preview.2",
+  "version": "2.0.0-preview.3",
   "private": true,
   "description": "Community desktop client for Step Code",
   "author": "Desktop for Step Code contributors",
@@ -53,6 +53,7 @@
     "three": "0.180.0",
     "tldts": "7.5.5",
     "unified": "11.0.5",
+    "yaml": "2.9.0",
     "yauzl": "3.4.0"
   },
   "devDependencies": {

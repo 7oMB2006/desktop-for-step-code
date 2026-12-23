@@ -140,7 +140,7 @@ export class PluginWebuiServices {
       const seen = new Set<string>();
       const current = () => this.active.get(target.instance) === service
         && child.connected && child.exitCode === null && child.signalCode === null;
-      service.background = { pluginId: target.id, current, claim: offer => {
+      service.background = { pluginId: target.id, instance: target.instance, current, claim: offer => {
         if (!current() || seen.has(offer)) throw fail('stale');
         if (seen.size >= 512) throw fail('busy');
         seen.add(offer);

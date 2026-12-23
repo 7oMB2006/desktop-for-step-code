@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode, type SelectHTMLAttributes } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
+import { SettingsModelPicker, type PickerProps } from './ModelRoutingSettings';
+import './model-picker-list.css';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import { compactionModelKey, defaultCompactionConfiguration,
   type CompactionConfiguration, type CompactionSettings as SettingsValue, type CompactionSettingsUpdate } from './compaction-settings';
@@ -50,7 +52,7 @@ function NumberField({ value, min, max, label, integer = false, onCommit }: {
     }}/>;
 }
 
-export function CompactionSettings({ bridge, language, models, model }: {
+export function CompactionSettings({ bridge, language, models, model, ...favorites }: PickerProps & {
   bridge: Pick<DesktopBridge, 'compactionSettings' | 'saveCompactionSettings'>;
   language: 'zh' | 'en'; models: Model[]; model?: Model;
 }) {
@@ -180,7 +182,7 @@ export function CompactionSettings({ bridge, language, models, model }: {
         </div>
         <AdvancedSettings label={t('高级设置', 'Advanced settings')}>
               <div className="compaction-limit">
-                <label className="checkbox"><input type="checkbox" checked={draft.tokenLimit !== null}
+                <label className="checkbox"><input type="checkbox" role="switch" checked={draft.tokenLimit !== null}
                   onChange={event => void persist({ ...draftRef.current, tokenLimit: event.target.checked ? 100000 : null })}/>
                   <span>{t('同时限制 Token 数量', 'Also limit token count')}</span>
                 </label>
@@ -220,11 +222,10 @@ export function CompactionSettings({ bridge, language, models, model }: {
                 })}
                 {keys.length === 0 && <p className="compaction-description">{t('尚无单独配置的模型。', 'No model-specific settings.')}</p>}
               </div>
-              {[...available.keys()].some(key => !keys.includes(key)) && <Select value="" aria-label={t('添加模型设置', 'Add model settings')}
-                onChange={event => { const key = event.target.value; setShownModels(current => [...new Set([...current, key])]); }}>
-                <option value="" disabled>{t('添加模型…', 'Add model…')}</option>
-                {[...available].filter(([key]) => !keys.includes(key)).map(([key, item]) => <option key={key} value={key}>{item.id} · {item.provider}</option>)}
-              </Select>}
+              {[...available.keys()].some(key => !keys.includes(key)) && <SettingsModelPicker {...favorites} add
+                label={t('添加模型设置', 'Add model settings')} language={language} value="" choices={{}}
+                models={[...available].filter(([key]) => !keys.includes(key)).map(([ref, item]) => ({ ...item, ref }))}
+                onChange={key => setShownModels(current => [...new Set([...current, key])])}/>}
         </AdvancedSettings>
       </fieldset>
       <p className="compaction-application">{t('全局配置在会话运行时下次启动时生效，已打开的会话需手动重启。项目配置可覆盖。',

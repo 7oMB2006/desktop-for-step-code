@@ -1,16 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Brain, Check, Layers, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import { Ban, Brain, Check, CornerDownRight, Diamond, History, Layers, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import type { DesktopBridge, Model, Preferences } from './contracts';
 import { DisclosureChevron } from './DisclosureChevron';
 import { ModelPickerList } from './ModelPickerList';
 import { ProviderBrand } from './ProviderBrand';
-import { draftTarget, purposeTarget, type ModelPolicy, type ModelServicesSettings } from './model-services';
+import { draftTarget, JEV_MODEL_REF, purposeTarget, type ModelPolicy, type ModelServicesSettings } from './model-services';
 import './model-routing.css';
 
 type Bridge = Pick<DesktopBridge, 'modelServicesSettings' | 'saveModelServices'>;
 type Field = 'title' | 'next' | 'decision' | 'completion';
-type PoolId = 'auxiliaryPool' | 'decisionPool';
+type PoolId = 'auxiliaryPool' | 'decisionPool' | 'workerPool';
 type Location = { anchor: string };
 const jev = 'Jev · TypeSafe';
 
@@ -19,7 +19,7 @@ function RoutingSection({ id, title, summary, location, children }: {
 }) {
   const [toggle, setToggle] = useState<{ location?: Location; open: boolean }>();
   const anchor = location?.anchor;
-  const targeted = anchor === 'routing-decision' ? 'decisionPool' : 'auxiliaryPool';
+  const targeted = anchor === 'routing-worker' ? 'workerPool' : anchor === 'routing-decision' ? 'decisionPool' : 'auxiliaryPool';
   const expanded = toggle && toggle.location === location ? toggle.open : targeted === id;
   const { details, body } = useAnimatedDisclosure(expanded);
   const Icon = id === 'decisionPool' ? Brain : Layers;
@@ -27,40 +27,62 @@ function RoutingSection({ id, title, summary, location, children }: {
     <summary aria-expanded={expanded} onClick={event => {
       event.preventDefault(); setToggle({ location, open: !expanded });
     }}>
-      <Icon size={17}/><strong>{title}</strong><small>{summary}</small><DisclosureChevron/>
+      {id === 'workerPool' ? <i className="worker-group-mark" aria-hidden="true" style={{width: 17, height: 17}}/> : <Icon size={17}/>}
+      <strong>{title}</strong><small>{summary}</small><DisclosureChevron/>
     </summary>
     <div ref={body} inert={!expanded}>{children}</div>
   </details>;
 }
 
-type PickerProps = {
+export type PickerProps = {
   favoriteModels?: Preferences['favoriteModels'];
   onFavorite?: (model: Model, favorite: boolean) => Promise<unknown>;
 };
 
-function RoutePicker({ label, value, choices, resources, language, onChange, add, ...favorites }: PickerProps & {
+export function RoutePicker({ label, value, choices, resources, language, onChange, add, ...favorites }: PickerProps & {
   add?: boolean;
-  label: string; value: string; choices: Record<string, string>; resources: ModelServicesSettings['resources'];
+  label: string; value: string; choices: Record<string, string>;
+  resources: Pick<ModelServicesSettings['resources'][number], 'provider' | 'providerName' | 'providerBrand' | 'model' | 'name' | 'ref' | 'billing'>[];
   language: 'zh' | 'en'; onChange: (value: string) => void;
 }) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
   const models = resources.map((r): Model & { ref: string } => ({
     ref: r.ref, provider: r.provider, providerName: r.providerName, providerBrand: r.providerBrand, id: r.model, name: r.name,
     providerBilling: r.billing === 'plan' ? 'subscription' : r.billing === 'api' ? 'usage' : undefined,
   }));
+  return <SettingsModelPicker {...favorites} {...{ models, choices, label, value, language, onChange, add }}/>;
+}
+
+export function SettingsModelPicker({ models, label, value, choices, language, onChange, add, disabled, ...favorites }: PickerProps & {
+  models: (Model & { ref: string })[]; label: string; value: string; choices: Record<string, string>;
+  language: 'zh' | 'en'; onChange(value: string): void; add?: boolean; disabled?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
   const current = models.find(m => m.ref === value);
   const caption = add ? (language === 'zh' ? '添加模型' : 'Add model')
-    : current?.name ?? choices[value] ?? (language === 'zh' ? '不可用' : 'Unavailable');
+    : current?.name ?? choices[value] ?? `${value} (${language === 'zh' ? '不可用' : 'Unavailable'})`;
   const close = () => { setOpen(false); trigger.current?.focus({ preventScroll: true }); };
   const choose = (ref: string) => { onChange(ref); close(); };
+  const strategies = Object.keys(choices).filter(ref => ref !== JEV_MODEL_REF)
+    .sort((a, b) => Number(b === 'inherit') - Number(a === 'inherit'));
+  const choice = (ref: string) => {
+    const Icon = ref === JEV_MODEL_REF ? Diamond : ref === 'off' ? Ban : ref === 'legacy' ? History : CornerDownRight;
+    return <button key={ref} type="button" className="model-picker-select" aria-pressed={ref === value} onClick={() => choose(ref)}>
+      <Icon size={15} aria-hidden="true"/><span>{choices[ref]}</span>
+      <span className="model-picker-check">{ref === value && <Check size={14} aria-hidden="true"/>}</span>
+    </button>;
+  };
+  const strategyLabel = language === 'zh' ? '路由策略' : 'Routing policy';
+  const serviceLabel = language === 'zh' ? '专用服务' : 'Dedicated services';
   useLayoutEffect(() => {
     if (!open) return;
     const button = trigger.current, panel = popup.current;
     if (!button || !panel) return;
+    let anchor: DOMRect;
     const place = () => {
       const rect = button.getBoundingClientRect();
+      anchor = rect;
       const below = innerHeight - rect.bottom - 16, above = rect.top - 16;
       const up = below < 350 && above > below;
       panel.style.maxHeight = `${Math.min(430, up ? above : below)}px`;
@@ -72,7 +94,17 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
     place();
     panel.querySelector('input')?.focus({ preventScroll: true });
     const dismiss = (event: Event) => {
+      // A scroll that revealed the trigger may be delivered after the picker opens.
+      if (event.type === 'scroll') {
+        const rect = button.getBoundingClientRect();
+        if (rect.top === anchor.top && rect.left === anchor.left) return;
+      }
       const target = event.target as Node;
+      // A scroll queued before opening can arrive after the picker has been placed.
+      if (event.type === 'scroll') {
+        const rect = button.getBoundingClientRect();
+        if (rect.top === anchor.top && rect.left === anchor.left) return;
+      }
       if (!button.contains(target) && !panel.contains(target)) setOpen(false);
     };
     window.addEventListener('resize', place);
@@ -88,12 +120,13 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
     };
   }, [open]);
   return <>
-    <button ref={trigger} type="button" className="routing-trigger" aria-label={label} aria-description={caption} aria-expanded={open} aria-haspopup="dialog"
+    <button ref={trigger} type="button" disabled={disabled} className="routing-trigger" aria-label={label} aria-description={caption} aria-expanded={open} aria-haspopup="dialog"
       title={caption} onClick={() => setOpen(!open)}>
       {add && <Plus size={14}/>}{current && <ProviderBrand model={current} variant="row"/>}<span>{caption}</span><DisclosureChevron/>
     </button>
     {open && <div popover="manual" ref={popup} className="routing-picker" role="dialog" aria-label={label}
       onKeyDown={event => {
+        if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !event.nativeEvent.isComposing) event.preventDefault();
         if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.stopPropagation(); event.preventDefault(); close();
         }
@@ -103,9 +136,16 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
           const target = models.find(m => m.provider === model.provider && m.id === model.id);
           if (target) choose(target.ref);
         }}
-        notice={<div className="routing-modes">{Object.entries(choices).map(([ref, name]) =>
-          <button key={ref} type="button" className="model-picker-select" aria-pressed={ref === value}
-            onClick={() => choose(ref)}>{name}{ref === value && <Check size={14}/>}</button>)}</div>}/>
+        notice={<>
+          {strategies.length > 0 && <div className="routing-modes" role="group" aria-label={strategyLabel}>
+            {strategies.length > 1 && <div className="model-picker-section" aria-hidden="true">{strategyLabel}</div>}
+            {strategies.map(choice)}
+          </div>}
+          {choices[JEV_MODEL_REF] && <div className="routing-modes routing-services" role="group" aria-label={serviceLabel}>
+            <div className="model-picker-section" aria-hidden="true">{serviceLabel}</div>
+            {choice(JEV_MODEL_REF)}
+          </div>}
+        </>}/>
     </div>}
   </>;
 }
@@ -156,7 +196,8 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
   const decisionResources = settings.resources.map(r => r.decisionsRef && draft.decisionPool.members.includes(r.decisionsRef)
     ? { ...r, ref: r.decisionsRef, name: `${r.name} · Decisions API` } : r);
   const nameOf = (ref: string | null) => ref === 'jev' ? jev : !ref ? t('未指定默认模型', 'No default')
-    : (settings.resources.find(r => r.ref === ref) ?? decisionResources.find(r => r.ref === ref))?.name ?? t('模型不可用', 'Model unavailable');
+    : (settings.resources.find(r => r.ref === ref) ?? decisionResources.find(r => r.ref === ref)
+      ?? settings.workerResources?.find(r => r.ref === ref))?.name ?? t('模型不可用', 'Model unavailable');
   const pickerProps = { ...favorites, language: language === 'zh' ? 'zh' as const : 'en' as const };
   const field = (id: Field, label: string, choices: Record<string, string>, hint?: string) => {
     const value = draft[id];
@@ -176,37 +217,45 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
   };
   const poolSection = (id: PoolId, children: ReactNode) => {
     const auxiliary = id === 'auxiliaryPool';
-    const pool = draft[id];
-    const purposes: Field[] = auxiliary ? ['title', 'next', 'completion'] : ['decision'];
+    const worker = id === 'workerPool';
+    const pool = worker ? { members: draft.workerPool?.members ?? [], default: null } : draft[id];
+    const purposes: Field[] = worker ? [] : auxiliary ? ['title', 'next', 'completion'] : ['decision'];
     const count = purposes.filter(p => purposeTarget(draft, p)).length;
-    const available = (auxiliary ? settings.resources : decisionResources).filter(r => !pool.members.includes(r.ref));
-    const canAddJev = !auxiliary && !hasJev;
-    const edit = (patch: Partial<typeof pool>) => update({ [id]: { ...pool, ...patch } });
+    const resources = worker ? settings.workerResources ?? [] : settings.resources;
+    const available = (id === 'decisionPool' ? decisionResources : resources).filter(r => !pool.members.includes(r.ref));
+    const canAddJev = id === 'decisionPool' && !hasJev;
+    const edit = (patch: Partial<typeof pool>) => {
+      const next = { ...pool, ...patch };
+      if (!worker) return update({ [id]: next });
+      update({ workerPool: { members: next.members } });
+    };
     const add = (ref: string) => {
-      const first = !pool.members.length && !purposes.some(p => draft[p] === 'inherit');
+      const first = !worker && !pool.members.length && !purposes.some(p => draft[p] === 'inherit');
       edit({ members: [...pool.members, ref], default: first ? ref : pool.default });
     };
     return <RoutingSection id={id} location={location}
-      title={auxiliary ? t('辅助模型', 'Auxiliary models') : t('决策模型', 'Decision models')}
-      summary={pool.members.length ? `${nameOf(pool.default)} · ${t(`${count} 项用途`, `${count} uses`)}` : t('未配置', 'Not configured')}>
-      <div className="routing-body" data-settings-anchor={auxiliary ? 'routing-auxiliary' : undefined}>
+      title={worker ? t('百工模型池', 'Worker model pool') : auxiliary ? t('辅助模型', 'Auxiliary models') : t('决策模型', 'Decision models')}
+      summary={worker ? `${pool.members.length} / 16` : pool.members.length ? `${nameOf(pool.default)} · ${t(`${count} 项用途`, `${count} uses`)}` : t('未配置', 'Not configured')}>
+      <div className="routing-body" data-settings-anchor={worker ? 'routing-worker' : auxiliary ? 'routing-auxiliary' : undefined}>
         <div className="routing-list-head">
           <strong>{t('池内模型', 'Models')} · {pool.members.length}</strong>
-          {(available.length > 0 || canAddJev) && <RoutePicker {...pickerProps} add value="" resources={available}
-            label={auxiliary ? t('添加辅助模型', 'Add auxiliary model') : t('添加决策模型', 'Add decision model')}
+          {(!worker || pool.members.length < 16) && (available.length > 0 || canAddJev) && <RoutePicker {...pickerProps} add value="" resources={available}
+            label={worker ? t('添加百工模型', 'Add worker model') : auxiliary ? t('添加辅助模型', 'Add auxiliary model') : t('添加决策模型', 'Add decision model')}
             choices={canAddJev ? { jev } : {}} onChange={add}/>}
-          {!settings.resources.length && <button type="button" onClick={onProviders}>{t('配置供应商', 'Configure providers')}</button>}
+          {!resources.length && <button type="button" onClick={onProviders}>{t('配置供应商', 'Configure providers')}</button>}
         </div>
         {pool.members.map(ref => {
-          const resource = settings.resources.find(r => r.ref === ref || (!auxiliary && r.decisionsRef === ref));
+          const resource = resources.find(r => r.ref === ref || (id === 'decisionPool' && r.decisionsRef === ref));
           const selected = pool.default === ref;
           const locked = purposes.some(p => draft[p] === ref || (selected && draft[p] === 'inherit'));
           const remove = locked ? t('请先调整引用此模型的用途', 'Reassign its uses first') : t('移出模型池', 'Remove from pool');
           return <div key={ref} className="routing-member">
             {resource ? <ProviderBrand model={{ provider: resource.provider, providerBrand: resource.providerBrand, id: resource.model, name: resource.name }} variant="row"/> : <Brain size={16}/>}
-            <div><strong>{nameOf(ref)}</strong><small>{resource ? `${resource.providerName} · ${resource.destination}`
-              : ref === 'jev' ? 'api.typesafe.ai' : ref.slice(0, 10)}</small>
-              {!auxiliary && resource?.decisionsRef && <label className="checkbox"
+            <div>
+              <strong>{nameOf(ref)}</strong>
+              <small>{resource ? `${resource.providerName} · ${resource.destination}`
+                : ref === 'jev' ? 'api.typesafe.ai' : ref.slice(0, 10)}</small>
+              {id === 'decisionPool' && resource?.decisionsRef && <label className="checkbox"
                 title={t('仅用于支持 /decisions 的服务。此成员不再提供插件文本调用。', 'Requires /decisions support. This member will not provide plugin text calls.')}>
                 <input type="checkbox" checked={ref === resource.decisionsRef}
                   aria-label={`Decisions API: ${resource.name}`} onChange={e => {
@@ -216,12 +265,12 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
                         default: selected ? next : pool.default } });
                   }}/>Decisions API</label>}
             </div>
-            <button type="button" className="routing-default" aria-pressed={selected}
+            {!worker && <button type="button" className="routing-default" aria-pressed={selected}
               disabled={!resource && ref !== 'jev' && !selected}
               aria-label={`${t('默认模型', 'Default model')}: ${nameOf(ref)}`}
               onClick={() => edit({ default: selected ? null : ref })}>
               {selected && <Check size={14}/>}{selected ? t('默认', 'Default') : t('设为默认', 'Set default')}
-            </button>
+            </button>}
             <button type="button" className="icon-button" aria-label={`${remove}: ${nameOf(ref)}`} data-tooltip={remove}
               aria-disabled={locked} onClick={() => {
                 if (locked) return;
@@ -230,7 +279,7 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
               }}><X size={15}/></button>
           </div>;
         })}
-        <strong className="routing-uses">{t('用途', 'Uses')}</strong>
+        {!worker && <strong className="routing-uses">{t('用途', 'Uses')}</strong>}
         {children}
       </div>
     </RoutingSection>;
@@ -281,6 +330,8 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
           }}><Trash2 size={15}/></button>}
       </div>}
       </>)}
+      {poolSection('workerPool', <p className="muted">{t('在百工配对时选择默认派工模型和备选模型。移出后，已有连接也不能再调用该模型。',
+        'Choose the default and alternatives when pairing each agent. Removing a model revokes access for existing connections.')}</p>)}
     </fieldset>
     <div className="button-row">
       {pending && <small role="status">{pending}</small>}

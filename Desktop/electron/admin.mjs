@@ -7,7 +7,7 @@ import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.m
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
-import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory } from './session-history.mjs';
+import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory, stageSessionMove } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
 import { createCompactionConfiguration } from './compaction-configuration.mjs';
@@ -71,7 +71,7 @@ const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name
 async function dispatch(message) {
   switch (message.type) {
     case 'subagent_definitions': return subagentDefinitions.list();
-    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models);
+    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models, message.context);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
@@ -245,6 +245,14 @@ async function dispatch(message) {
       if (manager.getSessionId() !== sessionId) throw new Error('History identity changed');
       manager.appendSessionInfo(name);
       return { name: manager.getSessionName() };
+    }
+    case 'stage_session_move': {
+      try { return await stageSessionMove(upstream, sessions, message); }
+      catch (error) {
+        const reason = error.reason ?? error.message;
+        return { error: /^attachment-(scope|format|invalid|missing|corrupt|limit)$/.test(reason)
+          ? reason : error instanceof SyntaxError ? 'attachment-invalid' : 'attachment-storage' };
+      }
     }
     case 'copy_selected_session': return prepareSelectedSessionCopy(upstream, sessions, message);
     case 'copy_session': {

@@ -392,7 +392,7 @@ try {
   await app.evaluate(({ ipcMain, BrowserWindow }, saved) => {
     globalThis.branchingOriginalHandler = ipcMain._invokeHandlers.get('desktop');
     ipcMain.removeHandler('desktop');
-    ipcMain.handle('desktop', async (_event, method) => {
+    ipcMain.handle('desktop', async (event, method, ...args) => {
       if (method === 'snapshot') return saved;
       if (method === 'retryMessage') {
         const sendHistory = messages => BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', {
@@ -404,7 +404,7 @@ try {
         throw new Error('Fixture edit send failure');
       }
       if (method === 'command') return { commands: [], levels: [] };
-      return null;
+      return globalThis.branchingOriginalHandler(event, method, ...args);
     });
   }, restoredSnapshot);
   const englishInput = page.getByRole('textbox', { name: 'Message', exact: true });

@@ -1,0 +1,9 @@
+{
+  "id": "dfsc-github",
+  "name": "GitHub",
+  "version": "0.1.0",
+  "description": "在支持此集成的 DFSC 中，为项目连接 GitHub 并处理 Issue、PR、检查和 Release。",
+  "skills": [],
+  "commands": [],
+  "agents": []
+}

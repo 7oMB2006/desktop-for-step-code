@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { LocateFixed, PencilLine, X } from 'lucide-react';
 import { MAX_ANNOTATION_LENGTH, type ChatQuote } from './chat-quotes';
 import { ScrollThumb } from './ConversationScrollThumb';
+import { ComposerReferenceChip } from './ComposerContextBar';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
 
 function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight, sourceIcon }: {
@@ -151,14 +152,14 @@ function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, a
   const count = quotes.length;
   const chipLabel = hideSingleCount && count === 1 ? label
     : zh ? `${count} 条${label}` : `${count} ${label.toLowerCase()}${count === 1 ? '' : 's'}`;
-  return <><div className="quote-chip">
+  return <><ComposerReferenceChip className="quote-chip">
       <button ref={anchor} type="button" popoverTarget={id} aria-expanded={open} aria-controls={id}
         aria-label={viewLabel}>
         {annotated && <PencilLine size={15}/>}
         {chipLabel}</button>
       <button type="button" className="quote-clear" aria-label={clearLabel}
         data-tooltip={clearLabel} onClick={() => quotes.forEach(quote => remove(quote.id))}><X size={13}/></button>
-    </div>
+    </ComposerReferenceChip>
   {createPortal(<div id={id} ref={panel} popover="auto" className="quote-popover"
     role="dialog" aria-label={annotated ? (zh ? '批注预览' : 'Annotation preview') : (zh ? '引用预览' : 'Quote preview')}
     onFocusCapture={event => {

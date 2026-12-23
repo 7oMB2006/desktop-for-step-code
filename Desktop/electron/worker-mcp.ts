@@ -1,10 +1,13 @@
 import { parseWorkerOperation, workerDispositions, workerProtocol, type WorkerOperation } from './worker-protocol';
+import { workerInstructions } from '../src/worker-onboarding';
 
 type Call = (operation: WorkerOperation, signal?: AbortSignal) => Promise<unknown>;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const id = { type: 'string', pattern: '^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$' };
 const message = { type: 'string', minLength: 1, maxLength: 32000 };
 const ref = { taskId: id, attemptId: id };
+const selection = { route: { ...id, description: 'Authorized discover.routes ID or default. Switching starts fresh context.' },
+  effort: { ...id, description: 'Choose a supported effort for this turn only. Omit for the provider default.' } };
 const schema = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false });
 const workspace = { oneOf: [
@@ -15,31 +18,36 @@ const workspace = { oneOf: [
 const definitions = {
   create_project: ['Create a dedicated Git project with README.md. Pass a simple name, never a path. Repeating the same name returns the existing project.',
     schema({ name: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,47}$' } })],
-  review_edit: ['Review the exact isolated patch returned by status.review. Use policy.version and review.digest. Escalate uncertainty to the local user. Check edit.state for the actual write outcome.',
-    schema({ ...ref, version: id, digest: { type: 'string', pattern: '^[a-f0-9]{64}$' }, decision: { enum: ['allow', 'deny', 'escalate'] } })],
+  review_edit: ['Review the exact isolated patch or ALL patches in status.review.patches. Approval covers the whole digest; writes are sequential, not atomic. Use policy.version and review.digest. Escalate uncertainty to the local user. Check edit.state for the actual write outcome.',
+    schema({ ...ref, version: id, digest: { type: 'string', pattern: '^[a-f0-9]{64}$' }, decision: { enum: ['allow', 'deny', 'escalate'] },
+      fileCount: { type: 'integer', minimum: 1, maximum: 8, description: 'Required for multi-file allow: exact number of patches reviewed.' } },
+      ['taskId', 'attemptId', 'version', 'digest', 'decision'])],
   retention_challenge: ['Request a short-lived retention review. If local, wait for desktop approval.', schema(ref)],
   retention_response: ['Relay a signed human retention decision from a trusted independent approver.',
     schema({ ...ref, nonce: id, approve: { type: 'boolean' }, signature: { type: 'string', pattern: '^[a-zA-Z0-9_-]{86}$' } })],
   request_access: ['Request local review of one read-only directory. This does not grant access.',
     schema({ key: id, cwd: { type: 'string', maxLength: 512 }, reason: { type: 'string', minLength: 1, maxLength: 300 } })],
-  discover: ['List authorized projects, workers and retained task references. Pass nextInstance as afterInstance for more. Check status before send.',
+  discover: ['List authorized projects, workers and retained task references. isolated is permission only; when isolation is present only candidate can attempt Git isolation. Never silently switch a required isolated task to direct. Pass nextInstance as afterInstance for more. Check status before send.',
     schema({ afterInstance: id }, [])],
   propose: ['Submit a read-only worker profile for local review. Approval does not grant new tools or projects.',
     schema({ key: id, name: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,47}$' },
       instructions: { type: 'string', minLength: 1, maxLength: 1500 } })],
   dispatch: ['Start one task. Reuse the key only for an identical retry.',
-    schema({ key: id, message, workspace, worker: id, profileRevision: { type: 'string', pattern: '^[a-f0-9]{64}$',
+    schema({ key: id, message, workspace, worker: id, ...selection,
+      title: { type: 'string', minLength: 1, maxLength: 80, description: 'Short public sidebar title. No secrets, private text or paths.' },
+      profileRevision: { type: 'string', pattern: '^[a-f0-9]{64}$',
       description: 'Optional revision from discover.profiles. Reject dispatch if the profile changed.' } }, ['key', 'message', 'workspace'])],
-  status: ['Check execution, current policy, pending review and acceptance. Inspect review.patch before dfsc_review_edit.', schema({ taskId: id })],
+  status: ['Check execution, budget.remainingRequests, limit, current policy, pending review and acceptance. Inspect review.patch before dfsc_review_edit.', schema({ taskId: id })],
   handoff: ['When status reports handoffRequired, read the approved summary and changes before replanning. No model call.', schema(ref)],
   wait: ['Read updates from an attempt, starting at cursor zero.', schema({ ...ref, cursor: { type: 'integer', minimum: 0 } })],
-  result: ['Read a specific result or the latest attempt.', schema(ref, ['taskId'])],
+  result: ['Read a specific result or the latest attempt. Check evidence.limit and evidence.budget.forcedFinish for incomplete work before acceptance.', schema(ref, ['taskId'])],
   send: ['Continue a task. For a native handoff use resumeFrom as previousAttempt and include acknowledge from dfsc_handoff. Use intent=rework only to request corrections.',
-    schema({ key: id, taskId: id, previousAttempt: id, message, intent: { const: 'rework' },
+    schema({ key: id, taskId: id, previousAttempt: id, message, ...selection, intent: { const: 'rework' },
       acknowledge: { type: 'string', pattern: '^[a-f0-9]{64}$' } }, ['key', 'taskId', 'previousAttempt', 'message'])],
   cancel: ['Request cancellation of this exact attempt.', schema(ref)],
   accept: ['After review, accept the final turn. Omit disposition for the connection policy, archive to keep history, retain to request reuse, or recycle to move disposable history to trash if discover.cleanup.caller is true. Never deletes project files.',
-    schema({ ...ref, disposition: { enum: ['archive', 'retain', 'recycle'] } }, ['taskId', 'attemptId'])],
+    schema({ ...ref, acceptPartial: { const: true, description: 'Required only to explicitly accept a partial checkpoint after review. Otherwise use send to continue or dispose to close.' },
+      disposition: { enum: ['archive', 'retain', 'recycle'] } }, ['taskId', 'attemptId'])],
   dispose: ['Release a finished runtime or request retention/recycling. Never deletes project files.',
     schema({ ...ref, action: { enum: workerDispositions } })],
 } satisfies Record<Exclude<WorkerOperation['method'], 'resume_check'>, [string, object]>;
@@ -70,7 +78,7 @@ export class WorkerMcp {
     if (method === 'initialize') {
       if (this.phase !== 'new' || !record(params) || typeof params.protocolVersion !== 'string') return invalid();
       this.phase = 'initializing';
-      return result({ protocolVersion: '2025-11-25', capabilities: { tools: {} },
+      return result({ protocolVersion: '2025-11-25', capabilities: { tools: {} }, instructions: workerInstructions,
         serverInfo: { name: 'dfsc-workers', version: '1.0.0' } });
     }
     if (this.phase !== 'ready') return error(id, -32000, 'Not initialized');

@@ -1,6 +1,19 @@
 export function sessionMoveError(cause: unknown, zh: boolean): string {
   const message = cause instanceof Error ? cause.message : '';
   const t = (cn: string, en: string) => zh ? cn : en;
+  switch (/attachment-([a-z]+)/.exec(message)?.[1]) {
+    case 'recovery': return t('上次移动未能完成恢复。已暂停移动，请保留会话文件和备份并联系支持。',
+      'Recovery from a previous move is incomplete. Moves are paused. Keep the conversation and backup files and contact support.');
+    case 'missing': return t('历史图片缺失，请恢复原附件后重试。', 'A history image is missing. Restore the attachment and retry.');
+    case 'corrupt': return t('历史图片已损坏，请从备份恢复附件后重试。', 'A history image is corrupt. Restore it from a backup and retry.');
+    case 'scope': return t('无法验证历史图片的归属，请检查原项目目录和附件是否可访问。',
+      'Could not verify image ownership. Check access to the original project and attachments.');
+    case 'limit': return t('会话或历史图片超过安全迁移大小限制。', 'The conversation or its images exceed the safe move size limit.');
+    case 'conflict': return t('移动期间会话文件发生变化，请检查会话历史后重试。', 'The conversation changed during the move. Check its history before retrying.');
+    case 'storage': return t('无法写入会话或图片附件，请检查磁盘空间和写入权限。', 'Could not save the conversation or images. Check disk space and write access.');
+    case 'format':
+    case 'invalid': return t('会话或图片附件格式无效或不受支持，无法移动。', 'The conversation or image format is invalid or unsupported.');
+  }
   const cron = /MOVE_CRON_(HOST|ASSOCIATED|UNAVAILABLE)(?:: ([\w, -]+))?/.exec(message);
   const ids = cron?.[2] && !['unavailable', 'runtime'].includes(cron[2]) ? ` (${cron[2]})` : '';
   if (cron?.[1] === 'HOST') return t(

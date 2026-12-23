@@ -1015,7 +1015,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                   <Plus size={14}/>{t('添加社区市场', 'Add community marketplace')}</button>
                   : market.kind === 'builtin' ? <span className="pc-status">{t('内置', 'Built-in')}</span> : <>
                     {community && <span className="pc-community-added" role="status"><Check size={14}/>{t('已添加', 'Added')}</span>}
-                    {market.localType && <label className="pc-local-watch"><input type="checkbox" checked={Boolean(market.watching)} disabled={operationLocked}
+                    {market.localType && <label className="pc-local-watch"><input type="checkbox" role="switch" checked={Boolean(market.watching)} disabled={operationLocked}
                       onChange={event => void perform({ action: 'marketplace-local', mode: 'watch', name: market.name, enabled: event.target.checked })}/>
                       {t('开发模式 · 自动刷新来源', 'Dev mode · Auto-refresh source')}</label>}
                     {market.kind === 'local' && market.localType !== 'default' &&
@@ -1139,6 +1139,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             <PluginUpdateBadge state={!entry.available && entry.installed ? updates?.items[entry.installed.id] : undefined} language={language}/><span>{entry.source}</span></p>
           <p className="pc-plugin-byline"><PluginAuthor pkg={entry.package} language={language}/></p></div></div>
           <div className="pc-plugin-summary"><p>{entry.description}</p><PluginCategoryTags pkg={entry.package} language={language}/>
+            {(entry.installed?.id ?? entry.available?.id ?? entry.available?.name) === 'dfsc-github' &&
+              <p>{t('GitHub 已内置，请前往「设置 → 集成」。安装或卸载此包不会更改内置连接。',
+                'GitHub is built in under Settings → Integrations. Installing or removing this package does not change built-in connections.')}</p>}
             {entry.installed && renderStatus(entry.installed)}</div>
           <div className="pc-header-actions"><span className="pc-repository"><ProjectLink entry={entry} language={language}/><PluginStars value={entry.repository && entry.package ? entry.package.stars ?? { status: 'unknown' } : undefined} language={language}/>
             {entry.repository && entry.package && <button className="icon-button" disabled={repositoryPending} aria-label={t('刷新仓库信息', 'Refresh repository information')}

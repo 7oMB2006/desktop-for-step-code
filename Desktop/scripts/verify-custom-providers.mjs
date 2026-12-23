@@ -261,7 +261,7 @@ try {
     assert.equal(await input('Base URL').inputValue(), baseUrl);
     assert.match(await format.textContent(), api);
     assert.equal(await input('API Key').inputValue(), '');
-    assert.equal(await page.getByRole('checkbox', { name: '无需密钥（本地服务）' }).count(), 0);
+    assert.equal(await page.getByRole('switch', { name: '无需密钥（本地服务）' }).count(), 0);
     assert.equal(await input('模型 ID 1').count(), 0);
     const discover = page.getByRole('button', { name: '从上游获取', exact: true });
     if (recommendation) {
@@ -711,7 +711,7 @@ try {
     await settings();
   }
   expectNoAuth = true;
-  await page.getByRole('checkbox', { name: '无需密钥（本地服务）', exact: true }).check();
+  await page.getByRole('switch', { name: '无需密钥（本地服务）', exact: true }).check();
   await page.getByRole('button', { name: '从上游获取', exact: true }).click();
   await page.locator('.provider-discovery').waitFor();
   await page.getByRole('button', { name: '关闭模型列表', exact: true }).click();
@@ -755,7 +755,7 @@ try {
     assert.equal(requests.at(-1).noAuth, true, 'real runtime generation omits authentication');
     await settings();
   }
-  await page.getByRole('checkbox', { name: '无需密钥（本地服务）', exact: true }).uncheck();
+  await page.getByRole('switch', { name: '无需密钥（本地服务）', exact: true }).uncheck();
   expectNoAuth = false;
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByText('已保存', { exact: true }).waitFor();
@@ -815,7 +815,7 @@ try {
   await page.getByLabel('发送值 1 high', { exact: true }).fill('medium');
   await page.getByRole('button', { name: '添加档位 1 ultra', exact: true }).click();
   assert.equal(await page.getByLabel('发送值 1 ultra', { exact: true }).inputValue(), 'ultra');
-  await page.getByRole('checkbox', { name: '接口支持 adaptive 思考与 effort 参数', exact: true }).check();
+  await page.getByRole('switch', { name: '接口支持 adaptive 思考与 effort 参数', exact: true }).check();
   await capture('test-results/provider-thinking-manual.png');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByText('已保存', { exact: true }).waitFor();

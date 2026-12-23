@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { createProjectInstructions } from './project-instructions';
+import { gitTemplateTool } from './git-template-tool';
 import { projectInstructionsInput, projectInstructionsTask } from '../src/project-instructions';
 export { projectInstructionsInput, projectInstructionsSnippetCandidate } from '../src/project-instructions';
 
@@ -9,6 +10,8 @@ const readTools = new Set(['read_file', 'list_directory', 'find_files', 'search_
 // Bundled as a Desktop-owned extension; the upstream pin and personal profile stay unchanged.
 export default function registerProjectInstructions(pi: any) {
   if (process.env.STEPCODE_SUBAGENT_CHILD === '1') return;
+  const templates = gitTemplateTool(process.env);
+  if (templates) pi.registerTool(templates);
   let active: { cwd: string; mode: 'create' | 'review'; tools: string[] } | undefined;
   const restore = () => {
     if (!active) return;

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 
 const missing = error => error?.code === 'ENOENT';
 const roleError = code => new Error(`subagent:${code}`);
@@ -32,16 +32,31 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
   const pathFor = slug => join(directory, `dfsc-personal-${slug}.md`);
   const idFor = slug => `custom:${slug}`;
 
-  function validate({ slug, displayName = slug, description, prompt, model, profile } = {}) {
+  function validate({ slug, displayName = slug, description, prompt, model, profile, policy, tools } = {}) {
     const normalizedName = typeof displayName === 'string' ? displayName.trim().normalize('NFC') : '';
     if (typeof slug !== 'string' || !slugPattern.test(slug) ||
         typeof displayName !== 'string' || !normalizedName || displayName.length > 80 || normalizedName.length > 80 ||
         /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u.test(displayName) ||
         typeof description !== 'string' || !description.trim() || description.length > 240 || /[\x00-\x1f\x7f]/u.test(description) ||
         typeof prompt !== 'string' || !prompt.trim() || prompt.length > 12_000 || prompt.includes('\0') ||
-        typeof profile !== 'string' || !Object.hasOwn(profiles, profile) ||
+        typeof profile !== 'string' || (profile !== 'selected' && !Object.hasOwn(profiles, profile)) ||
         (model !== null && !upstream.desktopSubagentModel(model))) throw roleError('invalid');
+    if (profile === 'selected') {
+      const { enabled, project, inject, servers, effort, color } = policy ?? {};
+      if (typeof enabled !== 'boolean' || typeof inject !== 'boolean' ||
+          (project !== undefined && (typeof project !== 'string' || !isAbsolute(project) || unsafeName.test(project))) ||
+          (effort !== undefined && (!model || !['off','minimal','low','medium','high','xhigh','max','ultra'].includes(effort))) ||
+          (color !== undefined && !['blue','green','red','yellow','purple','orange','pink','cyan'].includes(color)) ||
+          !servers || typeof servers !== 'object' || Array.isArray(servers) ||
+          !Array.isArray(tools) || tools.length > 64 || new Set(tools).size !== tools.length ||
+          tools.some(name => typeof name !== 'string' || (!profiles.edit.includes(name) &&
+            (!name.includes('__') || !/^[A-Za-z0-9][\w.-]{0,127}$/u.test(name) || !Object.hasOwn(servers, name)))) ||
+          Object.entries(servers).some(([name, server]) => !name.includes('__') || !tools.includes(name) ||
+            typeof server !== 'string' || !server || server.length > 256 || unsafeName.test(server))) throw roleError('invalid');
+      policy = { enabled, inject, servers, project, effort, color };
+    }
     return { slug, displayName: normalizedName, description: description.trim(),
+      ...(profile === 'selected' ? { policy, tools } : {}),
       prompt: prompt.trim().replace(/\r\n?/gu, '\n'), model, profile };
   }
 
@@ -64,8 +79,8 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     if (frontmatter.name !== idFor(slug) || frontmatter['dfsc-managed'] !== true) throw roleError('conflict');
     const draft = validate({ slug, displayName: Object.hasOwn(frontmatter, 'display-name') ? frontmatter['display-name'] : slug,
       description: frontmatter.description, prompt: body,
-      model: frontmatter.model ?? null, profile: frontmatter['dfsc-tool-profile'] });
-    const tools = profiles[draft.profile];
+      model: frontmatter.model ?? null, profile: frontmatter['dfsc-tool-profile'], tools: frontmatter.tools, policy: frontmatter['dfsc-policy'] });
+    const tools = draft.tools ?? profiles[draft.profile];
     if (!Array.isArray(frontmatter.tools) || frontmatter.tools.length !== tools.length ||
         !tools.every((tool, index) => tool === frontmatter.tools[index])) throw roleError('conflict');
     return { id: idFor(slug), source: 'personal', tools, ...draft,
@@ -74,7 +89,7 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
 
   async function catalog() {
     await ownerDirectory();
-    const { agents } = await upstream.discoverStepAgents(storageRoot, { agentDir, scope: 'user', desktopStorageRoot: storageRoot });
+    const { agents } = await upstream.discoverStepAgents(storageRoot, { agentDir, scope: 'user', desktopStorageRoot: storageRoot, includeInactivePersonal: true });
     const definitions = await Promise.all(agents.map(async role => {
       if (role.source === 'personal') return readPersonal(role.name.slice(7)).catch(() => null);
       if (role.source === 'plugin') {
@@ -101,7 +116,7 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     return definitions.filter(Boolean);
   }
 
-  function mutate(input, remove, models) {
+  function mutate(input, remove, models, context) {
     const pending = writes.then(async () => {
       await ownerDirectory();
       if (!input || typeof input.slug !== 'string' || !slugPattern.test(input.slug) ||
@@ -118,10 +133,19 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
       const draft = validate({ ...input, displayName: input.displayName === undefined ? previous?.displayName ?? input.slug : input.displayName });
       if (draft.model !== null && draft.model !== previous?.model && models !== undefined &&
           (!Array.isArray(models) || !models.includes(draft.model))) throw roleError('model-unavailable');
-      const scalars = { name: idFor(draft.slug), description: draft.description, tools: profiles[draft.profile],
+      if (draft.policy) {
+        const { project, servers, effort } = draft.policy;
+        if (!context || (project && project !== context.project && project !== previous?.policy?.project) ||
+            Object.entries(servers).some(([name, server]) => previous?.policy?.servers[name] !== server &&
+              !context.roleTools.some(tool => tool.name === name && tool.server === server))) throw roleError('tools-unavailable');
+        if (effort && !context.levels.includes(effort)) throw roleError('model-unavailable');
+      } else if (previous?.policy) throw roleError('conflict');
+      const scalars = { name: idFor(draft.slug), description: draft.description, tools: draft.tools ?? profiles[draft.profile],
+        ...(draft.policy ? { 'dfsc-policy': draft.policy } : {}),
         'display-name': draft.displayName, 'dfsc-managed': true, 'dfsc-tool-profile': draft.profile,
         ...(draft.model ? { model: draft.model } : {}) };
       const source = `---\n${Object.entries(scalars).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n')}\n---\n${draft.prompt}\n`;
+      if (Buffer.byteLength(source) > 64 * 1024) throw roleError('invalid');
       await mkdir(directory, { recursive: true });
       const temporary = join(directory, `.dfsc-role-${randomUUID()}.tmp`);
       try {
@@ -136,5 +160,5 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     return pending;
   }
 
-  return { list: () => writes.then(catalog), save: (input, models) => mutate(input, false, models), remove: input => mutate(input, true) };
+  return { list: () => writes.then(catalog), save: (input, models, context) => mutate(input, false, models, context), remove: input => mutate(input, true) };
 }

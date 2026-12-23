@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { changedPaths, checkConclusion, docsOnly, isDocumentation, sharedChecksComplete, sharedWindowsStages } from './ci-policy.mjs';
+import { changedPaths, checkConclusion, docsOnly, githubMarketplaceChanged, isDocumentation, sharedChecksComplete, sharedWindowsStages } from './ci-policy.mjs';
 
 test('only explicitly scoped documentation skips integration', () => {
   for (const path of ['README.md', 'TODO.md', 'docs/PLUGIN_AUTHORING.md', 'docs/THEME_PACKS.md', 'docs/MACOS.md',
@@ -24,6 +24,16 @@ test('renames and copies inspect both paths; unusual filenames remain intact', (
   assert.throws(() => changedPaths('R100\0README.md\0'));
   assert.throws(() => changedPaths('M\0README.md'));
   assert.throws(() => changedPaths('unexpected\0README.md\0'));
+});
+
+test('native official marketplace acceptance selects only GitHub integration and verifier paths', () => {
+  for (const path of ['.github/actions/verify-github-marketplace-https/verify.mjs',
+    'github-marketplace/plugins/dfsc-github/step.plugin.json', 'Desktop/electron/github-workspace.ts',
+    'Desktop/src/GitHubSettings.tsx', 'Desktop/src/github-contract.ts', 'Desktop/tests/github-rest.test.ts',
+    'Desktop/scripts/verify-github-workspace.mjs']) assert.equal(githubMarketplaceChanged([path]), true, path);
+  assert.equal(githubMarketplaceChanged(changedPaths('R100\0Desktop/electron/github-rest.ts\0Desktop/electron/rest.ts\0')), true);
+  assert.equal(githubMarketplaceChanged(['README.md', 'Desktop/src/main.tsx', 'Desktop/electron/git-workbench.ts',
+    'Desktop/tests/step-provider.test.ts', 'theme-marketplace/plugins/theme-a/README.md']), false);
 });
 
 test('only the two valid dependency outcomes pass the final gate', () => {

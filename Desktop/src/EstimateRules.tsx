@@ -20,7 +20,7 @@ export function EstimateRules({ bridge, account, language, disabled, onChanged }
   if (!settings?.available || settings.region !== 'cn') return error ? <p role="alert">{error}</p> : null;
   const plan = settings.mode === 'plan';
   return <div className="account-estimate-rules">
-    <label><input type="checkbox" disabled={disabled || saving} checked={plan ? settings.rules.planProtected : settings.rules.apiLegacyCache}
+    <label><input type="checkbox" role="switch" disabled={disabled || saving} checked={plan ? settings.rules.planProtected : settings.rules.apiLegacyCache}
       onChange={event => {
         const rules = { ...settings.rules, [plan ? 'planProtected' : 'apiLegacyCache']: event.target.checked };
         const previous = settings;

@@ -53,3 +53,8 @@
 :root[data-custom-background-surfaces=true]:is([data-theme-background=image-v1], [data-theme-background=video-v1]):not([data-theme-material=stellar])
   :is(.messages, .new-session) { background: transparent; }
 :root[data-custom-background-surfaces=true] :is(.composer-wrap, .btw-compose)::before { background: none; }
+/* Fade the transcript into the artwork, never the composer or keyboard focus rings. */
+:root:is([data-theme-material=stellar], [data-custom-background-surfaces=true])
+  .conversation:not(:focus-visible, :has(:focus-visible)) {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 72px), transparent);
+}

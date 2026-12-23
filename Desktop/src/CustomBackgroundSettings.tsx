@@ -153,7 +153,7 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
         <h3>{plugin ? t('插件背景', 'Plugin background') : t('本机图片', 'Local image')}</h3>
         {!plugin &&
         <label className="custom-background-enabled"><span>{t('启用背景', 'Enable background')}</span>
-          <input type="checkbox" checked={options.enabled} disabled={locked || !hasImage}
+          <input type="checkbox" role="switch" checked={options.enabled} disabled={locked || !hasImage}
             onChange={event => commit({ enabled: event.target.checked })}/></label>}
       </div>
       <div className="custom-background-preview" aria-label={t('背景预览', 'Background preview')}>

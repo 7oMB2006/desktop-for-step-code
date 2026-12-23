@@ -36,6 +36,9 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
   assert.ok(manifest.patchIds.includes('desktop-web-takeover'));
   assert.equal(overlay.commit, manifest.commit);
   const sharedPatch = await readPatch(name, manifest.patches[name]);
+  const policy = 'step-code-desktop-personal-policy.patch';
+  const policyPatch = await readPatch(policy, manifest.patches[policy]);
+  assert.ok(Object.keys(manifest.patches).indexOf(name) < Object.keys(manifest.patches).indexOf(policy));
   const residentPatch = await readPatch('step-code-desktop-resident.patch', overlay.patch);
   const files = ['rpc-mode.ts', 'rpc-types.ts'].map(file => `packages/coding-agent/src/modes/rpc/${file}`);
   assert.deepEqual([...sharedPatch.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(match => match[1]), files);
@@ -46,12 +49,20 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
     assert.match(postimage, /^[a-f0-9]{40}$/);
     assert.notEqual(preimage, postimage);
     const index = sharedPatch.split(`diff --git a/${file} b/${file}\n`)[1]?.split('\n', 1)[0] ?? '';
-    assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${preimage} 100644$`));
+    if (file.endsWith('/rpc-mode.ts')) {
+      const takeoverOutput = '44e6b25c7886c7b0947cc666c4f1b241ca54eedd';
+      assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${takeoverOutput} 100644$`));
+      assert.ok(policyPatch.includes(`diff --git a/${file} b/${file}\nindex ${takeoverOutput}..${preimage} 100644\n`));
+    } else {
+      assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${preimage} 100644$`));
+    }
     assert.ok(residentPatch.includes(`diff --git a/${file} b/${file}\nindex ${preimage}..${postimage} 100644\n`));
   }
   if (process.platform === 'win32' && process.arch === 'x64') {
     const { manifest: resident } = await (await import('../scripts/runtime-baseline.mjs')).readRuntimeBaseline('v018-resident');
     assert.ok(resident.patchIds?.includes('desktop-web-takeover'));
+    assert.ok(resident.patchIds?.includes('desktop-personal-policy'));
+    assert.ok(Object.keys(resident.patches).indexOf(policy) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     assert.ok(Object.keys(resident.patches).indexOf(name) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     for (const file of files) assert.equal(resident.patchedSources[file], overlay.patchedSources[file]);
   }

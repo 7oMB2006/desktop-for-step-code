@@ -1,0 +1,13 @@
+.hosting-bar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 20px; flex: none;
+  min-width: 0; border-bottom: 1px solid var(--border); color: var(--muted);
+}
+.hosting-bar > :is(svg, button) { flex: none; }
+.hosting-bar .disclosure-select { flex: 1 1 160px; min-width: 0; max-width: 260px; }
+.hosting-bar .disclosure-select + .disclosure-select { flex: 2 1 320px; max-width: 560px; }
+.hosting-bar select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.hosting-bar > :last-child { margin-inline-start: auto; }
+.hosting-empty { display: grid; justify-items: center; gap: 14px; margin: auto; padding: 24px; text-align: center; }
+.hosting-empty h1 { font-size: 18px; margin: 0; }
+.hosting-empty p { margin: 0; color: var(--muted); }
+.hosting-empty .github-row { justify-content: center; }

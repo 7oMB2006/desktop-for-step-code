@@ -71,7 +71,31 @@ async function ensureWorkerHost(connection: WorkerConnection) {
 }
 
 export function acpChannel(connection: WorkerConnection): AcpHost {
+  const authorization = (record: Record<string, unknown>) => {
+    if (record.authorizationRevision === undefined) return {};
+    if (typeof record.authorizationRevision !== 'string' || !/^[0-9a-f-]{36}$/u.test(record.authorizationRevision)) return invalid();
+    return { authorizationRevision: record.authorizationRevision };
+  };
+  const openDirectory = async (cwd: string, isolated: boolean, repair: boolean) => {
+    const catalog = await requestWorker(connection, { method: 'discover' });
+    if (!record(catalog) || !Array.isArray(catalog.projects) || !Array.isArray(catalog.workers)) return invalid();
+    const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd
+      && (!isolated || p.isolated === true && (p.isolation === undefined || p.isolation === 'candidate')));
+    if (projects.length !== 1 || typeof projects[0].id !== 'string' || isolated && catalog.nativeHandoff !== 1
+      || repair && (!isolated || catalog.repairReview !== 1 || projects[0].repairs !== true || !catalog.workers.includes('repair')))
+      throw new Error('worker:scope');
+    const allowed = catalog.workers;
+    const worker = repair ? 'repair' : workerBuiltins.find(id => allowed.includes(id))
+      ?? allowed.find(id => typeof id === 'string' && /^[0-9a-f-]{36}$/u.test(id));
+    if (!worker) throw new Error('worker:scope');
+    return { worker, ...(isolated && { project: projects[0].id as string }), ...authorization(catalog) };
+  };
   return {
+    async routes() {
+      const catalog = await requestWorker(connection, { method: 'discover' });
+      if (!record(catalog)) return invalid();
+      return Array.isArray(catalog.routes) ? catalog.routes : [];
+    },
     createProject: (op, signal) => requestWorker(connection, op, signal),
     retention: (op, signal) => requestWorker(connection, op, signal),
     async handoff(taskId, attemptId, cwd) {
@@ -80,38 +104,25 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
         || typeof item.resumeFrom !== 'string' || typeof item.acknowledge !== 'string'
         || !/^[a-f0-9]{64}$/u.test(item.acknowledge) || typeof item.summary !== 'string' || !Array.isArray(item.changes)) return invalid();
       return { worker: item.worker, resumeFrom: item.resumeFrom, acknowledge: item.acknowledge,
-        summary: item.summary, changes: item.changes };
+        summary: item.summary, changes: item.changes, ...authorization(item) };
     },
     repair: (op, signal) => requestWorker(connection, op, signal),
     accept: (op, signal) => requestWorker(connection, op, signal),
-    async isolatedProject(cwd, repair) {
-      const catalog = await requestWorker(connection, { method: 'discover' });
-      if (!record(catalog) || catalog.nativeHandoff !== 1 || !Array.isArray(catalog.projects)) return invalid();
-      const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd && p.isolated === true);
-      if (projects.length !== 1 || typeof projects[0].id !== 'string') return invalid();
-      if (repair && (catalog.repairReview !== 1 || projects[0].repairs !== true
-        || !Array.isArray(catalog.workers) || !catalog.workers.includes('repair'))) return invalid();
-      return projects[0].id;
-    },
+    openDirectory,
+    async isolatedProject(cwd, repair) { return (await openDirectory(cwd, true, !!repair)).project!; },
     async restore(taskId, attemptId, cwd) {
       const check = await requestWorker(connection, { method: 'resume_check', taskId, attemptId, cwd });
       if (!record(check) || check.taskId !== taskId || check.attemptId !== attemptId
         || typeof check.worker !== 'string' || typeof check.resumeFrom !== 'string') return invalid();
-      return { worker: check.worker, resumeFrom: check.resumeFrom };
+      return { worker: check.worker, resumeFrom: check.resumeFrom, ...authorization(check) };
     },
-    async checkDirectory(cwd) {
-      const catalog = await requestWorker(connection, { method: 'discover' });
-      if (!record(catalog) || !Array.isArray(catalog.projects)
-        || !catalog.projects.some(p => record(p) && p.cwd === cwd)) throw new Error('worker:scope');
-      const allowed = catalog.workers;
-      const worker = Array.isArray(allowed) && workerBuiltins.find(id => allowed.includes(id));
-      if (!worker) throw new Error('worker:scope');
-      return worker;
-    },
+    async checkDirectory(cwd) { return (await openDirectory(cwd, false, false)).worker; },
     async run(input, signal, emit, progress, policy) {
       const receipt = await requestWorker(connection, { ...input, lease: 'wait' }).catch(reason => {
         if (input.method === 'send' && reason instanceof Error && reason.message === 'worker:stale')
           throw new Error('worker:resume-required');
+        if (reason instanceof Error && ['worker:scope', 'worker:limit', 'worker:isolation-unavailable'].includes(reason.message))
+          throw new Error(`not-submitted:${reason.message}`);
         throw reason;
       });
       if (!record(receipt) || typeof receipt.taskId !== 'string' || typeof receipt.attemptId !== 'string') return invalid();
@@ -147,7 +158,8 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
           }
           cursor = update.cursor;
           if (update.stopReason === 'end_turn' || update.stopReason === 'cancelled' || update.stopReason === 'max_tokens')
-            return { taskId, attemptId, stopReason: update.stopReason };
+            return { taskId, attemptId, stopReason: update.stopReason,
+              ...(record(update.checkpoint) && { checkpoint: update.checkpoint }) };
           if (update.stopReason !== undefined) return invalid();
           if (cancelling) await cancelling;
         }

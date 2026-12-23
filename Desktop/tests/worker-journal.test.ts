@@ -16,6 +16,8 @@ import { editDigest, editPatch } from '../electron/worker-edit';
 import { unsealConnection } from '../electron/worker-key';
 import { requestWorker } from '../electron/worker-channel';
 import { acpChannel } from '../electron/worker-client';
+import { WorkerAcp } from '../electron/worker-acp';
+import type { WorkerSource } from '../electron/worker-routes';
 
 // Protocol tests run before Desktop is built, so never use a helper left in dist.
 let keyHelper: string;
@@ -65,7 +67,7 @@ test('native reservation is exclusive, fences v2 return and freezes on restart w
   assert.equal((status as { control: string }).control, 'frozen');
   assert.ok(!JSON.stringify(status).includes(ticket.id));
   const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
-  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3); }
+  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 4); }
   finally { db.close(); }
 });
 
@@ -92,7 +94,7 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   });
   let tasks = await open();
   const dispatch = (key: string) => tasks.handle('caller', { method: 'dispatch', worker: 'default',
-    key, workspace: { mode: 'scratch' }, message: 'public request', lease: 'wait' }, new AbortController().signal);
+    key, title: 'Inspect tests', workspace: { mode: 'scratch' }, message: 'public request', lease: 'wait' }, new AbortController().signal);
   const row = (id: string) => tasks.localRows(() => ({ caller: 'test', project: 'test', model: 'step-5', cwd: root }))
     .find(r => r.attemptId === id)!;
   const read = (id: string, cursor = 0) => tasks.localTimeline(row(id), id, cursor);
@@ -139,7 +141,9 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   await tasks.recordExit('caller', third.taskId, third.attemptId);
   assert.deepEqual(read(third.attemptId).events.slice(-2).map(e => e.text), ['end_turn', 'accepted']);
   await assert.rejects(clear(false), /stale/);
+  assert.equal(row(third.attemptId).title, 'Inspect tests');
   await clear();
+  assert.equal(row(third.attemptId).title, undefined);
   assert.equal(read(third.attemptId).cleared, true);
   assert.deepEqual(journal.timeline(third.attemptId, 0), []);
   assert.equal(journal.answer(third.attemptId), 'first paragraphlast');
@@ -147,7 +151,7 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   assert.equal(executions, 3);
   assert.throws(() => journal.appendEvent(third.attemptId, { kind: 'request', text: 'late' }), /stale/);
   const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
-  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2); }
+  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 4); }
   finally { db.close(); }
 });
 
@@ -178,7 +182,84 @@ test('local timeline commits with intent, preserves order across restart and rec
   assert.throws(() => journal.appendEvent('a', { kind: 'reply', text: 'late' }), /stale/);
 });
 
+test('a released checkpoint resumes from the public report after reopening the encrypted journal', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-checkpoint-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  const project = await bindWorkerProject(root, { id: 'project', access: 'read', isolated: false });
+  const grant: WorkerGrant = { projects: [project], scratch: false, current: () => true, revision: 'one',
+    workers: new Map([['default', 'read']]), hasWriter: () => false, recordConversation: true };
+  const signal = new AbortController().signal;
+  const tasks = await WorkerTasks.open(journal, () => grant, async e => {
+    e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
+    e.modelRequest?.();
+    e.publish('x'.repeat(16000));
+    e.forcedFinish?.('time');
+    e.publish('remaining: check tests');
+    return 'end_turn';
+  });
+  const ref = await tasks.handle('agent', { method: 'dispatch', key: 'first', message: 'original prompt',
+    worker: 'default', workspace: { mode: 'direct', project: project.id } }, signal) as any;
+  await tasks.flush();
+  await tasks.recordExit('agent', ref.taskId, ref.attemptId);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  assert.deepEqual(journal.timeline(ref.attemptId, 0).filter(e => e.kind === 'reply').map(e => e.text),
+    ['x'.repeat(16000), 'remaining: check tests']);
+  const messages: string[] = [];
+  const restarted = await WorkerTasks.open(journal, () => grant, async e => {
+    if (!e.continuation) messages.push(e.message);
+    return 'end_turn';
+  });
+  await restarted.handle('agent', { method: 'send', key: 'second', taskId: ref.taskId,
+    previousAttempt: ref.attemptId, message: 'continue now' }, signal);
+  await restarted.flush();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /remaining: check tests[\s\S]+continue now/);
+  assert.doesNotMatch(messages[0], /original prompt/);
+});
+
 const edit = { path: 'test.js', identity: '1:2:3:4:5:6:7', before: 'x = ;', after: 'x = 1;' };
+test('batch repair binds all files to the approval and freezes partial writes', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-batch-'));
+  const journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  const project = { ...await bindWorkerProject(root, { id: 'project', isolated: true, access: 'read' }), repairs: true };
+  const writes: string[] = [];
+  const grant: WorkerGrant = {
+    ownerTag: 'b'.repeat(64), projects: [project], revision: 'one', scratch: false,
+    policy: { preset: 'approve-for-me', reviewer: 'caller' },
+    workers: new Map([['repair', 'read']]), current: () => true,
+    async prepareIsolation(id, _source, _current, previous) {
+      return previous ?? { directory: project.directory, base: 'a'.repeat(40), branch: `dfsc-task-${id}` };
+    },
+    async applyEdit(_directory, item) { writes.push(item.path); return writes.length === 1 ? 'applied' : 'stale'; },
+  };
+  const tasks = await WorkerTasks.open(journal, () => grant, async e => {
+    assert.ok(e.propose?.(edit));
+    assert.equal(e.propose?.({ ...edit, path: 'TEST.JS' }), false);
+    assert.ok(e.propose?.({ ...edit, path: 'other.js' }));
+    return 'end_turn';
+  });
+  const call = (op: Parameters<typeof tasks.handle>[1]) => tasks.handle('agent', op, new AbortController().signal) as Promise<any>;
+  const ref = await call({ method: 'dispatch', key: 'batch', message: 'fix', worker: 'repair',
+    workspace: { mode: 'isolated', project: project.id } });
+  await tasks.flush();
+  const { policy, review } = await call({ method: 'status', taskId: ref.taskId });
+  assert.equal(review.patches.length, 2);
+  assert.deepEqual(writes, []);
+  const decision = { ...ref, method: 'review_edit', version: policy.version, decision: 'allow' };
+  await assert.rejects(call({ ...decision, digest: editDigest(edit) }), /stale/);
+  await assert.rejects(call({ ...decision, digest: review.digest }), /stale/);
+  await assert.rejects(call({ ...decision, digest: review.digest, fileCount: 3 }), /stale/);
+  assert.deepEqual(writes, []);
+  const result = await call({ ...decision, digest: review.digest, fileCount: 2 });
+  assert.equal(result.edit.state, 'unknown');
+  assert.deepEqual(writes, ['test.js', 'other.js']);
+  await assert.rejects(call({ method: 'accept', ...ref }), /stale/);
+  await assert.rejects(call({ method: 'dispose', ...ref, action: 'archive' }), /stale/);
+});
+
 test('repair presets, delegated review and live session changes are bound to caller, attempt and policy generation', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-review-'));
   const journal = await WorkerJournal.open(root, cipher);
@@ -199,7 +280,13 @@ test('repair presets, delegated review and live session changes are bound to cal
   const gate = new Promise<void>(resolve => { resume = resolve; });
   const tasks = await WorkerTasks.open(journal, () => grant, async e => {
     if (e.message === 'pause') await gate;
-    assert.ok(e.propose?.({ ...edit, path: e.message === 'routine' ? 'src/test.js' : 'package.json' }));
+    assert.ok(e.propose?.({ ...edit, path: ['routine', 'forced'].includes(e.message) ? 'src/test.js' : 'package.json' }));
+    if (e.message === 'forced') {
+      e.modelLimits?.({ contextWindow: 65536, maxTokens: 4096, source: 'fallback' });
+      e.modelRequest?.(4096);
+      e.forcedFinish?.('tools');
+      e.publish('Proposed a fix; tests still pending.');
+    }
     return 'end_turn';
   });
   const call = (op: Parameters<typeof tasks.handle>[1], caller = 'caller') =>
@@ -210,6 +297,15 @@ test('repair presets, delegated review and live session changes are bound to cal
   const first = await start('routine');
   await tasks.flush();
   assert.equal((await status(first)).edit.state, 'applied');
+  const forced = await start('forced');
+  await tasks.flush();
+  assert.equal((await status(forced)).edit.state, 'pending');
+  assert.match((await status(forced)).review.patch, /src\/test\.js/);
+  assert.equal((await status(forced)).budget.forcedFinish, 'tools');
+  const checkpoint = await status(forced);
+  await call({ method: 'review_edit', ...forced, version: checkpoint.policy.version, digest: checkpoint.review.digest, decision: 'deny' });
+  await assert.rejects(call({ method: 'accept', ...forced }), /partial-result/);
+  await call({ method: 'accept', ...forced, acceptPartial: true });
   const second = await start('sensitive');
   await tasks.flush();
   const { policy, review } = await status(second);
@@ -671,25 +767,23 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   let journal = await WorkerJournal.open(root, cipher);
   t.after(async () => { journal.close(); await removeTestProfile(root); });
   t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
-  journal.createLimit('caller', 36);
-  assert.throws(() => journal.createLimit('caller', 36));
-  assert.throws(() => journal.reserveLimit('other', 36), /storage/);
-  assert.throws(() => journal.reserveLimit('caller', 37), /storage/);
-  const interrupted = journal.reserveLimit('caller', 36);
-  const partial = journal.reserveLimit('caller', 36);
-  assert.equal(interrupted.count, 32);
+  journal.createLimit('caller', 68);
+  assert.throws(() => journal.createLimit('caller', 68));
+  const interrupted = journal.reserveBudget('interrupted', 'caller', 'default', 68);
+  const partial = journal.reserveBudget('partial', 'caller', 'explorer', 68);
+  assert.equal(interrupted.count, 64);
   assert.equal(partial.count, 4);
-  assert.throws(() => journal.reserveLimit('caller', 36), /limit/);
+  assert.throws(() => journal.reserveBudget('blocked', 'caller', 'default', 68), /limit/);
   partial.finish(1);
   assert.throws(() => partial.finish(0), /storage/);
   journal.close();
   t.mock.timers.tick(86400000);
   journal = await WorkerJournal.open(root, cipher);
-  assert.equal(journal.remaining('caller', 36), 3);
+  assert.equal(journal.remaining('caller', 68), 3);
   const source = await bindWorkerProject(root, { id: 'repo', access: 'read', isolated: false });
   let runs = 0;
   const tasks = await WorkerTasks.open(journal, () => ({
-    requestLimit: 36, current: () => true, scratch: false, projects: [source], revision: 'one',
+    requestLimit: 68, current: () => true, scratch: false, projects: [source], revision: 'one',
     workers: new Map([['default', 'read']]), releaseWriter: async () => {},
   }), async e => {
     runs++;
@@ -704,12 +798,12 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   await tasks.flush();
   const next = await call({ method: 'send', taskId: ref.taskId, previousAttempt: ref.attemptId, key: 'second', message: 'verify' });
   await tasks.flush();
-  assert.equal(journal.remaining('caller', 36), 1);
+  assert.equal(journal.remaining('caller', 68), 1);
   await tasks.transfer(next.taskId, next.attemptId, { stop: false }, () => true);
   const generation = (await journal.load()).attempts.at(-1)!.generation!;
   const ask = () => tasks.privateTurn(next.taskId, next.attemptId, generation, 'private', () => true);
   await ask();
-  assert.equal(journal.remaining('caller', 36), 0);
+  assert.equal(journal.remaining('caller', 68), 0);
   await assert.rejects(ask(), /limit/);
   assert.deepEqual(await call(dispatch), ref);
   for (let i = 0; i < 10; i++) await assert.rejects(call({ ...dispatch, key: `full-${i}` }), /limit/);
@@ -719,15 +813,92 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   finally { db.close(); }
 });
 
+test('daily request reservations span profiles and restart and age from the last charged call', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-daily-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
+  const first = journal.reserveBudget('a', 'agent', 'x', undefined, 70);
+  assert.equal(journal.reserveBudget('b', 'agent', 'y', undefined, 70).count, 6);
+  assert.throws(() => journal.reserveBudget('c', 'agent', 'z', undefined, 70), /limit/);
+  t.mock.timers.tick(3000000);
+  first.touch();
+  first.finish(5);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  assert.equal(journal.dailyRemaining('agent', 70), 59);
+  t.mock.timers.tick(83400001);
+  assert.equal(journal.dailyRemaining('agent', 70), 65);
+  t.mock.timers.tick(3000000);
+  assert.equal(journal.dailyRemaining('agent', 70), 70);
+});
+
+test('changing or removing ceilings does not reset cumulative or daily usage', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-edits-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
+  journal.reserveBudget('first', 'caller', 'default').finish(53);
+  journal.reserveBudget('second', 'caller', 'explorer').finish(27);
+  assert.equal(journal.remaining('caller', 100), 20);
+  assert.equal(journal.dailyRemaining('caller', 100), 20);
+  assert.equal(journal.remaining('caller', 50), 0);
+  assert.throws(() => journal.reserveBudget('low-total', 'caller', 'default', 50), /limit/);
+  assert.throws(() => journal.reserveBudget('low-daily', 'caller', 'default', undefined, 50), /limit/);
+  journal.reserveBudget('uncapped', 'caller', 'default').finish(5);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  assert.equal(journal.remaining('caller', 100), 15);
+  const last = journal.reserveBudget('last', 'caller', 'default', 120, 100);
+  assert.equal(last.count, 15);
+  assert.throws(() => journal.reserveBudget('blocked', 'caller', 'explorer', 120, 100), /limit/);
+  last.finish(3);
+  assert.equal(journal.remaining('caller', 120), 32);
+  assert.equal(journal.dailyRemaining('caller', 100), 12);
+});
+
+test('migration preserves legacy debits and merges known uncapped usage without double counting', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-migrate-'));
+  t.after(() => removeTestProfile(root));
+  t.mock.timers.enable({ apis: ['Date'], now: 100000000 });
+  (await WorkerJournal.open(root, cipher)).close();
+  const legacy = new DatabaseSync(join(root, 'tasks.sqlite'));
+  try {
+    legacy.exec(`PRAGMA user_version=3; DROP TABLE connection_usage;
+      CREATE TABLE connection_limits (caller TEXT PRIMARY KEY, ceiling INTEGER, remaining INTEGER) STRICT;
+      INSERT INTO connection_limits VALUES('limited',100,20);
+      INSERT INTO daily_budget VALUES('limited-turn','limited',99000000,15),('known','uncapped',99000000,8);
+      INSERT INTO request_budget VALUES('limited-turn','limited','default',99000000,15),
+        ('known','uncapped','default',99000000,8),('split','uncapped','default',99000000,32),
+        ('split:extra','uncapped','default',99000000,13),('too-old','expired','default',1000000,17);`);
+  } finally { legacy.close(); }
+  for (let i = 0; i < 2; i++) {
+    const journal = await WorkerJournal.open(root, cipher);
+    try {
+      assert.equal(journal.remaining('limited', 120), 40);
+      assert.equal(journal.dailyRemaining('limited', 100), 85);
+      assert.equal(journal.remaining('uncapped', 100), 47);
+      assert.equal(journal.dailyRemaining('uncapped', 100), 47);
+      assert.equal(journal.dailyRemaining('expired', 100), 100);
+    } finally { journal.close(); }
+  }
+  const probe = new DatabaseSync(join(root, 'tasks.sqlite'));
+  try {
+    assert.equal(probe.prepare('PRAGMA user_version').get()?.user_version, 4);
+    probe.exec('PRAGMA user_version=5');
+  } finally { probe.close(); }
+  await assert.rejects(WorkerJournal.open(root, cipher), /storage/);
+});
+
 test('request reservations survive a crash, settle and age out independently of receipts', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-'));
   let journal = await WorkerJournal.open(root, cipher);
   t.after(async () => { journal.close(); await removeTestProfile(root); });
   t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
-  for (let i = 0; i < 50; i++) journal.reserveBudget(`free${i}`, 'a', 'x')(0);
+  for (let i = 0; i < 50; i++) journal.reserveBudget(`free${i}`, 'a', 'x').finish(0);
   for (const caller of ['a', 'b']) {
     for (const worker of ['x', 'y']) {
-      for (let i = 0; i < 8; i++) journal.reserveBudget(`${caller}${worker}${i}`, caller, worker);
+      for (let i = 0; i < 4; i++) journal.reserveBudget(`${caller}${worker}${i}`, caller, worker);
       assert.throws(() => journal.reserveBudget('overflow', caller, worker), /limit/);
     }
     assert.throws(() => journal.reserveBudget('overflow', caller, 'z'), /limit/);
@@ -736,7 +907,13 @@ test('request reservations survive a crash, settle and age out independently of 
   journal = await WorkerJournal.open(root, cipher);
   assert.throws(() => journal.reserveBudget('overflow', 'new', 'new'), /limit/);
   t.mock.timers.tick(3600001);
-  journal.reserveBudget('after', 'a', 'x')(1);
+  journal.reserveBudget('after', 'a', 'x').finish(45);
+  const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
+  try { assert.equal(db.prepare('SELECT sum(requests) AS used FROM request_budget').get()?.used, 45); }
+  finally { db.close(); }
+  for (let i = 0; i < 3; i++) assert.equal(journal.reserveBudget(`full${i}`, 'a', 'x').count, 64);
+  assert.equal(journal.reserveBudget('partial', 'a', 'x').count, 19);
+  assert.throws(() => journal.reserveBudget('overflow', 'a', 'x'), /limit/);
 });
 
 test('retention and reply recycling require separate local approval and survive restart', async t => {
@@ -922,6 +1099,10 @@ test('accepted history: consent, undo, offline grace, atomic multi-turn purge an
   } finally { db.close(); }
   assert.equal(await tasks.expireReplies(), 1);
   assert.equal(await tasks.expireReplies(), 0);
+  const purged = tasks.localRows(() => ({ caller: 'test', project: 'test', model: 'test', cwd: root }))
+    .find(row => row.attemptId === last.attemptId);
+  assert.ok(purged?.purged);
+  assert.equal(purged.topic, undefined);
   for (const ref of [first, last]) {
     assert.equal(journal.answer(ref.attemptId), undefined);
     assert.deepEqual(journal.timeline(ref.attemptId, 0), []);
@@ -1316,6 +1497,144 @@ test('limited pairing uses a fail-closed settings version until the last limited
   await host.action({ type: 'revoke', id: limited.id });
   assert.equal(await version(), 1);
   await host.action({ type: 'test', id: plain.id });
+});
+
+test('connection authorization changes in place and rejects old ACP, stale drafts and unavailable routes', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-edit-authorization-'));
+  const first = join(root, 'first'), second = join(root, 'second');
+  await Promise.all([mkdir(first), mkdir(second)]);
+  const route = 'a'.repeat(64);
+  const fixture = { id: 'fixture', channel: 'fixture', endpoint: '', key: '' } as const;
+  let account: 'fixture' | 'api' = 'fixture';
+  let sources: WorkerSource[] = [{ route: { id: route, model: 'custom', provider: 'fixture', efforts: [] }, account: fixture, mapping: {} }];
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
+    allowed: p => p === first || p === second, eligible: p => p === first || p === second,
+    sources: () => sources, request: async () => assert.fail('unexpected model request'),
+    account: () => ({ ...fixture, channel: account }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const binding = () => host.snapshot().binding;
+  const [original] = (await host.action({ type: 'pair', binding: binding(), name: 'fixture', preset: 'custom',
+    model: 'step-5', projects: [{ path: first, alias: 'first' }], background: false })).clients;
+  const descriptor = await readFile(original.connection, 'utf8');
+  const connection = await unsealConnection(keyHelper, JSON.parse(descriptor));
+  const discover = () => requestWorker(connection, { method: 'discover' }) as Promise<any>;
+  const publicKey = Buffer.alloc(32, 7).toString('base64url');
+  await host.action({ type: 'retention-trust', id: original.id, revision: original.revision, binding: binding(), publicKey });
+  const initial = await discover();
+  const acp = new WorkerAcp(acpChannel(connection), () => {});
+  await acp.receive({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const session = await acp.receive({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: first, mcpServers: [] } }) as any;
+  assert.ok(session.result.sessionId);
+
+  const action = { type: 'authorization', id: original.id, revision: original.revision,
+    authorizationRevision: original.authorizationRevision, binding: binding(), model: 'step-5',
+    projects: [{ path: first, alias: 'first' }] };
+  const unchanged = (await host.action(action)).clients[0];
+  assert.equal(unchanged.authorizationRevision, original.authorizationRevision);
+  assert.equal(unchanged.connected, true);
+  const nextAction = { ...action, model: 'step-3.7-flash', routes: [route], poolDefault: route,
+    projects: [{ path: second, alias: 'second', isolated: true, repairs: true }], builtins: ['reviewer'], requestLimit: 13, dailyLimit: 3 };
+  const edited = (await host.action(nextAction)).clients[0];
+  assert.equal(edited.connection, original.connection);
+  assert.equal(await readFile(original.connection, 'utf8'), descriptor);
+  assert.equal(edited.revision, original.revision);
+  assert.notEqual(edited.authorizationRevision, original.authorizationRevision);
+  assert.equal(edited.retentionKey, publicKey);
+  assert.equal(edited.remainingRequests, 13);
+  assert.equal(edited.dailyRemaining, 3);
+  assert.equal(edited.projects[0].path, second);
+  assert.notEqual(edited.projects[0].id, initial.projects[0].id);
+  await assert.rejects(host.action(nextAction), /stale/);
+  const blocked = await acp.receive({ jsonrpc: '2.0', id: 3, method: 'session/prompt',
+    params: { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'read' }] } }) as any;
+  assert.match(blocked.error.message, /authorization changed.*no task submitted/i);
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'legacy-acp', worker: 'reviewer', lease: 'wait',
+    workspace: { mode: 'direct', cwd: second }, message: 'do not start' }), /authorization-changed/);
+  const fresh = await discover();
+  assert.deepEqual(fresh.workers, ['reviewer', 'repair']);
+  assert.equal(fresh.routes[0].model, 'custom');
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'old-project', worker: 'reviewer',
+    workspace: { mode: 'direct', cwd: first }, message: 'do not start' }), /scope/);
+  sources = [];
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'stale-default', worker: 'reviewer',
+    workspace: { mode: 'direct', cwd: second }, message: 'do not start' }), /scope/);
+  assert.deepEqual(host.snapshot().clients[0].routeIds, [route]);
+  const closed = (await host.action({ ...nextAction, authorizationRevision: edited.authorizationRevision, projects: [], builtins: [] })).clients[0];
+  assert.deepEqual(closed.projects, []);
+  assert.deepEqual((await discover()).workers, []);
+  await host.shutdown();
+  host = open();
+  await host.initialize();
+  assert.equal(host.snapshot().clients[0].authorizationRevision, closed.authorizationRevision);
+  assert.equal(host.snapshot().clients[0].connection, original.connection);
+  assert.deepEqual((await discover()).projects, []);
+  await host.invalidate();
+  account = 'api';
+  await host.resumeAccount();
+  await assert.rejects(host.action({ ...nextAction, binding: binding(), authorizationRevision: closed.authorizationRevision }), /stale/);
+});
+
+test('local templates are account-scoped, revision-bound and do not enable another connection proposal', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-local-templates-'));
+  const repo = join(root, 'repo');
+  await mkdir(repo);
+  let channel: 'fixture' | 'api' = 'fixture';
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true, allowed: p => p === repo,
+    request: async () => assert.fail('unexpected model request'),
+    account: () => ({ id: 'fixture', channel, endpoint: '', key: '' }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const binding = () => host.snapshot().binding;
+  const create = { type: 'template', binding: binding(), name: '  Read project  ', instructions: 'Read tree\r\nSummarize.' };
+  await assert.rejects(host.action({ ...create, instructions: '/resume' }), /invalid-input/);
+  const [template] = (await host.action(create)).templates!;
+  assert.equal(template.name, 'Read project');
+  assert.equal(template.instructions, 'Read tree\nSummarize.');
+  const config = { type: 'pair', binding: binding(), name: 'fixture', preset: 'custom', model: 'step-5',
+    background: false, projects: [{ path: repo, alias: 'repo' }], builtins: [], customTemplates: [template.id],
+    templateRevisions: { [template.id]: template.revision } };
+  const [first] = (await host.action(config)).clients;
+  const read = async (client: typeof first) => unsealConnection(keyHelper, JSON.parse(await readFile(client.connection, 'utf8')));
+  const connection = await read(first);
+  assert.equal(await acpChannel(connection).checkDirectory(repo), template.id);
+  const old = host.snapshot().templates![0];
+  const edit = { ...create, ...old, instructions: 'Summarize the repository.' };
+  const [, second] = (await host.action(config)).clients;
+  await assert.rejects(host.action(edit), /stale/);
+  const edited = await host.action({ ...edit, affected: host.snapshot().templates![0].affected });
+  assert.equal(edited.templates![0].affected.length, 2);
+  assert.ok(edited.clients.every(c => c.authorizationRevision !== [first, second].find(p => p.id === c.id)?.authorizationRevision));
+  await assert.rejects(host.action(config), /stale/);
+  const proposal = await requestWorker(connection, { method: 'propose', key: 'name', name: 'ReadOnly',
+    instructions: 'Read files and summarize.' }) as { id: string };
+  await host.action({ type: 'profile', id: first.id, proposal: proposal.id, approve: true });
+  const discover = (conn = connection) => requestWorker(conn, { method: 'discover' }) as Promise<any>;
+  assert.ok((await discover()).workers.includes(proposal.id));
+  assert.ok(!(await discover(await read(second))).workers.includes(proposal.id));
+  const current = host.snapshot().clients[0];
+  const update = { ...config, type: 'authorization', id: current.id, revision: current.revision,
+    authorizationRevision: current.authorizationRevision, disabledProposals: [proposal.id],
+    templateRevisions: { [template.id]: edited.templates![0].revision } };
+  const { name: _name, preset: _preset, background: _background, ...authorization } = update;
+  await host.action(authorization);
+  assert.deepEqual((await discover()).workers, [template.id]);
+  await host.shutdown();
+  host = open();
+  await host.initialize();
+  assert.deepEqual((await discover()).workers, [template.id]);
+  await host.invalidate();
+  channel = 'api';
+  assert.deepEqual(host.snapshot().templates, []);
+  await assert.rejects(host.action({ ...config, binding: binding() }), /stale/);
 });
 
 test('upgrade blocks background launch and existing connections until rollback', {

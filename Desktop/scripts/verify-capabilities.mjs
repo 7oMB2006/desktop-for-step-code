@@ -3,8 +3,9 @@ import { captureWaapi } from './capture-waapi.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { readReceipts } from '../electron/plugin-files.mjs';
 import assert from 'node:assert/strict';
-import { cp, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -296,13 +297,22 @@ try {
   assert.match(await installConfirmation.innerText(), /不提供恶意插件沙箱/);
   await installConfirmation.getByRole('button', { name: '安装插件', exact: true }).click();
   const installedManifest = join(profile, 'step-runtime', 'plugins', 'example', 'step.plugin.json');
+  // The package can be present before the second receipt write commits the installation.
+  const installationState = async () => {
+    const { installations } = await readReceipts(join(profile, 'step-runtime'));
+    return installations.find(item => item.id === 'example' && item.folder === 'example')?.state ?? 'absent';
+  };
   try {
     await page.getByRole('heading', { name: 'Example plugin', exact: true }).waitFor();
     assert.equal(JSON.parse(await readFile(installedManifest, 'utf8')).id, 'example');
+    assert.equal(await installationState(), 'installed');
   } catch (error) {
     // Plugin messages collapse before the locator timeout. Inspect the retained error, not just visible alerts.
     console.error('Example installation:', {
       manifestPresent: await readFile(installedManifest).then(() => true, () => false),
+      receipt: await installationState().catch(() => 'unreadable'),
+      stagingPresent: await readdir(join(profile, 'step-runtime', 'desktop-plugins'))
+        .then(names => names.some(name => name.startsWith('install-')), () => 'unreadable'),
       pending: await page.locator('.pc-catalog-scroll[aria-busy=true]').count() > 0,
       errors: await page.locator('.pc-messages-popover .cap-error').allTextContents(),
     });

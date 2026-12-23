@@ -60,7 +60,7 @@ import { composerKey, type ComposerOwner, type WindowPresentation } from '../src
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
-import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
+import { modelServicesSettings, routingEditorSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
   type DecisionOutcome } from './model-services';
 import { ReplyCache } from './reply-cache';
 import { textBindingChanges, textChoices } from './plugin-text-resources';
@@ -132,6 +132,7 @@ import { diagnoseCapabilityMutation, type CapabilityPhaseMarker } from './capabi
 import { capabilityFailureCode, capabilityFailureDetails } from './capability-failure.mjs';
 import { UsageEstimates } from './usage-estimates';
 import { providerInfos, providerModelNames, runtimeAuth, mergeRuntimeAuth, saveProviderAuth, deleteProviderAuth, projectProviders, discoverProviderModels, keylessEnvironment } from './custom-providers';
+import { activeWorkerSources } from './worker-routes';
 import { SubagentRoleStore } from './subagent-role-store';
 import { DesktopNetwork, validateNetwork } from './network';
 import { ModelCatalog } from './model-catalog';
@@ -380,6 +381,7 @@ const fileAssociationScript = () => join(app.isPackaged ? join(process.resources
 let preferences: Preferences = { theme: 'system', language: 'zh', workspaces: [], autoGenerateSessionTitles: true };
 let hookWorkspaceGenerations: HookWorkspaceGenerations = new Map();
 // Provider requests share Chromium's selected proxy/PAC policy.
+const workerSources = activeWorkerSources();
 const providerFetch = (url: string, options: RequestInit) => net.fetch(url, options);
 const modelCatalog = new ModelCatalog(providerFetch);
 const network = new DesktopNetwork({
@@ -2517,6 +2519,11 @@ function workerDirectoryEligible(path: string) {
   const privateRoot = resolve(app.getPath('userData')).toLowerCase() + '\\';
   return root.length > 4 && !privateRoot.startsWith(root) && !root.startsWith(privateRoot);
 }
+function workerFixtureAccount() {
+  const port = process.env.DESKTOP_TEST_WORKER_PORT;
+  if (!testUserData || app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
+  return { id: 'fixture', channel: 'fixture' as const, endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
+}
 const workerHost = new WorkerHost({
   instructions: worker => instructionModules.resolve({ worker }),
   files: ids => Promise.all(ids.map(async id => {
@@ -2594,6 +2601,7 @@ const workerHost = new WorkerHost({
   converted: () => emit({ type: 'desktop_sessions_changed' }),
   labelAllowed: id => allSessionLabels(preferences.sessionLabels ?? EMPTY_SESSION_LABELS).some(label => label.id === id),
   root: workerRoot, runtime: runtimeRoot,
+  packagedResources: app.isPackaged ? process.resourcesPath : undefined,
   keyHelper: join(app.isPackaged ? join(process.resourcesPath, 'workers') : __dirname, 'windows-worker-key.exe'),
   projects: () => preferences.workspaces,
   available: () => process.platform === 'win32' && safeStorage.isEncryptionAvailable()
@@ -2608,14 +2616,22 @@ const workerHost = new WorkerHost({
   decrypt: value => safeStorage.decryptString(value),
   account: () => {
     if (officialAccountChanging || quitting || quitPending || updateInstalling || providerApplyFailed) return;
-    if (testUserData) {
-      const port = process.env.DESKTOP_TEST_WORKER_PORT;
-      if (app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
-      return { id: 'fixture', channel: 'fixture', endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
-    }
+    if (testUserData) return workerFixtureAccount();
     const active = pluginHostAccount(appliedAuthData), saved = pluginHostAccount(authData);
     if (!active || active.binding.id !== saved?.binding.id || active.account.channel !== saved.account.channel) return;
     return { id: active.binding.id, channel: active.account.channel, endpoint: active.account.endpoint, key: active.account.key };
+  },
+  sources: secret => {
+    if (providerApplyFailed || officialAccountChanging) return [];
+    if (testUserData) {
+      const account = workerFixtureAccount();
+      const id = 'a'.repeat(64);
+      return account ? [{ route: { id, model: 'fixture-chat', provider: 'Local fixture', efforts: ['high'] },
+        account: { ...account, id }, mapping: { high: 'high' } },
+        { route: { id: 'b'.repeat(64), model: 'fixture-alternative', provider: 'Local fixture', efforts: [] },
+          account: { ...account, id: 'b'.repeat(64) }, mapping: {} }] : [];
+    }
+    return workerSources(authData, appliedAuthData, secret);
   },
   request: providerFetch,
 });
@@ -4097,7 +4113,7 @@ function currentRoutingModels() {
 async function readRoutingSettings() {
   const account = pluginHostAccount(authData)?.binding.id;
   if (!account || officialAccountChanging || account !== pluginHostAccount(appliedAuthData)?.binding.id)
-    return modelServicesSettings(authData);
+    return routingEditorSettings(authData);
   let models = sessionDraft?.models ?? runtimes.active?.models ?? [];
   if (!models.some(m => m.provider === 'step' && !m.catalogFallback)) {
     try {
@@ -4109,7 +4125,7 @@ async function readRoutingSettings() {
     throw new Error('model-services:stale');
   const step = models.filter(m => m.provider === 'step' && !m.catalogFallback);
   if (step.length) routingCatalog = { account, models: step };
-  return modelServicesSettings(authData, currentRoutingModels());
+  return routingEditorSettings(authData, currentRoutingModels());
 }
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
   { hookAdminCurrent = () => true, taskCurrent = () => false, configuringTask, cold }: {
@@ -6566,7 +6582,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         pluginHosts.invalidateTextBindings(changes.lost);
       }
       emit({ type: 'desktop_suggestions', flags: suggestionFlags(appliedAuthData) });
-      return modelServicesSettings(authData, currentRoutingModels());
+      return routingEditorSettings(authData, currentRoutingModels());
     }
     case 'saveWebSearch': {
       if (transition || undoBusy || quitting || quitPending || updateInstalling) throw new Error('web-search:busy');

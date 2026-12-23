@@ -37,7 +37,7 @@ async function childMain() {
   await host.initialize();
   await host.action({ type: 'enable' });
   const [client] = (await host.action({ type: 'pair', binding: host.snapshot().binding, name: 'Crash fixture',
-    preset: 'custom', projects: [], scratch: true, background: false, model: 'step-5', recordConversation: true, requestLimit: 33 })).clients;
+    preset: 'custom', projects: [], scratch: true, background: false, model: 'step-5', recordConversation: true, requestLimit: 65 })).clients;
   process.send({ connection: client.connection });
 }
 
@@ -126,7 +126,7 @@ async function verify() {
       const row = JSON.parse(String(rows[0].metadata));
       assert.equal(row.phase, 'unconfirmed');
       assert.equal(row.release, 'unknown');
-      assert.equal(db.prepare('SELECT requests FROM request_budget').get()?.requests, 32);
+      assert.equal(db.prepare('SELECT sum(requests) AS reserved FROM request_budget').get()?.reserved, 64);
     } finally { db.close(); }
     assert.equal(calls, 1);
     const leaseStart = performance.now();
@@ -177,8 +177,8 @@ async function verify() {
     assert.equal(calls, 2);
     const proof = { passed: true, owner: 'Node WorkerHost', simulatedModel: true, realAccount: false, runtime,
       inventory: { disconnected: ledger.disconnected, isolatedAccountAndChannel: true },
-      calls, sdkExitMs: exitMs, phase: after.phase, release: after.release, reservedRequests: 32,
-      lifetime: { ceiling: 33, afterCrash: 1, afterExpiry: 0, blockedNewDispatch: true },
+      calls, sdkExitMs: exitMs, phase: after.phase, release: after.release, reservedRequests: 64,
+      lifetime: { ceiling: 65, afterCrash: 1, afterExpiry: 0, blockedNewDispatch: true },
       partialCheckpointRecovered: true, lease: { observed: true, expiryMs, phase: result.phase, release: result.release } };
     await writeFile(join(output, 'verification.json'), JSON.stringify(proof, null, 2) + '\n');
     console.log(proof);

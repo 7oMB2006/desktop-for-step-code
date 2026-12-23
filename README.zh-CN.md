@@ -53,6 +53,8 @@ Windows 安装器未签名，Mac 应用未使用 Developer ID 签名，也未公
 
 ### 资料与排查
 
+Windows：[天工·百工接入指南](docs/DFSC_WORKERS.md)（MCP、ACP、CLI） · [给外部 Agent 的 Skill](skills/dfsc-worker/SKILL.md)
+
 Windows 使用 `%APPDATA%\Desktop for Step Code`，macOS 使用 `~/Library/Application Support/Desktop for Step Code/`，不复用个人 Step Code CLI 配置。保存的 Step 凭据分别使用 Windows 当前用户或 macOS 钥匙串支持的机制加密，不能防护同一用户身份下运行的任意软件。退出登录会清理已保存的 Step 凭据。遇到启动或运行时崩溃，重装前可先查看资料目录下的 `logs/`。并发协作不提供文件锁或事务隔离。
 
 在「设置 → 插件 → 已安装 → StepPage」可主动准备官方 bundle，并由随包提供的 Node 运行。不会静默安装或复制个人 StepPage 资料，详见 [StepPage 准备与限制](docs/STEPPAGE.md)。

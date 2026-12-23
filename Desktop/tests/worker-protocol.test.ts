@@ -7,6 +7,13 @@ const protocol = 'dfsc-workers-v1';
 const params = { key: 'one', message: 'inspect', workspace: { mode: 'direct', project: 'dfsc' } };
 const request = { protocol, method: 'dispatch', params };
 
+test('public sidebar title is optional, single-line and bounded', () => {
+  const parse = (title: unknown) => parseWorkerOperation({ ...request, params: { ...params, title } });
+  assert.deepEqual(parse('  排查 CI  '), { ...parseWorkerOperation(request), title: '排查 CI' });
+  for (const value of ['  ', 'one\ntwo', 'a\u202eb', 'x'.repeat(81), 1, null])
+    assert.throws(() => parse(value), /invalid-input/);
+});
+
 test('MCP accepts only supported final dispositions and cannot set a deadline', async () => {
   const received: object[] = [];
   const mcp = new WorkerMcp(async op => { received.push(op); return {}; });

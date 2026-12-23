@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { submitColdSessionFixture, submitSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
@@ -40,7 +41,8 @@ const server = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
-    const prompt = text(body.messages.findLast(value => value.role === 'user'));
+    const prompt = text(body.messages.findLast(value => value.role === 'user'
+      && !text(value).startsWith('<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.')));
     const last = body.messages.at(-1);
     const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({
       id: 'composer-paste-fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
@@ -93,14 +95,16 @@ delete env.ELECTRON_RUN_AS_NODE;
 const errors = [];
 let app, page, phase;
 async function launch() {
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [desktop] }),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath, args: [] } : { args: [desktop] }),
     cwd: process.env.DESKTOP_VERIFY_CWD ?? desktop, env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ app, BrowserWindow, clipboard }, profile) => {
     if (app.getPath('userData') !== profile) throw new Error('Fixture must use its own profile');
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
     // Never use the user's system clipboard.
     globalThis.composerPasteCopies = [];
     clipboard.writeText = text => { globalThis.composerPasteCopies.push(text); };
@@ -333,7 +337,9 @@ try {
   await mini.waitForFunction(() => window.desktop?.surface === 'mini' && document.querySelector('.mini-chat-session'));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat');
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
   });
   const miniRecovery = mini.locator('.composer-paste-recovery');
   const miniPicker = mini.getByRole('button', { name: 'Switch MiniChat conversation', exact: true });

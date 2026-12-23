@@ -879,7 +879,9 @@ try {
   await mini.getByText('Completed MINI-PROVIDER-REFRESH.', { exact: true }).waitFor();
   await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
   assert.equal(requests.length, beforeProviderRequests + 1, 'The refreshed draft submits exactly one request');
-  assert.equal(textOf(requests.at(-1).messages.findLast(message => message.role === 'user')?.content), providerPrompt,
+  const providerUserMessages = requests.at(-1).messages.filter(message => message.role === 'user'
+    && !textOf(message.content).startsWith('<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.'));
+  assert.deepEqual(providerUserMessages.map(message => textOf(message.content)), [providerPrompt],
     'The submitted prompt contains no previous draft text');
   await main.evaluate(() => window.desktop.preferences({ theme: 'light', language: 'en' }));
   await mini.getByRole('button', { name: 'Switch MiniChat conversation', exact: true }).waitFor();

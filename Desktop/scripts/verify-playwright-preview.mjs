@@ -280,6 +280,20 @@ verification: try {
           pendingTools.delete(id);
         }
       } else if (stage > 0) {
+        if (last?.tool_call_id !== `pw-call-${scenario}-${stage - 1}`) {
+          const fixtureId = value => typeof value === 'string' && /^pw-call-[A-Za-z]+-\d+$/.test(value)
+            ? value.slice(0, 80) : undefined;
+          console.error('Fixture tool sequence mismatch:', JSON.stringify({
+            scenario, stage,
+            pending: [...pendingTools.keys()].map(fixtureId).filter(Boolean).slice(-20),
+            messages: payload.messages.slice(-30).map(message => ({
+              role: ['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) ? message.role : 'other',
+              result: fixtureId(message.tool_call_id),
+              calls: (Array.isArray(message.tool_calls) ? message.tool_calls : [])
+                .map(call => fixtureId(call.id)).filter(Boolean).slice(0, 10),
+            })),
+          }));
+        }
         assert.equal(last?.tool_call_id, `pw-call-${scenario}-${stage - 1}`, 'expected the matching runtime tool result');
         pendingTools.delete(last.tool_call_id);
         const [operation] = operations[stage - 1];

@@ -132,6 +132,7 @@ try {
     ['29eb460780489801ce8afc8bffc1a2efae7cbded', 'v0.1.7'],
     ['5309624e5deff3d8fee031f0853fe7e07bc68801', 'v0.1.8'],
     ['e1f1f19b2c7196061e989a02bac79f3bef026e60', 'v0.2.0'],
+    ['ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239', 'v0.3.0'],
   ]);
   assert.match(info.runtime?.commit ?? '', /^[a-f0-9]{40}$/);
   assert.equal(info.runtime.baseline, expectedBaselines.get(info.runtime.commit));

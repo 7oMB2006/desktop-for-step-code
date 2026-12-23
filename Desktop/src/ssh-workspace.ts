@@ -36,6 +36,7 @@ export interface SshHello {
   arch: 'x64' | 'arm64';
   root: string;
   catalog?: boolean;
+  guardedPreview?: boolean;
   managed?: boolean;
   modelServices?: boolean;
   organize?: boolean;

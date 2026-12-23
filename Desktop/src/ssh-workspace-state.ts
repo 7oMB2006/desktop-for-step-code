@@ -65,6 +65,7 @@ const errors: Record<string, readonly [string, string]> = {
   SSH_HOST_NOT_RUNNING: ['主机的 DFSC SSH 服务未运行。', 'The DFSC SSH service is not running on the host.'],
   SSH_HOST_START_FAILED: ['远端宿主在连接完成前退出。请检查宿主安装和运行状态。', 'The remote service exited before connecting. Check its installation and status.'],
   SSH_INCOMPATIBLE_HOST: ['两端的 SSH 协议版本不兼容。', 'The SSH workspace protocol versions do not match.'],
+  SSH_PREVIEW_UPGRADE: ['请更新远端宿主后再预览文件。', 'Update the remote host to preview files.'],
   SSH_OPENSSH_MISSING: ['本机找不到 OpenSSH。', 'OpenSSH was not found on this computer.'],
   SSH_UNREACHABLE: ['无法连接到 SSH 主机。请检查地址、端口、网络和远端 SSH 服务。', 'The SSH host is unreachable. Check the address, port, network and SSH service.'],
   SSH_DISCONNECTED: ['SSH 连接已断开。', 'The SSH connection was closed.'],

@@ -9,6 +9,7 @@ import {
 } from '../src/ssh-workspace';
 import { SshHosts, sshExecutable, type PinnedSshHost } from './ssh-hosts';
 import { deploymentPayload, parseDeployment, probeDeployment } from './ssh-deploy';
+import { safePreviewText } from './ssh-preview-policy';
 
 const maxPending = 32;
 const maxForwards = 4;
@@ -49,15 +50,17 @@ export function sshExitReason(stderr: string, exit: number | null, opening: bool
   return reason;
 }
 
-function hello(value: unknown): SshHello {
+export function parseSshHello(value: unknown): SshHello {
   if (!value || typeof value !== 'object') throw new Error('SSH_INCOMPATIBLE_HOST');
   const { version, epoch, platform, arch, root } = value as Partial<SshHello>;
   if (version !== sshProtocolVersion || typeof epoch !== 'string' || !sshId.test(epoch)
     || !(platform === 'linux' && arch === 'x64' || platform === 'darwin' && arch === 'arm64')
     || typeof root !== 'string' || !root.startsWith('/') || root.length > 4096 || /[\x00-\x1f\x7f]/.test(root))
     throw new Error('SSH_INCOMPATIBLE_HOST');
-  const { managed, catalog, modelServices, organize } = value as SshHello;
+  const { managed, catalog, modelServices, organize, guardedPreview } = value as SshHello;
   return { version, epoch, platform, arch, root, managed: managed === true, catalog: catalog === true,
+    // The first v1 catalog bundles shipped after host-side filtering, before the explicit flag.
+    guardedPreview: guardedPreview === undefined ? catalog === true : guardedPreview === true,
     ...(organize === true ? { organize } : {}),
     ...(managed === true && modelServices === true ? { modelServices: true } : {}) };
 }
@@ -280,7 +283,7 @@ export class SshWorkspaceClient {
         }
         void unlink(pin).catch(() => {});
       });
-      const info = { ...hello(await rpc.request('hello', {})), id, hostId };
+      const info = { ...parseSshHello(await rpc.request('hello', {})), id, hostId };
       if (attachOnly && !info.managed) throw new Error('SSH_INCOMPATIBLE_HOST');
       if (!rpc.alive || this.opening.get(hostId) !== opening) throw new Error('SSH_DISCONNECTED');
       this.attached.set(hostId, { info, host, rpc, forwards: new Map() });
@@ -319,8 +322,11 @@ export class SshWorkspaceClient {
     if (typeof op !== 'string' || String(op) === 'hello' || !Object.hasOwn(sshOperations, op)
       || !args || typeof args !== 'object' || Array.isArray(args) || args.epoch !== connection.info.epoch)
       throw new Error('SSH_INVALID_REQUEST');
+    if (op === 'file.read' && !connection.info.guardedPreview) throw new Error('SSH_PREVIEW_UPGRADE');
     const value = await connection.rpc.request(op, args);
     if (this.attached.get(connection.host.id) !== connection) throw new Error('SSH_DISCONNECTED');
+    if (op === 'file.read' && !safePreviewText((value as { text?: unknown } | null)?.text))
+      throw new Error('SSH_INVALID_REPLY');
     return value as SshValue<Op>;
   }
 

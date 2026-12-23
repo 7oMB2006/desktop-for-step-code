@@ -4,11 +4,36 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { sshClientArgs, sshExitReason } from '../electron/ssh-client';
+import { parseSshHello, sshClientArgs, sshExitReason, SshWorkspaceClient } from '../electron/ssh-client';
 import { SshHosts, scanSshKey, sshCandidates, sshExecutable, sshFingerprint, sshHostInput } from '../electron/ssh-hosts';
 import { needsHostStart, retryDelay } from '../src/ssh-devices';
 import { deploymentCommand, parseDeployment } from '../electron/ssh-deploy';
 import { stepLoginUrl } from '../electron/ssh-client';
+
+test('file previews require a filtering host and a clean reply before renderer delivery', async () => {
+  const client = new SshWorkspaceClient(tmpdir());
+  const epoch = randomUUID();
+  const base = { version: 1, epoch, platform: 'linux', arch: 'x64', root: '/project' };
+  const args = { epoch, projectId: randomUUID(), path: 'config.json' };
+  const info = { ...parseSshHello(base), id: randomUUID(), hostId: randomUUID() };
+  const calls: string[] = [];
+  const file = { path: args.path, name: args.path, size: 2, text: '{}' };
+  const rpc = { alive: true, request: async (op: string) => {
+    calls.push(op);
+    return op === 'file.read' ? file : [];
+  } };
+  client['attached'].set(info.hostId, { info, host: { id: info.hostId }, rpc, forwards: new Map() } as never);
+  await assert.rejects(client.call(info.id, 'file.read', args), /SSH_PREVIEW_UPGRADE/);
+  await client.call(info.id, 'file.list', args);
+  Object.assign(info, parseSshHello({ ...base, catalog: true, guardedPreview: false }));
+  await assert.rejects(client.call(info.id, 'file.read', args), /SSH_PREVIEW_UPGRADE/);
+  assert.deepEqual(calls, ['file.list']);
+  Object.assign(info, parseSshHello({ ...base, catalog: true }));
+  assert.deepEqual(await client.call(info.id, 'file.read', args), file);
+  Object.assign(info, parseSshHello({ ...base, guardedPreview: true }));
+  file.text = JSON.stringify({ apiKey: `fixture-only-${randomUUID()}` });
+  await assert.rejects(client.call(info.id, 'file.read', args), /SSH_INVALID_REPLY/);
+});
 
 test('remote authorization accepts only a Step region and opaque flow ID', () => {
   assert.equal(stepLoginUrl('step_plan', 'a_1.b-2'), 'https://platform.stepfun.com/cli-login-remote?flow_id=a_1.b-2');

@@ -148,6 +148,7 @@ async function failure(requested: Promise<SshWireReply>, code: string) {
 
 test('SSH file.read withholds previews of ordinary files containing credentials', async t => {
   const { host, epoch, projectId, root } = await fixture(t);
+  assert.equal(host.hello().guardedPreview, true);
   const files = {
     'config.json': (value: string) => JSON.stringify({ profiles: [{ apiKey: value }] }, null, 2),
     'settings.yaml': (value: string) => `database:\n  password: |-\n    ${value}\n`,

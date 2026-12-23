@@ -167,7 +167,7 @@ export class SshWorkspaceHost {
 
   hello(): SshHello {
     return { version: sshProtocolVersion, epoch: this.epoch, platform: this.options.platform, arch: this.options.arch,
-      root: this.options.workspaces.items[0].path, catalog: true, organize: true, managed: this.options.workspaces.managed,
+      root: this.options.workspaces.items[0].path, catalog: true, guardedPreview: true, organize: true, managed: this.options.workspaces.managed,
       ...(this.options.modelAdmin ? { modelServices: true } : {}) };
   }
 

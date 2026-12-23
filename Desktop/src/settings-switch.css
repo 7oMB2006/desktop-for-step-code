@@ -1,0 +1,32 @@
+/* The interface page overlays its input; compact settings use the input itself. */
+input[type=checkbox][role=switch]:not(.interface-option input) {
+  appearance: none;
+  box-sizing: border-box;
+  flex: 0 0 32px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.interface-switch, input[type=checkbox][role=switch]:not(.interface-option input) {
+  width: 32px; height: 18px; border-radius: 9px; flex-shrink: 0;
+  background: var(--border); transition: background .2s ease;
+}
+.interface-switch::after, input[role=switch]:not(.interface-option input)::after {
+  content: ''; display: block; width: 14px; height: 14px; margin: 2px;
+  border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px #0003;
+  transition: transform .2s cubic-bezier(.215,.61,.355,1);
+}
+.interface-option input:checked + .interface-switch,
+input[type=checkbox][role=switch]:not(.interface-option input):checked { background: var(--primary); }
+.interface-option input:checked + .interface-switch::after,
+input[role=switch]:not(.interface-option input):checked::after { transform: translateX(14px); background: white; }
+.interface-option input:focus-visible + .interface-switch,
+input[role=switch]:not(.interface-option input):focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.interface-option input:disabled + .interface-switch,
+input[type=checkbox][role=switch]:not(.interface-option input):disabled { opacity: .45; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .interface-switch, .interface-switch::after,
+  input[type=checkbox][role=switch]:not(.interface-option input),
+  input[role=switch]:not(.interface-option input)::after { transition: none; }
+}

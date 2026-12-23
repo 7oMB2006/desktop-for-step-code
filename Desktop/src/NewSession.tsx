@@ -8,6 +8,7 @@ import { nextGreeting, selectFirstGreeting } from './session-greetings';
 interface Props {
   remote?: boolean;
   active?: boolean;
+  shortcuts?: ReactNode;
   emblem?: ReactNode;
   renderGreeting?: (text: string) => ReactNode;
   language: 'zh' | 'en';
@@ -23,7 +24,7 @@ interface Props {
 }
 
 export function NewSession({ remote, active = true, emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
-  composing, onSelect, onOpenProject, onOpenChange }: Props) {
+  composing, shortcuts, onSelect, onOpenProject, onOpenChange }: Props) {
   const zh = language === 'zh';
   const [text, setText] = useState(() => selectFirstGreeting(language));
   const greetingLanguage = useRef(language);
@@ -159,5 +160,6 @@ export function NewSession({ remote, active = true, emblem, renderGreeting, lang
         </div>
       </div>, document.body)}
     </div>
+    {shortcuts && <div className="quick-home" inert={composing}>{shortcuts}</div>}
   </section>;
 }

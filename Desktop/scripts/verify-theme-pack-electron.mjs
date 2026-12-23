@@ -64,7 +64,7 @@ try {
   await page.getByRole('button', { name: '外观', exact: true }).click();
   await page.getByRole('button', { name: '星辰巡航', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.palette === 'plugin:stellar-cruise');
-  const taskMap = page.getByRole('checkbox', { name: '推进清单星图', exact: true });
+  const taskMap = page.getByRole('switch', { name: '推进清单星图', exact: true });
   if (stock) assert.equal(await taskMap.count(), 0);
   else {
     assert.equal(await taskMap.isChecked(), true);

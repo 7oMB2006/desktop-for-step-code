@@ -112,6 +112,8 @@ test('marketplace install, plugin resources, and uninstall follow upstream folde
   assert.ok(catalog.skills.some(skill => skill.name === 'review' && skill.source === 'plugin'
     && skill.pluginName === 'Example plugin' && !skill.toggleable && !skill.deletable));
   const pluginSkill = catalog.skills.find(skill => skill.name === 'review')!;
+  assert.deepEqual((await service.draftSkills()).find(command => command.name === 'skill:review'),
+    { name: 'skill:review', description: pluginSkill.description, source: 'skill' });
   const detail = await service.skillDetail(pluginSkill.id);
   assert.equal(detail.editable, false);
   assert.equal(detail.manageFiles, false);
@@ -332,10 +334,12 @@ test('skills can be created, switched using upstream settings rules, and deleted
   await service.mutate({ action: 'skill-create', name: 'local-review', description: 'Use for "reviews": safely',
     instructions: 'Review the task.' });
   const skill = (await service.catalog()).skills.find(item => item.name === 'local-review')!;
+  assert.deepEqual(await service.draftSkills(), [{ name: 'skill:local-review', description: skill.description, source: 'skill' }]);
   assert.ok(skill.enabled && skill.toggleable && skill.deletable);
   assert.match(skill.id, /^[a-f0-9]{64}$/);
   assert.doesNotMatch(skill.id, /SKILL.md/);
   await service.mutate({ action: 'skill-toggle', id: skill.id, enabled: false });
+  assert.deepEqual(await service.draftSkills(), []);
   assert.equal((await service.catalog()).skills.find(item => item.id === skill.id)?.enabled, false);
   await service.mutate({ action: 'skill-toggle', id: skill.id, enabled: true });
   assert.equal((await service.catalog()).skills.find(item => item.id === skill.id)?.enabled, true);

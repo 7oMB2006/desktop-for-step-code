@@ -48,6 +48,7 @@ const sharedAcceptanceGroups = {
     'verify-hooks-electron.mjs',
     'verify-notice-toast.mjs',
     'verify-composer-menu.mjs',
+    'verify-quick-commands.mjs',
     'verify-command-dispatch.mjs',
     'verify-mini-chat-preview.mjs',
     'verify-btw.mjs',

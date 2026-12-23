@@ -251,6 +251,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   projectInstructions(owner: import('./project-instructions').ProjectInstructionsOwner): Promise<import('./project-instructions').ProjectInstructionsStatus>;
   finishFirstRun(outcome: 'completed' | 'skipped'): Promise<Snapshot>;
   capabilityCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
+  draftSkills(): Promise<import('./composer-commands').ComposerCommand[]>;
   capabilitySkillDetail(id: string): Promise<import('./capabilities').CapabilitySkillDetail>;
   capabilitySkillFile(id: string, fileId: string): Promise<import('./capabilities').CapabilitySkillText>;
   pluginDesktopCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
@@ -445,6 +446,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   openDeviceStorageFolder(id: import('./device-storage').DeviceStorageFolderId): Promise<import('./device-storage').DeviceStorageFolderResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
+  quickCommands(project?: string, update?: import('./quick-commands').QuickList): Promise<import('./quick-commands').QuickList>;
   images(): Promise<Content[]>;
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;

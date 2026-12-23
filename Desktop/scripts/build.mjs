@@ -80,6 +80,7 @@ for (const [source, name] of [
   ['semver/LICENSE', 'semver.txt'],
   ['@xmldom/xmldom/LICENSE', 'xmldom.txt'],
   ['csv-parse/LICENSE', 'csv-parse.txt'],
+  ['yaml/LICENSE', 'yaml.txt'],
   ['pdfjs-dist/LICENSE', 'pdfjs.txt'],
   ['yauzl/LICENSE', 'yauzl.txt'],
   ['pend/LICENSE', 'pend.txt'],

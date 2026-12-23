@@ -107,17 +107,19 @@ const ref = (text, label) => {
   return /\[ref=((?:f\d+)?e\d+)\]/.exec(line)[1];
 };
 // Vite's file access checks must see the real path, not a Windows TEMP short-name alias.
-const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
+const workspace = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
+const profile = join(workspace, 'profile');
+await mkdir(profile);
 verification: try {
-  const frontendRoot = join(profile, 'frontend');
+  const frontendRoot = join(workspace, 'frontend');
   const marker = join(frontendRoot, 'marker.js');
   let outsideHits = 0;
   const submissions = [];
-  const ownedPortPath = join(profile, 'owned-preview-port.txt');
+  const ownedPortPath = join(workspace, 'owned-preview-port.txt');
   await mkdir(frontendRoot);
   await writeFile(join(frontendRoot, 'index.html'), html);
   await writeFile(marker, 'export const marker = "Initial Vite marker";\n');
-  await writeFile(join(profile, 'owned-preview.cjs'), `
+  await writeFile(join(workspace, 'owned-preview.cjs'), `
     const { createServer } = require('node:http');
     const { writeFileSync } = require('node:fs');
     const server = createServer((_req, res) => res.end('<title>Owned preview fixture</title><h1>Started by this turn</h1>'));
@@ -231,7 +233,19 @@ verification: try {
       const payload = JSON.parse(data);
       const playwright = payload.tools?.find(entry => entry.function.name === tool);
       assert.match(playwright?.function.description ?? '', /Default tool for local frontend verification/);
-      const user = payload.messages.findLast(message => message.role === 'user');
+      const user = payload.messages.findLast(message => message.role === 'user' && (
+        contentText(message.content).startsWith('Run browser scenario ')
+        || [
+          'Verify the local frontend with Playwright.',
+          'Verify normal handoff after the next local frontend check.',
+          'Verify a background connection in the browser.',
+          'Verify that I can decline anonymous browsing.',
+          'Verify denied approval in a later local turn.',
+          'Verify the same-turn owned preview without confirmation.',
+          'Try the unrelated local service in Full Access.',
+          'Run the public browser fixture in the built-in browser.',
+          'Run a live Bilibili search in the built-in browser.',
+        ].includes(contentText(message.content))));
       const prompt = contentText(user?.content);
       const last = payload.messages.findLast(message => message.role === 'tool');
       // Context compaction can omit the latest user prompt from a tool continuation.
@@ -325,7 +339,7 @@ verification: try {
   const model = await listen(backend);
   const desktop = resolve('.');
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  if (!executablePath) await prepareAgentPreviewFixture(profile);
+  if (!executablePath) await prepareAgentPreviewFixture(workspace);
   const root = join(profile, 'step-runtime');
   await mkdir(join(root, 'sessions'), { recursive: true });
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [] }));
@@ -335,7 +349,7 @@ verification: try {
   for (const id of ['playwright-a', 'playwright-b']) {
     const timestamp = new Date().toISOString();
     await writeFile(join(root, 'sessions', `${id}.jsonl`), [
-      { type: 'session', version: 3, id, cwd: profile, timestamp },
+      { type: 'session', version: 3, id, cwd: workspace, timestamp },
       { type: 'message', id: 'seed', parentId: null, timestamp,
         message: { role: 'user', content: [{ type: 'text', text: id }], timestamp: Date.parse(timestamp) } },
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
@@ -345,7 +359,7 @@ verification: try {
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
   const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [desktop]), ...(permissionsOnly ? [] : [`--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`])],
-    cwd: profile, env, timeout: 60_000 });
+    cwd: workspace, env, timeout: 60_000 });
   app = await launch();
   if (executablePath) assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
   page = await app.firstWindow();

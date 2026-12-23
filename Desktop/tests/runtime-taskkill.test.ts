@@ -152,6 +152,26 @@ test('target exit cannot hide a hung helper or release it for a replacement', as
   assert.equal(f.rpc.pid, f.targets[1].pid, 'Late old helper events cannot disconnect the replacement');
 });
 
+test('Job verification reports bounded failure reasons without exposing helper details', async () => {
+  for (const [fields, reason] of [
+    [{ killed: true }, 'timeout'],
+    [{ code: 30 }, 'job-not-empty'],
+    [{ code: 31 }, 'invalid-job-name'],
+    [{ code: 32 }, 'job-query-failed'],
+    [{ code: 33 }, 'helper-compile-failed'],
+    [{ code: 'ENOENT' }, 'helper-failed'],
+  ] as const) {
+    const f = fixture(true);
+    const stopped = f.rpc.stopForUpdate();
+    const rejected = assert.rejects(stopped, { message: 'capability:release-unconfirmed', cause: reason });
+    f.targets[0].exit(); f.helpers[0].exit();
+    await flush();
+    assert.equal(f.verifications.length, 1);
+    f.verifications[0](Object.assign(new Error('private helper details'), fields));
+    await rejected;
+  }
+});
+
 test('an old helper close cannot release the next helper cleanup owner', async () => {
   const f = fixture();
   const first = observe(f.rpc.stop());

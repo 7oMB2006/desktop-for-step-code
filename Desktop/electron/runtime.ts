@@ -244,7 +244,14 @@ export class RpcProcess {
     await new Promise<void>((resolve, reject) => {
       execFile(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', job.script, '-Verify', job.name], { windowsHide: true, timeout: 15000 },
-      error => error ? reject(new Error('capability:release-unconfirmed')) : resolve());
+      error => {
+        if (!error) return resolve();
+        const reason = error.killed ? 'timeout' : error.code === 30 ? 'job-not-empty'
+          : error.code === 31 ? 'invalid-job-name' : error.code === 32 ? 'job-query-failed'
+          : error.code === 33 ? 'helper-compile-failed' : 'helper-failed';
+        console.warn(`Windows runtime Job release unconfirmed (${reason})`);
+        reject(new Error('capability:release-unconfirmed', { cause: reason }));
+      });
     });
   }
   async stopManagement(timeoutMs = 5000): Promise<void> {

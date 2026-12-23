@@ -112,6 +112,12 @@ async function main([mode, input, destination, ...extra]) {
     if (result.error) throw result.error;
     const report = join(output, `${name}.tap`);
     await writeFile(report, result.stdout, { flag: 'wx' });
+    if (result.status !== 0) {
+      for (const line of result.stderr.split(/\r?\n/)) {
+        if (/^Windows runtime Job release unconfirmed \((?:timeout|job-not-empty|invalid-job-name|job-query-failed|helper-compile-failed|helper-failed)\)$/.test(line))
+          console.error(line);
+      }
+    }
     assert.equal(result.status, 0, `Task case failed: ${report}`);
     results.push({ ...checkTaskTap(name, result.stdout), tests, tapSha256: await sha256File(report) });
   }

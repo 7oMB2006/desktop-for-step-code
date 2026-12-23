@@ -247,6 +247,14 @@ if ($BuildHookJob) {
   Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly $BuildHookJob
   exit 0
 }
+if ($Verify) {
+  if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 31 }
+  try { Add-Type -TypeDefinition $source } catch { exit 33 }
+  try {
+    if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
+    exit 30
+  } catch { exit 32 }
+}
 Add-Type -TypeDefinition $source
 try {
   if ($CheckNoPayload) {
@@ -258,11 +266,6 @@ try {
     if ($PreviewJob -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $PreviewPort -lt 1 -or $PreviewPort -gt 65535 -or $PreviewStartedAt -lt 1) { exit 2 }
     $listeners = @(Get-NetTCPConnection -LocalPort $PreviewPort -State Listen | Select-Object -ExpandProperty OwningProcess -Unique)
     if ([DfscRuntimeJob]::OwnsListeners($PreviewJob, [int[]]$listeners, $PreviewStartedAt)) { exit 0 }
-    exit 1
-  }
-  if ($Verify) {
-    if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
-    if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
     exit 1
   }
   $launch = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Spec)) | ConvertFrom-Json

@@ -55,7 +55,7 @@ for (const [id, cwd] of [['one', workspace], ['two', workspace], ['three', works
       if (subagent) {
         const resultId = `${entry}-result`;
         lines.push({ type: 'message', id: resultId, parentId, timestamp, message: {
-          role: 'toolResult', toolName: 'subagent', toolCallId: 'mini-subagent', content: '',
+          role: 'toolResult', toolName: 'subagent', toolCallId: 'mini-subagent', content: [],
           details: { results: [subagentTask] }, isError: false, timestamp: Date.now() + index,
         } });
         parentId = resultId;

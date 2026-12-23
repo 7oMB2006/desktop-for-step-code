@@ -35,9 +35,43 @@ new MutationObserver(() => {
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
 const github = (method: string, value?: unknown) => ipcRenderer.invoke('desktop-github', method, value);
 const gitlab = (method: keyof import('../src/gitlab-contract').GitLabBridge, value?: unknown) => ipcRenderer.invoke('desktop-gitlab', method, value);
+const invokeSsh = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop-ssh', method, ...args);
 const previewDropListeners = new Set<(event: FilePreviewDropEvent) => void>();
 let previewDropId = 0;
 const bridge: DesktopBridge = {
+  ssh: {
+    hosts: () => invokeSsh('hosts'),
+    candidates: () => invokeSsh('candidates'),
+    deployment: id => invokeSsh('deployment', id),
+    install: (id, digest, previous, path) => invokeSsh('install', id, digest, previous, path),
+    chooseIdentity: () => invokeSsh('chooseIdentity'),
+    inspectHost: input => invokeSsh('inspectHost', input),
+    testHost: (probeId, fingerprint) => invokeSsh('testHost', probeId, fingerprint),
+    saveHost: (probeId, fingerprint, replaceId) => invokeSsh('saveHost', probeId, fingerprint, replaceId),
+    removeHost: id => invokeSsh('removeHost', id),
+    connect: (id, attachOnly) => invokeSsh('connect', id, attachOnly),
+    disconnect: id => invokeSsh('disconnect', id),
+    loginStep: (id, args) => invokeSsh('loginStep', id, args),
+    chooseAttachments: (id, scope) => invokeSsh('chooseAttachments', id, scope),
+    importFile: (id, scope, file) => {
+      const path = webUtils.getPathForFile(file);
+      if (!path) return Promise.reject(new Error('This file has no local path'));
+      return invokeSsh('importFile', id, scope, path);
+    },
+    upload: (id, args, files) => invokeSsh('upload', id, args, files),
+    onDisconnected: receive => {
+      const listener = (_event: Electron.IpcRendererEvent, id: string, reason: string) => receive(id, reason);
+      ipcRenderer.on('desktop-ssh:disconnected', listener);
+      return () => { ipcRenderer.off('desktop-ssh:disconnected', listener); };
+    },
+    call: (id, op, args) => invokeSsh('call', id, op, args),
+    forwards: id => invokeSsh('forwards', id),
+    forward: (id, port) => invokeSsh('forward', id, port),
+    unforward: (id, forwardId) => invokeSsh('unforward', id, forwardId),
+    openPreview: (id, forwardId) => invokeSsh('openPreview', id, forwardId),
+    browserScope: (id, scope) => invokeSsh('browserScope', id, scope),
+    previewInPanel: (id, scope, forwardId) => invokeSsh('previewInPanel', id, scope, forwardId),
+  },
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),
   testNetwork: url => invoke('testNetwork', url),

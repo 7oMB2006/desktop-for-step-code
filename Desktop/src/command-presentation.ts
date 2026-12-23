@@ -1,4 +1,4 @@
-import { Activity, BookOpen, ChartBar, Clock3, Command, Cpu, FileText, FolderCheck, Goal, Lightbulb, ListTodo, MessageCircleQuestion, MessageSquare, Network, Plug, Shield, Sparkles, Workflow } from 'lucide-react';
+import { Activity, BookOpen, Bot, ChartBar, Clock3, Command, Cpu, FileText, FolderCheck, Goal, Lightbulb, ListTodo, MessageCircleQuestion, MessageSquare, Network, Plug, Shield, Sparkles, Workflow } from 'lucide-react';
 import { CompactContextIcon, OrganizeContextIcon, WorkingContextIcon } from './ContextCommandIcon';
 import { McpIcon } from './McpIcon';
 import type { ComposerCommand } from './composer-commands';
@@ -12,6 +12,8 @@ const contextDescriptions = {
 } as const;
 
 const builtins = {
+  subagents: { labels: ['子代理', 'Subagents'], description: '查看当前会话的代理记录', Icon: Bot },
+  review: { labels: ['完成后自查', 'Self-review'], description: '任务完成后再检查一次', Icon: FolderCheck },
   status: { labels: ['会话状态', 'Session status'], description: '查看当前模型、权限、目录与账户状态', Icon: Activity },
   btw: { labels: ['旁问', 'Side question'], description: '围绕当前任务单独提问，不打断主任务、不写入主会话', Icon: MessageCircleQuestion },
   usage: { labels: ['用量统计', 'Usage'], description: '查看用量统计；account 打开账户与额度', Icon: ChartBar },
@@ -38,7 +40,7 @@ const builtins = {
 
 export function commandPresentation(command: ComposerCommand, zh: boolean, usage?: SessionStats['contextUsage'], instructions?: ProjectInstructionsStatus) {
   const sourceIcon = command.source === 'skill' ? BookOpen : command.source === 'prompt' ? Sparkles : undefined;
-  const builtin = sourceIcon ? undefined : builtins[command.name as keyof typeof builtins];
+  const builtin = sourceIcon || !Object.hasOwn(builtins, command.name) ? undefined : builtins[command.name as keyof typeof builtins];
   const contextDetail = builtin && contextDescriptions[command.name as keyof typeof contextDescriptions];
   const projectRules = builtin && command.name === 'init' ? projectInstructionsCopy(instructions, zh) : undefined;
   const percent = usage?.percent;

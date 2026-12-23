@@ -52,10 +52,11 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   }
 });
 
-test('Windows sessions takes the two long upgrade checks off the runtime critical path', () => {
-  const upgrades = ['verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs'];
-  assert.deepEqual(groupScripts('sessions').slice(-upgrades.length), upgrades);
-  for (const script of upgrades) {
+test('Windows sessions shares native interface and upgrade checks without dropping coverage', () => {
+  const moved = ['verify-first-run.mjs', 'verify-device-storage-electron.mjs',
+    'verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs'];
+  assert.deepEqual(groupScripts('sessions').slice(-moved.length), moved);
+  for (const script of moved) {
     assert.equal(windowsGroups.flatMap(groupScripts).filter(name => name === script).length, 1);
     assert.ok(!localOnly.includes(script));
   }

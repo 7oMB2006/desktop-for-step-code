@@ -31,7 +31,10 @@ export function PlanReview({ plan, feedback, open, requestId, zh, onLater, onRes
   useLayoutEffect(() => {
     if (active) { setVisible(true); return; }
     if (!visible) return;
-    const timer = setTimeout(() => { setVisible(false); document.querySelector<HTMLButtonElement>('.plan-review-trigger')?.focus({ preventScroll: true }); }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 140);
+    const timer = setTimeout(() => {
+      setVisible(false);
+      panel.current?.closest('main')?.querySelector<HTMLButtonElement>('.plan-review-trigger')?.focus({ preventScroll: true });
+    }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 140);
     return () => clearTimeout(timer);
   }, [active, visible]);
   useLayoutEffect(() => {

@@ -6,11 +6,12 @@ import { capabilityErrorText } from './capability-errors';
 import { DisclosureChevron } from './DisclosureChevron';
 import { McpIcon } from './McpIcon';
 
-export function SummaryMcp({ servers, language, busy, revision, onChanged, onRestart, onManage }: {
+export function SummaryMcp({ servers, language, busy, revision, onChanged, onRestart, onManage, remote, reveal }: {
+  remote?: boolean; reveal?: object;
   servers?: SessionSummary['mcp']; language: 'zh' | 'en'; busy: boolean; revision?: number;
   onChanged?: () => Promise<void>; onRestart?: () => Promise<boolean>; onManage?: () => void;
 }) {
-  const bridge: Pick<DesktopBridge, 'capabilityCatalog' | 'capabilityMutate'> | undefined = window.desktop;
+  const bridge: Pick<DesktopBridge, 'capabilityCatalog' | 'capabilityMutate'> | undefined = remote ? undefined : window.desktop;
   const [open, setOpen] = useState(false);
   const [catalog, setCatalog] = useState<CapabilityCatalog>();
   const [reading, setReading] = useState(false);
@@ -19,6 +20,13 @@ export function SummaryMcp({ servers, language, busy, revision, onChanged, onRes
   const operation = useRef(false);
   const alive = useRef(true);
   const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!reveal) return;
+    setOpen(true);
+    trigger.current?.focus({ preventScroll: true });
+    trigger.current?.scrollIntoView({ block: 'start' });
+  }, [reveal]);
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
@@ -60,7 +68,7 @@ export function SummaryMcp({ servers, language, busy, revision, onChanged, onRes
   });
   return <section className="sb-mcp">
     <div className="sb-mcp-heading">
-      <button className="sb-mcp-trigger" type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+      <button ref={trigger} className="sb-mcp-trigger" type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
         <McpIcon size={14}/><span>MCP</span><span className={`sb-fold-icon${open ? ' is-open' : ''}`}><DisclosureChevron/></span>
         <span className="sb-mcp-count">{servers ? `${servers.filter(server => server.status === 'connected').length} / ${servers.length}` : '--'}</span>
       </button>
@@ -73,11 +81,12 @@ export function SummaryMcp({ servers, language, busy, revision, onChanged, onRes
         const enabled = configured?.enabled ?? server.status !== 'disabled';
         const waiting = configured && configured.enabled !== (server.status !== 'disabled');
         return <li key={server.name} className={`sb-mcp-server is-${server.status}`}>
-          <button type="button" role="switch" aria-checked={enabled} aria-label={t(`启用 ${server.name}`, `Enable ${server.name}`)}
+          {!remote && <button type="button" role="switch" aria-checked={enabled} aria-label={t(`启用 ${server.name}`, `Enable ${server.name}`)}
             className={`sb-service-switch${enabled ? ' is-enabled' : ''}`}
             disabled={busy || reading || pending || !configured?.configurable || !bridge?.capabilityMutate}
-            onClick={() => void toggle(server.name, !enabled)}><i/></button>
+            onClick={() => void toggle(server.name, !enabled)}><i/></button>}
           <span className="sb-server-name">{server.name}</span>
+          {remote && server.status === 'connected' && <span className="muted">{t(`${server.toolCount} 个工具`, `${server.toolCount} tools`)}</span>}
           <span className={`sb-server-status${waiting ? ' is-pending' : ''}`}>{waiting ? t('待重启', 'Restart pending') : ({
             connected: t('已连接', 'Connected'), connecting: t('连接中', 'Connecting'),
             failed: t('连接失败', 'Failed'), disabled: t('已关闭', 'Disabled'),

@@ -107,7 +107,7 @@ try {
     assert.deepEqual(result, { fits: true, overflow: false, buttons: true });
   };
   const checkNoticeColor = async color => {
-    const actual = await page.locator('.approval-notice > svg').evaluate((element, expected) => {
+    const actual = await page.locator('.approval-notice:visible > svg').evaluate((element, expected) => {
       const sample = document.createElement('span');
       sample.style.color = expected;
       element.parentElement.append(sample);

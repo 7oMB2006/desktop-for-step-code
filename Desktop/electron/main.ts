@@ -120,6 +120,9 @@ import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
 import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
+import { SshWorkspaceClient, stepLoginUrl } from './ssh-client';
+import { uploadSshAttachments } from './ssh-attachments';
+import { readSshCandidates } from './ssh-hosts';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
 import { CapabilityService } from './capability-service';
@@ -179,6 +182,7 @@ import { readWorkflowCatalog } from './workflow-catalog';
 import { workflowsFromMessages, workflowIsActive } from '../src/workflow-state';
 import { TerminalSessions } from './terminal-sessions';
 import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
+import { sshBrowserKey } from '../src/ssh-workspace';
 import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
 import { FrontendFailure, PluginFrontendBroker, type FrontendBinding } from './plugin-frontend-broker';
 import { PluginFrontendIpc, type FrontendAttachment } from './plugin-frontend-ipc';
@@ -247,6 +251,7 @@ const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : re
 const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
 const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const taskPreview = packageMetadata.dfscTaskPreview === true;
+const sshPreview = packageMetadata.dfscSshPreview === true;
 const refuseResidentPackage = (message: string): never => {
   process.stderr.write(`${message}\n`);
   process.exit(1);
@@ -315,7 +320,9 @@ const residentPreview = !residentDaily && (packagedResidentPreview || residentPa
 const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
 if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
-const isolatedPreview = residentPreview || residentRequested;
+if (sshPreview && (process.platform !== 'win32' || residentDaily || residentPreview || residentRequested))
+  refuseResidentPackage('The SSH preview requires a non-resident Windows runtime');
+const isolatedPreview = residentPreview || residentRequested || sshPreview;
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
 const workerEndpoint = process.platform === 'win32' ? process.env.DFSC_WORKER_BACKGROUND : undefined;
 delete process.env.DFSC_WORKER_BACKGROUND;
@@ -327,8 +334,8 @@ const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    const automatic = taskPreview && requestedProfile === undefined;
-    const profile = automatic ? join(app.getPath('appData'), 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+    const automatic = (taskPreview || sshPreview) && requestedProfile === undefined;
+    const profile = automatic ? join(app.getPath('appData'), sshPreview ? 'DFSC SSH Preview Data' : 'DFSC Runtime Tasks Preview Data') : requestedProfile;
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
     return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
@@ -338,6 +345,7 @@ const testUserData = (() => {
 if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
+  : sshPreview ? 'community.stepcode.desktop.ssh-preview'
   : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
@@ -359,6 +367,14 @@ const conversationTiming = new ConversationTiming(join(app.getPath('userData'), 
 const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model-changes'),
   worker => publishModelSelection(worker), error => { void crashLog.record('model-changes', error); });
 let window: BrowserWindow;
+let sshBrowserOwner: string | undefined;
+const sshWorkspace = new SshWorkspaceClient(join(app.getPath('userData'), 'ssh-workspace'), (id, reason) => {
+  if (sshBrowserOwner?.startsWith(`ssh:${id}:`)) sshBrowserOwner = undefined;
+  browser?.discardSsh(id);
+  browser?.sync();
+  if (window && !window.isDestroyed() && !window.webContents.isCrashed())
+    window.webContents.send('desktop-ssh:disconnected', id, reason);
+});
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
 let nativeBrowser: { owner: string; view: string } | undefined;
@@ -409,7 +425,7 @@ const deviceStorage = new DeviceStorage({
   runtimeRoot,
   browserCache: profile => session.fromPartition(partitions[profile]),
 });
-const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
+const installer = new UpdateInstaller(updateVersion, !sshPreview && !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
   () => process.platform === 'darwin' ? new MacUpdateDriver(updateRoot, { resources: process.resourcesPath, target: macAppTarget(),
@@ -552,7 +568,8 @@ const undoStore = new TurnUndoStore(join(app.getPath('userData'), 'turn-undo'));
 // in-flight work is aggregated per worker so `turnUndo` waits for the WHOLE batch.
 const undoCaptures = new Map<string, Promise<void>>();
 const attachedFiles = new Map<string, string>();
-async function importAttachment(path: string) {
+const sshAttachedFiles = new Map<string, { path: string; scope: string }>();
+async function importAttachment(path: string, sshScope?: string) {
   const canonical = await realpath(path);
   const info = await stat(canonical);
   if (!info.isFile()) throw new Error('Only regular files can be attached');
@@ -566,16 +583,21 @@ async function importAttachment(path: string) {
     if (!mimeType) throw new Error('Unsupported image');
     return { kind: 'image' as const, name: basename(canonical), content: { type: 'image', mimeType, data: bytes.toString('base64') } };
   }
-  if (attachedFiles.size >= 100) attachedFiles.delete(attachedFiles.keys().next().value!);
   const id = randomUUID();
-  attachedFiles.set(id, canonical);
+  if (sshScope) {
+    if (sshAttachedFiles.size >= 100) sshAttachedFiles.delete(sshAttachedFiles.keys().next().value!);
+    sshAttachedFiles.set(id, { path: canonical, scope: sshScope });
+  } else {
+    if (attachedFiles.size >= 100) attachedFiles.delete(attachedFiles.keys().next().value!);
+    attachedFiles.set(id, canonical);
+  }
   return { kind: 'file' as const, id, name: basename(canonical), size: info.size };
 }
-async function importSelectedAttachments(paths: string[]) {
+async function importSelectedAttachments(paths: string[], sshScope?: string) {
   const items: Awaited<ReturnType<typeof importAttachment>>[] = [];
   const images: { data: string }[] = [];
   for (const path of paths) {
-    const item = await importAttachment(path);
+    const item = await importAttachment(path, sshScope);
     if (item.kind === 'image') {
       images.push(item.content);
       if (imageBatchTooLarge(images)) throw new Error('Total image size exceeds 20 MiB');
@@ -7564,6 +7586,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
 app.on('will-quit', () => {
   // Schedule a relaunch only after the existing shutdown flow has succeeded.
   if (restartAfterStartupQuit) { restartAfterStartupQuit = false; app.relaunch(); }
+  sshWorkspace.detachAll();
   notifications.dispose(); startupWindow?.destroy(); tray?.dispose(); tray = undefined;
   localPages.dispose(); updates.dispose(); installer.dispose();
 });
@@ -7779,11 +7802,11 @@ else app.whenReady().then(async () => {
   const themeMaterial = () => resolveThemeMaterial(themePacks.packs, preferences.theme);
   startupWindow?.setAppearance({ material: themeMaterial(), motion: preferences.themeMotion !== false });
   preferences.updateChannel = preferences.updateChannel === 'stable' ? 'stable' : 'preview';
-  preferences.autoCheckUpdates = preferences.autoCheckUpdates !== false;
+  preferences.autoCheckUpdates = !sshPreview && preferences.autoCheckUpdates !== false;
   updates.setChannel(preferences.updateChannel);
   const defaultRuntimeConfig = 'permissionPreset = "ask"\n[telemetry]\nenabled = false\n';
   // Allow the first verification turn to use the resident path with Ask unchanged.
-  const verificationMcp = residentPreview ? '[mcp_servers.steppage__steppage]\nenabled = false\n' : '';
+  const verificationMcp = residentPreview || sshPreview ? '[mcp_servers.steppage__steppage]\nenabled = false\n' : '';
   try { await writeFile(join(dataRoot, 'config.toml'), defaultRuntimeConfig + verificationMcp, { flag: 'wx' }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   startupCheckpoint('admin');
@@ -7803,7 +7826,7 @@ else app.whenReady().then(async () => {
     const desktopBundle = (await stepPage.snapshot()).installed;
     const rejectedBundlePath = !desktopBundle && existsSync(stepPage.bundlePath) ? stepPage.bundlePath : undefined;
     const steppageBundle = process.env.DESKTOP_STEPPAGE_BUNDLE?.trim()
-      || (residentPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
+      || (residentPreview || sshPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
         ? stepPage.bundlePath : join(homedir(), '.steppage-mcp', 'bin', 'steppage-mcp.mjs'));
     await admin.request('reconcile_steppage', { bundlePath: steppageBundle, rejectedBundlePath,
       ...(steppageBundle === stepPage.bundlePath ? { homePath: stepPage.homePath } : {}) });
@@ -7952,8 +7975,11 @@ else app.whenReady().then(async () => {
   crashLog.setPhase('window created');
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
-  }, () => preferences.language, () => nativeBrowser?.owner ?? browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
-  window.webContents.on('did-start-loading', leaveNativeBrowser);
+  }, () => preferences.language, () => sshBrowserOwner ?? nativeBrowser?.owner ?? browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
+  window.webContents.on('did-start-loading', () => {
+    sshBrowserOwner = undefined;
+    leaveNativeBrowser();
+  });
   pluginSidebar = new PluginSidebarDock(window, () => browserOwner(sessionDraft, runtimes.active), snapshot => {
     if (!window.isDestroyed()) window.webContents.send('plugin-sidebar-changed', snapshot);
   }, backgroundAcceptance);
@@ -7980,6 +8006,78 @@ else app.whenReady().then(async () => {
   window.on('hide', () => speech.cancel());
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
+  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) {
+      sshWorkspace.detachAll();
+      filePreviewZoomFocus = false;
+    }
+  });
+  window.webContents.on('render-process-gone', () => sshWorkspace.detachAll());
+  window.once('closed', () => sshWorkspace.detachAll());
+  ipcMain.handle('desktop-ssh', async (event, method, ...args) => {
+    if (window.isDestroyed() || event.sender !== window.webContents || !event.senderFrame
+      || event.senderFrame !== window.webContents.mainFrame) throw new Error('Untrusted sender');
+    if (quitting || quitPending || updateInstalling) throw new Error('SSH_CLIENT_BUSY');
+    switch (method) {
+      case 'hosts': return sshWorkspace.hosts();
+      case 'candidates': return readSshCandidates(requestedProfile ? testUserData : undefined);
+      case 'deployment': return sshWorkspace.deployment(args[0]);
+      case 'install': return sshWorkspace.install(args[0], args[1], args[2], args[3]);
+      case 'chooseIdentity': {
+        const result = await dialog.showOpenDialog(window, { title: preferences.language === 'zh' ? '选择 SSH 私钥文件' : 'Select SSH identity file', properties: ['openFile'] });
+        return result.canceled ? null : result.filePaths[0] ?? null;
+      }
+      case 'inspectHost': return sshWorkspace.inspectHost(args[0]);
+      case 'testHost': return sshWorkspace.testHost(args[0], args[1]);
+      case 'saveHost': return sshWorkspace.saveHost(args[0], args[1], args[2]);
+      case 'removeHost': return sshWorkspace.removeHost(args[0]);
+      case 'connect': return sshWorkspace.connect(args[0], args[1] === true);
+      case 'disconnect': return sshWorkspace.disconnect(args[0]);
+      case 'loginStep': {
+        const [id, request] = args;
+        try {
+          const { flowId } = await sshWorkspace.call(id, 'models.login', request);
+          await shell.openExternal(stepLoginUrl(request.region, flowId));
+        } catch {
+          await sshWorkspace.call(id, 'models.cancel', { epoch: request?.epoch, actionId: request?.actionId }).catch(() => {});
+          throw new Error('SSH_LOGIN_FAILED');
+        }
+        return;
+      }
+      case 'chooseAttachments': {
+        const scope = sshWorkspace.attachmentScope(args[0], args[1]);
+        const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'] });
+        if (result.canceled) return [];
+        if (result.filePaths.length > MAX_ATTACHMENTS) throw new Error('Maximum 10 attachments');
+        return importSelectedAttachments(result.filePaths, scope);
+      }
+      case 'importFile': return importAttachment(text(args[2], 4096), sshWorkspace.attachmentScope(args[0], args[1]));
+      case 'upload': {
+        const scope = sshWorkspace.attachmentScope(args[0], args[1]);
+        const files = new Map<string, string>();
+        for (const [id, file] of sshAttachedFiles) if (file.scope === scope) files.set(id, file.path);
+        return uploadSshAttachments(sshWorkspace, args[0], args[1], args[2], files);
+      }
+      case 'call':
+        if (args[1] === 'models.login' || args[1] === 'attachment.write') throw new Error('SSH_INVALID_REQUEST');
+        return sshWorkspace.call(args[0], args[1], args[2]);
+      case 'forwards': return sshWorkspace.forwards(args[0]);
+      case 'forward': return sshWorkspace.forward(args[0], args[1]);
+      case 'unforward':
+        browser?.discardSsh(args[0], new URL(sshWorkspace.previewUrl(args[0], args[1])).origin);
+        return sshWorkspace.unforward(args[0], args[1]);
+      case 'browserScope':
+        if (args[0] !== undefined) sshWorkspace.forwards(args[0]);
+        sshBrowserOwner = args[0] === undefined ? undefined : sshBrowserKey(args[0], text(args[1], 1024));
+        browser?.sync();
+        return;
+      case 'previewInPanel':
+        browser!.openPreview(sshBrowserKey(args[0], text(args[1], 1024)), sshWorkspace.previewUrl(args[0], args[2]));
+        return;
+      case 'openPreview': return shell.openExternal(sshWorkspace.previewUrl(args[0], args[1]));
+      default: throw new Error('SSH_INVALID_REQUEST');
+    }
+  });
   const filePreviewSender = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
     !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
   ipcMain.handle('desktop:file-preview-drop', async (event, paths: unknown) => {
@@ -8486,7 +8584,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !residentPreview && !residentDaily) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !sshPreview && !residentPreview && !residentDaily) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();

@@ -1,14 +1,14 @@
 import { Database, Timer, Zap } from 'lucide-react';
 import type { SessionStats } from './contracts';
 import { formatElapsedDuration } from './elapsed-time';
-import { cacheHitRate, displayedUsage, outputTokensPerSecond, type RunMetrics } from './performance';
+import { cacheHitRate, displayedUsage, outputTokensPerSecond, type RunPerformance } from './performance';
 
 const tokenCount = (value: number) => value >= 1000
   ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}K`
   : String(Math.round(value));
 
 export function PerformanceBar({ run, stats, connected, language, now }: {
-  run: RunMetrics | null; stats?: SessionStats; connected: boolean; language: 'zh' | 'en'; now: number;
+  run: RunPerformance | null; stats?: SessionStats; connected: boolean; language: 'zh' | 'en'; now: number;
 }) {
   if (!connected) return null;
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;

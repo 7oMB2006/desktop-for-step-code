@@ -105,7 +105,7 @@ export function AppUpdates({ bridge, state, preferences, onPreferences }: {
     {transfer?.error && transfer.status !== 'error' && <p className="update-action-error" role="alert">{transferErrors[transfer.error]}</p>}
     {actionError && <p className="update-action-error" role="alert">{actionError}</p>}
     <div className="update-preferences">
-      <label className="checkbox"><input type="checkbox" checked={preferences.autoCheckUpdates !== false} disabled={busy} onChange={event => {
+      <label className="checkbox"><input type="checkbox" role="switch" checked={preferences.autoCheckUpdates !== false} disabled={busy} onChange={event => {
         const autoCheckUpdates = event.target.checked;
         void run(async () => { await onPreferences({ autoCheckUpdates }); if (autoCheckUpdates) await bridge!.checkUpdates(); });
       }}/>{t('自动检查更新', 'Automatically check for updates')}</label>

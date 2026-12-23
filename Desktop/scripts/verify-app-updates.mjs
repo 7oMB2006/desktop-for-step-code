@@ -155,7 +155,7 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('.about-site img')]
     .filter(image => image.checkVisibility()).every(image => image.complete && image.naturalWidth > 0));
   await page.locator('.about-settings').screenshot({ path: 'test-results/about-settings-live-light.png' });
-  assert.equal(await updates.getByRole('checkbox', { name: '自动检查更新' }).isChecked(), true);
+  assert.equal(await updates.getByRole('switch', { name: '自动检查更新' }).isChecked(), true);
   const channelTrigger = updates.getByRole('combobox', { name: '更新通道', exact: true });
   assert.equal(await channelTrigger.inputValue(), 'preview');
   assert.equal(await channelTrigger.evaluate(element => getComputedStyle(element).appearance), 'base-select');
@@ -260,9 +260,9 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.update-channel-field select')?.matches(':open'));
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await updates.getByRole('checkbox', { name: '自动检查更新' }).click();
+  await updates.getByRole('switch', { name: '自动检查更新' }).click();
   await page.waitForFunction(() => document.querySelector('.update-preferences input')?.checked === false);
-  assert.equal(await updates.getByRole('checkbox', { name: '自动检查更新' }).isChecked(), false);
+  assert.equal(await updates.getByRole('switch', { name: '自动检查更新' }).isChecked(), false);
   await chooseChannel(page, 'stable');
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ updateChannel: 'nightly' })), /Invalid update channel/);
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ autoCheckUpdates: 'true' })), /Invalid automatic update setting/);

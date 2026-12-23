@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Brain, Check, Layers, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import { Ban, Brain, Check, CornerDownRight, Diamond, History, Layers, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import type { DesktopBridge, Model, Preferences } from './contracts';
 import { DisclosureChevron } from './DisclosureChevron';
 import { ModelPickerList } from './ModelPickerList';
 import { ProviderBrand } from './ProviderBrand';
-import { draftTarget, purposeTarget, type ModelPolicy, type ModelServicesSettings } from './model-services';
+import { draftTarget, JEV_MODEL_REF, purposeTarget, type ModelPolicy, type ModelServicesSettings } from './model-services';
 import './model-routing.css';
 
 type Bridge = Pick<DesktopBridge, 'modelServicesSettings' | 'saveModelServices'>;
@@ -33,7 +33,7 @@ function RoutingSection({ id, title, summary, location, children }: {
   </details>;
 }
 
-type PickerProps = {
+export type PickerProps = {
   favoriteModels?: Preferences['favoriteModels'];
   onFavorite?: (model: Model, favorite: boolean) => Promise<unknown>;
 };
@@ -43,24 +43,44 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
   label: string; value: string; choices: Record<string, string>; resources: ModelServicesSettings['resources'];
   language: 'zh' | 'en'; onChange: (value: string) => void;
 }) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
   const models = resources.map((r): Model & { ref: string } => ({
     ref: r.ref, provider: r.provider, providerName: r.providerName, providerBrand: r.providerBrand, id: r.model, name: r.name,
     providerBilling: r.billing === 'plan' ? 'subscription' : r.billing === 'api' ? 'usage' : undefined,
   }));
+  return <SettingsModelPicker {...favorites} {...{ models, choices, label, value, language, onChange, add }}/>;
+}
+
+export function SettingsModelPicker({ models, label, value, choices, language, onChange, add, disabled, ...favorites }: PickerProps & {
+  models: (Model & { ref: string })[]; label: string; value: string; choices: Record<string, string>;
+  language: 'zh' | 'en'; onChange(value: string): void; add?: boolean; disabled?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
   const current = models.find(m => m.ref === value);
   const caption = add ? (language === 'zh' ? '添加模型' : 'Add model')
-    : current?.name ?? choices[value] ?? (language === 'zh' ? '不可用' : 'Unavailable');
+    : current?.name ?? choices[value] ?? `${value} (${language === 'zh' ? '不可用' : 'Unavailable'})`;
   const close = () => { setOpen(false); trigger.current?.focus({ preventScroll: true }); };
   const choose = (ref: string) => { onChange(ref); close(); };
+  const strategies = Object.keys(choices).filter(ref => ref !== JEV_MODEL_REF)
+    .sort((a, b) => Number(b === 'inherit') - Number(a === 'inherit'));
+  const choice = (ref: string) => {
+    const Icon = ref === JEV_MODEL_REF ? Diamond : ref === 'off' ? Ban : ref === 'legacy' ? History : CornerDownRight;
+    return <button key={ref} type="button" className="model-picker-select" aria-pressed={ref === value} onClick={() => choose(ref)}>
+      <Icon size={15} aria-hidden="true"/><span>{choices[ref]}</span>
+      <span className="model-picker-check">{ref === value && <Check size={14} aria-hidden="true"/>}</span>
+    </button>;
+  };
+  const strategyLabel = language === 'zh' ? '路由策略' : 'Routing policy';
+  const serviceLabel = language === 'zh' ? '专用服务' : 'Dedicated services';
   useLayoutEffect(() => {
     if (!open) return;
     const button = trigger.current, panel = popup.current;
     if (!button || !panel) return;
+    let anchor: DOMRect;
     const place = () => {
       const rect = button.getBoundingClientRect();
+      anchor = rect;
       const below = innerHeight - rect.bottom - 16, above = rect.top - 16;
       const up = below < 350 && above > below;
       panel.style.maxHeight = `${Math.min(430, up ? above : below)}px`;
@@ -73,6 +93,11 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
     panel.querySelector('input')?.focus({ preventScroll: true });
     const dismiss = (event: Event) => {
       const target = event.target as Node;
+      // A scroll queued before opening can arrive after the picker has been placed.
+      if (event.type === 'scroll') {
+        const rect = button.getBoundingClientRect();
+        if (rect.top === anchor.top && rect.left === anchor.left) return;
+      }
       if (!button.contains(target) && !panel.contains(target)) setOpen(false);
     };
     window.addEventListener('resize', place);
@@ -88,12 +113,13 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
     };
   }, [open]);
   return <>
-    <button ref={trigger} type="button" className="routing-trigger" aria-label={label} aria-description={caption} aria-expanded={open} aria-haspopup="dialog"
+    <button ref={trigger} type="button" disabled={disabled} className="routing-trigger" aria-label={label} aria-description={caption} aria-expanded={open} aria-haspopup="dialog"
       title={caption} onClick={() => setOpen(!open)}>
       {add && <Plus size={14}/>}{current && <ProviderBrand model={current} variant="row"/>}<span>{caption}</span><DisclosureChevron/>
     </button>
     {open && <div popover="manual" ref={popup} className="routing-picker" role="dialog" aria-label={label}
       onKeyDown={event => {
+        if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !event.nativeEvent.isComposing) event.preventDefault();
         if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.stopPropagation(); event.preventDefault(); close();
         }
@@ -103,9 +129,16 @@ function RoutePicker({ label, value, choices, resources, language, onChange, add
           const target = models.find(m => m.provider === model.provider && m.id === model.id);
           if (target) choose(target.ref);
         }}
-        notice={<div className="routing-modes">{Object.entries(choices).map(([ref, name]) =>
-          <button key={ref} type="button" className="model-picker-select" aria-pressed={ref === value}
-            onClick={() => choose(ref)}>{name}{ref === value && <Check size={14}/>}</button>)}</div>}/>
+        notice={<>
+          {strategies.length > 0 && <div className="routing-modes" role="group" aria-label={strategyLabel}>
+            {strategies.length > 1 && <div className="model-picker-section" aria-hidden="true">{strategyLabel}</div>}
+            {strategies.map(choice)}
+          </div>}
+          {choices[JEV_MODEL_REF] && <div className="routing-modes routing-services" role="group" aria-label={serviceLabel}>
+            <div className="model-picker-section" aria-hidden="true">{serviceLabel}</div>
+            {choice(JEV_MODEL_REF)}
+          </div>}
+        </>}/>
     </div>}
   </>;
 }

@@ -13,7 +13,8 @@ const previewRun: RunMetrics = {
   usageReported: true, measuredOutputTokens: 480, measuredOutputMs: 10000,
 };
 
-export function InterfaceSettings({ language, value, onChange }: {
+export function InterfaceSettings({ language, value, onChange, quickCommands }: {
+  quickCommands?: { visible: boolean; disabled: boolean; toggle: () => void };
   language: 'zh' | 'en'; value?: InterfacePreferences; onChange: (value: InterfacePreferences) => void | Promise<void>;
 }) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
@@ -66,6 +67,12 @@ export function InterfaceSettings({ language, value, onChange }: {
             <input type="checkbox" role="switch" aria-label={label} checked={draft[key]} disabled={saving || (draft.hideProcess && (key === 'thinkingExpanded' || key === 'groupTools' || key === 'compactProcess'))} onChange={() => toggle(key)}/>
             <span className="interface-switch" aria-hidden="true"/>
           </label>)}
+          {quickCommands && <label className="interface-option">
+            <span>{t('在新会话首页显示快捷指令', 'Show quick commands on the new session page')}</span>
+            <input type="checkbox" role="switch" checked={quickCommands.visible} disabled={quickCommands.disabled}
+              onChange={quickCommands.toggle}/>
+            <span className="interface-switch" aria-hidden="true"/>
+          </label>}
         </div>
       </div>
       <div className="interface-preview" aria-label={t('界面模式预览', 'Interface mode preview')}>

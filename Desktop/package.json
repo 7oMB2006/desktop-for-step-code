@@ -53,6 +53,7 @@
     "three": "0.180.0",
     "tldts": "7.5.5",
     "unified": "11.0.5",
+    "yaml": "2.9.0",
     "yauzl": "3.4.0"
   },
   "devDependencies": {

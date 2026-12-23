@@ -29,7 +29,6 @@
 .routing-member button[aria-disabled=true] { opacity: .45; cursor: not-allowed; }
 .routing-control { justify-content: flex-end; }
 .routing-control small { min-width: 0; text-align: right; }
-.routing-picker .routing-modes:empty { display: none; }
 .routing-body .muted { line-height: 1.6; margin: 10px 0 0; }
 .model-routing .routing-field { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); font-size: calc(13px + var(--ui-delta)); align-items: start; margin-bottom: 16px; }
 .model-routing .routing-field > span:first-child { font-weight: 550; }
@@ -42,9 +41,17 @@
 .routing-trigger[aria-expanded=true] > svg { transform: rotate(180deg); }
 .routing-picker { --model-list-surface: var(--bg); position: fixed; inset: auto; margin: 0; padding: 5px; width: min(360px, 100vw - 16px); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); background: var(--bg); color: var(--ink); }
 .routing-picker:popover-open { display: flex; flex-direction: column; }
-.routing-picker .routing-modes { border-bottom: 1px solid var(--border); padding-bottom: 4px; margin-bottom: 4px; }
-.routing-picker .routing-modes button[aria-pressed=true] { background: var(--surface); }
-.routing-picker .routing-modes svg { color: var(--primary); }
+.routing-picker .model-picker-list > .routing-modes + [role=group] { margin-top: 8px; padding-top: 0; border: 0; }
+.routing-picker .routing-modes button {
+  display: flex; align-items: center; justify-content: start; gap: 8px;
+  font-size: 12px; color: var(--muted);
+}
+.routing-picker .routing-modes button > svg { flex: none; color: var(--muted); }
+.routing-picker .routing-modes button > .lucide-corner-down-right { color: var(--primary); }
+.routing-picker .routing-modes button > .lucide-ban { color: var(--danger); }
+.routing-picker .routing-modes .model-picker-check { margin-inline-start: auto; }
+.routing-picker .routing-services button, .routing-picker .routing-modes button[aria-pressed=true] { color: var(--ink); }
+.routing-picker .routing-modes .model-picker-select:is(:hover, :focus-visible) { background: var(--surface); color: var(--ink); }
 @container (min-width: 530px) {
   .model-routing .routing-field { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; align-items: center; }
   .model-routing .routing-field > span:first-child { padding-top: 8px; }

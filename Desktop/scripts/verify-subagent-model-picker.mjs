@@ -135,36 +135,70 @@ try {
   const openSettings = async () => {
     await page.locator('.sidebar-settings').click();
     await page.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'Subagents', exact: true }).click();
+    await page.locator('[data-role-id="review"]').click();
   };
   const closeSettings = async () => {
     await page.locator('.settings-dialog').getByRole('button', { name: 'Close', exact: true }).click();
     await page.locator('.settings-backdrop').waitFor({ state: 'detached' });
   };
   const review = page.locator('[data-definition-id="review"]');
-  const model = review.getByRole('combobox', { name: 'Review Model' });
-  const effort = review.getByRole('combobox', { name: 'Review Thinking effort' });
-  const controls = field => field.locator('option').evaluateAll(options => options.map(option => [option.value, option.text, option.disabled]));
+  const model = review.getByRole('button', { name: 'Review Model', exact: true });
+  const effort = review.getByRole('button', { name: 'Review Thinking effort', exact: true });
+  const openPicker = async trigger => {
+    await trigger.click();
+    const picker = page.locator('.routing-picker:visible');
+    await picker.getByRole('searchbox').waitFor();
+    return picker;
+  };
+  const catalog = async trigger => {
+    const picker = await openPicker(trigger);
+    const rows = await picker.locator('.model-picker-provider-group .model-picker-row')
+      .evaluateAll(items => items.map(item => JSON.parse(item.getAttribute('data-model-key')).join('/')).sort());
+    await picker.getByRole('button', { name: 'Close model list' }).click();
+    return rows;
+  };
+  const rowFor = (picker, providerId, modelId) =>
+    picker.locator(`.model-picker-row[data-model-key=${JSON.stringify(JSON.stringify([providerId, modelId]))}]`);
+  const choose = async (trigger, providerId, modelId) => {
+    const picker = await openPicker(trigger);
+    await rowFor(picker, providerId, modelId).getByRole('button').first().click();
+  };
   const saveReview = async () => {
     await review.getByRole('button', { name: 'Save Review' }).click();
     await review.getByRole('status').getByText('Saved', { exact: true }).waitFor();
   };
   await openSettings();
-  await model.selectOption(official);
-  assert.deepEqual((await controls(effort)).map(([value]) => value), ['', 'medium', 'high']);
-  await effort.selectOption('high');
+  await choose(model, 'step', 'shared-model');
+  await effort.click();
+  const slider = page.getByRole('slider', { name: 'Thinking level' });
+  assert.equal(await slider.getAttribute('aria-valuemax'), '2');
+  await slider.press('Home');
+  assert.equal(await slider.getAttribute('aria-valuetext'), 'Model default');
+  await slider.press('ArrowUp');
+  assert.equal(await slider.getAttribute('aria-valuetext'), 'medium');
+  await slider.press('End');
+  assert.equal(await slider.getAttribute('aria-valuetext'), 'high');
+  await page.keyboard.press('Escape');
   await saveReview();
-  const builtinOptions = await controls(model);
-  const service = `${provider}/service-default`;
-  assert.equal(builtinOptions.filter(([value]) => value.endsWith('/shared-model')).length, 2);
+  const builtinOptions = await catalog(model);
+  assert.equal(builtinOptions.filter(value => value.includes('shared-model')).length, 2);
   await page.getByRole('button', { name: 'New subagent', exact: true }).click();
   const editor = page.getByRole('form', { name: 'Create role' });
-  const personalModel = editor.getByRole('combobox', { name: 'Model', exact: true });
-  assert.deepEqual(await controls(personalModel), builtinOptions);
+  const personalPolicy = await page.evaluate(() => window.desktop.subagentDefinitions().then(state => state.policyAvailable));
+  const personalModel = editor.getByRole(personalPolicy ? 'button' : 'combobox', { name: 'Model', exact: true });
+  const personalOptions = personalPolicy ? await catalog(personalModel)
+    : await personalModel.locator('option').evaluateAll(options => options.map(option => option.value).filter(Boolean).sort());
+  assert.deepEqual(personalOptions, builtinOptions);
   await editor.getByRole('textbox', { name: 'Display name' }).fill('Picker review');
   await editor.getByRole('textbox', { name: 'Description' }).fill('Inspect a fixture.');
   await editor.getByRole('textbox', { name: 'System prompt' }).fill('Reply to the fixture.');
-  await personalModel.selectOption(service);
-  await personalModel.selectOption(official);
+  if (personalPolicy) {
+    await choose(personalModel, provider, 'service-default');
+    await choose(personalModel, 'step', 'shared-model');
+  } else {
+    await personalModel.selectOption(`${provider}/service-default`);
+    await personalModel.selectOption(official);
+  }
   await editor.getByRole('button', { name: 'Save role' }).click();
   await editor.waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(id => window.desktop.subagentDefinitions().then(state => state.roles.find(role => role.id === id)?.model), personal), official);
@@ -187,14 +221,15 @@ try {
   assert.ok(requests.some(request => request.task === `PICKER-CHILD-shared-${personal}` && request.path === '/step_plan/v1/chat/completions'));
 
   await openSettings();
-  await page.locator('[data-role-id="review"]').click();
-  assert.equal(await model.inputValue(), official);
-  assert.equal(await effort.inputValue(), 'high');
-  await model.selectOption(`${provider}/shared-model`);
-  assert.equal(await effort.inputValue(), 'high', 'switching providers preserves a still-valid explicit effort');
-  await model.selectOption(service);
+  const selected = await openPicker(model);
+  assert.equal(await rowFor(selected, 'step', 'shared-model').getByRole('button').first().getAttribute('aria-pressed'), 'true');
+  await selected.getByRole('button', { name: 'Close model list' }).click();
+  assert.equal(await effort.getAttribute('aria-description'), 'high');
+  await choose(model, provider, 'shared-model');
+  assert.equal(await effort.getAttribute('aria-description'), 'high', 'switching providers preserves a still-valid explicit effort');
+  await choose(model, provider, 'service-default');
   assert.equal(await effort.isDisabled(), true);
-  assert.equal(await effort.inputValue(), '');
+  assert.equal(await effort.getAttribute('aria-description'), 'Service default');
   await saveReview();
   const saved = await page.evaluate(() => window.desktop.subagentRoleSettings());
   assert.deepEqual(saved.values.review, { provider, id: 'service-default' });
@@ -209,9 +244,7 @@ try {
   await writeFile(join(data, 'desktop-subagent-models.json'), JSON.stringify({ version: 1, roles: { review: { provider, id: 'service-defaul' } } }));
   await openSettings();
   await model.waitFor();
-  const staleOption = await controls(model);
-  assert.ok(staleOption.some(([value, label, disabled]) => value === `${provider}/service-defaul` && label.includes('unavailable') && disabled));
-  assert.equal(await model.inputValue(), `${provider}/service-defaul`);
+  assert.equal(await model.getAttribute('aria-description'), `${provider}/service-defaul (Unavailable)`);
   await closeSettings();
   const [stale] = await run('stale');
   assert.equal(stale.status, 'failed');

@@ -1015,7 +1015,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                   <Plus size={14}/>{t('添加社区市场', 'Add community marketplace')}</button>
                   : market.kind === 'builtin' ? <span className="pc-status">{t('内置', 'Built-in')}</span> : <>
                     {community && <span className="pc-community-added" role="status"><Check size={14}/>{t('已添加', 'Added')}</span>}
-                    {market.localType && <label className="pc-local-watch"><input type="checkbox" checked={Boolean(market.watching)} disabled={operationLocked}
+                    {market.localType && <label className="pc-local-watch"><input type="checkbox" role="switch" checked={Boolean(market.watching)} disabled={operationLocked}
                       onChange={event => void perform({ action: 'marketplace-local', mode: 'watch', name: market.name, enabled: event.target.checked })}/>
                       {t('开发模式 · 自动刷新来源', 'Dev mode · Auto-refresh source')}</label>}
                     {market.kind === 'local' && market.localType !== 'default' &&

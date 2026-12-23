@@ -75,7 +75,10 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
       {review && <div ref={confirmation} className="pc-reload-review" role="alert">
         <p>{reviewed ? `${callers[reviewed.caller]} · ${reviewed.entry} · ${reviewed.capability} ${reviewed.destination ?? reviewed.model} · ${t(
           '允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}`
-          : review.action === 'clear' ? t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
+          : review.action === 'clear' ? state.backgroundAdjustments
+            ? t('清除此插件的所有偏好和壁纸调节记录？当前壁纸保持不变。此操作无法撤销。',
+              'Erase all preferences and wallpaper adjustments for this plugin? The current wallpaper stays unchanged. This cannot be undone.')
+            : t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
           : review.action === 'clear-data' ? t('永久删除此插件的托管数据？偏好、缓存和旧版目录会保留。', 'Permanently delete managed data? Preferences, cache and legacy files will remain.')
           : review.action === 'clear-cache' ? t('清除此插件的缓存？下次运行可能需要重新下载。', 'Clear this plugin’s cache? Files may need to be downloaded again.')
           : t('撤销所有入口的授权并中止调用？已产生的费用无法撤回。', 'Revoke all access and abort requests? Incurred charges cannot be reversed.')}</p>
@@ -120,10 +123,10 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
         <div className="pc-check-row">
           <button onClick={() => setReview({ ...target, action: 'revoke' })}>{t('撤销全部授权', 'Revoke all permissions')}</button>
         </div>
-        {(state.storage || storage) && <section className="pc-form-section">
+        {(state.storage || state.backgroundAdjustments || storage) && <section className="pc-form-section">
           <h3>{t('插件存储', 'Plugin storage')}</h3>
           {storage?.running && <p className="pc-hint">{t('请先停止前端服务，再清除托管数据或缓存。', 'Stop the frontend service before clearing managed data or cache.')}</p>}
-          {(state.storage || storage?.preferences) ? <div className="pc-check-row">
+          {(state.storage || state.backgroundAdjustments || storage?.preferences) ? <div className="pc-check-row">
             <button onClick={() => setReview({ ...target, action: 'clear' })}>{t('清除插件偏好', 'Clear plugin preferences')}</button>
             {storage && <span className="pc-hint">{size(storage.preferences)}</span>}
           </div> : null}

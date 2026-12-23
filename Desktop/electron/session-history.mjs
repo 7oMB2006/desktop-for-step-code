@@ -1,5 +1,5 @@
-import { open, realpath, stat } from 'node:fs/promises';
-import { relative, isAbsolute } from 'node:path';
+import { open, realpath, stat, lstat, mkdir, writeFile, readFile, link, unlink } from 'node:fs/promises';
+import { relative, isAbsolute, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
 export const MAX_HISTORY_PREVIEW_BYTES = 12 * 1024 * 1024;
@@ -85,6 +85,80 @@ export function hasRawSessionImages(entries) {
       : entry?.type === 'custom_message' ? entry.content : undefined;
     return Array.isArray(content) && content.some(block => block?.type === 'dfsc_image_ref');
   });
+}
+
+// Only the host can request this operation. The runtime authenticates both
+// scopes against the same managed transcript before the host publishes it.
+export async function stageSessionMove(upstream, root, { file, sessionId, cwd, destination, token }) {
+  if (!/^[a-f0-9-]{36}$/.test(token) || !isAbsolute(destination) || !isAbsolute(cwd))
+    throw new Error('attachment-invalid');
+  if (!upstream.hydrateSessionImageEntries) throw new Error('attachment-format');
+  const key = path => process.platform === 'win32' ? path.toLowerCase() : path;
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const directory = await realpath(root);
+  const suffix = relative(directory, file);
+  if (!suffix || isAbsolute(suffix) || suffix.split(sep)[0] === '..' || !file.endsWith('.jsonl')
+    || key(await realpath(file)) !== key(file)) throw new Error('attachment-scope');
+  const before = await lstat(file);
+  if (!before.isFile() || before.nlink !== 1) throw new Error('attachment-scope');
+  if (before.size > 64 * 1024 * 1024) throw new Error('attachment-limit');
+  const bytes = await readFile(file);
+  const lines = new TextDecoder('utf-8', { fatal: true }).decode(bytes).split(/(?<=\n)/);
+  const rows = [];
+  const indices = [];
+  for (const [i, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    rows.push(JSON.parse(line));
+    indices.push(i);
+  }
+  const header = rows[0];
+  if (header?.type !== 'session' || header.id !== sessionId || typeof header.cwd !== 'string'
+    || rows.slice(1).some(row => row.type === 'session')) throw new Error('attachment-scope');
+  if (header.version > upstream.CURRENT_SESSION_VERSION) throw new Error('attachment-format');
+  const auth = { root, file, sessionId, cwd };
+  const hydrated = upstream.hydrateSessionImageEntries(rows, auth);
+  if (header.cwd === destination) return null;
+  const rewrite = i => {
+    const index = indices[i];
+    lines[index] = JSON.stringify(rows[i]) + (lines[index].match(/\r?\n$/)?.[0] ?? '');
+  };
+  header.cwd = destination;
+  rewrite(0);
+  if (hydrated !== rows) {
+    // Matches session-images.ts v1. Never use a transcript-supplied path.
+    const scope = digest(JSON.stringify([key(await realpath(destination)), sessionId, key(suffix.split(sep).join('/'))]));
+    let dir = directory;
+    for (const part of ['.dfsc-images-v1', scope]) {
+      dir = join(dir, part);
+      try { await mkdir(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      if (!(await lstat(dir)).isDirectory() || key(await realpath(dir)) !== key(dir)) throw new Error('attachment-scope');
+    }
+    const content = row => row.type === 'message' ? row.message.content : row.content;
+    for (const [i, row] of rows.entries()) {
+      if (hydrated[i] === row) continue;
+      for (const [j, block] of content(row).entries()) {
+        if (block?.type !== 'dfsc_image_ref') continue;
+        const data = Buffer.from(content(hydrated[i])[j].data, 'base64');
+        const hash = digest(data);
+        if (hash !== block.sha256) throw new Error('attachment-corrupt');
+        const path = join(dir, hash);
+        const existing = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        if (!existing) {
+          const temp = join(dir, `.move-${token}`);
+          await writeFile(temp, data, { flag: 'wx', mode: 0o600, flush: true });
+          try { await link(temp, path); }
+          finally { await unlink(temp); }
+        }
+        block.scope = scope;
+      }
+      rewrite(i);
+    }
+    upstream.hydrateSessionImageEntries(rows, { ...auth, cwd: destination });
+  }
+  const next = lines.join('');
+  await assertHistoryUnchanged(root, file, { directory, canonical: file, identity: identity(before) });
+  await writeFile(`${file}.${token}`, next, { flag: 'wx', mode: 0o600, flush: true });
+  return { original: digest(bytes), moved: digest(next) };
 }
 
 export async function prepareSelectedSessionCopy(upstream, root, { sessionPath, sessionId, cwd, kind, entryId, leafId }) {

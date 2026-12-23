@@ -220,6 +220,7 @@ import { CronManager } from './CronManager';
 import { SidebarTaskActions } from './ScheduledTasks';
 import { SitesWorkbench } from './SitesWorkbench';
 import { IconButton } from './IconButton';
+import { useQuickCommands } from './QuickCommands';
 import { SessionLabelContext } from './SessionLabelContext';
 import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds } from './session-labels';
 import { EstimateRules } from './EstimateRules';
@@ -3427,6 +3428,9 @@ function App() {
     handleScrollIntent('backward');
     setQuotes(value => value.some(item => sameQuoteSelection(item, quote)) ? value : [...value, quote]);
   };
+  const quick = useQuickCommands(isMini || navigationTarget ? undefined : bridge, data.projectPath,
+    data.draftId ?? data.state?.sessionId ?? '', zh, composerToolsBlocked || preparingFirstSend || speechActive || !!composer.conflict,
+    draft, changeComposerDraft, setError);
   const workflowCatalogOpen = Boolean(workflowCatalogRequest && workflowCatalogRequest.runtimeId === data.runtimeId
     && workflowCatalogRequest.sessionId === data.state?.sessionId && !navigationTarget && !settingsOpen
     && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
@@ -3488,6 +3492,7 @@ function App() {
         setFeedbackTarget(null);
         document.querySelector<HTMLButtonElement>(bridge.platform === 'darwin' ? '[data-menu="application"]' : '[data-menu="help"]')?.focus();
       }}/>}
+    {quick.panel}
     {sessionMove && <SessionMoveDialog session={sessionMove.session} preferences={data.preferences} platform={bridge?.platform}
       initialDestination={sessionMove.destination} onCancel={() => setSessionMove(null)}
       onConfirm={async destination => {
@@ -3929,6 +3934,7 @@ function App() {
             workspace={data.projectPath ?? data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)}
             workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
+            shortcuts={quick.home}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
             onOpenProject={() => void openProject()} onOpenChange={setProjectPickerOpen}/> : <div
               key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
@@ -4042,7 +4048,9 @@ function App() {
         </div>
         {awayFromBottom && <ScrollToBottomButton language={data.preferences.language} onClick={returnToBottom}/>}
         </ComposerContextBar>}
-        <ComposerMenu draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+        <ComposerMenu favorites={quick.favorites} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+          capabilityRevision={capabilityRevision}
+          draftSkills={data.draftId ? bridge?.draftSkills : undefined}
           scope={visibleSessionId ?? data.draftId ?? ''} disabled={composerToolsBlocked}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
           canAddFiles={attachments.length < MAX_ATTACHMENTS}
@@ -4616,10 +4624,12 @@ function App() {
         </section>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
+          favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
           currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId
-            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName } : undefined}/>
+            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName,
+              model: data.modelSelection || data.state.modelAvailabilityIssue ? undefined : data.state.model } : undefined}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
-        : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
+        : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} quickCommands={quick.visibility} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
         <ThemeSettings preferences={data.preferences} systemDark={systemDark} language={data.preferences.language} packs={data.themePacks}
           loadScene={bridge?.themeScene} loadPoster={bridge?.themePoster} onChange={patch => void setPreference(patch)}/>
         {!isMini && bridge && <>
@@ -4663,7 +4673,7 @@ function App() {
       {tab === 'import' && bridge ? <MigrationSettings bridge={bridge} language={data.preferences.language}
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
-      : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
+      : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
         applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
         onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
@@ -4710,7 +4720,7 @@ function App() {
           <label>{t('参数（JSON 数组）', 'Arguments (JSON array)')}<textarea value={mcpEdit.args} onChange={e => setMcpEdit({ ...mcpEdit, args: e.target.value })}/></label>
         </>}
         <label>{t('新增或替换环境变量（JSON）', 'Add or replace environment variables (JSON)')}<textarea value={mcpEdit.secrets} onChange={e => setMcpEdit({ ...mcpEdit, secrets: e.target.value })}/></label>
-        <label className="checkbox"><input type="checkbox" checked={mcpEdit.config.enabled !== false} onChange={e => setMcpEdit({ ...mcpEdit, config: { ...mcpEdit.config, enabled: e.target.checked } })}/>{t('启用', 'Enabled')}</label>
+        <label className="checkbox"><input type="checkbox" role="switch" checked={mcpEdit.config.enabled !== false} onChange={e => setMcpEdit({ ...mcpEdit, config: { ...mcpEdit.config, enabled: e.target.checked } })}/>{t('启用', 'Enabled')}</label>
         <button className="primary" onClick={() => void saveMcp()}>{t('保存', 'Save')}</button>
       </section>
     </div>}

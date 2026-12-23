@@ -11,7 +11,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
   binding: HostBinding | undefined, policies: PluginPermissions, options: {
     account?: import('../src/step-host-catalog').StepHostRoute & { id: string };
     workspace: string; agentWorkspace?: string; shared: boolean; textChoices?: TextChoice[];
-    current(): boolean; clear(): Promise<void>; invalidate(): void;
+    current(): boolean; clear(): Promise<void>; clearBackground(): Promise<void>; invalidate(): void;
     clearFiles?(area: 'data' | 'cache'): Promise<void>;
   }): Promise<PluginPermissionSnapshot> {
   const { account, workspace, agentWorkspace, shared, current } = options;
@@ -36,7 +36,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     for (const { id: entry, host } of entries) {
       if (!host) continue;
       for (const capability of host.permissions) {
-        if (capability.startsWith('agent.')) continue;
+        if (!capability.startsWith('account.') && !capability.startsWith('model.')) continue;
         const modelId = capability as PluginHostCapability;
         const models = capability.startsWith('account.') ? [''] :
           stepHostModels(modelId).filter(model => !stepHostUnavailable(modelId, account, model));
@@ -66,7 +66,8 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     const usage = policies.usage(owner);
     const revision = digest(JSON.stringify([owner, workspace, binding?.revision, account, rows, shared, usage.limits]));
     return { rows, usage, revision, shared, channel: account?.channel, region: account?.region,
-      storage: entries.some(entry => entry.host?.storage?.length) };
+      storage: entries.some(entry => entry.host?.storage?.length),
+      backgroundAdjustments: pkg.webui?.host?.permissions.includes('appearance.background.apply') === true };
   };
   if (!current()) throw new Error('capability:stale');
   const initial = snapshot();
@@ -83,7 +84,11 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
       break;
     }
     case 'budget': await policies.setLimits(owner, input.limits, valid); break;
-    case 'clear': options.invalidate(); await options.clear(); break;
+    case 'clear':
+      if (!initial.storage && !pkg.webui?.storage && !initial.backgroundAdjustments) throw new Error('capability:invalid-input');
+      if (initial.storage || pkg.webui?.storage) { options.invalidate(); await options.clear(); }
+      if (initial.backgroundAdjustments) await options.clearBackground();
+      break;
     case 'clear-data':
     case 'clear-cache':
       if (!pkg.webui?.storage || !options.clearFiles) throw new Error('capability:invalid-input');

@@ -1,5 +1,37 @@
 export interface ComposerCommand { name: string; description?: string; source?: string }
 
+export function discoveryToken(value: string, end: number) {
+  const before = value.slice(0, end);
+  const standard = /(^|\s)([@/])([^\s@/]*)$/u.exec(before);
+  if (standard) return { mode: standard[2] as '/' | '@', start: end - standard[3].length - 1, end, query: standard[3] };
+  // A skill expands only at the start of a prompt. Never displace another command.
+  if (/^\s*\//u.test(value)) return null;
+  const skill = /(?:^|[\s\p{Script=Han}，。！？：；（])\$((?!\d)[\p{L}\p{N}_.:-]*)$/u.exec(before);
+  if (!skill || /^[A-Z_][A-Z_0-9]*$/u.test(skill[1])) return null;
+  return { mode: '$' as const, start: end - skill[1].length - 1, end, query: skill[1] };
+}
+
+export function skillMatches(command: ComposerCommand, query: string) {
+  if (command.source !== 'skill' || !/^skill:\S+$/u.test(command.name)) return false;
+  const name = command.name.slice(6).toLowerCase();
+  if (!query || command.description?.toLowerCase().includes(query)) return true;
+  let from = 0;
+  for (const letter of query) {
+    const at = name.indexOf(letter, from);
+    if (at < 0) return false;
+    from = at + letter.length;
+  }
+  return true;
+}
+
+export function insertSkill(draft: string, start: number, end: number, keyword: string) {
+  const prefix = `${keyword} `;
+  const left = draft.slice(0, start);
+  const right = draft.slice(end);
+  const overlap = (!left || /\s$/u.test(left)) && right.startsWith(' ') ? 1 : 0;
+  return { text: prefix + left + right.slice(overlap), caret: prefix.length + left.length };
+}
+
 // The pinned runtime handles these commands in core, outside get_commands.
 const coreCommands: ComposerCommand[] = [
   { name: 'status', source: 'desktop', description: 'View current session, model, permissions and account' },

@@ -43,6 +43,9 @@ jobs:
           # Includes the Windows TCP-connect crash fix (nodejs/node#63620).
           node-version: 24.16.0
 
+      - name: Enable pnpm for nested upstream build scripts
+        run: corepack enable pnpm
+
       - name: Validate acceptance group
         id: validate
         env:

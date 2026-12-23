@@ -1,8 +1,8 @@
 {
   "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
-  "tree": "ae5bfddbd2d4e349bd9364ca3aee109a0d0cc1f2",
-  "sourceManifestSha256": "1230d8475d491d1a6452cb89a1ae3e74975620eac22857dc4e4505ca5677fd28",
-  "sourcesSha256": "54f3568da7e2b6920c72c35f5eaaf6b152c721769ab2660d2517a665cfe02f76",
+  "tree": "c286a972809cdcd71628025b9171f2cf8e46e36e",
+  "sourceManifestSha256": "80e6d5feb2dafa1a4aae90ab61695d58eb1620c8ec39c87b8302e2f957cef516",
+  "sourcesSha256": "dd2a3f48b810027e904175b77aba176a69e2e86cbfb5b4eaed8ce00da6db2e70",
   "patchIds": [
     "desktop-async-startup", "desktop-hooks-bridge",
     "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",

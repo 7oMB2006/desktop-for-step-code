@@ -33,7 +33,7 @@ test('successful file status cannot replace task evidence or hide skipped cases'
   assert.throws(() => checkTaskTap('host', tap.replace('# pass 1', '# pass 0')));
 });
 
-test('task gate runs before shared completion and candidate artifacts exclude profiles', () => {
+test('task gate runs before shared completion and task artifacts exclude profiles', () => {
   const read = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const workflow = read('windows-integration');
   const protocol = workflow.split('\n      - name: ').find(block => block.includes('id: protocol\n'));
@@ -41,6 +41,7 @@ test('task gate runs before shared completion and candidate artifacts exclude pr
   assert.ok(workflow.indexOf('ci-runtime-tasks.mjs --ci') < workflow.indexOf('id: shared\n'));
   const candidate = read('runtime-v030-candidate');
   assert.match(candidate, /DESKTOP_ACCEPTANCE_MODE: background\n +run: node scripts\/ci-runtime-tasks\.mjs --runtime-candidate .*dfsc-rehearsal\/package\/win-unpacked"/);
-  for (const [yaml, path] of [[workflow, 'Desktop/test-results/runtime-tasks/'], [candidate, 'runner.temp }}/dfsc-tasks/']])
-    assert.deepEqual(yaml.split('\n').filter(line => line.includes(path)).map(line => line.split(path)[1]), ['tasks.json']);
+  const taskArtifacts = (yaml, path) => yaml.split('\n').filter(line => line.includes(path)).map(line => line.split(path)[1]);
+  assert.deepEqual(taskArtifacts(workflow, 'Desktop/test-results/runtime-tasks/'), ['tasks.json', '*.tap']);
+  assert.deepEqual(taskArtifacts(candidate, 'runner.temp }}/dfsc-tasks/'), ['tasks.json']);
 });

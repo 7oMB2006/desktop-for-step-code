@@ -298,6 +298,7 @@ jobs:
             Desktop/test-results/ci-windows-${{ inputs.group }}-summary.md
             Desktop/test-results/upstream/*/upstream.json
             Desktop/test-results/runtime-tasks/tasks.json
+            Desktop/test-results/runtime-tasks/*.tap
             Desktop/test-results/cold-submission/results.json
             Desktop/test-results/resident-session-isolation/result.json
           if-no-files-found: ignore

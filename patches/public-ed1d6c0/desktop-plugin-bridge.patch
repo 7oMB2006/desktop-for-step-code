@@ -418,8 +418,41 @@ index 0000000000000000000000000000000000000000..a80d52556a38d871f9df14973cdce4c2
 +	if (input.action === "reject") return host.reject(input.requestId, input.cleanupConfirmed);
 +	return fail();
 +}
+diff --git a/packages/coding-agent/src/step/desktop-startup.ts b/packages/coding-agent/src/step/desktop-startup.ts
+index d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4..f2427a0b353732bdeda84566c54298c7b7d36252 100644
+--- a/packages/coding-agent/src/step/desktop-startup.ts
++++ b/packages/coding-agent/src/step/desktop-startup.ts
+@@ -204,6 +204,28 @@ export class DesktopStartup {
+ 		this.state.tools = tools.map((tool) => ({ ...tool }));
+ 		this.publish(true);
+ 	}
++	refreshDisabledTools(names: readonly string[]) {
++		if (this.disposed || this.state.discovery !== "ready") return;
++		const active = this.state.tools.filter((tool) => tool.status !== "disabled" || tool.hosted);
++		if (
++			active.length + names.length > 512 ||
++			new Set([...active.map((tool) => tool.name), ...names]).size !== active.length + names.length
++		) {
++			this.discoveryFailed();
++			return;
++		}
++		const previous = new Map(this.state.tools.map((tool) => [tool.name, tool]));
++		const now = Date.now();
++		this.state.tools = [
++			...active,
++			...names.map(
++				(name): DesktopToolStartup =>
++					previous.get(name) ?? { name, status: "disabled", toolCount: 0, startedAt: now, settledAt: now },
++			),
++		];
++		// Disabled declarations never join the executable catalog.
++		this.publish();
++	}
+ 	discoveryFailed() {
+ 		clearTimeout(this.discoveryTimer);
+ 		this.state.discovery = "failed";
 diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
-index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea73f1837d8 100644
+index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..bf08ce168e430f7404497551c6cda443a41aa40a 100644
 --- a/packages/coding-agent/src/step/mcp.ts
 +++ b/packages/coding-agent/src/step/mcp.ts
 @@ -22,8 +22,9 @@ import { requireLegacyRuntime } from "../core/resident-admission.ts";
@@ -501,10 +534,11 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  }
  
  /**
-@@ -756,21 +767,46 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -756,21 +767,50 @@ export function createStepMcpExtension(): ExtensionFactory {
  	return (pi: ExtensionAPI): void => {
  		let session: SessionMcpState | undefined;
  
+-		const publishStatuses = (state: SessionMcpState): void => {
 +		// The tool wrapper is bound before the permission dialog, earlier than activeCalls.
 +		pi.on("tool_execution_start", (event) => {
 +			if (!session?.desktop) return;
@@ -518,7 +552,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
 +			session?.admittedCalls.clear();
 +		});
 +
- 		const publishStatuses = (state: SessionMcpState): void => {
++		const publishStatuses = (state: SessionMcpState, disabledOnly = false): void => {
  			state.statuses.splice(
  				0,
  				state.statuses.length,
@@ -535,6 +569,10 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				...state.disabled.map((name): StepMcpStatus => ({ name, status: "disabled", toolCount: 0 })),
  			);
  			if (state.desktop && state.catalogListed && !state.controller.signal.aborted) {
++				if (disabledOnly) {
++					state.desktop.refreshDisabledTools(state.disabled);
++					return;
++				}
  				const previous = new Map(state.desktop.snapshot().tools.map((tool) => [tool.name, tool]));
  				state.desktop.discovered(
  					state.statuses.map(({ name, status, toolCount }) => {
@@ -548,7 +586,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  							status,
  							toolCount,
  							startedAt,
-@@ -794,12 +830,27 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -794,12 +834,27 @@ export function createStepMcpExtension(): ExtensionFactory {
  			pi.registerTools([], { remove: tools.map((tool) => remoteToolName(connection, tool)) });
  		};
  
@@ -579,7 +617,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			const starting = deadline ? AbortSignal.any([signal, deadline]) : signal;
  			const isCurrent = () => state.servers.get(item.name) === entry && !signal.aborted;
  			const setStatus = (status: StepMcpStatus) => {
-@@ -810,7 +861,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -810,7 +865,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  			};
  			// A desktop session owns its descendants until the resident host can prove shared ownership.
  			const leasedItem =
@@ -588,7 +626,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  					? {
  							...item,
  							owner: state.owner,
-@@ -818,6 +869,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -818,6 +873,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  							declaration: { ...item.declaration, shared: false },
  						}
  					: item;
@@ -596,7 +634,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			const lease = stepMcpPool.acquire(leasedItem, {
  				onToolsChanged: (tools) => {
  					const connection = entry.server;
-@@ -835,7 +887,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -835,7 +891,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  				onRefreshFailed: (error) => {
  					if (!isCurrent()) return;
  					const message = `MCP server '${item.name}' catalog refresh failed; keeping the previous tools: ${
@@ -605,7 +643,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  					}`;
  					// RPC has no transcript notice; settings and connector management read this status.
  					if (ctx.mode === "rpc") {
-@@ -867,6 +919,18 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -867,6 +923,18 @@ export function createStepMcpExtension(): ExtensionFactory {
  				done: Promise.resolve(),
  			};
  			state.servers.set(item.name, entry);
@@ -624,7 +662,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			publishStatuses(state);
  			const describe = (error: unknown) =>
  				describeMcpStartFailure({
-@@ -880,12 +944,12 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -880,12 +948,12 @@ export function createStepMcpExtension(): ExtensionFactory {
  					name: item.name,
  					status: "failed",
  					toolCount: 0,
@@ -641,7 +679,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			};
  			let releaseGate: () => void = () => undefined;
  			entry.ready = new Promise<void>((resolve) => {
-@@ -915,6 +979,11 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -915,6 +983,11 @@ export function createStepMcpExtension(): ExtensionFactory {
  					server.signal.throwIfAborted();
  					// Read after the yield: a refresh may have replaced the catalog meanwhile.
  					const tools = [...server.tools];
@@ -653,7 +691,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  					pi.registerTools(tools.map((tool) => createRemoteTool(server, tool)));
  					publishMcpToolOwners(state.owners, server, tools);
  					state.published.set(server, tools);
-@@ -927,7 +996,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -927,7 +1000,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  					if (signal.aborted) return;
  					await lease.release({ immediate: true });
  					// Recovery ended without a connection: keep the failure already reported.
@@ -662,7 +700,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				} finally {
  					releaseGate();
  				}
-@@ -940,28 +1009,41 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -940,28 +1013,41 @@ export function createStepMcpExtension(): ExtensionFactory {
  		 * is gone or changed, so nothing will lease this identity again. A
  		 * connection another session or the host still holds stays open.
  		 */
@@ -713,7 +751,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			if (action === "inspect") return "ready";
  			let fresh: DiscoveredServer[];
  			try {
-@@ -973,19 +1055,30 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -973,19 +1059,30 @@ export function createStepMcpExtension(): ExtensionFactory {
  					!fresh.every((item) => matches(item) && previous.some((entry) => entry.item.name === item.name))
  				)
  					return "unsupported";
@@ -748,7 +786,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			await settleServers(started);
  			if (!current()) return "unavailable";
  			return started.every((entry) => entry.status.status === "connected") ? "applied" : "failed";
-@@ -1004,15 +1097,17 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1004,15 +1101,17 @@ export function createStepMcpExtension(): ExtensionFactory {
  			const next = new Map(discovered.map((item) => [item.name, item]));
  			// Desktop owns plugin update admission. A sibling lane's reload must not change this
  			// lane's pinned plugin set on the next turn. Plain config servers still reconcile.
@@ -768,7 +806,16 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				const item = next.get(name);
  				if (!item) {
  					stopping.push(entry);
-@@ -1065,8 +1160,10 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1028,7 +1127,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			if (stopping.length === 0 && added.length === 0 && !disabledChanged) return;
+ 			for (const entry of stopping) if (!next.has(entry.item.name)) state.servers.delete(entry.item.name);
+ 			state.disabled = disabled;
+-			publishStatuses(state);
++			publishStatuses(state, stopping.length === 0 && added.length === 0);
+ 			// Withdraw a changed server's tools before its replacement registers the same names.
+ 			await Promise.all(stopping.map((entry) => stopServer(state, entry)));
+ 			if (state.controller.signal.aborted) return;
+@@ -1065,8 +1164,10 @@ export function createStepMcpExtension(): ExtensionFactory {
  				owner: getResidentProcessOwner(),
  				controller: new AbortController(),
  				servers: new Map(),
@@ -779,7 +826,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				statuses: [],
  				disabled: [],
  				listed: Promise.resolve(),
-@@ -1080,9 +1177,9 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1080,9 +1181,9 @@ export function createStepMcpExtension(): ExtensionFactory {
  				currentMcpToolOwners.set(ctx.sessionManager, state.owners);
  			}
  			const signal = state.controller.signal;
@@ -791,7 +838,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  					const run = state.reconciling.then(() => reloadPlugin(state, ctx, input));
  					state.reconciling = run.then(
  						() => undefined,
-@@ -1090,7 +1187,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1090,7 +1191,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  					);
  					return run;
  				});
@@ -800,7 +847,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			}
  			const discover = async () => {
  				// Finish mounting the interactive session before doing discovery or
-@@ -1111,7 +1208,61 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1111,7 +1212,61 @@ export function createStepMcpExtension(): ExtensionFactory {
  				const discovered = await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted());
  				if (signal.aborted) return;
  				state.disabled = disabledGlobalServerNames();
@@ -863,7 +910,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				state.catalogListed = true;
  				publishStatuses(state);
  			};
-@@ -1163,6 +1314,8 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1163,6 +1318,8 @@ export function createStepMcpExtension(): ExtensionFactory {
  			await state.startup;
  			await yieldToEventLoop();
  			await state.reconciling;
@@ -872,7 +919,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  			await Promise.all([...state.servers.values()].map((server) => server.done));
  			const releasing = [...state.servers.values()];
  			const closing = [...state.published];
-@@ -1188,6 +1341,40 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -1188,6 +1345,40 @@ export function createStepMcpExtension(): ExtensionFactory {
  
  const serverCloseTasks = new WeakMap<Client, Promise<void>>();
  
@@ -913,7 +960,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  function closeStepMcpServer(server: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
  	const existing = serverCloseTasks.get(server.client);
  	if (existing) return existing;
-@@ -1351,7 +1538,7 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+@@ -1351,7 +1542,7 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
  	}
  	for (const root of roots) {
  		for (const pluginDir of await listStepPluginDirectories(root)) {
@@ -922,7 +969,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  				requireLegacyRuntime("Desktop plugin hosting requires a dedicated CLI");
  			const parsed = await readStepPluginManifest(pluginDir);
  			if (!parsed.manifest) continue;
-@@ -1370,6 +1557,8 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+@@ -1370,6 +1561,8 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
  				if (!isRecord(value)) continue;
  				const name = `${parsed.manifest.id}${PLUGIN_SERVER_SEPARATOR}${serverName}`;
  				if (seen.has(name)) {
@@ -931,7 +978,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  					const global = globalServers.get(name);
  					if (
  						name === STEPPAGE_SERVER_NAME &&
-@@ -1625,6 +1814,17 @@ export async function connectStepMcpServer(
+@@ -1625,6 +1818,17 @@ export async function connectStepMcpServer(
  	abortSignal?.throwIfAborted();
  	const timeout = timeoutMs(input.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC);
  	const owner = input.owner ?? getResidentProcessOwner();
@@ -949,7 +996,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  	if (owner) {
  		if (owner !== getResidentProcessOwner()) throw new Error("Resident MCP owner changed");
  		checkResidentServer(input, owner);
-@@ -1636,6 +1836,9 @@ export async function connectStepMcpServer(
+@@ -1636,6 +1840,9 @@ export async function connectStepMcpServer(
  	let startupStderr: StartupStderr | undefined;
  	if (input.declaration.command) {
  		const env = resolveStepMcpEnvironment(input.declaration.env);
@@ -959,7 +1006,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  		let command = input.declaration.command;
  		const args = input.declaration.args;
  		if (input.name === STEPPAGE_SERVER_NAME && isManagedStepPageCommand(input.declaration, input.provision)) {
-@@ -1656,6 +1859,8 @@ export async function connectStepMcpServer(
+@@ -1656,6 +1863,8 @@ export async function connectStepMcpServer(
  				bundledNodeShim: process.env.STEPCODE_BUNDLED_NODE_SHIM,
  			});
  		}
@@ -968,7 +1015,7 @@ index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..9ff86c405bd7847077f68b5992b55ea7
  		const plan = planOwnedSpawn(command, args ?? [], { cwd, env }, owner);
  		const params = { command: plan.command, args: plan.args, cwd, env, stderr: "pipe" as const };
  		transport =
-@@ -2004,12 +2209,18 @@ function remoteToolDefinition(server: ConnectedServer, remote: McpTool) {
+@@ -2004,12 +2213,18 @@ function remoteToolDefinition(server: ConnectedServer, remote: McpTool) {
  			params: unknown,
  			signal: AbortSignal | undefined,
  		): Promise<AgentToolResult<unknown>> => {
@@ -2212,6 +2259,48 @@ index 0000000000000000000000000000000000000000..fe5ad0d4c297bf93229856bbb171a785
 +	await appendFile(path.join(f.pkg, "agents", "reviewer.md"), "\ntampered\n");
 +	await expect(f.verify()).rejects.toThrow(/changed/u);
 +});
+diff --git a/packages/coding-agent/test/desktop-startup.test.ts b/packages/coding-agent/test/desktop-startup.test.ts
+index 1babd6431cde737e261ab9641d55fbf375342983..ab7a43eb03a4909d356b7667bb530bc2a736d8e0 100644
+--- a/packages/coding-agent/test/desktop-startup.test.ts
++++ b/packages/coding-agent/test/desktop-startup.test.ts
+@@ -221,6 +221,37 @@ test("actual AgentSession keeps its loop, steering and follow-up usable after op
+ 	expect(f.startup.snapshot().tools[0].status).toBe("failed");
+ 	f.startup.dispose();
+ });
++test("disabled declaration changes preserve an in-flight admission and receipt", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	const optional = { name: "optional", status: "failed" as const, toolCount: 0, startedAt: Date.now() };
++	f.startup.discovered([optional]);
++	const catalogRevision = f.startup.snapshot().catalogRevision;
++	const command = { type: "prompt", message: "queued task" };
++	const receipt = f.startup.authorize({
++		...f.identity(),
++		catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["optional"],
++	});
++	const admission = acquireExecutionAdmission(f.owner);
++	f.startup.refreshDisabledTools(["newly_disabled"]);
++	expect(f.startup.snapshot().tools).toEqual([
++		optional,
++		expect.objectContaining({ name: "newly_disabled", status: "disabled" }),
++	]);
++	expect(f.startup.snapshot().catalogRevision).toBe(catalogRevision);
++	expect(() => admission.verify()).not.toThrow();
++	withStartupSubmission({ ...command, startupApproval: receipt }, () => acquireExecutionAdmission(f.owner).verify());
++	f.startup.refreshDisabledTools([]);
++	expect(f.startup.snapshot().tools).toEqual([optional]);
++	expect(() => admission.verify()).not.toThrow();
++	f.startup.refreshDisabledTools(["optional"]);
++	expect(() => admission.verify()).toThrow("STARTUP_NOT_READY");
++	f.startup.dispose();
++});
+ test("catalog changes invalidate an in-flight admission and old epochs cannot authorize the replacement", () => {
+ 	const f = fixture();
+ 	f.startup.bind(f.identity());
 diff --git a/packages/coding-agent/test/step-plugins.test.ts b/packages/coding-agent/test/step-plugins.test.ts
 index 95edb9e71eab11e01790374399c1620ee5f07cc7..5c270b892086ece865e2d0ae6873a007aa65cd5b 100644
 --- a/packages/coding-agent/test/step-plugins.test.ts

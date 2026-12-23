@@ -133,6 +133,8 @@ class ResidentLane {
     const { env } = input;
     const ack = await this.host.control({
       op: 'open', ...this.addressing, job: this.job, cwd: input.cwd, sessionFile: input.sessionFile,
+      ...(input.subagentApproval === true && !input.remote && env.DFSC_HOOK_BRIDGE_V1 === '1'
+        ? { subagentApproval: true } : {}),
       sessionId: input.sessionFile ? undefined : input.sessionId,
       startup: { runtimeId: input.runtimeId, configurationRevision: env.DFSC_CONFIGURATION_REVISION },
       launch: {

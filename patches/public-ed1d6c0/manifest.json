@@ -1,0 +1,74 @@
+{
+  "upstreamCommit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
+  "upstreamTree": "5b1fd18c1db596966bf7ca14d5f143eafe3800be",
+  "lockfileSha256": "7300f8b8d1114131bb13bdd7c17f6aed2264a4fb822e37532d2d1093b1427e9a",
+  "evaluationPatchIds": [
+    "desktop-async-startup", "desktop-hooks-bridge", "desktop-resident-executor-v1",
+    "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",
+    "desktop-custom-subagents", "desktop-subagent-display-names", "desktop-plugin-subagent-authority",
+    "desktop-background-reply", "desktop-background-command-state", "desktop-background-task-rpc-v1",
+    "desktop-task-resources-v1", "desktop-cli-task-jobs-v1", "desktop-cron-state",
+    "desktop-cron-session-ownership-v1", "desktop-cron-management-beta", "desktop-cron-recovery",
+    "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
+    "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
+    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload"
+  ],
+  "patchFile": "desktop-foundation.patch",
+  "patchSha256": "03f824941873caa37b6a05fb7c6500e4972a8cd1b41ed1de4e246eaee36d6cb7",
+  "patchedTree": "6cd9152d2adec22bb8e27aaa80ac9bad05c48d61",
+  "sessionHooks": {
+    "patchFile": "desktop-session-hooks.patch",
+    "patchSha256": "c36f7346cc4c3e343ad3de33b2d0bf850f4630b397126ddad51aa1e88836b0b6",
+    "patchedTree": "fb643990b2b134e6340ae1fcf297883e42baea0c"
+  },
+  "asyncStartup": {
+    "patchFile": "desktop-async-startup.patch",
+    "patchSha256": "08a78ecb664ca405791b53e7def97bda175d1beb83fe34d58986147022c2abce",
+    "patchedTree": "7bd3cecadf3371da3ba7b8007ac822cd4f7f4c55"
+  },
+  "resident": {
+    "patchFile": "desktop-resident.patch",
+    "patchSha256": "6e7af1308046d7dbdefa86ef5c2d2bcc184ee463ad3023014462e7702b7920c5",
+    "patchedTree": "16f6a36bfc9a9440bd45f0870ebb4c24548de319"
+  },
+  "delegation": {
+    "patchFile": "desktop-delegation.patch",
+    "patchSha256": "87fce96c604a98ff737f825d36e7436ae45b24937c0533966c53c3c7d05d4e78",
+    "patchedTree": "c657dffc2783a24b54651c86c84ec45358a99312"
+  },
+  "tasks": {
+    "patchFile": "desktop-tasks.patch",
+    "patchSha256": "8307465c102872e0d5f6b6cbae27f405987ba1509c6d050bb95c6155da7c41e4",
+    "patchedTree": "f0e4ae8846c9c6db6866b8fcd0ae85049119de4c"
+  },
+  "interactions": {
+    "patchFile": "desktop-interactions.patch",
+    "patchSha256": "dd0e26fadb1a7b9260629fa93a39c62364e655b9ff34cbbbaf26b68b7432937d",
+    "patchedTree": "4e83eafaca0908de535c2a9e4668b18d8b1959e6"
+  },
+  "storage": {
+    "patchFile": "desktop-storage.patch",
+    "patchSha256": "76109bbe701eb7de977751463be80e4cc63668f07b3135f9f0e72e352ef70e69",
+    "patchedTree": "b09d74b9b6406a997e612b8fa76680093dd793e5"
+  },
+  "usage": {
+    "patchFile": "desktop-usage.patch",
+    "patchSha256": "0dd32631c653946ec30fdf4a8742e4abb50c3fe9a11c2b2ec607a5644b53ff04",
+    "patchedTree": "b7817b40c471ccd0027f264073bc6ab9cf701725"
+  },
+  "models": {
+    "patchFile": "desktop-models.patch",
+    "patchSha256": "65de54188c151b4959de0ada33fd54e9e657f14698b63ba2c1ba4315c9675e6e",
+    "patchedTree": "4ecb2a379c3925c78e6d07f29afa0f9f477b6211"
+  },
+  "web": {
+    "patchFile": "desktop-web.patch",
+    "patchSha256": "f5b229dd0ef54d71aae301d6cc86251dc4281560056a81b23097d022149a5cd7",
+    "patchedTree": "a0d03fd651429f9d1231412aed67bd817d6d4181"
+  },
+  "pluginBridge": {
+    "patchFile": "desktop-plugin-bridge.patch",
+    "patchSha256": "54289bb4fa84a467ab14081497c913ac3e328790768b10a667adf64a73cba06f",
+    "patchedTree": "ae5bfddbd2d4e349bd9364ca3aee109a0d0cc1f2"
+  }
+}

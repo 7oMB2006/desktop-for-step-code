@@ -6,25 +6,42 @@ import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { assertStagingNodeVersion } from './staging-node-version.mjs';
 import { buildRemoteAdapter } from './build-remote-adapter.mjs';
-import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
+import { candidateRuntimeBaseline, defaultRuntimeBaseline, evaluationRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline, rollbackRuntimeBaseline, windowsReleaseBaseline } from './runtime-baseline.mjs';
+import { sha256Tree } from './verification-artifacts.mjs';
 import { buildWindowsHookJob } from './build-windows-hook-job.mjs';
 import { buildWindowsResidentJob, buildWindowsWorkerRead, buildWindowsWorkerEdit } from './build-windows-resident-job.mjs';
 
-const upstream = resolve(process.argv[2] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
-const runtime = resolve(process.argv[3] ?? 'runtime');
+const args = process.argv.slice(2);
+const ciDefault = args[0] === '--ci-default';
+const rollback = args[0] === '--rollback-v018';
+const releaseRehearsal = args[0] === '--rehearse-v030';
+if (ciDefault && args.length !== 1) throw new Error('CI default staging takes no source or output overrides');
+if ((rollback || releaseRehearsal) && (process.platform !== 'win32' || process.arch !== 'x64' || args.length !== 3
+  || !isAbsolute(args[1]) || !isAbsolute(args[2]) || basename(args[2]) !== 'runtime'))
+  throw new Error(`Use ${args[0]} <absolute ${rollback ? 'v018' : 'v030'} checkout> <new absolute runtime directory> on Windows x64`);
+if (ciDefault || rollback || releaseRehearsal) args.shift();
+if (args.length > 2 || args.some(arg => arg.startsWith('--'))) throw new Error('Unexpected runtime staging arguments');
+const upstream = resolve(args[0] ?? (ciDefault ? '../Step-Code' : process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code'));
+const runtime = resolve(args[1] ?? 'runtime');
 if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
-const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline();
+const selected = ciDefault ? defaultRuntimeBaseline : rollback ? rollbackRuntimeBaseline : releaseRehearsal ? windowsReleaseBaseline : undefined;
+const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline(selected,
+  { allowEvaluation: !selected, allowCandidate: !selected, releaseRehearsal });
+const evaluation = baseline === evaluationRuntimeBaseline;
+const candidate = baseline === candidateRuntimeBaseline;
+const release = baseline === windowsReleaseBaseline;
+const layered = evaluation || candidate || release;
 const platformManifest = integrationManifest.platforms?.[process.platform];
 const PINNED_COMMIT = integrationManifest.commit;
-const isolatedBaseline = baseline !== defaultRuntimeBaseline;
+const isolatedBaseline = rollback || releaseRehearsal || baseline !== defaultRuntimeBaseline;
 if (isolatedBaseline) {
   const localRuntime = resolve('runtime');
   const beneath = (root, path) => {
     const suffix = relative(root, path);
     return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`);
   };
-  if (!process.argv[3] || beneath(localRuntime, runtime)) {
+  if (!args[1] || beneath(localRuntime, runtime)) {
     throw new Error('Pass a new, explicit runtime output directory for a non-default baseline');
   }
   const actualLocalRuntime = await realpath(localRuntime).catch(error => {
@@ -33,6 +50,9 @@ if (isolatedBaseline) {
   });
   const actualOutput = join(await realpath(dirname(runtime)), basename(runtime));
   if (beneath(actualLocalRuntime, actualOutput)) throw new Error('Non-default staging must not modify the default runtime');
+  if ((layered || rollback) && (beneath(await realpath(resolve(import.meta.dirname, '../..')), actualOutput)
+    || beneath(await realpath(upstream), actualOutput)))
+    throw new Error('Isolated runtime staging requires a directory outside both checkouts');
   const exists = await lstat(runtime).then(() => true, error => {
     if (error.code !== 'ENOENT') throw error;
     return false;
@@ -45,6 +65,13 @@ if (commit !== PINNED_COMMIT) {
   throw new Error(`Step Code source does not match the pinned Desktop baseline: source is at ${commit}, pinned is ${PINNED_COMMIT}; check out the pinned commit and reapply ${patchFile}`);
 }
 assertStagingNodeVersion(process.version, process.platform);
+const verifyLayers = () => execFileSync(process.execPath,
+  [resolve(import.meta.dirname, '../..', dirname(patchFile), 'replay.mjs'), upstream, '--verify'],
+  { stdio: 'inherit', windowsHide: true });
+if (layered) {
+  if (process.version !== 'v24.16.0') throw new Error('Layered runtime staging requires Node 24.16.0');
+  verifyLayers();
+}
 // The manifest advertises the patch set below, so staging must prove the sources are
 // actually patched instead of trusting the working tree. `pnpm package` never applies the
 // patch itself; CI does it separately, and an unpatched checkout staged locally would
@@ -52,8 +79,9 @@ assertStagingNodeVersion(process.version, process.platform);
 const patchedFiles = Object.entries({ ...integrationManifest.patchedSources, ...platformManifest?.patchedSources })
   // Full paths distinguish core/extensions/types.ts from session-import/types.ts.
   .map(([relative, expected]) => [relative, relative, expected]);
-const patchedSourceHashes = {};
-for (const [name, relative, expected] of patchedFiles) {
+// Full replay checks the inventory against both Git trees and the entire working tree.
+const patchedSourceHashes = layered ? integrationManifest.patchedSources : {};
+for (const [name, relative, expected] of layered ? [] : patchedFiles) {
   // hash-object applies the repository's own attribute filters (upstream pins
   // `* text=auto eol=lf`), so the check tolerates any line ending a checkout
   // produced instead of rejecting a correctly patched tree.
@@ -73,7 +101,12 @@ else {
     const previous = await readFile(join(runtime, 'manifest.json'), 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
-    if (!previous || JSON.parse(previous).commit !== PINNED_COMMIT) {
+    const prior = previous && JSON.parse(previous);
+    if (!prior || prior.commit !== PINNED_COMMIT || prior.evaluationOnly !== undefined || prior.runtimeCandidate !== undefined
+      || prior.dailyCandidate !== undefined || prior.releaseRehearsal !== undefined || prior.patchedTree !== undefined
+      || prior.runtimeRelease !== (release ? baseline : undefined)
+      || (release ? prior.tree !== integrationManifest.tree
+        : prior.windowsResidentJobSha256 !== undefined || prior.taskResourceHelperSha256 !== undefined)) {
       throw new Error('Runtime directory belongs to a different or unknown baseline; stage into a new directory or use a fresh checkout');
     }
     for (const target of [join(runtime, 'step'), join(runtime, 'step/dist')]) {
@@ -90,11 +123,17 @@ const source = join(upstream, 'packages/coding-agent');
 // loop code first; the CLI's bundle helper does not rebuild these packages.
 const npmEntry = resolve(dirname(process.execPath), process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
 await readFile(npmEntry);
-if (integrationManifest.patchIds?.includes('desktop-hooks-bridge')) {
-  execFileSync(process.execPath, [npmEntry, '--prefix', join(upstream, 'packages/agent-core'), 'run', 'build'],
-    { cwd: upstream, stdio: 'inherit' });
+if (layered) {
+  // The public workspace builds providers offline, then the dependencies and split CLI in order.
+  execFileSync(process.execPath, [npmEntry, 'run', 'build:workspace'], { cwd: upstream, stdio: 'inherit', windowsHide: true });
+  verifyLayers();
+} else {
+  if (integrationManifest.patchIds?.includes('desktop-hooks-bridge')) {
+    execFileSync(process.execPath, [npmEntry, '--prefix', join(upstream, 'packages/agent-core'), 'run', 'build'],
+      { cwd: upstream, stdio: 'inherit' });
+  }
+  execFileSync(process.execPath, [npmEntry, '--prefix', source, 'run', 'build'], { cwd: upstream, stdio: 'inherit' });
 }
-execFileSync(process.execPath, [npmEntry, '--prefix', source, 'run', 'build'], { cwd: upstream, stdio: 'inherit' });
 for (const worker of ['activity-worker.js', 'session-index-worker.js', 'image-resize-worker.js']) {
   // Worker URLs are relative to their owning bundle chunk, not always the root.
   await readFile(join(source, 'dist/bundle/chunks', worker)).catch(error => {
@@ -153,8 +192,11 @@ const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
 await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);
 const windowsHookJobSha256 = process.platform === 'win32'
   ? await buildWindowsHookJob(join(runtime, 'windows-hook-job.exe'), windowsRuntimeJob) : undefined;
-const windowsResidentJobSha256 = baseline === residentRuntimeBaseline
+// Dedicated CLI task Jobs use this helper too, without enabling the Resident executor.
+const windowsResidentJobSha256 = baseline === residentRuntimeBaseline || layered
   ? await buildWindowsResidentJob(join(runtime, 'windows-resident-job.exe')) : undefined;
+const taskResourceHelperSha256 = layered
+  ? await buildWindowsResidentJob(join(runtime, 'windows-task-resources.exe'), resolve('electron/windows-task-resources.cs')) : undefined;
 await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
   bundle: true, platform: 'node', format: 'esm', target: 'node24' });
 await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
@@ -215,8 +257,19 @@ for (const name of ['jiti', '@silvia-odwyer/photon-node']) {
 const patchIds = integrationManifest.patchIds ?? ['windows-build', 'desktop-auth-exports', 'desktop-memory-auth', 'subagent-child-env', 'desktop-summary-rpc', 'desktop-plan-review', 'desktop-clarification-beta', 'desktop-cron-state', 'desktop-cron-management', 'desktop-plugin-management', 'desktop-cron-recovery', 'desktop-cron-management-beta', 'desktop-cron-recovery-guard', 'desktop-session-import', 'desktop-session-cron-scope', 'desktop-auto-resume-origin', 'desktop-background-lifecycle', 'desktop-background-control', 'desktop-btw', 'desktop-template-input', 'desktop-subagent-redaction', 'desktop-background-reply', 'desktop-completion-review', 'desktop-mcp-credential-isolation', 'desktop-plugin-host-launch', 'desktop-ultra-effort', 'desktop-workflow-role', 'desktop-async-startup', 'desktop-plugin-mcp-reload', 'desktop-subagent-role-models', 'desktop-subagent-session-privacy'];
 if (baseline === 'v017') patchIds.push('desktop-gemini-api', 'desktop-web-search');
 await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstreamCommits: (integrationManifest.upstream?.commits ?? []).map(entry => entry.sha),
+  ...(evaluation ? { evaluationOnly: true } : candidate ? { runtimeCandidate: baseline } : {}),
+  ...(release ? { runtimeRelease: baseline, releaseRehearsal: releaseRehearsal || undefined } : {}),
+  ...(layered ? { tree: integrationManifest.tree, patchSha256: integrationManifest.patches,
+    lockfileSha256: integrationManifest.lockfileSha256, taskResourceHelperSha256 } : {}),
+  payloadSha256: layered || process.platform === 'win32' && baseline === rollbackRuntimeBaseline
+    ? await sha256Tree(runtime, { excludeManifest: true }) : undefined,
   platform: process.platform, arch: process.arch, node: process.version, nodeSha256, windowsHookJobSha256, windowsResidentJobSha256,
   windowsWorkerReadSha256, windowsWorkerEditSha256, workerRestrictedSha256, workerCasesSha256,
   entry: 'step/dist/bundle/step.js',
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
+if (rollback || release) {
+  const { checkWindowsRuntime } = await import('./release-runtime.mjs');
+  await checkWindowsRuntime(runtime, baseline, { releaseRehearsal });
+  console.log(`Verified ${rollback ? 'v018 rollback control' : 'v030 Windows runtime'} SHA256: ${await sha256Tree(runtime)}`);
+}
 console.log(`Staged Step Code ${commit} with ${process.version}`);

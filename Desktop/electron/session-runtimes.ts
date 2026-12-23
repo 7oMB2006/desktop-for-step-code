@@ -35,6 +35,8 @@ import type { PluginUpdateRestorationFailure } from '../src/plugin-update';
 import type { MobilePermissionInteraction } from './web-remote-permission';
 
 export interface BoundRuntimeStart {
+  /** Explicit host capability, never inferred from a model request or project config. */
+  subagentApproval?: boolean;
   node: string;
   entry: string;
   cwd: string;

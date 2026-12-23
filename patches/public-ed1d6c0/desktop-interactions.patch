@@ -1,0 +1,1774 @@
+diff --git a/apps/cli/src/bootstrap/resident-desktop.ts b/apps/cli/src/bootstrap/resident-desktop.ts
+index bbdfd6c7237c94c27b6e9a2ca3afceb035baab1b..f5d0e4167a1395dfc2ab0ac140bb59eff0669896 100644
+--- a/apps/cli/src/bootstrap/resident-desktop.ts
++++ b/apps/cli/src/bootstrap/resident-desktop.ts
+@@ -54,6 +54,8 @@ export function residentDesktopArgs(launch: DesktopResidentLaunch): string[] {
+ 		...(launch.playwrightPreview ? ["desktop_playwright"] : []),
+ 	];
+ 	return [
++		"--desktop-plan-review",
++		"--desktop-clarification",
+ 		"--append-system-prompt",
+ 		launch.systemPolicy,
+ 		...allowed.flatMap((name) => ["--tool-override", `${name}=allow`]),
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index b9595d2d6b4a5fbd1faca5a1ff7e3e566e3ef55a..44e67e7abd9002eea47c373bb7d550e32526b5ae 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -59,6 +59,7 @@ Features connect through existing extension and session-event interfaces. Reuse
+ 
+ - The Desktop candidate's Resident endpoint owns one session, never process stdin, signals or exit. Preserve its immutable binding, per-session MCP and approval routing, and require native Job retirement before releasing a writer claim.
+ - Desktop task actions require live session, endpoint generation and registration identity; never stop by a caller-supplied PID. Desktop durable Cron additionally requires trust, a matching session file and revision checks under the store lock. Leave unowned rows untouched.
++- Desktop plan decisions belong to the exact proposed snapshot. Keep structured clarification tied to the originating tool call, BTW transient and tool-free, and automatic completion review single-use with fresh admission. Preserve native prompt undo separately from Desktop presentation metadata.
+ - A resident child owns a different manager, history and Job. Keep Workflow mounts on that manager, and require the parent's active Desktop ticket for interactive approvals. Never fall back to a generic confirmation when a Desktop binding is missing or expired.
+ 
+ - Do not turn app hooks into reverse dependencies on the CLI.
+diff --git a/packages/coding-agent/docs/rpc.md b/packages/coding-agent/docs/rpc.md
+index f94b627aad57a589cb41a0912e80cdb9b9265155..327aaf3531ab847996e4d5604a9025fa59899ed5 100644
+--- a/packages/coding-agent/docs/rpc.md
++++ b/packages/coding-agent/docs/rpc.md
+@@ -51,6 +51,27 @@ With `DESKTOP_CRON_STATE=1`, `desktop_cron` requires `sessionId` and an action
+ `sessionId`, the reviewed `revisions` and an optional `before` deadline.
+ See [scheduled execution](scheduled-execution.md) for recovery boundaries.
+ 
++Desktop main RPC workers opt into `--desktop-plan-review` and
++`--desktop-clarification`. Plan uses `select` then optional `input` (240 s
++each); the pending proposal is recorded before the wait. Approval requires
++the same leaf, active plan, path and content hash. Clarification uses one
++untimed `input` carrying the real tool call ID and normalized questions.
++Reply with an ordered JSON array of `{id,value,wasCustom}`. The runtime
++derives option labels. Discard dialogs on `extension_ui_cancel`.
++
++`desktop_btw` actions: `ask` with `sessionId`, `scopeId`, `requestId` and
++`question`, `cancel` with both scope and request IDs, `clear` with scope ID.
++Only `desktop_btw` events report this transient, tool-free stream. Main
++`abort` does not cancel it. A new binding discards the side history.
++
++`get_state.desktopCompletionReview: 1` supports `prompt.completionReview: true`
++for one idle main task. `desktop_completion_review_skip` suppresses a pending
++review; `abort` cancels the task. Observe `desktop_completion_review` events
++through terminal status, not the original `agent_end`. The extension-origin
++review requires fresh execution admission and does not repeat automatically.
++Desktop template messages retain the submitted line in `desktopInput`
++(`version: 1`, `text`) while model content stays expanded.
++
+ - **Commands**: JSON objects sent to stdin, one per line
+ - **Responses**: JSON objects with `type: "response"` indicating command success/failure
+ - **Events**: Agent events streamed to stdout as JSON lines
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 414778d9b6823505255789f52e7381da6c483cb8..cdd2e23066dd11d839149a9eae71f39e7e1e0f22 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -265,6 +265,13 @@ export {
+ } from "../utils/skill-block.ts";
+ export type { AgentRunFailure, GuardStopReason } from "./run-failure.ts";
+ 
++function desktopTemplateInput(original: string | undefined, expanded: string) {
++	// Preserve presentation provenance without replacing the model's expanded input.
++	return process.env.STEP_CLIENT === "desktop-for-step-code" && original?.startsWith("/") && original !== expanded
++		? { desktopInput: { version: 1 as const, text: original } }
++		: {};
++}
++
+ /** Session-specific events that extend the core AgentEvent */
+ export type AgentSessionEvent =
+ 	| Exclude<AgentEvent, { type: "agent_end" }>
+@@ -2829,7 +2836,18 @@ export class AgentSession {
+ 					// The pre-expansion line this prompt carried, for `/undo`. A
+ 					// state-only entry: it never enters model context.
+ 					const original = this._promptInputOriginals.get(event.message);
+-					if (original) this.sessionManager.appendCustomEntry(PROMPT_INPUT_TYPE, { entryId, text: original.text });
++					if (original) {
++						// Desktop's /init extension replaces its private instructions at message_end.
++						// Undo must restore the command, not a second copy of the hidden template.
++						const desktopInit =
++							process.env.STEP_CLIENT === "desktop-for-step-code" &&
++							original.text.startsWith("Desktop project AI instructions (/init).\n") &&
++							contentText(event.message.content, "") === "/init";
++						this.sessionManager.appendCustomEntry(PROMPT_INPUT_TYPE, {
++							entryId,
++							text: desktopInit ? "/init" : original.text,
++						});
++					}
+ 					this._trace.onUserMessagePersisted(entryId, contentText(event.message.content, ""), AUTO_RESUME_PROMPT);
+ 				}
+ 				// The entry id lets a later recovery message name the turn it answers.
+@@ -4552,6 +4570,11 @@ export class AgentSession {
+ 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+ 			}
+ 
++			const originalInput =
++				expandedText !== currentText && options?.source !== "extension" ? originalInputText : undefined;
++			// A system prompt must not turn into a queued user message while input handlers run.
++			if (options?.customMessage && (this.isStreaming || this.hasPendingUserDecision))
++				throw new Error("System-origin prompt lost its idle session.");
+ 			// If streaming, queue via steer() or followUp() based on option
+ 			if (this.isStreaming) {
+ 				if (!options?.streamingBehavior) {
+@@ -4566,6 +4589,7 @@ export class AgentSession {
+ 						options?.source,
+ 						skills,
+ 						options?.desktopHookOrigin ?? forwardedBy?.origin,
++						originalInput,
+ 						options?.desktopHookQueueReceipt,
+ 						admission,
+ 					);
+@@ -4576,6 +4600,7 @@ export class AgentSession {
+ 						options?.source,
+ 						skills,
+ 						options?.desktopHookOrigin ?? forwardedBy?.origin,
++						originalInput,
+ 						options?.desktopHookQueueReceipt,
+ 						admission,
+ 					);
+@@ -4594,6 +4619,7 @@ export class AgentSession {
+ 					options.source,
+ 					skills,
+ 					options.desktopHookOrigin ?? forwardedBy?.origin,
++					originalInput,
+ 					options.desktopHookQueueReceipt,
+ 					admission,
+ 				);
+@@ -4649,6 +4675,7 @@ export class AgentSession {
+ 				: {
+ 						role: "user",
+ 						content: userContent,
++						...desktopTemplateInput(originalInput, expandedText),
+ 						...(skills?.length ? { skills } : {}),
+ 						timestamp: Date.now(),
+ 					};
+@@ -4944,7 +4971,7 @@ export class AgentSession {
+ 		const expanded = this._expandSkillCommands(text);
+ 		const expandedText = expandPromptTemplate(expanded.text, [...this.promptTemplates]);
+ 
+-		await this._queueSteer(expandedText, images, undefined, expanded.skills, origin);
++		await this._queueSteer(expandedText, images, undefined, expanded.skills, origin, text);
+ 	}
+ 
+ 	/**
+@@ -4962,7 +4989,7 @@ export class AgentSession {
+ 		const expanded = this._expandSkillCommands(text);
+ 		const expandedText = expandPromptTemplate(expanded.text, [...this.promptTemplates]);
+ 
+-		await this._queueFollowUp(expandedText, images, undefined, expanded.skills, origin);
++		await this._queueFollowUp(expandedText, images, undefined, expanded.skills, origin, text);
+ 	}
+ 
+ 	/**
+@@ -5093,6 +5120,7 @@ export class AgentSession {
+ 		source?: InputSource,
+ 		skills?: SkillInvocation[],
+ 		origin?: DesktopHookOrigin,
++		originalInput?: string,
+ 		receipt?: string,
+ 		admission = acquireExecutionAdmission(this.sessionManager),
+ 	): Promise<void> {
+@@ -5106,6 +5134,7 @@ export class AgentSession {
+ 		const message: AgentMessage = {
+ 			role: "user",
+ 			content,
++			...desktopTemplateInput(originalInput, text),
+ 			...(skills?.length ? { skills } : {}),
+ 			timestamp: Date.now(),
+ 		};
+@@ -5123,6 +5152,7 @@ export class AgentSession {
+ 		source?: InputSource,
+ 		skills?: SkillInvocation[],
+ 		origin?: DesktopHookOrigin,
++		originalInput?: string,
+ 		receipt?: string,
+ 		admission = acquireExecutionAdmission(this.sessionManager),
+ 	): Promise<void> {
+@@ -5136,6 +5166,7 @@ export class AgentSession {
+ 		const message: AgentMessage = {
+ 			role: "user",
+ 			content,
++			...desktopTemplateInput(originalInput, text),
+ 			...(skills?.length ? { skills } : {}),
+ 			timestamp: Date.now(),
+ 		};
+diff --git a/packages/coding-agent/src/features/plan-mode-tools.ts b/packages/coding-agent/src/features/plan-mode-tools.ts
+index ff2b28bb294b1a50a4178aca989b6a9f41a02692..c91e6ff7e603ba7a7da6ecc5c66c51d7ce2de9d3 100644
+--- a/packages/coding-agent/src/features/plan-mode-tools.ts
++++ b/packages/coding-agent/src/features/plan-mode-tools.ts
+@@ -156,7 +156,11 @@ async function reviewPlanInteractively(
+ }
+ 
+ /** Register exit_plan_mode against the given controller. */
+-export function registerPlanModeTools(pi: ExtensionAPI, planMode: StepPlanModeController): void {
++export function registerPlanModeTools(
++	pi: ExtensionAPI,
++	planMode: StepPlanModeController,
++	desktopReview = () => false,
++): void {
+ 	pi.registerTool({
+ 		name: "exit_plan_mode",
+ 		label: "Exit plan mode",
+@@ -206,7 +210,10 @@ export function registerPlanModeTools(pi: ExtensionAPI, planMode: StepPlanModeCo
+ 				// Who owns the decision, not what carries it. A host that draws the
+ 				// proposal has a person answering, whatever transport it uses; without
+ 				// that surface the caller owns approval.
+-				approvalSource: ctx.planReviewSurface || (ctx.mode !== "rpc" && ctx.hasUI) ? "user" : "external",
++				approvalSource:
++					(ctx.mode === "rpc" && desktopReview()) || ctx.planReviewSurface || (ctx.mode !== "rpc" && ctx.hasUI)
++						? "user"
++						: "external",
+ 				outcome,
+ 				...(feedback === undefined ? {} : { feedback }),
+ 				...(waitingForUserMs === undefined ? {} : { waitingForUserMs }),
+@@ -216,6 +223,65 @@ export function registerPlanModeTools(pi: ExtensionAPI, planMode: StepPlanModeCo
+ 			// until an explicit decision; one that cannot clears it on the caller's
+ 			// next message, which is the only channel it has. The terminal dialog
+ 			// answers in-process, so it never records one.
++			if (ctx.mode === "rpc" && desktopReview()) {
++				// Keep Desktop's existing drawer transport, but persist the native
++				// decision barrier before waiting, including after dismissal/restart.
++				planMode.recordPendingProposal(planHash);
++				const leafId = ctx.sessionManager.getLeafId();
++				const unchanged = (): boolean => {
++					try {
++						return (
++							!signal?.aborted &&
++							planMode.isPlanModeActive() &&
++							ctx.sessionManager.getLeafId() === leafId &&
++							planMode.resolvePlanFilePath(ctx) === planFilePath &&
++							hashPlanContents(readPlanContents(planFilePath)) === planHash
++						);
++					} catch {
++						return false;
++					}
++				};
++				const choices = ["Approve plan", "Request refinements", "Keep planning"];
++				const startedAt = Date.now();
++				const choice = await ctx.ui.select(`Desktop Plan review\n${planFilePath}\n\n${planContents}`, choices, {
++					signal,
++					timeout: 240000,
++				});
++				waitingForUserMs = Math.max(0, Date.now() - startedAt);
++				if (!unchanged()) {
++					return reviewedResult(
++						"The plan or session changed during review. Approval was not applied. Stop and request a new review when the user asks.",
++						reviewed("dismissed"),
++						true,
++					);
++				}
++				if (choice === choices[0]) {
++					planMode.exitPlanMode("approved", ctx);
++					return reviewedResult(
++						`The user approved this proposal. Plan mode exited. Implement the approved plan at ${planFilePath}.`,
++						reviewed("approved"),
++					);
++				}
++				if (choice === choices[1]) {
++					const feedback = await ctx.ui.input("Desktop Plan refinements", "Changes requested", {
++						signal,
++						timeout: 240000,
++					});
++					waitingForUserMs = Math.max(0, Date.now() - startedAt);
++					if (feedback?.trim() && unchanged()) {
++						planMode.clearPendingProposal();
++						return reviewedResult(
++							`The user requested refinements. Stay in Plan mode, revise the proposal and submit it again. Feedback:\n${feedback}`,
++							reviewed("feedback", feedback),
++						);
++					}
++				}
++				return reviewedResult(
++					"The review ended without approval or notes (it may have expired or been cancelled). Staying in plan mode. Stop here and wait for the user. The user can request another review; do not implement or call exit_plan_mode again until then.",
++					reviewed("dismissed"),
++					true,
++				);
++			}
+ 			if (ctx.planReviewSurface) {
+ 				planMode.recordPendingProposal(planHash);
+ 				// The host draws the proposal and can collect an answer, which is what
+diff --git a/packages/coding-agent/src/features/step-plan.ts b/packages/coding-agent/src/features/step-plan.ts
+index 6a5e16a8b519cc489cf1aa113367cc967a9136f1..360622c87a4602149e6d940a9763c6a6d0632a4c 100644
+--- a/packages/coding-agent/src/features/step-plan.ts
++++ b/packages/coding-agent/src/features/step-plan.ts
+@@ -873,6 +873,14 @@ export const createStepPlanExtension =
+ 			type: "boolean",
+ 			default: false,
+ 		});
++		pi.registerFlag("desktop-plan-review", {
++			description: "Wait for a Desktop plan review in RPC mode",
++			type: "boolean",
++			default: false,
++		});
++		const desktopReview = () => pi.getFlag("desktop-plan-review") === true;
++		const hasReviewSurface = (ctx: ExtensionContext) =>
++			ctx.planReviewSurface || (ctx.mode === "rpc" && desktopReview());
+ 		pi.registerCommand("plan", {
+ 			startupManagement: (args) => /^(?:on|off)?$/i.test(args.trim()),
+ 			description:
+@@ -1014,7 +1022,7 @@ export const createStepPlanExtension =
+ 				});
+ 			},
+ 		});
+-		registerPlanModeTools(pi, planModeController);
++		registerPlanModeTools(pi, planModeController, desktopReview);
+ 		pi.on("tool_call", async (event, ctx) => {
+ 			const decision = planModeToolCallDecision({
+ 				manager: ctx.sessionManager,
+@@ -1036,7 +1044,7 @@ export const createStepPlanExtension =
+ 		// while the mode is on, so there the fact stays until an explicit verb — a
+ 		// question is not consent.
+ 		pi.on("before_agent_start", async (_event, ctx) => {
+-			if (pendingProposal !== undefined && (!enabled || !ctx.planReviewSurface)) clearPendingProposal();
++			if (pendingProposal !== undefined && (!enabled || !hasReviewSurface(ctx))) clearPendingProposal();
+ 		});
+ 
+ 		// A person's message settles a wait only where that wait has no other channel.
+@@ -1053,7 +1061,7 @@ export const createStepPlanExtension =
+ 		pi.on("message_start", (event, ctx) => {
+ 			if (!event.fromUser) return;
+ 			if (pendingProposal === undefined) return;
+-			if (enabled && ctx.planReviewSurface) return;
++			if (enabled && hasReviewSurface(ctx)) return;
+ 			clearPendingProposal();
+ 		});
+ 
+diff --git a/packages/coding-agent/src/features/step-questionnaire.ts b/packages/coding-agent/src/features/step-questionnaire.ts
+index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..87912ed5863f38ae8319e4818d695b92e2379004 100644
+--- a/packages/coding-agent/src/features/step-questionnaire.ts
++++ b/packages/coding-agent/src/features/step-questionnaire.ts
+@@ -550,13 +550,15 @@ export async function askStepClarification(
+ 	ctx: ExtensionContext,
+ 	telemetry?: StepTelemetryReporter,
+ 	signal?: AbortSignal,
++	desktopCallId?: string,
+ ): Promise<StepQuestionnaireDetails> {
+ 	const questions = normalizeQuestions(params);
+ 	const hasUI = ctx.hasUI;
+ 	const mode = ctx.mode;
+-	const clarify = ctx.ui.clarify;
+ 	const contextSignal = signal ?? ctx.signal;
+-	if (!hasUI || (mode !== "tui" && !clarify)) return { questions, answers: [], cancelled: true };
++	const desktop = mode === "rpc" && desktopCallId;
++	const clarify = ctx.ui.clarify;
++	if (!hasUI || (mode !== "tui" && !clarify && !desktop)) return { questions, answers: [], cancelled: true };
+ 	if (questions.length === 0 || questions.some((item) => !item.question)) {
+ 		return { questions, answers: [], cancelled: true };
+ 	}
+@@ -565,11 +567,13 @@ export async function askStepClarification(
+ 	}
+ 
+ 	const askedAt = Date.now();
+-	const answered: StepQuestionnaireDetails = clarify
+-		? { questions, ...(await clarify(questions, contextSignal)) }
+-		: typeof ctx.ui.custom === "function"
+-			? await executeNativeDialog(questions, ctx, contextSignal)
+-			: await executeFallback(questions, ctx, contextSignal);
++	const answered: StepQuestionnaireDetails = desktop
++		? await executeDesktopDialog(questions, ctx, { callId: desktop, signal: contextSignal })
++		: clarify
++			? { questions, ...(await clarify(questions, contextSignal)) }
++			: typeof ctx.ui.custom === "function"
++				? await executeNativeDialog(questions, ctx, contextSignal)
++				: await executeFallback(questions, ctx, contextSignal);
+ 	// The whole dialog is time spent waiting for the person; the execution trace
+ 	// reports it apart from the tool's own run time.
+ 	const details: StepQuestionnaireDetails = { ...answered, waitingForUserMs: Math.max(0, Date.now() - askedAt) };
+@@ -593,13 +597,14 @@ async function executeQuestionnaire(
+ 	ctx: ExtensionContext,
+ 	telemetry?: StepTelemetryReporter,
+ 	signal?: AbortSignal,
++	desktopCallId?: string,
+ ): Promise<AgentToolResult<StepQuestionnaireDetails>> {
+ 	const hasUI = ctx.hasUI;
+ 	const mode = ctx.mode;
+ 	const clarify = ctx.ui.clarify;
+ 	const contextSignal = signal ?? ctx.signal;
+-	const details = await askStepClarification(params, ctx, telemetry, contextSignal);
+-	if (!hasUI || (mode !== "tui" && !clarify)) {
++	const details = await askStepClarification(params, ctx, telemetry, contextSignal, desktopCallId);
++	if (!hasUI || (mode !== "tui" && !clarify && !(mode === "rpc" && desktopCallId))) {
+ 		return response(details, "Error: clarify_user requires an interactive UI");
+ 	}
+ 	if (details.questions.length === 0 || details.questions.some((item) => !item.question)) {
+@@ -613,7 +618,55 @@ async function executeQuestionnaire(
+ 		: response(details, answerText(details.questions, details.answers));
+ }
+ 
++// Beta desktop transport only. Tool parameters, decision policy and TUI stay upstream-owned.
++async function executeDesktopDialog(
++	questions: NormalizedQuestion[],
++	ctx: ExtensionContext,
++	desktop: { callId: string; signal?: AbortSignal },
++): Promise<StepQuestionnaireDetails> {
++	if (desktop.signal?.aborted) return { questions, answers: [], cancelled: true };
++	if (new Set(questions.map((q) => q.id)).size !== questions.length)
++		throw new Error("Duplicate clarification question id");
++	const value = await ctx.ui.input(
++		`Desktop clarification\n${JSON.stringify({ version: 1, callId: desktop.callId, questions })}`,
++		undefined,
++		{ signal: desktop.signal },
++	);
++	if (value === undefined || desktop.signal?.aborted) return { questions, answers: [], cancelled: true };
++	const raw: unknown = JSON.parse(value);
++	if (!Array.isArray(raw) || raw.length !== questions.length) throw new Error("Incomplete clarification answers");
++	const answers = questions.map((question, i): StepQuestionnaireAnswer => {
++		const answer: unknown = raw[i];
++		if (
++			!isRecord(answer) ||
++			answer.id !== question.id ||
++			typeof answer.value !== "string" ||
++			typeof answer.wasCustom !== "boolean"
++		)
++			throw new Error("Invalid clarification answer");
++		if (answer.wasCustom) {
++			if (!question.allowFreeform || !answer.value.trim()) throw new Error("Invalid custom clarification answer");
++			return { id: question.id, value: answer.value.trim(), label: answer.value.trim(), wasCustom: true };
++		}
++		const index = question.options.findIndex((option) => option.value === answer.value);
++		if (index < 0) throw new Error("Invalid clarification option");
++		return {
++			id: question.id,
++			value: question.options[index].value,
++			label: question.options[index].label,
++			wasCustom: false,
++			index: index + 1,
++		};
++	});
++	return { questions, answers, cancelled: false };
++}
++
+ export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: StepTelemetryReporter): void {
++	pi.registerFlag("desktop-clarification", {
++		description: "Beta structured clarification transport for Desktop main RPC workers",
++		type: "boolean",
++		default: false,
++	});
+ 	pi.registerTool<typeof ClarifyUserSchema, StepQuestionnaireDetails>({
+ 		name: "clarify_user",
+ 		label: "Clarify user",
+@@ -623,8 +676,14 @@ export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: S
+ 		parameters: ClarifyUserSchema,
+ 		prepareArguments: prepareClarifyArguments,
+ 		executionMode: "sequential",
+-		execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+-			executeQuestionnaire(params, ctx, telemetry, signal),
++		execute: async (toolCallId, params, signal, _onUpdate, ctx) =>
++			executeQuestionnaire(
++				params,
++				ctx,
++				telemetry,
++				signal,
++				ctx.mode === "rpc" && pi.getFlag("desktop-clarification") === true ? toolCallId : undefined,
++			),
+ 		renderCall: (params, theme) => {
+ 			const count = params.questions?.length ?? (params.question ? 1 : 0);
+ 			return new Text(
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-btw.ts b/packages/coding-agent/src/modes/rpc/desktop-btw.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0aa179a55591b2f8979c5d9d554b75dd7e99dca
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/desktop-btw.ts
+@@ -0,0 +1,177 @@
++import type { AssistantMessage, Message } from "@step-harness/providers";
++import type { AgentSession } from "../../core/agent-session.ts";
++import { convertToLlm } from "../../core/messages.ts";
++
++const reminder = [
++	"<system-reminder>This is a side question from the user. Answer it directly in a single response.",
++	"Tools are unavailable. Do not continue, plan, or edit anything for the main task.</system-reminder>",
++].join("\n");
++const identity = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(value);
++const text = (message: AssistantMessage) =>
++	message.content
++		.filter((block) => block.type === "text")
++		.map((block) => block.text)
++		.join("");
++
++/** Only a bare invocation envelope, not a fenced/quoted example or prose discussing tools. */
++export function btwToolProtocol(value: string): boolean {
++	return /^(?:<tool_call>\s*<function=[\w.:-]+>|<function=[\w.:-]+>\s*<parameter=|<function_calls>\s*<invoke\b)/i.test(
++		value.trimStart(),
++	);
++}
++
++/** Keep only a complete prefix: an in-flight tool call must not reach a second request unpaired. */
++export function btwContext(messages: Message[]): Message[] {
++	for (let i = 0; i < messages.length; i++) {
++		const message = messages[i];
++		if (message.role !== "assistant") continue;
++		const calls = message.content.filter((block) => block.type === "toolCall");
++		if (!calls.length) continue;
++		const results = new Set<string>();
++		let next = i + 1;
++		while (messages[next]?.role === "toolResult") {
++			results.add((messages[next] as { toolCallId: string }).toolCallId);
++			next++;
++		}
++		if (calls.some((call) => !results.has(call.id))) return messages.slice(0, i);
++	}
++	return messages;
++}
++
++/** A model-only fork, never an agent, session entry, or main-turn event. */
++export class DesktopBtw {
++	private readonly session: () => AgentSession;
++	private readonly output: (event: object) => void;
++	private scope?: string;
++	private history: { question: string; message: AssistantMessage }[] = [];
++	private active?: { requestId: string; scopeId: string; controller: AbortController; settled: Promise<void> };
++	constructor(session: () => AgentSession, output: (event: object) => void) {
++		this.session = session;
++		this.output = output;
++	}
++
++	start(input: { requestId: string; scopeId: string; sessionId: string; question: string }): void {
++		const session = this.session();
++		if (
++			!identity(input.requestId) ||
++			!identity(input.scopeId) ||
++			input.sessionId !== session.sessionManager.getSessionId() ||
++			typeof input.question !== "string" ||
++			!input.question.trim() ||
++			input.question.length > 8000
++		)
++			throw new Error("Invalid side question");
++		if (this.active) throw new Error("A side question is already running");
++		if (session.isCompacting || !session.model) throw new Error("Side question is unavailable");
++		if (this.scope !== input.scopeId) {
++			this.scope = input.scopeId;
++			this.history = [];
++		}
++		const question = input.question.trim(),
++			model = session.model;
++		const context = structuredClone({
++			systemPrompt: `${session.systemPrompt}\n\n${reminder}`,
++			messages: [
++				...btwContext(convertToLlm(session.agent.state.messages)),
++				...this.history.flatMap(({ question, message }): Message[] => [
++					{ role: "user", content: [{ type: "text", text: question }], timestamp: message.timestamp },
++					message,
++				]),
++				{
++					role: "user" as const,
++					content: [{ type: "text" as const, text: `${reminder}\n\n${question}` }],
++					timestamp: Date.now(),
++				},
++			],
++		});
++		const active = {
++			requestId: input.requestId,
++			scopeId: input.scopeId,
++			controller: new AbortController(),
++			settled: Promise.resolve(),
++		};
++		this.active = active;
++		const emit = (value: object) => {
++			if (this.active === active && this.session() === session)
++				this.output({
++					type: "desktop_btw",
++					requestId: input.requestId,
++					scopeId: input.scopeId,
++					sessionId: input.sessionId,
++					...value,
++				});
++		};
++		emit({ kind: "start", model: { id: model.id, provider: model.provider, name: model.name } });
++		active.settled = (async () => {
++			const timer = setTimeout(() => active.controller.abort(), 120_000);
++			let usage: AssistantMessage["usage"] | undefined;
++			try {
++				// Same native auth/provider resolution as upstream /btw; never fall back to another route.
++				const stream = session.modelRuntime.stream(model, context, {
++					signal: active.controller.signal,
++					maxTokens: 2048,
++				});
++				let chars = 0;
++				for await (const event of stream) {
++					if (event.type === "text_delta" && !active.controller.signal.aborted) {
++						chars += event.delta.length;
++						if (chars > 64_000) {
++							active.controller.abort();
++							break;
++						}
++						emit({ kind: "delta", text: event.delta });
++					}
++				}
++				const message = await stream.result();
++				usage = message.usage;
++				if (active.controller.signal.aborted || message.stopReason === "aborted")
++					emit({ kind: "cancelled", usage });
++				else if (
++					message.stopReason === "toolUse" ||
++					message.content.some((block) => block.type === "toolCall") ||
++					btwToolProtocol(text(message))
++				)
++					emit({ kind: "error", reason: "tools_unavailable", usage });
++				else if (message.stopReason === "error" || !text(message).trim() || text(message).length > 64_000)
++					emit({ kind: "error", usage });
++				else {
++					this.history = [...this.history, { question, message }].slice(-20);
++					while (
++						this.history.length > 1 &&
++						this.history.reduce((size, item) => size + item.question.length + text(item.message).length, 0) >
++							64_000
++					)
++						this.history.shift();
++					emit({ kind: "done", text: text(message), usage, truncated: message.stopReason === "length" });
++				}
++			} catch {
++				// Provider errors can contain credentials or request bodies; only a stable outcome crosses RPC.
++				emit({ kind: active.controller.signal.aborted ? "cancelled" : "error", usage });
++			} finally {
++				clearTimeout(timer);
++				if (this.active === active) this.active = undefined;
++			}
++		})();
++	}
++
++	async cancel(requestId: string, scopeId: string): Promise<void> {
++		const active = this.active;
++		if (!active || active.requestId !== requestId || active.scopeId !== scopeId) return;
++		active.controller.abort();
++		await active.settled;
++	}
++
++	clear(scopeId: string): void {
++		if (this.scope !== scopeId) return;
++		if (this.active) throw new Error("Cancel the side question before clearing history");
++		this.history = [];
++		this.scope = undefined;
++	}
++
++	reset(): void {
++		this.active?.controller.abort();
++		this.active = undefined;
++		this.history = [];
++		this.scope = undefined;
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-completion-review.ts b/packages/coding-agent/src/modes/rpc/desktop-completion-review.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9a3fd5c01e753a2f692d1a9c2fb695f5b881534
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/desktop-completion-review.ts
+@@ -0,0 +1,265 @@
++import { randomUUID } from "node:crypto";
++import type { AgentSession, AgentSessionEvent, PromptOptions } from "../../core/agent-session.ts";
++import { withStartupSubmission } from "../../step/desktop-startup.ts";
++import { completionCheckFeedback } from "../completion-check.ts";
++
++type Status = "pending" | "reviewing" | "ended" | "failed" | "cancelled" | "skipped";
++type Reason =
++	| "input"
++	| "cancelled"
++	| "rebound"
++	| "failure"
++	| "denied"
++	| "approval"
++	| "mode"
++	| "intercepted"
++	| "no_final_text"
++	| "persistence";
++interface Review {
++	version: 1;
++	id: string;
++	sessionId: string;
++	status: Status;
++	sent: boolean;
++	reason?: Reason;
++}
++interface Run {
++	session: AgentSession;
++	state: Review;
++	reason?: Reason;
++	delivered: boolean;
++	finalText: boolean;
++	expected?: string;
++}
++const reasonPriority: Record<Reason, number> = {
++	input: 0,
++	mode: 1,
++	intercepted: 1,
++	no_final_text: 1,
++	failure: 2,
++	denied: 2,
++	approval: 2,
++	cancelled: 3,
++	rebound: 4,
++	persistence: 5,
++};
++function mark(run: Run, reason: Reason): void {
++	if (!run.reason || reasonPriority[reason] > reasonPriority[run.reason]) run.reason = reason;
++}
++function outcome(reason?: Reason): Status {
++	return reason === "cancelled" || reason === "rebound"
++		? "cancelled"
++		: reason === "failure" || reason === "no_final_text" || reason === "persistence"
++			? "failed"
++			: reason
++				? "skipped"
++				: "ended";
++}
++
++/** Owns one explicit RPC task, never an agent_end callback or a recurring reviewer. */
++export class DesktopCompletionReview {
++	private active?: Run;
++	private readonly session: () => AgentSession;
++	private readonly output: (event: object) => void;
++	private readonly eligible: () => boolean;
++	constructor(session: () => AgentSession, output: (event: object) => void, eligible: () => boolean) {
++		this.session = session;
++		this.output = output;
++		this.eligible = eligible;
++	}
++
++	get running(): boolean {
++		return this.active !== undefined;
++	}
++	skip(reason: "input" | "cancelled" | "rebound"): void {
++		if (this.active && (reason !== "input" || !this.active.state.sent)) mark(this.active, reason);
++	}
++	detach(): void {
++		this.skip("rebound");
++		this.active = undefined;
++	}
++
++	async prompt(message: string, options: PromptOptions): Promise<void> {
++		const session = this.session();
++		if (this.active || session.isStreaming || session.isCompacting || session.pendingMessageCount)
++			throw new Error("Completion review requires a new idle task.");
++		if (
++			!this.eligible() ||
++			message.trimStart().startsWith("/") ||
++			/^(?:ultracode|ultraloop):/i.test(message.trimStart())
++		)
++			throw new Error("Completion review is only available for ordinary main tasks.");
++		const run: Run = {
++			session,
++			state: { version: 1, id: randomUUID(), sessionId: session.sessionId, status: "pending", sent: false },
++			delivered: false,
++			finalText: false,
++		};
++		const cwd = session.sessionManager.getCwd(),
++			model = session.model,
++			thinking = session.thinkingLevel;
++		this.active = run;
++		let accepted = false,
++			finished = false;
++		const bound = () =>
++			this.active === run &&
++			this.session() === session &&
++			run.state.sessionId === session.sessionId &&
++			session.sessionManager.getCwd() === cwd;
++		const persist = () => {
++			try {
++				session.sessionManager.appendCustomEntry("desktop-completion-review", run.state);
++			} catch (error) {
++				mark(run, "persistence");
++				throw error;
++			}
++		};
++		const output = () => {
++			if (bound())
++				this.output({
++					type: "desktop_completion_review",
++					review: run.state,
++					completed: !run.reason && run.finalText && run.state.status === "ended",
++				});
++		};
++		const publish = (status: Status, reason?: Reason) => {
++			run.state = { ...run.state, status, ...(reason ? { reason } : {}) };
++			persist();
++			output();
++		};
++		const finish = async (status: Status, reason?: Reason) => {
++			if (finished || !bound()) return;
++			finished = true;
++			run.state = { ...run.state, status, ...(reason ? { reason } : {}) };
++			try {
++				persist();
++				if (accepted && this.session() === session)
++					await session.sendCustomMessage(
++						{
++							customType: "desktop-completion-review-result",
++							display: true,
++							content: `Completion self-review: ${status}${reason ? ` (${reason})` : ""}.`,
++							details: { ...run.state },
++						},
++						{ triggerTurn: false },
++					);
++			} catch (error) {
++				mark(run, "persistence");
++				run.state = { ...run.state, status: "failed", reason: "persistence" };
++				// A broken history store must not strand Desktop's task ownership.
++				try {
++					persist();
++				} catch {
++					/* The terminal event remains authoritative for this live task. */
++				}
++				output();
++				throw error;
++			}
++			output();
++		};
++		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
++			if (event.type === "agent_settled") {
++				if (event.failure) mark(run, "failure");
++				if (event.aborted) mark(run, "cancelled");
++			}
++			if (event.type === "task_stop") mark(run, "failure");
++			if (event.type === "message_start") {
++				if (run.state.status === "pending" && event.message.role === "user") run.delivered = true;
++				if (
++					event.message.role === "custom" &&
++					event.message.customType === "desktop-completion-review-input" &&
++					(event.message.details as { reviewId?: string } | undefined)?.reviewId === run.state.id &&
++					(typeof event.message.content === "string"
++						? event.message.content
++						: event.message.content
++								.filter((part) => part.type === "text")
++								.map((part) => part.text)
++								.join("\n")) === run.expected
++				)
++					run.state = { ...run.state, sent: true };
++			}
++			if (event.type === "message_end" && event.message.role === "assistant") {
++				const message = event.message;
++				if (message.stopReason === "error") mark(run, "failure");
++				if (message.stopReason === "aborted") mark(run, "cancelled");
++				run.finalText =
++					!["toolUse", "error", "aborted"].includes(message.stopReason) &&
++					!message.content.some((part) => part.type === "toolCall") &&
++					message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
++			}
++			if (event.type === "tool_execution_end") {
++				const result = event.result as { terminate?: unknown; details?: { outcome?: unknown } } | undefined;
++				if (event.isError && result?.terminate === true) mark(run, "denied");
++				if (
++					!event.isError &&
++					event.toolName === "exit_plan_mode" &&
++					result?.details?.outcome === "external_approval_required"
++				)
++					mark(run, "approval");
++			}
++		});
++		try {
++			// Reserve the task before extension input handlers can themselves run an agent.
++			publish("pending");
++			await session.prompt(message, {
++				...options,
++				preflightResult: (success) => {
++					if (success && (run.reason === "cancelled" || run.reason === "rebound"))
++						throw new Error("Task cancelled before delivery.");
++					if (success) accepted = true;
++					options.preflightResult?.(success);
++				},
++			});
++			if (!bound()) return;
++			if (session.hasPendingUserDecision) mark(run, "approval");
++			if (!this.eligible() || session.model !== model || session.thinkingLevel !== thinking) mark(run, "mode");
++			if (!run.delivered) mark(run, "intercepted");
++			if (session.pendingMessageCount) mark(run, "input");
++			if (!run.reason) {
++				publish("reviewing");
++				const feedback = completionCheckFeedback(undefined, run.finalText, true);
++				run.expected = feedback;
++				run.finalText = false;
++				// The original prompt's single-use startup receipt cannot authorize this turn.
++				await withStartupSubmission({ type: "desktop_completion_review" }, () =>
++					session.prompt(feedback, {
++						source: "extension",
++						expandPromptTemplates: false,
++						preflightResult: (success) => {
++							if (
++								success &&
++								(run.reason ||
++									!bound() ||
++									!this.eligible() ||
++									session.hasPendingUserDecision ||
++									session.pendingMessageCount ||
++									session.model !== model ||
++									session.thinkingLevel !== thinking)
++							)
++								throw new Error("Completion review was cancelled before delivery.");
++						},
++						customMessage: {
++							customType: "desktop-completion-review-input",
++							display: true,
++							details: { version: 1, reviewId: run.state.id, source: "completion-review" },
++						},
++					}),
++				);
++				if (!bound()) return;
++				if (session.hasPendingUserDecision) mark(run, "approval");
++				if (!run.state.sent) mark(run, "intercepted");
++				else if (!run.finalText) mark(run, "no_final_text");
++			}
++			const reason = run.reason;
++			await finish(outcome(reason), reason);
++		} catch (error) {
++			mark(run, "failure");
++			const reason = run.reason ?? "failure";
++			await finish(outcome(reason), reason);
++			throw error;
++		} finally {
++			unsubscribe();
++			if (this.active === run) this.active = undefined;
++		}
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index fae41aa79e38d065e87428ba94a00c8923d75bdb..0c6a136c4bc40a2823fa913682a3e081f05c5cee 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -15,6 +15,7 @@ import { redactSensitiveText } from "../../features/subagent/projection.ts";
+ 
+ import * as crypto from "node:crypto";
+ import { isAbsolute } from "node:path";
++import type { PromptOptions } from "../../core/agent-session.ts";
+ import type { AgentSessionRuntimeHost } from "../../core/agent-session-runtime.ts";
+ import { renderLiveContext } from "../../core/compaction/live-context/document.ts";
+ import {
+@@ -54,6 +55,7 @@ import {
+ 	updateDesktopCronJob,
+ } from "../../features/step-cron.ts";
+ import { getStepPlanMode, pendingProposalOf } from "../../features/step-plan.ts";
++import { getStepGoalStatus } from "../../features/step-schedule.ts";
+ import {
+ 	type DesktopStartupIdentity,
+ 	getDesktopStartup,
+@@ -66,6 +68,8 @@ import { STEPCODE_VERSION } from "../../step/version.ts";
+ import { type Theme, theme } from "../../theme/theme.ts";
+ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+ import { toJsonEvent } from "../json-event.ts";
++import { DesktopBtw } from "./desktop-btw.ts";
++import { DesktopCompletionReview } from "./desktop-completion-review.ts";
+ import { DesktopTasks } from "./desktop-tasks.ts";
+ import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+ import type {
+@@ -156,6 +160,29 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		return { id, type: "response", command, success: false, error: message };
+ 	};
+ 
++	const btw = new DesktopBtw(() => session, output);
++	const mainWorker = !hookChild && process.env.STEPCODE_SUBAGENT_CHILD !== "1";
++	let desktopUltracode = false;
++	let desktopBackgroundWork = false;
++	const review = new DesktopCompletionReview(
++		() => session,
++		output,
++		() => {
++			const branch = session.sessionManager.getBranch();
++			return (
++				mainWorker &&
++				!closing &&
++				!reloading &&
++				runtimeHost.session === session &&
++				!pendingExtensionRequests.size &&
++				getStepPlanMode(session.sessionManager) !== "Plan" &&
++				!desktopUltracode &&
++				!desktopBackgroundWork &&
++				getStepGoalStatus(branch, session.sessionId) !== "active"
++			);
++		},
++	);
++
+ 	// Pending extension UI requests waiting for response
+ 	const pendingExtensionRequests = new Map<
+ 		string,
+@@ -285,6 +312,14 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		},
+ 
+ 		setStatus(key: string, text: string | undefined): void {
++			if (key === "ultracode") desktopUltracode = Boolean(text);
++			if (key === "desktop-subagents") {
++				try {
++					desktopBackgroundWork = JSON.parse(text ?? "{}").lanes?.length > 0;
++				} catch {
++					desktopBackgroundWork = true;
++				}
++			}
+ 			// Fire and forget - no response needed
+ 			output({
+ 				type: "extension_ui_request",
+@@ -417,6 +452,10 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	});
+ 
+ 	const rebindSession = async (): Promise<void> => {
++		btw.reset();
++		review.detach();
++		desktopUltracode = false;
++		desktopBackgroundWork = false;
+ 		desktopHooks?.clear();
+ 		unbindDesktopHooks?.();
+ 		cancelDialogs();
+@@ -501,55 +540,94 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		if (reloading && !["abort", "get_state", "get_desktop_summary", "desktop_plugin_reload"].includes(command.type))
+ 			return error(id, command.type, "Resident plugin reload in progress");
+ 
++		if (
++			review.running &&
++			[
++				"set_model",
++				"cycle_model",
++				"set_thinking_level",
++				"cycle_thinking_level",
++				"compact",
++				"new_session",
++				"switch_session",
++				"fork",
++				"clone",
++				"desktop_cron_resume",
++				"desktop_restore_retry",
++				"desktop_plugin_reload",
++			].includes(command.type)
++		)
++			return error(id, command.type, "Finish or cancel completion review before changing this task.");
++
+ 		switch (command.type) {
+ 			// =================================================================
+ 			// Prompting
+ 			// =================================================================
+ 
++			case "desktop_completion_review_skip":
++				review.skip("input");
++				return success(id, command.type);
++			case "desktop_btw": {
++				if (!mainWorker) return error(id, command.type, "Side questions require a main session");
++				if (command.action === "ask") {
++					acquireExecutionAdmission(session.sessionManager).verify();
++					btw.start(command);
++				} else if (command.action === "cancel") await btw.cancel(command.requestId, command.scopeId);
++				else if (command.action === "clear") btw.clear(command.scopeId);
++				else return error(id, "desktop_btw", "Unknown side question action");
++				return success(id, command.type);
++			}
+ 			case "prompt": {
++				if (command.completionReview !== undefined && command.completionReview !== true)
++					return error(id, command.type, "Invalid completion review request");
++				if (!command.completionReview) review.skip("input");
+ 				// Start prompt handling immediately, but emit the authoritative response only after
+ 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
+ 				let preflightSucceeded = false;
+-				void session
+-					.prompt(command.message, {
+-						images: command.images,
+-						streamingBehavior: command.streamingBehavior,
+-						source: "rpc",
+-						desktopHookOrigin: hookOrigin(command),
+-						desktopHookQueueReceipt:
+-							desktopHooks &&
+-							!hookChild &&
+-							(command.desktopHookOrigin === "queue" ||
+-								command.desktopHookOrigin === "remote" ||
+-								command.desktopHookOrigin === "external") &&
+-							desktopHookQueueReceipt(command.desktopHookQueueReceipt)
+-								? command.desktopHookQueueReceipt
+-								: undefined,
+-						desktopGoalCommandApproval:
+-							desktopHooks &&
+-							!hookChild &&
+-							command.desktopHookOrigin === "local" &&
+-							command.desktopHookUnattended !== true &&
+-							nativeHookRef(command.desktopHookGoalApproval)
+-								? command.desktopHookGoalApproval
+-								: undefined,
+-						preflightResult: (didSucceed) => {
+-							if (didSucceed) {
+-								preflightSucceeded = true;
+-								output(success(id, "prompt"));
+-							}
+-						},
+-					})
+-					.catch((e) => {
+-						if (!preflightSucceeded) {
+-							output(error(id, "prompt", e.message));
++				const promptOptions: PromptOptions = {
++					images: command.images,
++					streamingBehavior: command.streamingBehavior,
++					source: "rpc",
++					desktopHookOrigin: hookOrigin(command),
++					desktopHookQueueReceipt:
++						desktopHooks &&
++						!hookChild &&
++						(command.desktopHookOrigin === "queue" ||
++							command.desktopHookOrigin === "remote" ||
++							command.desktopHookOrigin === "external") &&
++						desktopHookQueueReceipt(command.desktopHookQueueReceipt)
++							? command.desktopHookQueueReceipt
++							: undefined,
++					desktopGoalCommandApproval:
++						desktopHooks &&
++						!hookChild &&
++						command.desktopHookOrigin === "local" &&
++						command.desktopHookUnattended !== true &&
++						nativeHookRef(command.desktopHookGoalApproval)
++							? command.desktopHookGoalApproval
++							: undefined,
++					preflightResult: (didSucceed) => {
++						if (didSucceed) {
++							preflightSucceeded = true;
++							output(success(id, "prompt"));
+ 						}
+-					});
++					},
++				};
++				void (
++					command.completionReview
++						? review.prompt(command.message, promptOptions)
++						: session.prompt(command.message, promptOptions)
++				).catch((e) => {
++					if (!preflightSucceeded) {
++						output(error(id, "prompt", e.message));
++					}
++				});
+ 				return undefined;
+ 			}
+ 
+ 			case "steer":
+ 			case "follow_up": {
++				review.skip("input");
+ 				const child = !!desktopHooks && hookChild;
+ 				const scope = child ? desktopHooks?.getScope(session.sessionId) : undefined;
+ 				if (
+@@ -574,6 +652,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			}
+ 
+ 			case "abort": {
++				review.skip("cancelled");
+ 				desktopHooks?.cancel();
+ 				cancelDialogs();
+ 				await Promise.all([session.abort(), options.stopResidentChildren?.()]);
+@@ -658,7 +737,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 				const startup = getDesktopStartup(session.sessionManager);
+ 				if (!startup) return error(id, command.type, "Desktop startup protocol unavailable");
+ 				if (command.action === "state") return success(id, command.type, startup.snapshot());
+-				if (session.isStreaming || session.isCompacting)
++				if (review.running || session.isStreaming || session.isCompacting)
+ 					return error(id, command.type, "Cannot change startup policy during execution");
+ 				if (command.action === "bind") return success(id, command.type, startup.bind(command));
+ 				if (command.action === "model") return success(id, command.type, startup.modelReady(command));
+@@ -969,7 +1048,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 				const trusted = session.extensionRunner.createContext().isProjectTrusted();
+ 				if (
+ 					command.action !== "list" &&
+-					(session.isStreaming || session.isCompacting || session.pendingMessageCount)
++					(review.running || session.isStreaming || session.isCompacting || session.pendingMessageCount)
+ 				) {
+ 					throw new Error("Wait for this session to become idle");
+ 				}
+@@ -1034,7 +1113,8 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					desktopStartup: getDesktopStartup(session.sessionManager)?.snapshot(),
+ 					model: session.model,
+ 					thinkingLevel: session.thinkingLevel,
+-					isStreaming: session.isStreaming,
++					...(mainWorker ? { desktopCompletionReview: 1 as const } : {}),
++					isStreaming: session.isStreaming || review.running,
+ 					isCompacting: session.isCompacting,
+ 					steeringMode: session.steeringMode,
+ 					followUpMode: session.followUpMode,
+@@ -1370,6 +1450,8 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	let disposePromise: Promise<void> | undefined;
+ 	const quiesce = () => {
+ 		closing = true;
++		review.detach();
++		btw.reset();
+ 		cancelDialogs();
+ 	};
+ 	return {
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 17f43457bd5cef324664ea9e8521ca41b135509b..db77f21eb38b24994dc3f99642eb6ce60d4e728e 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -49,10 +49,23 @@ export type RpcCommand =
+ 			digest?: string;
+ 			missing?: string[];
+ 	  }
++	| {
++			id?: string;
++			type: "desktop_btw";
++			action: "ask";
++			requestId: string;
++			scopeId: string;
++			sessionId: string;
++			question: string;
++	  }
++	| { id?: string; type: "desktop_btw"; action: "cancel"; requestId: string; scopeId: string }
++	| { id?: string; type: "desktop_btw"; action: "clear"; scopeId: string }
++	| { id?: string; type: "desktop_completion_review_skip" }
+ 	// Prompting
+ 	| {
+ 			id?: string;
+ 			type: "prompt";
++			completionReview?: true;
+ 			startupApproval?: { submissionId: string; receipt: string };
+ 			message: string;
+ 			images?: ImageContent[];
+@@ -159,6 +172,7 @@ export interface RpcSlashCommand {
+ // ============================================================================
+ 
+ export interface RpcSessionState {
++	desktopCompletionReview?: 1;
+ 	desktopStartup?: DesktopStartupState;
+ 	model?: Model<any>;
+ 	thinkingLevel: ThinkingLevel;
+@@ -196,6 +210,7 @@ export type RpcResponse =
+ 			data: object;
+ 	  }
+ 	// Prompting (async - events follow)
++	| { id?: string; type: "response"; command: "desktop_btw" | "desktop_completion_review_skip"; success: true }
+ 	| { id?: string; type: "response"; command: "prompt"; success: true }
+ 	| { id?: string; type: "response"; command: "steer"; success: true }
+ 	| { id?: string; type: "response"; command: "follow_up"; success: true }
+diff --git a/packages/coding-agent/test/completion-check.test.ts b/packages/coding-agent/test/completion-check.test.ts
+index 477693e3e86c22f0c1fe3e96b273062db07d6129..ad654bb0dc61ef66ab79413ef780d90067bc0fbf 100644
+--- a/packages/coding-agent/test/completion-check.test.ts
++++ b/packages/coding-agent/test/completion-check.test.ts
+@@ -118,7 +118,8 @@ describe("read-only git-committed check", () => {
+ 		git(cwd, "add", "source.txt");
+ 		expect((await check()).trackedDirty).toBe(true);
+ 		git(cwd, "commit", "--quiet", "-m", "task change");
+-		const privateName = "private\n?? file $(ignored).txt";
++		const privateName =
++			process.platform === "win32" ? "private & file $(ignored).txt" : "private\n?? file $(ignored).txt";
+ 		writeFileSync(join(cwd, privateName), "more private contents\n");
+ 		const state = await check();
+ 		expect(state).toEqual({
+diff --git a/packages/coding-agent/test/desktop-extension-ui-cancellation.test.ts b/packages/coding-agent/test/desktop-extension-ui-cancellation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d36d61e6d7bf3d5014e23b4b292ba1540659071
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-extension-ui-cancellation.test.ts
+@@ -0,0 +1,246 @@
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { expect, test, vi } from "vitest";
++import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
++import type { DesktopHookConfirmFields } from "../src/core/desktop-hooks.ts";
++import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
++import { createHarness, type Harness } from "./suite/harness.ts";
++
++const io = vi.hoisted(() => ({
++	lines: [] as string[],
++	handler: undefined as ((line: string) => void) | undefined,
++	hookEnabled: false,
++	hookAsk: undefined as
++		| ((title: string, message: string, fields: DesktopHookConfirmFields, signal?: AbortSignal) => Promise<boolean>)
++		| undefined,
++}));
++
++vi.mock("../src/core/output-guard.ts", () => ({
++	flushRawStdout: vi.fn(async () => {}),
++	takeOverStdout: vi.fn(),
++	waitForRawStdoutBackpressure: vi.fn(async () => {}),
++	writeRawStdout: (line: string) => io.lines.push(line),
++}));
++vi.mock("../src/theme/theme.ts", () => ({ theme: {} }));
++vi.mock("../src/modes/rpc/jsonl.ts", () => ({
++	attachJsonlLineReader: vi.fn((_stream: unknown, handler: (line: string) => void) => {
++		io.handler = handler;
++		return () => {};
++	}),
++	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
++}));
++vi.mock("../src/core/desktop-hooks.ts", async (importOriginal) => {
++	const actual = await importOriginal<typeof import("../src/core/desktop-hooks.ts")>();
++	return {
++		...actual,
++		desktopHooksEnabled: () => io.hookEnabled,
++		bindDesktopHookBridge: () => {},
++		DesktopHookBridge: class {
++			constructor(_output: unknown, ask: NonNullable<typeof io.hookAsk>) {
++				io.hookAsk = ask;
++			}
++			clear() {}
++			respond() {}
++		},
++	};
++});
++
++type Listener = Parameters<typeof process.on>[1];
++
++function frames() {
++	return io.lines
++		.flatMap((line) => line.split("\n"))
++		.filter(Boolean)
++		.map((line) => JSON.parse(line));
++}
++
++async function startRpc(hookEnabled = false) {
++	io.lines = [];
++	io.handler = undefined;
++	io.hookAsk = undefined;
++	io.hookEnabled = hookEnabled;
++	const configRoot = mkdtempSync(join(tmpdir(), "rpc-ui-cancellation-"));
++	const environment = {
++		STEPCODE_STORAGE_ROOT_DIR: configRoot,
++		STEP_CODING_AGENT_DIR: join(configRoot, "agent"),
++		STEP_CODING_AGENT_SESSION_DIR: join(configRoot, "sessions"),
++		STEPCODE_AUTH_PATH: join(configRoot, "auth.json"),
++		STEPCODE_LEGACY_AUTH_PATH: join(configRoot, "legacy-auth.json"),
++		DFSC_ASYNC_STARTUP_V1: "0",
++	};
++	const previous = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
++	Object.assign(process.env, environment);
++	const signals: NodeJS.Signals[] =
++		process.platform === "win32" ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"];
++	const beforeSignals = new Map(signals.map((signal) => [signal, process.listeners(signal)]));
++	const beforeEnd = process.stdin.listeners("end");
++	let harness: Harness | undefined;
++	let cleaned = false;
++	const cleanup = () => {
++		if (cleaned) return;
++		cleaned = true;
++		vi.useRealTimers();
++		try {
++			harness?.cleanup();
++		} finally {
++			for (const listener of process.stdin.listeners("end")) {
++				if (!beforeEnd.includes(listener)) process.stdin.off("end", listener as Listener);
++			}
++			for (const [signal, before] of beforeSignals) {
++				for (const listener of process.listeners(signal)) {
++					if (!before.includes(listener)) process.off(signal, listener as Listener);
++				}
++			}
++			for (const [key, value] of Object.entries(previous)) {
++				if (value === undefined) delete process.env[key];
++				else process.env[key] = value;
++			}
++			rmSync(configRoot, { recursive: true, force: true });
++		}
++	};
++	try {
++		harness = await createHarness();
++		let startupFailure: unknown;
++		void runRpcMode({
++			session: harness.session,
++			setRebindSession() {},
++			async dispose() {},
++		} as unknown as AgentSessionRuntime).catch((error: unknown) => {
++			startupFailure = error;
++		});
++		await vi.waitFor(() => {
++			if (startupFailure) throw startupFailure;
++			expect(io.handler).toBeDefined();
++		});
++		return { ui: harness.session.extensionRunner.createContext().ui, harness, cleanup };
++	} catch (error) {
++		cleanup();
++		throw error;
++	}
++}
++
++test("an active Goal cannot start an ordinary completion review", async () => {
++	const { harness, cleanup } = await startRpc();
++	try {
++		harness.sessionManager.appendCustomEntry("step-goal", {
++			sessionId: harness.session.sessionId,
++			id: "current",
++			objective: "keep working",
++			status: "active",
++			createdAt: Date.now(),
++			updatedAt: Date.now(),
++		});
++		io.handler!(JSON.stringify({ id: "task", type: "prompt", message: "check", completionReview: true }));
++		await vi.waitFor(() =>
++			expect(frames().find((frame) => frame.id === "task")).toMatchObject({
++				success: false,
++				error: expect.stringContaining("ordinary main tasks"),
++			}),
++		);
++		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
++	} finally {
++		cleanup();
++	}
++});
++
++test("an already-aborted signal emits neither a request nor a cancellation", async () => {
++	const { ui, cleanup } = await startRpc();
++	try {
++		const controller = new AbortController();
++		controller.abort();
++		expect(await ui.select("Select", ["a"], { signal: controller.signal })).toBeUndefined();
++		expect(await ui.confirm("Confirm", "Proceed?", { signal: controller.signal })).toBe(false);
++		expect(await ui.input("Input", undefined, { signal: controller.signal })).toBeUndefined();
++		expect(frames().filter((frame) => frame.type.startsWith("extension_ui_"))).toEqual([]);
++	} finally {
++		cleanup();
++	}
++});
++
++test("abort emits one matching cancel even with a late answer and timeout", async () => {
++	const { ui, cleanup } = await startRpc();
++	const controller = new AbortController();
++	try {
++		vi.useFakeTimers();
++		const result = ui.select("Select", ["a"], { signal: controller.signal, timeout: 50 });
++		const request = frames().find((frame) => frame.type === "extension_ui_request");
++		expect(request).toMatchObject({ method: "select" });
++		controller.abort();
++		expect(await result).toBeUndefined();
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: request.id, value: "a" }));
++		vi.advanceTimersByTime(50);
++		controller.abort();
++		expect(frames().filter((frame) => frame.type === "extension_ui_cancel")).toEqual([
++			{ type: "extension_ui_cancel", version: 1, id: request.id },
++		]);
++	} finally {
++		controller.abort();
++		cleanup();
++	}
++});
++
++test("timeouts cancel confirm and input, while a normal answer emits no cancellation", async () => {
++	const { ui, cleanup } = await startRpc();
++	const controller = new AbortController();
++	try {
++		vi.useFakeTimers();
++		const confirm = ui.confirm("Confirm", "Proceed?", { timeout: 25 });
++		const input = ui.input("Input", undefined, { timeout: 25 });
++		const requests = frames().filter((frame) => frame.type === "extension_ui_request");
++		expect(requests.map((request) => request.method)).toEqual(["confirm", "input"]);
++		vi.advanceTimersByTime(25);
++		expect(await confirm).toBe(false);
++		expect(await input).toBeUndefined();
++		expect(frames().filter((frame) => frame.type === "extension_ui_cancel")).toEqual(
++			requests.map((request) => ({ type: "extension_ui_cancel", version: 1, id: request.id })),
++		);
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: requests[0].id, confirmed: true }));
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: requests[1].id, value: "too late" }));
++		const selection = ui.select("Select", ["a"], { signal: controller.signal, timeout: 50 });
++		const confirmed = ui.confirm("Confirm", "Proceed?", { signal: controller.signal, timeout: 50 });
++		const entered = ui.input("Input", undefined, { signal: controller.signal, timeout: 50 });
++		const [selected, confirmation, entry] = frames()
++			.filter((frame) => frame.type === "extension_ui_request")
++			.slice(-3);
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: selected.id, value: "a" }));
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: confirmation.id, confirmed: true }));
++		io.handler!(JSON.stringify({ type: "extension_ui_response", id: entry.id, value: "text" }));
++		expect(await selection).toBe("a");
++		expect(await confirmed).toBe(true);
++		expect(await entered).toBe("text");
++		controller.abort();
++		vi.advanceTimersByTime(50);
++		expect(frames().filter((frame) => frame.type === "extension_ui_cancel")).toHaveLength(2);
++	} finally {
++		controller.abort();
++		cleanup();
++	}
++});
++
++test("Hook approvals retain their dedicated cancellation frame", async () => {
++	const { cleanup } = await startRpc(true);
++	const controller = new AbortController();
++	try {
++		const fields: DesktopHookConfirmFields = {
++			version: 1,
++			source: "local",
++			unattended: false,
++			sessionId: "session",
++			runId: "run",
++			ticket: "ticket",
++			candidateDigest: "digest",
++		};
++		const approval = io.hookAsk!("Approve", "Proceed?", fields, controller.signal);
++		const request = frames().find((frame) => frame.type === "extension_ui_request");
++		expect(request).toMatchObject({ method: "confirm", desktopHook: fields });
++		controller.abort();
++		expect(await approval).toBe(false);
++		expect(frames().filter((frame) => frame.type.endsWith("_cancel"))).toEqual([
++			{ type: "desktop_hook_approval_cancel", version: 1, id: request.id },
++		]);
++	} finally {
++		controller.abort();
++		cleanup();
++	}
++});
+diff --git a/packages/coding-agent/test/desktop-startup.test.ts b/packages/coding-agent/test/desktop-startup.test.ts
+index 3959b8ce44e768fc7d75abc377f86b508612ca48..1babd6431cde737e261ab9641d55fbf375342983 100644
+--- a/packages/coding-agent/test/desktop-startup.test.ts
++++ b/packages/coding-agent/test/desktop-startup.test.ts
+@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
+ import { acquireExecutionAdmission } from "../src/core/execution-admission.ts";
+ import { createStepExtension } from "../src/features/step.ts";
+ import { createStepPlanExtension, getStepPlanState } from "../src/features/step-plan.ts";
++import { DesktopCompletionReview } from "../src/modes/rpc/desktop-completion-review.ts";
+ import {
+ 	DesktopStartup,
+ 	desktopStartupEnabled,
+@@ -97,6 +98,79 @@ test("optional failures need no receipt; explicit legacy receipts remain payload
+ 		withStartupSubmission({ ...command, startupApproval: receipt }, () => acquireExecutionAdmission(f.owner)),
+ 	).toThrow("STARTUP_NOT_READY");
+ });
++test("automatic completion review gets fresh admission after a single-use startup receipt", async () => {
++	const harness = await createHarness();
++	harnesses.push(harness);
++	const f = fixture(harness.sessionManager);
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++	const command = { type: "prompt", message: "ordinary task", completionReview: true };
++	const startupApproval = f.startup.authorize({
++		...f.identity(),
++		catalogRevision: f.startup.snapshot().catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["optional"],
++	});
++	harness.setResponses([fauxAssistantMessage("original"), fauxAssistantMessage("checked")]);
++	const events: object[] = [];
++	const review = new DesktopCompletionReview(
++		() => harness.session,
++		(event) => events.push(event),
++		() => true,
++	);
++	const submission = { ...command, startupApproval };
++	await withStartupSubmission(submission, () => review.prompt(command.message, { source: "rpc" }));
++	expect(events.at(-1)).toMatchObject({ completed: true, review: { status: "ended", sent: true } });
++	expect(harness.eventsOfType("agent_start")).toHaveLength(2);
++	expect(() => withStartupSubmission(submission, () => acquireExecutionAdmission(f.owner))).toThrow(
++		"STARTUP_NOT_READY",
++	);
++});
++test.each(["failure", "abort", "stop", "detach"])("completion review never follows a terminal %s", async (kind) => {
++	const harness = await createHarness();
++	harnesses.push(harness);
++	const events: object[] = [];
++	const review = new DesktopCompletionReview(
++		() => harness.session,
++		(event) => events.push(event),
++		() => true,
++	);
++	const subscribe = harness.session.subscribe.bind(harness.session);
++	vi.spyOn(harness.session, "subscribe").mockImplementation((listener) =>
++		subscribe((event) => {
++			if (event.type === "message_start" && event.message.role === "user") {
++				if (kind === "detach") review.detach();
++				else if (kind === "stop") listener({ type: "task_stop", reason: "repeated_tool_calls" });
++				else if (kind === "abort") listener({ type: "agent_settled", aborted: true });
++				else
++					listener({
++						type: "agent_settled",
++						failure: { kind: "guard_stop", reason: "repeated_tool_calls", message: "terminal" },
++					});
++			}
++			listener(event);
++		}),
++	);
++	harness.setResponses([fauxAssistantMessage("later success")]);
++	await review.prompt("ordinary task", { source: "rpc" });
++	expect(harness.eventsOfType("agent_start")).toHaveLength(1);
++	expect(review.running).toBe(false);
++	if (kind === "detach") {
++		expect(events).toHaveLength(1);
++		expect(
++			harness.sessionManager
++				.getEntries()
++				.filter((entry) => entry.type === "custom" && entry.customType === "desktop-completion-review"),
++		).toHaveLength(1);
++	} else {
++		expect(events.at(-1)).toMatchObject({
++			completed: false,
++			review: { sent: false, reason: kind === "abort" ? "cancelled" : "failure" },
++		});
++	}
++});
+ test("optional failures allow repeated normal, steer and follow-up admissions without issuing receipts", () => {
+ 	const f = fixture();
+ 	f.startup.bind(f.identity());
+diff --git a/packages/coding-agent/test/step-plan-extension.test.ts b/packages/coding-agent/test/step-plan-extension.test.ts
+index cd734f1cb7d9f9c590914f8dc2e6b88e5dfb19fe..70ed9b48529fa6e2011fb29dce9a82b1a78445a7 100644
+--- a/packages/coding-agent/test/step-plan-extension.test.ts
++++ b/packages/coding-agent/test/step-plan-extension.test.ts
+@@ -12,7 +12,7 @@ import { SessionManager, sessionEntryToContextMessages } from "../src/core/sessi
+ import { PLAN_MODE_BLOCK_VERSION } from "../src/features/plan-mode-prompt.ts";
+ import { getPlanFilePath } from "../src/features/plan-mode-tools.ts";
+ import { createStepExtension } from "../src/features/step.ts";
+-import { createStepPlanExtension } from "../src/features/step-plan.ts";
++import { createStepPlanExtension, pendingProposalOf } from "../src/features/step-plan.ts";
+ import { createStepTasksExtension, type StepTask } from "../src/features/step-tasks.ts";
+ import type { PlanReviewDetails } from "../src/render/plan-review.ts";
+ import type { StepTelemetryReporter } from "../src/step/telemetry.ts";
+@@ -62,6 +62,155 @@ const PLAN_TOOLS_UNDER_TEST = [
+ /** Keys the review dialog reacts to, spelled the way the terminal sends them. */
+ const REVIEW_KEYS = { enter: "\r", escape: "\u001b", down: "\u001b[B", up: "\u001b[A" } as const;
+ 
++test("Desktop context tracks Plan on every model call without persisting messages", async () => {
++	const h = createHarness({ cwd: makeWorkspace(), flags: { "desktop-plan-review": true } });
++	createStepPlanExtension()(h.api);
++	await h.commands.get("plan")!.handler("", h.ctx());
++	const result = (await h.emit({ type: "context", messages: [] }, h.ctx())) as { messages: any[] };
++	expect(result.messages).toHaveLength(1);
++	expect(result.messages[0]).toMatchObject({ role: "custom", customType: "step-plan-mode" });
++	expect(result.messages[0].content).toContain("# Plan Mode");
++	expect(result.messages[0].content).toContain("session-sess-1.md");
++	expect(h.userMessages).toHaveLength(0);
++	h.session.appendCustomMessageEntry("step-plan-mode", result.messages[0].content, false, result.messages[0].details);
++	await h.commands.get("plan")!.handler("", h.ctx());
++	const after = (await h.emit({ type: "context", messages: result.messages }, h.ctx())) as { messages: any[] };
++	expect(after.messages.at(-1).details.mode).toBe("default");
++});
++
++test.each(["Approve plan", undefined, "changed", "branch", "abort", "missing", "path"])(
++	"Desktop review gates exit: %s",
++	async (choice) => {
++		const cwd = makeWorkspace();
++		let resolveReview!: (value: string | undefined) => void;
++		const h = createHarness({
++			cwd,
++			flags: { "desktop-plan-review": true },
++			select: () =>
++				new Promise((resolve) => {
++					resolveReview = resolve;
++				}),
++		});
++		createStepPlanExtension()(h.api);
++		await h.commands.get("plan")!.handler("", h.ctx());
++		const file = getPlanFilePath("sess-1", cwd);
++		mkdirSync(path.dirname(file), { recursive: true });
++		writeFileSync(file, "Original proposal");
++		const controller = new AbortController();
++		const pending = h.tools
++			.get("exit_plan_mode")!
++			.execute("exit", {}, controller.signal, undefined, h.ctx({ mode: "rpc" }));
++		expect((h.appended.at(-1)!.data as { enabled: boolean }).enabled).toBe(true);
++		expect(lastPlanEntry(h).pendingProposalHash).toBe(
++			createHash("sha256").update("Original proposal", "utf8").digest("hex"),
++		);
++		if (choice === "changed") writeFileSync(file, "Changed proposal");
++		if (choice === "branch") h.session.appendCustomEntry("other", {});
++		if (choice === "abort") controller.abort();
++		if (choice === "missing") rmSync(file);
++		if (choice === "path") await h.commands.get("plan")!.handler("", h.ctx());
++		resolveReview(choice === undefined ? undefined : "Approve plan");
++		const result = await pending;
++		expect((h.appended.at(-1)!.data as { enabled?: boolean }).enabled === false).toBe(
++			choice === "Approve plan" || choice === "path",
++		);
++		expect(result.details).toMatchObject({
++			outcome: choice === "Approve plan" ? "approved" : "dismissed",
++			planContents: "Original proposal",
++			planHash: createHash("sha256").update("Original proposal", "utf8").digest("hex"),
++			approvalSource: "user",
++			planModeExited: choice === "Approve plan" || choice === "path",
++		});
++		if (choice !== "Approve plan") expect(result.terminate).toBe(true);
++		expect(lastPlanEntry(h).pendingProposalHash !== undefined).toBe(choice !== "Approve plan" && choice !== "path");
++	},
++);
++
++test("Desktop refinements remain in Plan and return feedback to the model", async () => {
++	const cwd = makeWorkspace();
++	const h = createHarness({
++		cwd,
++		flags: { "desktop-plan-review": true },
++		select: async () => "Request refinements",
++		input: async () => "Add validation",
++	});
++	createStepPlanExtension()(h.api);
++	await h.commands.get("plan")!.handler("", h.ctx());
++	const file = getPlanFilePath("sess-1", cwd);
++	mkdirSync(path.dirname(file), { recursive: true });
++	writeFileSync(file, "Proposal");
++	const result = await h.tools
++		.get("exit_plan_mode")!
++		.execute("exit", {}, new AbortController().signal, undefined, h.ctx({ mode: "rpc" }));
++	expect(result.details).toMatchObject({ outcome: "feedback", feedback: "Add validation" });
++	expect(result.details).toMatchObject({ approvalSource: "user", planModeExited: false });
++	expect(lastPlanEntry(h).pendingProposalHash).toBeUndefined();
++	expect((h.appended.at(-1)!.data as { enabled: boolean }).enabled).toBe(true);
++});
++
++test("Desktop dismissal preserves the native pending decision across questions and restore", async () => {
++	const cwd = makeWorkspace();
++	const h = createHarness({ cwd, flags: { "desktop-plan-review": true } });
++	createStepPlanExtension()(h.api);
++	const context = h.ctx({ mode: "rpc", planReviewSurface: true });
++	await h.commands.get("plan")!.handler("on", context);
++	const file = getPlanFilePath("sess-1", cwd);
++	mkdirSync(path.dirname(file), { recursive: true });
++	writeFileSync(file, "Proposal still awaiting consent");
++	const hash = createHash("sha256").update("Proposal still awaiting consent", "utf8").digest("hex");
++	const result = await h.tools.get("exit_plan_mode")!.execute("exit", {}, undefined, undefined, context);
++	expect(result.details).toMatchObject({ outcome: "dismissed", planModeExited: false });
++	await h.emit({ type: "before_agent_start", prompt: "A question is not approval" }, context);
++	await h.emit({ type: "message_start", fromUser: true }, context);
++	expect(pendingProposalOf({ sessionManager: h.session })).toMatchObject({ pendingProposalHash: hash });
++	const restored = createHarness({
++		cwd,
++		entries: [{ type: "custom", customType: "step-plan", data: lastPlanEntry(h) }],
++	});
++	createStepPlanExtension()(restored.api);
++	const restoredContext = restored.ctx({ mode: "rpc", planReviewSurface: true });
++	await restored.emit({ type: "session_start", reason: "resume" }, restoredContext);
++	expect(pendingProposalOf({ sessionManager: restored.session })).toMatchObject({ pendingProposalHash: hash });
++	expect(restored.statuses.get("plan-mode")).toBe("Planning (user)");
++	await restored.commands.get("plan")!.handler("off", restoredContext);
++	expect(lastPlanEntry(restored).pendingProposalHash).toBeUndefined();
++	expect(lastPlanEntry(restored).enabled).toBe(false);
++});
++
++test.each(["changed", "branch", "abort", "cancel"])(
++	"Desktop refinements reject stale or cancelled notes: %s",
++	async (change) => {
++		const cwd = makeWorkspace();
++		const controller = new AbortController();
++		const file = getPlanFilePath("sess-1", cwd);
++		const h = createHarness({
++			cwd,
++			flags: { "desktop-plan-review": true },
++			select: async () => "Request refinements",
++			input: async () => {
++				if (change === "changed") writeFileSync(file, "Replacement");
++				if (change === "branch") h.session.appendCustomEntry("other", {});
++				if (change === "abort") controller.abort();
++				return change === "cancel" ? undefined : "Do this instead";
++			},
++		});
++		createStepPlanExtension()(h.api);
++		await h.commands.get("plan")!.handler("", h.ctx());
++		mkdirSync(path.dirname(file), { recursive: true });
++		writeFileSync(file, "Original proposal");
++		const result = await h.tools
++			.get("exit_plan_mode")!
++			.execute("exit", {}, controller.signal, undefined, h.ctx({ mode: "rpc" }));
++		expect(result.details).toMatchObject({
++			outcome: "dismissed",
++			planContents: "Original proposal",
++			planModeExited: false,
++		});
++		expect(result.terminate).toBe(true);
++		expect((h.appended.at(-1)!.data as { enabled: boolean }).enabled).toBe(true);
++	},
++);
++
+ function typeReview(text: string): string[] {
+ 	return [...text];
+ }
+@@ -99,6 +248,7 @@ function createHarness(
+ 		cwd?: string;
+ 		flags?: Record<string, boolean | string>;
+ 		select?: (title: string, options: string[]) => Promise<string | undefined>;
++		input?: () => Promise<string | undefined>;
+ 		editor?: (title: string, prefill?: string) => Promise<string | undefined>;
+ 		/** Keystrokes fed to the plan review component mounted through ui.custom. */
+ 		review?: string[];
+@@ -181,6 +331,7 @@ function createHarness(
+ 					notifications.push({ message, type, options });
+ 				},
+ 				select: options.select ?? (async () => undefined),
++				input: options.input ?? (async () => undefined),
+ 				editor: options.editor ?? (async () => undefined),
+ 				custom: async <T>(
+ 					factory: (
+diff --git a/packages/coding-agent/test/suite/plan-storage.test.ts b/packages/coding-agent/test/suite/plan-storage.test.ts
+index 7bcae1c63e37190a30c925daf39ecd881524005f..4135a149416b85f6b1481b08e27b636cb16c5b8c 100644
+--- a/packages/coding-agent/test/suite/plan-storage.test.ts
++++ b/packages/coding-agent/test/suite/plan-storage.test.ts
+@@ -151,7 +151,7 @@ test.each([false, true])(
+ 		const announcement = harness.session.messages.find(
+ 			(message) => message.role === "custom" && message.customType === "step-plan-mode",
+ 		);
+-		expect(JSON.stringify(announcement)).toContain(planPath);
++		expect(announcement).toMatchObject({ content: expect.stringContaining(planPath) });
+ 		expect(getMessageText(tools[2].result)).toContain("caller must gate approval externally");
+ 		expect(getMessageText(tools[2].result)).toContain("Check the parser and tests.");
+ 		expect(tools[2].result.details).toMatchObject({ outcome: "approved", approvalSource: "external" });

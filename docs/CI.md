@@ -161,12 +161,60 @@ No matrix fail-fast can hide another group's diagnosis.
 
 Windows `sessions` additionally builds and verifies an unsigned unpacked resident
 candidate for `verify-cold-submission-electron.mjs`. A clean checkout at the
-same pin and an isolated staged runtime leave the default source acceptance
+explicit `v018-resident` pin and an isolated staged runtime leave the default source acceptance
 unchanged. The cold-submission, resident-session-isolation and worker-package
 checks share this executable, each with its own disposable profile. The worker
 probe also compares the packaged launcher and key helper with the current build,
 without pairing an account or starting a model. These checks run in the ordinary
 sessions gate and are excluded from macOS, where this Windows candidate is unavailable.
+
+Ordinary Windows and macOS builds use `corepack pnpm stage:runtime --ci-default`
+from `Desktop/`. Staging uses the same default pin as fetch and patch, with
+`../Step-Code` as input. Neither `DESKTOP_RUNTIME_BASELINE` nor
+`DESKTOP_STEP_CODE_SOURCE` can redirect that step. The Windows rehearsal
+uses `--rollback-v018` separately to build a fresh external control.
+
+Each Windows job runs `node scripts/ci-runtime-upstream.mjs --ci native`.
+The runtime job also runs seven named upstream stages. All eight use the
+[shared inventory](../scripts/ci-windows-upstream.json), the repository's
+`Step-Code` checkout and the default pin, not environment overrides. Only
+`Desktop/test-results/upstream/*/upstream.json` is uploaded from these runs.
+The Windows x64 default is `v030`. The `v018` rollback control keeps all 54 original paths. The
+[v030 rehearsal](../patches/v030/README.md) runs the full inventory against
+an explicit external tree without changing the default.
+
+Windows stages before `corepack pnpm build --ci-source`. With a `v030`
+default this build verifies the staged runtime and embeds the manifest and
+CLI digests for unpackaged Electron only. Startup still checks the compiled
+default, helper bytes, isolated profile and background or GitHub-hosted
+`isolated-ci` mode. A packaged app ignores this proof and requires its own
+ASAR binding. Packaging builds and `v018` do not emit a source proof.
+Interactive `pnpm dev` binds a separate proof to its local Vite URL and uses
+an isolated development profile; this is not an acceptance mode.
+
+The Windows runtime job runs `node ../scripts/ci-runtime-tasks.mjs --ci`
+from `Desktop/` after the full protocol suite, before sealing shared outcomes.
+If rolled back to `v018`, it checks the control identity and reports the
+v030 gate as inapplicable. On `v030` it uses the verified staged Node and
+CLI. The [dedicated task gate](../scripts/ci-runtime-tasks.mjs) requires
+seven passes across five isolated cases, no skips and explicit evidence for
+completion notices, safe refusal, and process cleanup. The manual candidate
+job runs the same gate against the ASAR-bound package. Only `tasks.json`
+is uploaded from this gate, not test profiles or raw TAP.
+
+The separate [Windows runtime rehearsal](../.github/workflows/runtime-v030-candidate.yml)
+is manual, not a replacement for any PR group. It builds the ordinary `v018`
+control and the [dedicated v030 candidate](../patches/v030-candidate/README.md)
+in independent directories. The [upstream driver](../scripts/ci-runtime-upstream.mjs)
+reads the same Windows Vitest groups, substitutes the two
+split Ultra suites and checks explicit null mapping. A missing suite or
+unreviewed skip fails the rehearsal. `upstream.json` lists the collected files,
+skipped cases and separate Windows harness diagnostics. After the package audit it runs the existing Hooks
+and Cron probes with explicit candidate admission. Ordinary probes check the
+default commit, platform patch IDs and patched source hashes; a same-commit
+Resident overlay does not qualify. A local `cutover.json` records the four-report
+audit and the candidate About identity, not the two
+additional probes, a hosted workflow result or an installer qualification.
 
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. The default deadline is

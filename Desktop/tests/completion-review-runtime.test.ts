@@ -5,17 +5,25 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
+import { RpcProcess } from '../electron/runtime';
+import { backgroundEnvironment } from './fixtures/background-environment';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
+import { runtimeContextReminder } from './runtime-fixture-input';
 
 async function controller() {
   const file = 'modes/rpc/desktop-completion-review.js';
   const staged = resolve('runtime/step/dist', file);
   const manifest = JSON.parse(await readFile(resolve('runtime/manifest.json'), 'utf8'));
-  if (manifest.evaluationOnly && manifest.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60') {
+  const candidate = process.env.DFSC_TEST_INTERACTIONS_SOURCE;
+  const release = manifest.runtimeRelease === 'v030' && await usesPublicProtocol();
+  if (release || manifest.evaluationOnly && (candidate || manifest.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60')) {
     // The packaged carrier has bundled dependencies only. Resolve the identical
     // controller from the replayed checkout for the direct-import tests.
-    const source = resolve('../Step-Code/packages/coding-agent/dist', file);
+    const dist = resolve(candidate ?? '../Step-Code', 'packages/coding-agent/dist');
+    const source = join(dist, file);
     assert.deepEqual(await readFile(source), await readFile(staged));
+    if (release) for (const dependency of ['modes/completion-check.js', 'step/desktop-startup.js'])
+      assert.deepEqual(await readFile(join(dist, dependency)), await readFile(resolve('runtime/step/dist', dependency)));
     return import(pathToFileURL(source).href);
   }
   return import(pathToFileURL(staged).href);
@@ -193,7 +201,7 @@ test('pinned RPC performs one same-route review with tools, persists provenance,
     let raw = ''; for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw); requests.push({ body, auth: request.headers.authorization });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    const content = JSON.stringify(body.messages.at(-1));
+    const content = JSON.stringify(body.messages.findLast((message: unknown) => !runtimeContextReminder(message)));
     if (content.includes('HOLD-ORIGINAL')) { held = response; answer(response, { content: 'Working' }, null); return; }
     if (content.includes('Final self-review:')) {
       answer(response, { tool_calls: [{ index: 0, id: 'review-read', type: 'function',
@@ -213,10 +221,11 @@ test('pinned RPC performs one same-route review with tools, persists provenance,
     assert.ok(predicate(), label);
   };
   const terminals = () => events.filter(event => event.type === 'desktop_completion_review' && !['pending', 'reviewing'].includes(event.review.status));
-  const userText = (request: { body: any }) => JSON.stringify(request.body.messages.at(-1));
+  const userText = (request: { body: any }) => JSON.stringify(request.body.messages.findLast((message: unknown) => !runtimeContextReminder(message)));
   try {
     rpc.start(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'),
-      resolve('runtime/step/dist/bundle/step.js'), workspace, isolatedEnvironment(profile), ['--include-live-events']);
+      resolve('runtime/step/dist/bundle/step.js'), workspace,
+      await backgroundEnvironment(profile, `http://127.0.0.1:${(server.address() as { port: number }).port}`), ['--include-live-events']);
     const state = await rpc.request('get_state');
     assert.equal(state.desktopCompletionReview, 1);
     await rpc.request('set_auto_retry', { enabled: false });

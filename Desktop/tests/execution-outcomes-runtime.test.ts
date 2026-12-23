@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
@@ -61,6 +62,7 @@ test('native edit receipts remain visible after failed or cancelled then_run', {
 test('native recovery never announces completion before settlement', {
   skip: !existsSync(join(runtime, 'step/dist/bundle/step.js')), timeout: 60000,
 }, async () => {
+  const evaluation = await usesPublicProtocol(runtime);
   const root = await mkdtemp(join(tmpdir(), 'step-outcomes-native-'));
   const profile = join(root, 'profile'), workspace = join(root, 'workspace');
   await mkdir(profile); await mkdir(workspace);
@@ -88,7 +90,9 @@ test('native recovery never announces completion before settlement', {
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n'
-    + '[retry]\nmaxRetries = 1\nbaseDelayMs = 50\n[retry.provider]\nmaxRetries = 0\n');
+    // An elapsed-time budget takes precedence over attempt counts on the public runtime.
+    + '[retry]\n' + (evaluation ? 'maxElapsedMs = 0\n' : '')
+    + 'maxRetries = 1\nbaseDelayMs = 50\n[retry.provider]\nmaxRetries = 0\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', apiKey: 'isolated-outcomes-key',
     baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,

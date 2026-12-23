@@ -42,4 +42,4 @@ runs:
       working-directory: Desktop
       run: |
         corepack pnpm build
-        corepack pnpm stage:runtime
+        corepack pnpm stage:runtime --ci-default

@@ -26,20 +26,21 @@ async function migrateFile(path, db, cutoff) {
       if (!header) {
         if (e?.type !== 'session' || !validId(e.id)) return false;
         header = e;
+        subagent = header.origin === 'subagent';
         if (Date.parse(header.timestamp) > cutoff) return true;
         continue;
       }
       if (!e || typeof e !== 'object') { incomplete = true; continue; }
+      if (e.imported) continue;
       const d = e.data;
       switch (e.customType) {
         case 'stepcode.session-import': imported = true; break;
         case 'step.activity_capabilities':
-          if (d?.sessionId === header.id) subagent = d.sessionRole === 'subagent';
+          if (d?.sessionId === header.id && d.sessionRole === 'subagent') subagent = true;
           break;
         case 'step.usage_provenance':
-          if (validId(d?.usageEntryId)) provenance.set(d.usageEntryId, {
-            session: d.originSessionId, requestedProvider: d.requestedProvider, requestedModel: d.requestedModel,
-          });
+          if (d?.originSessionId === header.id && validId(d.usageEntryId ?? d.summaryEntryId))
+            provenance.set(d.usageEntryId ?? d.summaryEntryId, d);
           break;
         case 'step.usage_lineage':
           if (d?.version === 1 && d.sessionId === header.id && d.origins) {
@@ -63,7 +64,7 @@ async function migrateFile(path, db, cutoff) {
         continue;
       }
       const p = provenance.get(id);
-      if (p?.session === header.id) {
+      if (p) {
         fact.provider ??= label(p.requestedProvider);
         fact.model ??= label(p.requestedModel);
       }
@@ -96,8 +97,12 @@ export async function recoverUsage(root) {
   try { files = await readdir(dir, { withFileTypes: true }); }
   catch (error) { return error.code === 'ENOENT'; }
   let complete = true;
+  // Drain facts before their optional attribution, regardless of directory order.
+  files.sort((a, b) => Number(a.name.endsWith('.labels.json')) - Number(b.name.endsWith('.labels.json')));
   for (const file of files) {
-    if (!file.isFile() || !/^[\da-f-]{36}\.json$/.test(file.name)) continue;
+    if (!file.isFile()) continue;
+    if (/^[\da-f-]{36}\.tmp$/.test(file.name)) complete = false;
+    if (!/^[\da-f-]{36}(\.labels)?\.json$/.test(file.name)) continue;
     const path = join(dir, file.name);
     try {
       const handle = await open(path);
@@ -106,8 +111,13 @@ export async function recoverUsage(root) {
         if ((await handle.stat()).size > 2048) throw new Error('Oversized pending usage fact');
         fact = JSON.parse(await handle.readFile('utf8'));
       } finally { await handle.close(); }
-      if (!validFact(fact)) throw new Error('Invalid pending usage fact');
-      db.add(fact);
+      if (file.name.endsWith('.labels.json')) {
+        if (typeof fact?.id !== 'string' || !/^[a-f0-9]{64}$/.test(fact.id)) throw new Error('Invalid attribution');
+        if (!db.enrich(fact) && !complete) continue;
+      } else {
+        if (!validFact(fact)) throw new Error('Invalid pending usage fact');
+        db.add(fact);
+      }
       await unlink(path);
     } catch (error) { if (error.code !== 'ENOENT') complete = false; }
   }
@@ -132,7 +142,7 @@ export function readUsage(root, now = new Date(), recovered = true) {
     if (row.input === null) { limited.add('usage-unreported'); continue; }
     const time = new Date(row.at), date = dateKey(time), day = days.get(date);
     if (!day) continue;
-    const source = row.provider === 'step' ? 'official' : row.provider ? 'custom' : 'unknown';
+    const source = ['step', 'step-api'].includes(row.provider) ? 'official' : row.provider ? 'custom' : 'unknown';
     const total = row.input + row.output + row.cached + row.written;
     if (!Number.isSafeInteger(day.official + day.custom + day.unknown + total)) {
       limited.add('usage-overflow'); continue;

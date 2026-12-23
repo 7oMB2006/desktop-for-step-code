@@ -6,6 +6,9 @@ import ts from 'typescript';
 import { acceptanceContract, desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
 import { backgroundScheme } from '../electron/plugin-background';
 import { residentCandidateProof } from '../electron/resident-daily-runtime';
+import { isDedicatedRuntimeCandidate, isWindowsRuntimeRelease } from '../electron/app-build-info';
+import releasePin from '../../patches/v030/manifest.json';
+import { commit, tree, patchIds } from '../../patches/v030-candidate/manifest.json';
 import { MessageRevision } from '../src/message-revision';
 
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
@@ -37,9 +40,18 @@ function startupLaunches() {
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
     'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
-    'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync',
+    'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync', 'isDedicatedRuntimeCandidate',
+    'isWindowsRuntimeRelease', 'DFSC_WINDOWS_RELEASE_BASELINE', 'DFSC_WINDOWS_SOURCE_PROOF',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, taskPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+  return ({ preview = false, taskPreview = false, evaluation, dedicated, release, buildPin = 'v018', candidate, staged, requested, resident, invalidAsset, platform = 'win32',
+    packaged = true, sourceProof, acceptance = {} }: {
+    packaged?: boolean;
+    sourceProof?: { baseline: string; manifestSha256: string; entrySha256: string; rehearsal?: boolean; devUrl?: string };
+    acceptance?: NodeJS.ProcessEnv;
+    release?: { baseline: string; manifestSha256: string; entrySha256: string; rehearsal?: boolean };
+    buildPin?: string;
+    evaluation?: string;
+    dedicated?: { manifestSha256: string; entrySha256: string };
     taskPreview?: boolean;
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
     resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
@@ -48,22 +60,27 @@ function startupLaunches() {
     const setup: string[] = [];
     const assets = new Map([
       ['resources/runtime/step.js', candidateProof.entrySha256],
+      ['resources/runtime/step/dist/bundle/step.js', candidateProof.entrySha256],
+      ['resources/runtime/node/node.exe', sha256('node')],
+      ['resources/runtime/windows-resident-job.exe', sha256('job')],
+      ['resources/runtime/windows-task-resources.exe', sha256('resources')],
       ['resources/runtime/windows-runtime-job.ps1', candidateProof.windowsRuntimeJobSha256],
     ]);
     const result = () => run({
-      isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
+      isPackaged: packaged, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
       setName: (name: string) => setup.push(`name:${name}`),
       once: (event: string) => setup.push(`app-event:${event}`),
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
       setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
       platform, arch: platform === 'win32' ? 'x64' : 'arm64', resourcesPath: 'resources',
-      env: { DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
+      env: { ...acceptance, DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
       stderr: { write: (message: string) => events.push(message) },
       exit: (code: number) => { throw new Error(`exit ${code}`); },
-    }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
+    }, (...parts: string[]) => parts.join('/'), (path: string) => path === 'runtime' ? 'resources/runtime' : path, (path: string) => {
       if (path.endsWith('package.json'))
-        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate });
+        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate,
+          dfscRuntimeEvaluation: evaluation, dfscRuntimeCandidate: dedicated, dfscRuntimeRelease: release });
       setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
       return Buffer.from(staged);
@@ -81,7 +98,7 @@ function startupLaunches() {
       buildFromTemplate: (template: unknown) => template,
       setApplicationMenu: () => setup.push('set menu'),
     }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract, backgroundScheme,
-    () => false, (path: string) => events.push(`mkdir:${path}`));
+    () => false, (path: string) => events.push(`mkdir:${path}`), isDedicatedRuntimeCandidate, isWindowsRuntimeRelease, buildPin, sourceProof);
     return { events, result, setup };
   };
 }
@@ -103,6 +120,130 @@ test('startup protects preview profiles even with a missing overlay and keeps no
   const stock = launch({});
   assert.throws(stock.result, /manifest missing/);
   assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('runtime evaluation requires the bound manifest and background preview profile before reading user data', () => {
+  const launch = startupLaunches();
+  const staged = JSON.stringify({ evaluationOnly: true, patches: ['desktop-resident-executor-v1'] });
+  const options = { preview: true, evaluation: sha256(staged), requested: 'test', staged };
+  for (const resident of [undefined, '1']) {
+    const valid = launch({ ...options, resident });
+    valid.result();
+    assert.equal(valid.events[0], 'profile:test');
+    assert.ok(valid.setup.includes('install background guards'));
+  }
+  for (const change of [{ preview: false }, { evaluation: undefined }, { requested: undefined }, { requested: 'daily' },
+    { staged: undefined }, { staged: `${staged}\n` }, { candidate: candidateProof }, { taskPreview: true },
+    { staged: stagedResident, evaluation: sha256(stagedResident) }]) {
+    const invalid = launch({ ...options, ...change });
+    assert.throws(invalid.result, /exit 1/);
+    assert.equal(invalid.events.length, 1);
+    assert.match(invalid.events[0], /Runtime evaluation|separate profile required/);
+  }
+});
+
+test('Windows release requires the compiled default and cannot cross the rehearsal or Resident boundary', () => {
+  const launch = startupLaunches();
+  const manifest = { runtimeRelease: 'v030', platform: 'win32', arch: 'x64', node: 'v24.16.0', commit: releasePin.commit,
+    tree: releasePin.tree, patches: releasePin.patchIds, entry: 'step/dist/bundle/step.js', nodeSha256: sha256('node'),
+    windowsResidentJobSha256: sha256('job'), taskResourceHelperSha256: sha256('resources') };
+  const bind = (value: object, rehearsal?: boolean) => {
+    const staged = JSON.stringify(value);
+    return { staged, release: { baseline: 'v030', manifestSha256: sha256(staged), entrySha256: candidateProof.entrySha256, rehearsal } };
+  };
+  const shipping = { ...bind(manifest), buildPin: 'v030' };
+  const normal = launch(shipping);
+  assert.deepEqual(normal.result(), manifest);
+  assert.deepEqual(normal.events, ['shell:community.stepcode.desktop', 'install crash log']);
+  const isolated = launch({ ...shipping, requested: 'test' });
+  assert.deepEqual(isolated.result(), manifest);
+  assert.deepEqual(isolated.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  assert.throws(launch({ ...shipping, requested: 'daily' }).result, /exit|separate profile/);
+  const source = { packaged: false, staged: shipping.staged, sourceProof: shipping.release, buildPin: 'v030', requested: 'test' };
+  const devUrl = 'http://127.0.0.1:5174/';
+  const dev = { ...source, requested: undefined, sourceProof: { ...shipping.release, devUrl },
+    acceptance: { DESKTOP_DEV_URL: devUrl } };
+  const development = launch(dev);
+  assert.deepEqual(development.result(), manifest);
+  assert.deepEqual(development.events, ['mkdir:daily/DFSC Windows Development Data', 'profile:daily/DFSC Windows Development Data',
+    'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  for (const change of [{ requested: 'daily' }, { acceptance: {} }, { packaged: true },
+    { acceptance: { DESKTOP_DEV_URL: 'http://127.0.0.1:5173/' } }, { resident: '1' },
+    { sourceProof: { ...shipping.release, devUrl: 'https://example.invalid/' }, acceptance: { DESKTOP_DEV_URL: 'https://example.invalid/' } },
+    { sourceProof: shipping.release, requested: 'test' }])
+    assert.throws(launch({ ...dev, ...change }).result, /exit 1/);
+  const hosted = { DESKTOP_ACCEPTANCE_MODE: 'isolated-ci', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' };
+  for (const acceptance of [{}, hosted]) {
+    const fixture = launch({ ...source, acceptance });
+    assert.deepEqual(fixture.result(), manifest);
+    assert.deepEqual(fixture.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+    assert.equal(fixture.setup.includes('install background guards'), acceptance !== hosted);
+  }
+  for (const change of [{ packaged: true }, { requested: undefined }, { requested: 'daily' }, { resident: '1' },
+    { sourceProof: undefined }, { buildPin: 'v018' }, { staged: `${shipping.staged}\n` },
+    { invalidAsset: `resources/runtime/${manifest.entry}` }, { acceptance: { ...hosted, RUNNER_ENVIRONMENT: 'self-hosted' } },
+    { acceptance: { DESKTOP_ACCEPTANCE_MODE: 'foreground', DESKTOP_ACCEPTANCE_FOREGROUND_APPROVAL:
+      JSON.stringify({ machine: 'fixture', reason: 'test', estimatedMinutes: 1 }) } },
+    ...[{ releaseRehearsal: true }, { runtimeCandidate: 'v030-candidate' }, { evaluationOnly: true }].map(extra => {
+      const { staged, release } = bind({ ...manifest, ...extra }, extra.releaseRehearsal);
+      return { staged, sourceProof: release };
+    })]) {
+    const invalid = launch({ ...source, ...change });
+    assert.throws(invalid.result, /exit 1/);
+    assert.equal(invalid.events.length, 1);
+    assert.doesNotMatch(invalid.events[0], /^profile:|^shell:/);
+  }
+  const rehearsal = bind({ ...manifest, releaseRehearsal: true }, true);
+  const hidden = launch({ ...rehearsal, requested: 'test' });
+  hidden.result();
+  assert.deepEqual(hidden.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  for (const change of [{ buildPin: 'v018' }, { release: undefined }, { staged: undefined }, { staged: `${shipping.staged}\n` },
+    { preview: true }, { taskPreview: true }, { candidate: candidateProof }, { dedicated: shipping.release },
+    { resident: '1' }, { evaluation: sha256(shipping.staged) }, { platform: 'darwin' as const },
+    { release: { ...shipping.release, entrySha256: sha256('wrong') } },
+    { release: { ...shipping.release, baseline: 'v018' } }, rehearsal, { ...rehearsal, requested: 'daily' },
+    bind({ ...manifest, releaseRehearsal: true }), bind(manifest, true),
+    ...[{ runtimeCandidate: 'v030-candidate' }, { dailyCandidate: true }, { evaluationOnly: true }, { tree: 'other' },
+      { patchedTree: tree }, { commit: 'other' }, { patches: [...manifest.patches, 'desktop-resident-executor-v1'] }]
+      .map(extra => bind({ ...manifest, ...extra })),
+    ...[manifest.entry, 'node/node.exe', 'windows-resident-job.exe', 'windows-task-resources.exe']
+      .map(file => ({ invalidAsset: `resources/runtime/${file}` }))]) {
+    const invalid = launch({ ...shipping, ...change });
+    assert.throws(invalid.result, /exit 1/);
+    assert.equal(invalid.events.length, 1);
+    assert.match(invalid.events[0], /Runtime release|Runtime evaluation|separate profile required/);
+  }
+});
+
+test('dedicated candidate binds both sides before profile selection and never admits resident execution', () => {
+  const launch = startupLaunches();
+  const manifest = { runtimeCandidate: 'v030-candidate', platform: 'win32', arch: 'x64', commit, tree,
+    entry: 'step/dist/bundle/step.js', nodeSha256: sha256('node'), windowsResidentJobSha256: sha256('job'),
+    taskResourceHelperSha256: sha256('resources'),
+    patches: patchIds };
+  const bind = (value: object) => {
+    const staged = JSON.stringify(value);
+    return { staged, dedicated: { manifestSha256: sha256(staged), entrySha256: candidateProof.entrySha256 } };
+  };
+  const options = { ...bind(manifest), requested: 'test' };
+  const valid = launch(options);
+  assert.deepEqual(valid.result(), manifest);
+  assert.deepEqual(valid.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  assert.ok(valid.setup.includes('install background guards'));
+  for (const change of [{ dedicated: undefined }, { requested: undefined }, { requested: 'daily' }, { platform: 'darwin' as const },
+    { staged: undefined }, { staged: `${options.staged}\n` }, { candidate: candidateProof }, { preview: true },
+    { taskPreview: true }, { resident: '1' }, { evaluation: sha256(options.staged) }, bind({ ...manifest, evaluationOnly: true }),
+    bind({ ...manifest, commit: '0'.repeat(40) }), bind({ ...manifest, tree: '0'.repeat(40) }),
+    bind({ ...manifest, patchedTree: tree }), bind({ ...manifest, patches: [...patchIds, 'unexpected'] }),
+    bind({ ...manifest, patches: [...manifest.patches, 'desktop-resident-executor-v1'] }),
+    ...manifest.patches.map(id => bind({ ...manifest, patches: manifest.patches.filter(other => id !== other) })),
+    ...[manifest.entry, 'node/node.exe', 'windows-resident-job.exe', 'windows-task-resources.exe']
+      .map(file => ({ invalidAsset: `resources/runtime/${file}` }))]) {
+    const invalid = launch({ ...options, ...change });
+    assert.throws(invalid.result, /exit 1/);
+    assert.equal(invalid.events.length, 1);
+    assert.match(invalid.events[0], /Runtime candidate|Runtime evaluation|separate profile required/);
+  }
 });
 
 test('only a marked task preview with its verified overlay can provision a separate interactive profile', () => {
@@ -175,11 +316,15 @@ test('background acceptance, Windows previews and the daily candidate skip the s
   const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
-    'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance',
+    'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance', 'dedicatedCandidate', 'releaseRehearsal', 'sourceRelease',
+    'releaseBound', 'requestedProfile',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, background, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, source, release, expected } of [
+    { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', expected: [] },
+    { platform: 'win32', preview: false, request: false, release: true, expected: ['probe', options] },
+    { platform: 'win32', preview: false, request: false, source: true, testProfile: 'test', expected: [] },
     { platform: 'win32', preview: false, request: false, background: true, expected: [] },
     { platform: 'win32', preview: true, request: false, expected: [] },
     { platform: 'win32', preview: true, request: true, expected: [] },
@@ -195,7 +340,8 @@ test('background acceptance, Windows previews and the daily candidate skip the s
       constructor(received: unknown) { calls.push(received); }
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
-      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path, background)(options);
+      { isPackaged: !source }, (...parts: string[]) => parts.join('/'), (path: string) => path, background, false, false, source,
+      release || source, testProfile)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }

@@ -87,6 +87,9 @@ test('native Web takeover answers a pending question and stops only the exact cu
       TEMP: root, TMP: root, TMPDIR: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(root, 'empty-gitconfig'),
       STEPCODE_DISABLE_UPDATE_CHECK: '1',
     });
+    env.STEPCODE_DISABLE_TELEMETRY = '1';
+    env.STEPCODE_CONFIG_PATH = join(root, 'models.json');
+    if (process.env.DESKTOP_WEB_TEST_GUARD) env.NODE_OPTIONS = process.env.DESKTOP_WEB_TEST_GUARD;
     if (residentRoot) {
       assert.ok(rpc.openBound);
       assert.equal(await rpc.openBound({

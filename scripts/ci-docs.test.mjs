@@ -14,13 +14,53 @@ test('lightweight checks reject stale pins, patch instructions and native build 
     '.github/workflows/windows-integration.yml', '.github/actions/setup-macos/action.yml',
     '.github/workflows/macos-integration.yml', '.github/workflows/macos-acceptance.yml',
     'Desktop/scripts/stage-runtime.mjs', 'Desktop/scripts/runtime-baseline.mjs', 'scripts/ci-step-code.mjs',
-    'patches/v018/manifest.json']) {
+    '.github/workflows/public-step-code-candidate.yml', '.github/workflows/runtime-v030-candidate.yml',
+    'Desktop/package.json', 'patches/v030-candidate/README.md', 'patches/v030-candidate/manifest.json', 'patches/v018/manifest.json',
+    'patches/v030/manifest.json', 'patches/public-ed1d6c0/manifest.json']) {
     assert.throws(() => validateDocumentation(name => name === path ? '' : load(name)), path);
   }
-  for (const path of ['README.md', 'README.zh-CN.md', 'docs/MACOS.md']) {
+  for (const path of ['docs/MACOS.md', 'scripts/ci-step-code.mjs']) {
     assert.throws(() => validateDocumentation(name => name === path
       ? load(name).replaceAll('apply-step-code-desktop-patch.mjs', 'obsolete-applier.mjs') : load(name)), path);
   }
+});
+
+test('Windows default and documentation must move together without changing historical or Mac pins', () => {
+  for (const baseline of ['v018', 'v030']) {
+    const pin = JSON.parse(load(`patches/${baseline}/manifest.json`)).commit;
+    const selected = path => load(path)
+      .replace(/export const windowsDefaultRuntimeBaseline = 'v\d+';/, `export const windowsDefaultRuntimeBaseline = '${baseline}';`)
+      .replace(/^(Windows (?:default: |默认基线：))`v\d+` \(`[a-f0-9]+`\)/m, `$1\`${baseline}\` (\`${pin}\`)`);
+    validateDocumentation(selected);
+    for (const path of ['README.md', 'README.zh-CN.md', 'patches/README.md', 'docs/RELEASE.md'])
+      assert.throws(() => validateDocumentation(name => name === path
+        ? selected(name).replace(/^Windows .+`v\d+` \(`[a-f0-9]+`\).*$/m, '') : selected(name)), /different runtime pin/);
+    for (const text of ['ci-step-code.mjs all', '--ci-default', '--ci-source', 'verify-background-desktop.mjs'])
+      assert.throws(() => validateDocumentation(name => name === 'README.md'
+        ? selected(name).replace(text, `${text} v018`) : selected(name)), /selected Windows baseline/);
+    assert.throws(() => validateDocumentation(name => name === 'patches/README.md'
+      ? selected(name).replace('public-ed1d6c0/manifest.json', 'v030/step-code-desktop.patch') : selected(name)), /patch entry/);
+  }
+});
+
+test('rehearsal and legacy builds cannot silently follow another pin or bypass installer checks', () => {
+  for (const [path, text] of [
+    ['.github/workflows/windows-integration.yml', 'all v018-resident $upstream'],
+    ['.github/workflows/public-step-code-candidate.yml', 'all v018-resident'],
+    ['.github/workflows/runtime-v030-candidate.yml', 'all v030-candidate'],
+    ['.github/workflows/runtime-v030-candidate.yml', '--rollback-v018'],
+    ['.github/workflows/windows-integration.yml', '--ci-default'],
+    ['.github/workflows/windows-integration.yml', 'node ../scripts/ci-runtime-tasks.mjs --ci'],
+    ['.github/workflows/windows-integration.yml', '--ci-source'],
+    ['.github/actions/setup-macos/action.yml', '--ci-default'],
+    ['Desktop/scripts/runtime-baseline.mjs', "export const rollbackRuntimeBaseline = 'v018';"],
+    ['.github/workflows/runtime-v030-candidate.yml', 'node scripts/ci-runtime-upstream.mjs '],
+    ['Desktop/package.json', 'node scripts/release-runtime.mjs'],
+    ['Desktop/scripts/release-runtime.mjs', 'await checkEmbeddedPayload('],
+    ['Desktop/scripts/release-runtime.mjs', 'await checkProcessIsolation('],
+    ['Desktop/scripts/release-runtime.mjs', 'await buildWindowsInstaller('],
+    ['Desktop/scripts/package-verification.mjs', 'await buildWindowsInstaller('],
+  ]) assert.throws(() => validateDocumentation(name => name === path ? load(name).replace(text, '') : load(name)), text);
 });
 
 test('added conflict markers fail but removed markers and ordinary headings do not', () => {

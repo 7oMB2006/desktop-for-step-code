@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { readRuntimeBaseline, residentRuntimeBaseline, residentRuntimePatchFile } from "../Desktop/scripts/runtime-baseline.mjs";
+import { evaluationPatchFile, readRuntimeBaseline, residentRuntimeBaseline, residentRuntimePatchFile } from "../Desktop/scripts/runtime-baseline.mjs";
 
 const [upstreamDir, patchPath] = process.argv.slice(2);
 if (!upstreamDir || !patchPath) {
@@ -18,7 +18,10 @@ function gitBlobHash(bytes) {
 }
 
 // Preserve historical replay while checking the selected baseline and platform additions.
-if (residentPatch || integrationPatches.includes(resolvedPatchPath)) {
+if (resolvedPatchPath === path.resolve(import.meta.dirname, "..", evaluationPatchFile)) {
+	execFileSync(process.execPath, [path.join(path.dirname(resolvedPatchPath), "replay.mjs"), upstreamDir, "--apply"],
+		{ stdio: "inherit", windowsHide: true });
+} else if (residentPatch || integrationPatches.includes(resolvedPatchPath)) {
 	const directory = path.dirname(resolvedPatchPath);
 	const manifest = residentPatch ? (await readRuntimeBaseline(residentRuntimeBaseline)).manifest
 		: JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));

@@ -5,11 +5,16 @@ import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { join, resolve } from 'node:path';
 import { readRuntimeBaseline } from './runtime-baseline.mjs';
 
-assert.ok(['win32', 'darwin'].includes(process.platform), 'This check covers the pinned runtime');
-const runtime = process.env.DESKTOP_MACOS_RESOURCES ? join(process.env.DESKTOP_MACOS_RESOURCES, 'runtime') : resolve('runtime');
-const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
-const { manifest: baseline } = await readRuntimeBaseline();
-assert.equal(manifest.commit, baseline.commit);
+if (import.meta.main) {
+  assert.ok(['win32', 'darwin'].includes(process.platform), 'This check covers the pinned runtime');
+  const runtime = process.env.DESKTOP_MACOS_RESOURCES ? join(process.env.DESKTOP_MACOS_RESOURCES, 'runtime') : resolve('runtime');
+  const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
+  const { manifest: baseline } = await readRuntimeBaseline();
+  assert.equal(manifest.commit, baseline.commit);
+  await verifyUsageWorker(runtime, baseline.patchIds?.includes('desktop-usage-recency') ?? false);
+}
+
+export async function verifyUsageWorker(runtime, recency) {
 for (const worker of ['activity-worker.js', 'session-index-worker.js', 'image-resize-worker.js']) {
   await readFile(join(runtime, 'step/dist/bundle/chunks', worker)).catch(error => {
     if (error.code !== 'ENOENT') throw error;
@@ -52,7 +57,7 @@ try {
     const pending = scan(controller.signal);
     controller.abort();
     await assert.rejects(pending, /cancelled/);
-    if (${baseline.patchIds?.includes('desktop-usage-recency') ?? false}) {
+    if (${recency}) {
       const { scanDesktopUsage } = await import(${JSON.stringify(new URL('../electron/usage-overview.mjs', import.meta.url).href)});
       const sessions = join(root, 'saturated-sessions');
       const cacheDir = join(root, 'saturated-cache');
@@ -78,16 +83,19 @@ try {
       const before = await scanBudget('full archive');
       assert.equal(before.days.at(-3).official, 25000);
       const added = await writeSession('99-recent', recent, 2, 'step-5', 123);
+      const skipped = await writeSession('01-oldest', new Date(Date.now() - 4 * 86400000), 1, 'older', 777);
       for (let i = 0; i < 2; i++) {
         const overview = await scanBudget(i === 0 ? 'new session' : 'warm cache');
         const today = overview.days.at(-1);
         assert.equal(today.official, 246);
         assert.equal(today.samples.find(sample => sample.model === 'step-5')?.total, 246);
         assert.equal(overview.days.at(-3).official, 24998);
+        assert.equal(overview.days.at(-5).official, 0);
         assert.ok(overview.limited.includes('Record inventory budget exceeded'));
         assert.ok(!overview.limited.includes('detail-unavailable'));
       }
       await unlink(added);
+      await unlink(skipped);
       const recovered = await scanBudget('archive recovery');
       assert.equal(recovered.days.at(-3).official, 25000);
       assert.equal(recovered.days.at(-1).official, 0);
@@ -114,4 +122,5 @@ try {
   console.log(result.stdout.trim());
 } finally {
   await removeTestProfile(root);
+}
 }

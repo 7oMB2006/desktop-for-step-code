@@ -1,0 +1,17 @@
+{
+  "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
+  "tree": "ae5bfddbd2d4e349bd9364ca3aee109a0d0cc1f2",
+  "sourceManifestSha256": "1230d8475d491d1a6452cb89a1ae3e74975620eac22857dc4e4505ca5677fd28",
+  "sourcesSha256": "54f3568da7e2b6920c72c35f5eaaf6b152c721769ab2660d2517a665cfe02f76",
+  "patchIds": [
+    "desktop-async-startup", "desktop-hooks-bridge",
+    "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",
+    "desktop-custom-subagents", "desktop-subagent-display-names", "desktop-plugin-subagent-authority",
+    "desktop-background-reply", "desktop-background-command-state", "desktop-background-task-rpc-v1",
+    "desktop-task-resources-v1", "desktop-cli-task-jobs-v1", "desktop-cron-state",
+    "desktop-cron-session-ownership-v1", "desktop-cron-management-beta", "desktop-cron-recovery",
+    "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
+    "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
+    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload"
+  ]
+}

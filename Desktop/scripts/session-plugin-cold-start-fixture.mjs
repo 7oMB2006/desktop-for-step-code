@@ -10,7 +10,7 @@ export const COLD_START_PAYLOAD_FILES = 3920;
 export const COLD_START_PLUGIN_IDS = { sdk: 'dfsc-host-example', large: 'startup-dependency-tools' };
 export const COLD_START_DESKTOP_TITLES = { sdk: 'Startup SDK tools', large: 'Startup dependency tools' };
 const marketplaceName = 'startup-synthetic-market';
-const sdkSource = resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example');
+const sdkSource = new URL('../../examples/plugins/sdk-host-starter/plugins/dfsc-host-example', import.meta.url);
 
 async function presentation(directory, title) {
   const pages = ['start', 'connections', 'reference'].map(id =>

@@ -1,17 +1,20 @@
 import { settleLayout } from './settle-layout.mjs';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { createServer } from 'node:http';
-import { mkdir, writeFile, realpath } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, realpath } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { submitSessionFixture } from './session-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { planContext, planPath } from './plan-context.mjs';
+import { usesPublicReviewProtocol } from './acceptance-runtime-pin.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const text = value => typeof value === 'string' ? value : value?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? '';
 const fixturePrompts = new Set(['ASK', 'PLAN', 'CANCEL', 'STOP', 'LEGACY']);
+let readOnlyClarification = false;
 const questions = [
   { id: 'scope', label: 'Scope', question: 'Choose the implementation scope', reason: 'This changes the proposal.',
     options: [{ label: 'Small change', value: 'small', description: 'Keep existing behavior' }, { label: 'Broader change', value: 'large', description: 'Include related improvements' }], allow_freeform: false },
@@ -35,6 +38,10 @@ const server = createServer(async (req, res) => {
     const mode = planContext(payload.messages);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const tool = (name, args) => res.end(chunk({ tool_calls: [{ index: 0, id: `question-${payloads.length}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls') + 'data: [DONE]\n\n');
+    // The public runtime treats clarification as read-only. Exercise the preceding permission
+    // drawer with an actual, isolated write before requesting the single-choice answer.
+    if (prompt === 'LEGACY' && readOnlyClarification && !hasResult('write_file'))
+      return tool('write_file', { path: join(workspace, 'permission-test.txt'), content: 'approved fixture' });
     if (!hasResult('clarify_user')) {
       assert.ok(payload.tools.some(t => t.function.name === 'clarify_user'), 'Clarification is exposed to the model');
       if (prompt.includes('PLAN')) assert.match(mode, /# Plan Mode/);
@@ -67,14 +74,20 @@ await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+const app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000,
+  args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
 const errors = [];
 try {
   const page = await app.firstWindow(); page.setDefaultTimeout(30000); page.on('pageerror', e => errors.push(e.message));
   await app.evaluate(({ BrowserWindow }) => {
-    const w = BrowserWindow.getAllWindows()[0]; w.setOpacity(0); w.setIgnoreMouseEvents(true); w.showInactive(); w.setSize(1360, 900);
+    const w = BrowserWindow.getAllWindows()[0];
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      w.setOpacity(0); w.setIgnoreMouseEvents(true); w.showInactive();
+    }
+    w.setSize(1360, 900);
   });
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
+  readOnlyClarification = await usesPublicReviewProtocol(page);
   await page.evaluate(() => window.desktop.snapshot());
   const dialog = page.getByRole('dialog', { name: '回答问题', exact: true });
   const grip = dialog.getByRole('button', { name: '调整提问高度', exact: true });
@@ -339,6 +352,7 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).requests.length, 0, 'Abort clears the exact pending question');
   await page.evaluate(() => window.desktop.command('set_permission_preset', { preset: 'ask' }));
   await send('LEGACY', true);
+  if (readOnlyClarification) assert.equal(await readFile(join(workspace, 'permission-test.txt'), 'utf8'), 'approved fixture');
   await page.waitForTimeout(200);
   assert.equal(await page.locator('.composer-underlay').evaluate(el => getComputedStyle(el).visibility), 'hidden',
     'Question remains covered after the prior permission drawer finishes closing');

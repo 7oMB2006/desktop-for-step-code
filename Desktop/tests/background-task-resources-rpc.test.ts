@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { isolatedEnvironment } from '../electron/runtime';
+import { backgroundEnvironment, completionNotice, expectNotices } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { ResidentRuntime } from '../electron/resident-runtime';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
@@ -16,7 +16,7 @@ const candidate = process.env.DFSC_TEST_TASK_RESOURCES_RUNTIME;
 const cli = process.env.DFSC_TEST_TASK_RESOURCES_CLI === '1';
 const fallback = process.env.DFSC_TEST_TASK_RESOURCES_FALLBACK === '1';
 const crash = process.env.DFSC_TEST_TASK_RESOURCES_CRASH;
-const requests = ['PROCESS-FIXTURE-A', 'PROCESS-FIXTURE-B'];
+const requests = ['PROCESS-FIXTURE-A', 'PROCESS-FIXTURE-B', 'PROCESS-FIXTURE-SIBLING'];
 const text = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content)
   ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
 
@@ -43,6 +43,7 @@ test('real RPC task identity isolates sessions and stops only the selected proce
   });
   const failures: unknown[] = [];
   const calls = new Map<string, number>();
+  const notices = new Set<number>();
   const server = createServer(async (req, res) => {
     try {
       assert.equal(req.headers.authorization, 'Bearer background-command-fixture');
@@ -52,19 +53,21 @@ test('real RPC task identity isolates sessions and stops only the selected proce
       const prompt = text(body.messages.findLast((part: { role: string; content: unknown }) =>
         part.role === 'user' && requests.includes(text(part.content)))?.content);
       assert.ok(requests.includes(prompt), 'Unexpected model request');
-      const count = (calls.get(prompt) ?? 0) + 1;
-      calls.set(prompt, count);
-      assert.ok(count <= 2, 'Unexpected repeat model request');
       const slot = requests.indexOf(prompt);
       const id = `start-background-command-${slot}`;
       const tool = body.messages.find((part: { role: string; tool_call_id?: string }) =>
         part.role === 'tool' && part.tool_call_id === id);
+      const completed = completionNotice(text(body.messages.at(-1)?.content), text(tool?.content), slot, notices);
+      const count = (calls.get(prompt) ?? 0) + (completed ? 0 : 1);
+      calls.set(prompt, count);
+      assert.ok(count <= 2 && (!completed || count === 2), 'Unexpected repeat model request');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id, object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: 'assistant', content: '' });
-      if (tool) send({ content: `STARTED-${slot}` }, 'stop');
+      if (completed) send({ content: `ENDED-${slot}` }, 'stop');
+      else if (tool) send({ content: `STARTED-${slot}` }, 'stop');
       else {
         assert.ok(body.tools.some((item: { function?: { name: string } }) => item.function?.name === 'run_command'));
         const node = JSON.stringify(process.execPath.replaceAll('\\', '/'));
@@ -93,7 +96,7 @@ test('real RPC task identity isolates sessions and stops only the selected proce
     assert.equal(live.sessionId, worker.state?.sessionId);
     assert.deepEqual(live.desktopBackgroundCommands, { version: 1, count });
   };
-  const start = async (worker: SessionRuntime, slot: number) => {
+  const start = async (worker: SessionRuntime, slot: number, count = 1) => {
     await worker.rpc.request('prompt', { message: requests[slot] });
     const pid = await waitFor(`background command ${slot} and settled turn`, async () => {
       for (const request of worker.pendingUI.values()) {
@@ -107,7 +110,7 @@ test('real RPC task identity isolates sessions and stops only the selected proce
       return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
     });
     assert.equal(alive(pid), true);
-    await assertCommands(worker, 1);
+    await assertCommands(worker, count);
     return pid;
   };
 
@@ -129,14 +132,15 @@ test('real RPC task identity isolates sessions and stops only the selected proce
       api: 'openai-completions', baseUrl: origin, apiKey: 'background-command-fixture',
       models: [{ id: 'fixture', name: 'Background command fixture', contextWindow: 100000, maxTokens: 2048 }],
     } } }));
-    const env = isolatedEnvironment(profile);
+    const env = await backgroundEnvironment(profile, origin);
     env.PATH = `C:\\Program Files\\Git\\bin;C:\\Program Files\\Git\\usr\\bin;${env.PATH ?? ''}`;
     env.DESKTOP_SESSION_URL = 'http://127.0.0.1:12345/sessions';
     env.DESKTOP_SESSION_TOKEN = 'a'.repeat(64);
     delete env.STEP_PERMISSION_PRESET;
     const a = await pool.open(node, entry, workspace, env);
     assert.equal(Boolean(a.rpc.isResident), !cli);
-    const pidA = await start(a, 0);
+    const sibling = expectNotices && !crash && !fallback ? await start(a, 2) : undefined;
+    const pidA = await start(a, 0, sibling ? 2 : 1);
     if (crash) {
       assert.equal(cli, true);
       const hostPid = a.rpc.pid;
@@ -154,6 +158,8 @@ test('real RPC task identity isolates sessions and stops only the selected proce
         process.kill(keepers[0]);
       }
       await waitFor(`${crash} failure reclaims background process`, () => !alive(pidA));
+      assert.deepEqual(failures, []);
+      t.diagnostic(`reclaimed after ${crash} exit`);
       return;
     }
     // Compare the live registry with a fresh host reading the same isolated projection.
@@ -178,24 +184,35 @@ test('real RPC task identity isolates sessions and stops only the selected proce
     const pidB = await start(b, 1);
     const sessionId = a.state!.sessionId;
     const { hostId, tasks } = await a.rpc.request('get_desktop_tasks', { sessionId });
-    assert.equal(tasks.length, 1);
+    assert.equal(tasks.length, sibling ? 2 : 1);
     assert.equal(tasks[0].status, 'running');
     if (fallback) {
       assert.deepEqual(tasks[0].actions, ['logs']);
       assert.equal(tasks[0].memoryBytes, undefined);
       assert.equal(tasks[0].cpuPercent, undefined);
       assert.equal(tasks[0].ports, undefined);
-      await assert.rejects(a.rpc.request('desktop_task_action', { sessionId, hostId, taskId: tasks[0].taskId, action: 'stop' }));
+      const target = { sessionId, hostId, taskId: tasks[0].taskId };
+      const { logs } = await a.rpc.request('desktop_task_action', { ...target, action: 'logs' });
+      assert.match(logs, /started/);
+      await assert.rejects(a.rpc.request('desktop_task_action', { ...target, action: 'stop' }), /verified Job/);
+      assert.ok(alive(pidA) && alive(pidB));
       await pool.stopAll();
       await waitFor('both processes exit', () => !alive(pidA) && !alive(pidB));
+      assert.deepEqual(failures, []);
+      t.diagnostic('untrusted Job: logs only, stop refused');
       return;
     }
-    const { port } = JSON.parse(await readFile(join(workspace, 'proc-0.pid'), 'utf8'));
-    assert.ok(tasks[0].memoryBytes > 0);
-    assert.ok(tasks[0].cpuPercent >= 0);
-    assert.ok(tasks[0].ports.includes(port));
-    assert.deepEqual(tasks[0].actions, ['logs', 'stop']);
-    const taskId = tasks[0].taskId;
+    const portFor = async (slot: number): Promise<number> =>
+      JSON.parse(await readFile(join(workspace, `proc-${slot}.pid`), 'utf8')).port;
+    const port = await portFor(0);
+    const selected = tasks.filter((task: { ports?: number[] }) => task.ports?.includes(port));
+    assert.equal(selected.length, 1);
+    assert.ok(selected[0].memoryBytes > 0);
+    assert.ok(selected[0].cpuPercent >= 0);
+    assert.deepEqual(selected[0].actions, ['logs', 'stop']);
+    const taskId = selected[0].taskId;
+    const siblingId = tasks.find((task: { taskId: string }) => task.taskId !== taskId)?.taskId;
+    if (sibling) assert.ok(siblingId);
     const action = { sessionId, hostId, taskId, action: 'stop' };
     await assert.rejects(a.rpc.request('desktop_task_action', { ...action, hostId: 'stale' }));
     await assert.rejects(b.rpc.request('desktop_task_action', action));
@@ -209,8 +226,25 @@ test('real RPC task identity isolates sessions and stops only the selected proce
     await assertCommands(b, 1);
     await waitFor('A task exit observed', async () => {
       const result = await a.rpc.request('get_desktop_tasks', { sessionId });
-      return result.tasks[0]?.status === 'stopped';
+      return result.tasks.some((task: { taskId: string; status: string }) =>
+        task.taskId === taskId && task.status === 'stopped');
     });
+    if (expectNotices) {
+      await waitFor('selected command completion settled', () => !pool.isBusy(a)
+        && a.messages.some(m => m.role === 'assistant' && text(m.content) === 'ENDED-0'));
+      assert.deepEqual([...notices], [0]);
+    }
+    if (sibling) {
+      assert.equal(alive(sibling), true);
+      await assertCommands(a, 1);
+      const current = await a.rpc.request('get_desktop_tasks', { sessionId });
+      const live = current.tasks.find((task: { taskId: string }) => task.taskId === siblingId);
+      assert.equal(live.status, 'running');
+      assert.ok(live.ports.includes(await portFor(2)));
+      const peer = await b.rpc.request('get_desktop_tasks', { sessionId: b.state!.sessionId });
+      assert.equal(peer.tasks.length, 1);
+      assert.ok(peer.tasks[0].ports.includes(await portFor(1)));
+    }
     const successor = createServer((_request, response) => response.end('new owner'));
     try {
       await new Promise<void>((resolve, reject) => successor.once('error', reject).listen(port, '127.0.0.1', resolve));
@@ -224,7 +258,10 @@ test('real RPC task identity isolates sessions and stops only the selected proce
     }
     await pool.stopAll();
     await waitFor('B process exit', () => !alive(pidB));
-    assert.deepEqual([...calls.values()], [2, 2]);
+    if (sibling) await waitFor('sibling process exit', () => !alive(sibling));
+    assert.deepEqual([...calls.values()], sibling ? [2, 2, 2] : [2, 2]);
+    assert.deepEqual(failures, []);
+    if (cli && sibling && expectNotices) t.diagnostic('dedicated CLI: selected stop, isolated peers, one notice, port reused');
   } finally {
     server.closeAllConnections();
     try { await pool.stopAll(); }

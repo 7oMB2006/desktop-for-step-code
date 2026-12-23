@@ -280,7 +280,14 @@ async function installationFixture(change, theme = false, declarations = {}) {
   let copied = 0, staged;
   const manifestReads = [];
   const upstream = {
-    async listInstalledStepPlugins() {
+    readStepConfig(file) {
+      assert.equal(file, join(root, 'config.toml'));
+      assert.equal(fs.nodes.has(file), false);
+      throw Object.assign(new Error('No fixture configuration'), { code: 'ENOENT' });
+    },
+    async listInstalledStepPlugins({ userDir, config }) {
+      assert.equal(userDir, join(root, 'plugins'));
+      assert.equal(Object.keys(config).length, 0);
       return { plugins: fs.nodes.has(target) ? [{ id: 'id-a', rootPath: target }] : [], warnings: [] };
     },
     async uninstallPlugin() { throw Object.assign(new Error('Simulated locked package'), { code: 'EACCES' }); },

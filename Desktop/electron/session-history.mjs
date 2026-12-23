@@ -83,7 +83,8 @@ export function hasRawSessionImages(entries) {
   return entries.some(entry => {
     const content = entry?.type === 'message' ? entry.message?.content
       : entry?.type === 'custom_message' ? entry.content : undefined;
-    return Array.isArray(content) && content.some(block => block?.type === 'dfsc_image_ref');
+    return Array.isArray(content) && content.some(block => block?.type === 'dfsc_image_ref'
+      || (block?.type === 'image' && 'attachment' in block));
   });
 }
 

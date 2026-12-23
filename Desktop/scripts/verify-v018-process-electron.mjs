@@ -15,6 +15,7 @@ import {
 } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const requested = process.env.DESKTOP_VERIFY_EXE;
 const verifyRestart = process.argv.slice(2).includes('--restart');
@@ -369,6 +370,8 @@ try {
   assert.equal(await realpath(identity.executable), executablePath);
   assert.equal(await realpath(identity.appPath), await realpath(appPath));
   const page = await app.firstWindow({ timeout: 60000 });
+  // The restart fixture tests the persistent desktop sidebar, not the responsive drawer.
+  if (verifyRestart) await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForFunction(() => Boolean(window.desktop), undefined, { timeout: 60000 });
   const initial = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(initial.preferences.autoCheckUpdates, false);
@@ -418,8 +421,11 @@ try {
   const select = async tree => {
     if (verifyRestart) {
       const sidebar = page.locator('.window-sidebar-toggle');
+      await page.locator('.app:not(.sidebar-compact)').waitFor();
       if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
+      await page.locator('.window-sidebar-toggle[aria-expanded="true"]').waitFor();
       const row = page.locator(`.session-row[data-reorder-id="${tree.id}"] > button`).first();
+      await settleLayout(row);
       await row.click();
       await row.and(page.locator('[aria-current="page"]')).waitFor();
     } else await page.evaluate(id => window.desktop.navigateSession(id), tree.id);

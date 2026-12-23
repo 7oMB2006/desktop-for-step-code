@@ -445,6 +445,7 @@ export class WorkerHost {
           routes: client.routes && [...(client.poolDefault ? [] : [{ id: 'default', provider: client.channel, model: client.model, efforts: [] }]),
             ...this.sources(client).map(s => ({ ...s.route, preferred: client.poolDefault === s.route.id || undefined }))],
           model: client.poolDefault ? this.sources(client).find(s => s.route.id === client.poolDefault)?.route.model : client.model,
+          privateModel: client.model,
           profiles, workers: new Map([...profiles.keys()].map(key => [key, 'read' as const])) };
       }, execution => this.execute(execution), (caller, taskId, continuation) => {
         const runner = this.runners.get(taskId);

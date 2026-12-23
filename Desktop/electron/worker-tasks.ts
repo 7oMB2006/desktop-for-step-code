@@ -104,6 +104,7 @@ export interface WorkerGrant extends ProjectGrant {
     record: (base: string) => Promise<void>): Promise<IsolatedBinding>;
   profiles?: ReadonlyMap<string, { instructions: string; name: string }>;
   model?: string;
+  privateModel?: string;
   revision: string;
   authorizationRevision?: string;
   workers: ReadonlyMap<string, 'read' | 'write'>;
@@ -711,6 +712,10 @@ export class WorkerTasks {
           finishSoon: () => toolsStarted >= workerLimits.toolCallsPerTurn - 4 ? 'tools'
             : performance.now() - started >= workerLimits.reportAfterMs ? 'time' : undefined,
           forcedFinish(reason) {
+            if (reportStart !== undefined) return;
+            // Reserve a separate reply window for the report even after lengthy exploration.
+            flushText();
+            recordedLength = 0;
             reportStart = live.chunks.length;
             if (evidence.budget) evidence.budget.forcedFinish = reason;
           },
@@ -948,7 +953,7 @@ export class WorkerTasks {
     return { ...receipt(a), caller, connectionId, model: a.selection?.model ?? (stale ? '' : model), project, cwd, preset, avatarKey,
       ...(stale && { authorizationStale: true }), createdAt: a.createdAt, worker: a.worker,
       ...(a.selection && a.selection.route !== 'default' && { provider: a.selection.provider, effort: a.selection.effort,
-        privateModel: this.authorize(a.caller)?.model }),
+        privateModel: grant?.privateModel }),
       title: a.title, topic: a.topic,
       phase: this.healthy ? a.phase : 'unconfirmed', accepted: this.healthy && a.accepted,
       disposition: a.disposition, release: a.release, label: a.label, decision: a.decision, retained: a.retained,

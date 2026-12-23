@@ -88,9 +88,14 @@ test('worker pool defaults apply to dispatch and explicit default; removal never
   const calls: unknown[] = [];
   const f = await fixture(async e => { calls.push([e.selection?.model, e.selection?.effort]); return 'end_turn'; });
   f.grant.poolDefault = 'primary';
+  f.grant.model = 'one';
+  f.grant.privateModel = 'step-5';
   f.grant.routes = [{ id: 'primary', model: 'one', provider: 'fixture', efforts: ['high', 'low'] }];
   await f.call(dispatch);
   await f.tasks.flush();
+  const [row] = f.tasks.localRows(() => ({ caller: 'test', project: 'test', model: 'one', cwd: '' }));
+  assert.equal(row.model, 'one');
+  assert.equal(row.privateModel, 'step-5');
   await f.call({ ...dispatch, key: 'second', route: 'default', effort: 'low' });
   await f.tasks.flush();
   f.grant.routes = [];

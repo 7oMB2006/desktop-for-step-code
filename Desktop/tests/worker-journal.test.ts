@@ -188,11 +188,12 @@ test('a released checkpoint resumes from the public report after reopening the e
   t.after(async () => { journal.close(); await removeTestProfile(root); });
   const project = await bindWorkerProject(root, { id: 'project', access: 'read', isolated: false });
   const grant: WorkerGrant = { projects: [project], scratch: false, current: () => true, revision: 'one',
-    workers: new Map([['default', 'read']]), hasWriter: () => false };
+    workers: new Map([['default', 'read']]), hasWriter: () => false, recordConversation: true };
   const signal = new AbortController().signal;
   const tasks = await WorkerTasks.open(journal, () => grant, async e => {
     e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
     e.modelRequest?.();
+    e.publish('x'.repeat(16000));
     e.forcedFinish?.('time');
     e.publish('remaining: check tests');
     return 'end_turn';
@@ -203,6 +204,8 @@ test('a released checkpoint resumes from the public report after reopening the e
   await tasks.recordExit('agent', ref.taskId, ref.attemptId);
   journal.close();
   journal = await WorkerJournal.open(root, cipher);
+  assert.deepEqual(journal.timeline(ref.attemptId, 0).filter(e => e.kind === 'reply').map(e => e.text),
+    ['x'.repeat(16000), 'remaining: check tests']);
   const messages: string[] = [];
   const restarted = await WorkerTasks.open(journal, () => grant, async e => {
     if (!e.continuation) messages.push(e.message);

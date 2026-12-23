@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { WorkerRow } from '../src/worker-management';
-import { projectWorkerRows } from '../src/worker-sidebar';
+import { projectWorkerRows, workerTitle } from '../src/worker-sidebar';
 
 const row = (n: number): WorkerRow => ({ taskId: `task-${n}`, attemptId: `attempt-${n}`, createdAt: n,
   caller: 'Agent', project: 'demo', worker: 'explorer', cwd: 'D:\\Example', model: 'step-5',
   phase: 'running', accepted: false, stopping: false });
+
+test('readable worker titles preserve alias and receipt search without changing retention labels', () => {
+  const task = { ...row(1), project: 'project-12' };
+  const index = { enabled: true, summaries: true, rows: [task] };
+  assert.equal(workerTitle(task, true), 'Agent · 代码探索 · Example');
+  assert.equal(projectWorkerRows(index, 'external', '代码探索 project-12 task-1', '').rows.length, 1);
+  assert.equal(task.label, undefined);
+  const titled = { ...task, title: '排查 Windows CI 失败' };
+  assert.equal(workerTitle(titled, true), titled.title);
+  assert.equal(workerTitle({ ...task, topic: 'build' }, true), '构建 · Agent');
+  assert.deepEqual(projectWorkerRows({ ...index, rows: [titled] }, 'daily', '失败 agent', '').rows, [titled]);
+  assert.equal(projectWorkerRows({ ...index, rows: [titled] }, 'daily', '', titled.title).rows.length, 0);
+});
 
 test('trash hides only released tasks; restored tasks and uncertain exits stay visible', () => {
   const cleanup = { trashAt: 1, purgeAt: 2, requested: true };

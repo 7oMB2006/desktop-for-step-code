@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './worker-entrance.css';
+import './permission-approval.css';
 import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, FolderPlus, Folders, GitBranch, History, Info, KeyRound, Layers, Link2, MessageSquare, Minus, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
 import './capability-settings.css';
 import { WorkerInspector } from './WorkerSidebar';
 import { WorkerAppearanceEditor, WorkerMark } from './WorkerIdentity';
 import type { DesktopBridge } from './contracts';
 import { DisclosureSelect } from './DisclosureSelect';
+import { RoutePicker } from './ModelRoutingSettings';
 import { DisclosureChevron } from './DisclosureChevron';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import { workerBuiltins, workerPresets, type WorkerBuiltin, type WorkerAction, type WorkerIndex, type WorkerInventory, type WorkerManagementState, type WorkerPreset, type WorkerScope } from './worker-management';
@@ -14,7 +16,7 @@ type Pair = Extract<WorkerAction, { type: 'pair' }>;
 import { repairDescriptions, workerPermissionNames, workerProjectLimit, workerCreationLimit, type WorkerPolicy } from './worker-management';
 import { PermissionPicker } from './PermissionPicker';
 type PairMode = 'read' | 'collaborate' | 'delegate' | 'custom';
-const defaultProtocol = { Codex: 'mcp', 'Claude Code': 'mcp', Orca: 'acp', Hermes: 'mcp', OpenClaw: 'acp', custom: 'acp' };
+import { workerGuide, workerLaunch, workerPrompt, type WorkerProtocol } from './worker-onboarding';
 
 function ConnectionDetails({ open, label, children }: { open: boolean; label: string; children: React.ReactNode }) {
   const disclosure = useAnimatedDisclosure(open);
@@ -191,7 +193,7 @@ export function WorkerLedger({ bridge, binding, zh, index }: LedgerProps) {
   </div>;
 }
 
-export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge; language: string; index?: WorkerIndex }) {
+export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: DesktopBridge; language: string; index?: WorkerIndex; onStorage?: () => void }) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const [state, setState] = useState<WorkerManagementState>();
   const joint = useRef<HTMLSpanElement>(null);
@@ -234,6 +236,9 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   const [preset, setPreset] = useState<WorkerPreset>('custom');
   const [name, setName] = useState('');
   const [model, setModel] = useState('step-5');
+  const [routes, setRoutes] = useState<string[]>([]);
+  const [poolDefault, setPoolDefault] = useState<string>();
+  const [allowSelection, setAllowSelection] = useState(false);
   const [builtins, setBuiltins] = useState<WorkerBuiltin[]>(['default']);
   const builtinNames = { default: t('通用', 'Default'), explorer: t('探索', 'Explorer'),
     reviewer: t('审查', 'Reviewer'), validator: t('验证', 'Validator') };
@@ -248,6 +253,7 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   const [callerCleanup, setCallerCleanup] = useState(false);
   const [recordConversation, setRecordConversation] = useState(true);
   const [requestLimit, setRequestLimit] = useState('');
+  const [dailyLimit, setDailyLimit] = useState('');
   const [onDemand, setOnDemand] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const options = useAnimatedDisclosure(advanced);
@@ -255,8 +261,18 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   const scopeNames = { task: t('仅一轮', 'One turn'), session: t('仅一个会话', 'One session'),
     persistent: t('长期授权', 'Persistent'), pending: t('目录待审批', 'Directory pending'),
     rejected: t('已拒绝', 'Rejected'), revoked: t('已撤销', 'Revoked') };
-  const [protocols, setProtocols] = useState<Record<string, string>>({});
+  const [protocols, setProtocols] = useState<Record<string, WorkerProtocol>>({});
+  const [singleServer, setSingleServer] = useState<Record<string, boolean>>({});
   const [confirmation, setConfirmation] = useState<WorkerAction>();
+  const [connection, setConnection] = useState<Extract<WorkerAction, { type: 'test' | 'rotate' | 'revoke' }>>();
+  const [failedCheck, setFailedCheck] = useState(-1);
+  const connectionDialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = connectionDialog.current;
+    if (!connection || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [connection]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -271,7 +287,10 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   const resetDraft = (agent: WorkerPreset = 'custom', label = '', access: PairMode = 'read', preserveStorage = false) => {
     setPolicy({ preset: access === 'delegate' ? 'full-access' : access === 'collaborate' ? 'approve-for-me' : 'ask',
       reviewer: access === 'custom' ? 'local' : 'caller' });
-    setAdvanced(false); setModel('step-5'); setRequestLimit(''); setBuiltins(['default']);
+    setAdvanced(false); setModel('step-5'); setDailyLimit(''); setRequestLimit(''); setBuiltins(['default']);
+    setPoolDefault(undefined);
+    setAllowSelection(false);
+    setRoutes(state?.routes?.map(r => r.id) ?? []);
     setProjects([]); setCreateProjects(false); setName(label); setBackground(false); setScratch(false); setOnDemand(false);
     if (!preserveStorage) {
       setRetention('7'); setCustomDays('30'); setCallerCleanup(false); setRecordConversation(true);
@@ -287,6 +306,7 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   };
   const close = () => {
     setConfirmation(undefined);
+    setConnection(undefined);
     requestAnimationFrame(() => {
       const target = trigger.current;
       (target?.isConnected && !target.matches(':disabled') ? target : heading.current)?.focus();
@@ -294,6 +314,7 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   };
   const act = async (action?: WorkerAction) => {
     const ticket = ++generation.current;
+    setFailedCheck(-1);
     setBusy(true); setError(''); setNotice('');
     try {
       const next = await (action ? bridge.workerAction(action) : bridge.workerState());
@@ -306,11 +327,24 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
         expand(action.type === 'pair' ? added?.id : undefined);
         if (action.type === 'pair') setNotice(t('已授权。请将启动配置添加到派工方。', 'Authorized. Add the launch configuration to your agent.'));
       }
-      if (action?.type === 'test') setNotice(t('本机连接测试通过，未调用模型。', 'Local connection verified without a model request.'));
+      if (action?.type === 'rotate' || action?.type === 'revoke') {
+        const rotated = action.type === 'rotate';
+        expand(rotated ? action.id : undefined);
+        setNotice(rotated ? t('凭据已轮换。请从「启动配置」复制新配置，更新派工方并重新连接。',
+          'Credentials rotated. Copy the new launch configuration, update the caller and reconnect.')
+          : t('连接已撤销，历史记录和项目文件已保留。', 'Connection revoked. History and project files were kept.'));
+        close();
+      }
     } catch (reason) {
       if (ticket !== generation.current) return;
       const stale = reason instanceof Error && /worker:(stale|revoked|scope)/u.test(reason.message);
-      setError(stale ? t('账号或项目授权发生变化，请刷新后重新核对。', 'Account or project access changed. Refresh and review.')
+      const code = reason instanceof Error ? reason.message : '';
+      const failed = action?.type === 'test' ? ['file', 'credentials', 'discover'].findIndex(stage => code.includes(`worker:test-${stage}`)) : -1;
+      setFailedCheck(failed);
+      setError(failed === 0 ? t('无法读取连接文件，请检查文件是否仍在原位置。', 'Cannot read the connection file. Check its location.')
+        : failed === 1 ? t('无法解密连接凭据，请核对本机登录账户。', 'Cannot unlock the credentials. Check the local login.')
+        : failed === 2 ? t('本机授权查询失败，请检查百工服务后重试。', 'The local access query failed. Check the worker service and retry.')
+        : stale ? t('账号或项目授权发生变化，请刷新后重新核对。', 'Account or project access changed. Refresh and review.')
         : t('操作未确认，请刷新状态。', 'Operation unconfirmed. Refresh the status.'));
     } finally {
       if (ticket === generation.current) { setBusy(false); if (confirmation) close(); }
@@ -322,7 +356,19 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
     else if (confirmation) cancel.current?.focus();
   }, [confirmation]);
   const review = useRef<HTMLDivElement>(null);
-  const locked = busy || !!confirmation;
+  const locked = busy || !!confirmation || !!connection;
+  const openConnection = (type: 'test' | 'rotate' | 'revoke', id: string, el: HTMLElement) => {
+    trigger.current = el;
+    setError(''); setNotice('');
+    const action = { type, id };
+    setConnection(action);
+    if (type === 'test') void act(action);
+  };
+  const client = connection && state?.clients.find(c => c.id === connection.id);
+  const testing = connection?.type === 'test';
+  const rotating = connection?.type === 'rotate';
+  const affected = connection && index?.rows.filter(r => r.connectionId === connection.id &&
+    (r.phase === 'running' || r.phase === 'unconfirmed' || r.stopping));
   const selected = projects.filter(p => state?.projects.includes(p.path));
   const repairs = createProjects || selected.some(p => p.repairs);
   const allSelected = selected.length > 0 && selected.length === state?.projects.length;
@@ -331,13 +377,24 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
   const aliasesValid = selected.length <= workerProjectLimit && new Set(selected.map(p => p.alias)).size === selected.length
     && selected.every(p => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/u.test(p.alias));
   const hasScope = createProjects || scratch || onDemand || selected.length > 0;
-  const limitValid = !requestLimit || (Number.isInteger(Number(requestLimit)) && Number(requestLimit) >= 1 && Number(requestLimit) <= 1000000);
+  const limitValid = [requestLimit, dailyLimit].every(v => !v || (Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 1000000));
   const days = Number(retention === 'custom' ? customDays : retention);
   const daysValid = retention === 'keep' || retention === 'replies' || (Number.isInteger(days) && days >= 1 && days <= 365);
   const expireReplies = retention === 'replies';
   const cleanup = retention !== 'keep' && !expireReplies && daysValid ? { days, caller: callerCleanup } : undefined;
-  const valid = builtins.length > 0 && hasScope && aliasesValid && limitValid && daysValid;
-  const summary = [model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash', builtins.map(id => builtinNames[id]).join(' / '),
+  const routeLabel = (id: string) => {
+    const item = state?.routes?.find(r => r.id === id);
+    return item ? [item.provider, item.model, item.efforts.join(' / ')].filter(Boolean).join(' · ') : t('资源已失效', 'Unavailable');
+  };
+  const models = (state?.routes ?? []).map(r => ({ ref: r.id, provider: r.id, providerName: r.provider,
+    name: r.model, model: r.model, billing: 'custom' as const }));
+  const authorized = !poolDefault ? [] : allowSelection ? routes : [poolDefault];
+  const primary = poolDefault ? routeLabel(poolDefault) : model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash';
+  const valid = builtins.length > 0 && hasScope && aliasesValid && limitValid && daysValid
+    && authorized.every(id => state?.routes?.some(r => r.id === id));
+  const summary = [primary, builtins.map(id => builtinNames[id]).join(' / '),
+    authorized.length > 1 && t(`另授权 ${authorized.length - 1} 个模型`, `${authorized.length - 1} additional models`),
+    dailyLimit && t(`24 小时 ${dailyLimit} 次`, `${dailyLimit} per 24h`),
     requestLimit ? t(`上限 ${requestLimit} 次请求`, `${requestLimit} requests`) : t('常规配额', 'Standard quotas'),
     background ? t('可后台启动', 'Background launch') : t('仅运行时', 'While open'),
     scratch && t('临时空间', 'Scratch'), onDemand && t('可申请目录', 'Directory requests'),
@@ -390,7 +447,7 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
           onClick={event => state?.enabled ? ask({ type: 'disable' }, event.currentTarget) : void act({ type: 'enable' })}><span/></button>
       </label>
     </div>}
-    {error && <p className="remote-stage-error" role="alert">{error}</p>}
+    {error && !connection && <p className="remote-stage-error" role="alert">{error}</p>}
     {state?.expiryFailure && <p className="remote-stage-error" role="alert">
       {t('到期回收未完成，请核对派工账本。', 'Reply expiry did not finish. Check the dispatch ledger.')}</p>}
     {notice && <p className="worker-status" role="status">{notice}</p>}
@@ -410,12 +467,13 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
       <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
         <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>
       {state.clients.map(c => {
-        const protocol = protocols[c.id] ?? defaultProtocol[c.preset];
-        const config = JSON.stringify({ command: state.command, args: [state.entry, protocol,
-          ...(protocol === 'run' ? ['--json'] : []), '--connection', c.connection] }, null, 2);
+        const protocol = protocols[c.id] ?? 'mcp';
+        const format = protocol === 'mcp' && !singleServer[c.id] ? 'servers' : protocol;
+        const config = workerLaunch(state, c, format);
         const pending = [...c.requests, ...c.proposals].filter(r => r.state === 'pending').length;
         const open = expanded === c.id;
-        const status = !c.listening ? t('不可用', 'Offline') : c.connected ? t('已连通', 'Connected') : t('已配置', 'Configured');
+        const status = !c.listening ? t('不可用', 'Offline') : c.dispatched ? t('已有派工完成', 'Task completed')
+          : c.connected ? t('本机已连通', 'Local link ready') : t('已配置', 'Configured');
         const roles = c.builtins ?? workerBuiltins;
         return <article className="external-connector-row" key={c.id}>
           <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
@@ -428,13 +486,14 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
           </button>
           <ConnectionDetails open={open} label={c.name}>
           <div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
-            {button(t('测试连接', 'Test connection'), <Unplug size={15}/>, () => void act({ type: 'test', id: c.id }), locked || !c.listening)}
-            {button(t('轮换凭据', 'Rotate credentials'), <KeyRound size={15}/>, el => ask({ type: 'rotate', id: c.id }, el))}
-            {button(t('撤销连接', 'Revoke connection'), <Unlink size={15}/>, el => ask({ type: 'revoke', id: c.id }, el))}
+            {button(t('测试连接', 'Test connection'), <Unplug size={15}/>, el => openConnection('test', c.id, el))}
+            {button(t('轮换凭据', 'Rotate credentials'), <KeyRound size={15}/>, el => openConnection('rotate', c.id, el))}
+            {button(t('撤销连接', 'Revoke connection'), <Unlink size={15}/>, el => openConnection('revoke', c.id, el))}
           </div>
           <dl className="worker-facts">
             <div><dt><Cpu size={14}/>{t('执行模型', 'Model')}</dt>
-              <dd>{c.model === 'step-5' ? 'Step 5' : c.model === 'step-3.7-flash' ? 'Step 3.7 Flash' : c.model}</dd></div>
+              <dd>{c.poolDefault ? routeLabel(c.poolDefault) : c.model === 'step-5' ? 'Step 5' : c.model === 'step-3.7-flash' ? 'Step 3.7 Flash' : c.model}
+                {c.routes?.filter(r => r.id !== c.poolDefault).map(r => <p key={r.id}>{routeLabel(r.id)}</p>)}</dd></div>
             <div><dt><ShieldCheck size={14}/>{t('项目权限', 'Project access')}</dt>
               <dd>{c.createProjects || c.projects.some(p => p.repairs) ? policyLabel(c.policy ?? { preset: 'ask', reviewer: 'local' }, c.name)
                 : c.projects.some(p => p.isolated) ? t('可隔离接手', 'Isolated takeover')
@@ -449,6 +508,7 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
             pending > 0 && status,
             c.scratch && t('临时空间', 'Scratch'),
             c.requestLimit && `${t('请求可用', 'Requests available')} ${c.remainingRequests ?? '?'} / ${c.requestLimit}`,
+            c.dailyLimit && `${t('24 小时可用', '24h available')} ${c.dailyRemaining ?? '?'} / ${c.dailyLimit}`,
             c.expireReplies && t('已验收回答保留 7 天', 'Accepted replies kept for 7 days'),
             c.cleanup && t(`验收 ${c.cleanup.days} 天后移入回收站`, `Trash after ${c.cleanup.days} days`),
             c.cleanup?.caller && t('派工方可提前回收', 'Caller may trash early'),
@@ -497,14 +557,52 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
             </div>}
           </LaunchDetails>)}
           <LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
-          <label><span>{t('协议入口', 'Protocol')}</span>
-            <DisclosureSelect value={protocol} onChange={e => { setProtocols({ ...protocols, [c.id]: e.target.value }); setNotice(''); }}>
-              <option value="acp">ACP</option><option value="mcp">MCP</option><option value="run">CLI JSON</option>
-            </DisclosureSelect></label>
-          <div className="external-connector-config"><code>{config}</code>
-            {button(t('复制启动配置', 'Copy launch configuration'), <Copy size={14}/>, () => void bridge.copyText(config)
+          <div className="workbench-segmented worker-protocol" role="group" aria-label={t('接入方式', 'Connection method')}>
+            {(['mcp', 'acp', 'run'] as const).map(id => <button type="button" key={id} aria-pressed={protocol === id}
+              onClick={() => { setProtocols({ ...protocols, [c.id]: id }); setNotice(''); }}>
+              {id === 'mcp' ? t('MCP · 工具调用', 'MCP · Tools') : id === 'acp' ? t('ACP · 原生成员', 'ACP · Agent') : t('CLI · 脚本调用', 'CLI · Scripts')}
+            </button>)}
+          </div>
+          <p className="worker-status">{protocol === 'mcp'
+            ? t('适合支持本机 MCP 的助手。导入时只合并新增服务，保留其他配置。', 'For assistants with local MCP support. Merge only the new server entry.')
+            : protocol === 'acp' ? t('适合支持 ACP 的编排平台和编辑器。工作目录必须与授权项目一致。', 'For ACP orchestrators and editors. Use the authorized project directory.')
+            : t('适合能运行本机命令的 Agent 和自动化脚本。每次启动读取一条 JSON 请求。', 'For shell-capable agents and scripts. One JSON request on stdin per invocation.')}</p>
+          {protocol === 'mcp' && <label><span>{t('配置格式', 'Configuration format')}</span>
+            <DisclosureSelect value={format} onChange={e => { setSingleServer({ ...singleServer, [c.id]: e.target.value === 'mcp' }); setNotice(''); }}>
+              <option value="servers">{t('完整配置 · mcpServers', 'Full · mcpServers')}</option>
+              <option value="mcp">{t('单个服务 · command / args', 'Single server · command / args')}</option>
+            </DisclosureSelect></label>}
+          {state.launchFallback && <p className="worker-status" role="alert">{t('固定入口不可用。当前配置使用安装路径，移动或升级后请重新复制。', 'Stable launch unavailable. Copy this installation-specific configuration again after moving or upgrading.')}</p>}
+          <div className="worker-copy-actions">
+            <div><SlidersHorizontal size={15}/><div><strong>{t('配置派工方', 'Configure the client')}</strong>
+              <small>{format === 'servers' ? t('合并到现有的 mcpServers，保留其他服务。', 'Merge into mcpServers without replacing other services.')
+                : format === 'mcp' ? t('添加本机 stdio 服务，分别填写命令和参数。', 'Enter the command and arguments for a local stdio server.')
+                : format === 'acp' ? t('在编排器中添加 ACP Agent，选择已授权的项目。', 'Add an ACP agent and select an authorized project.')
+                : t('将启动命令和参数交给本机脚本或 Skill。', 'Provide the command and arguments to your local script or skill.')}</small></div>
+            {button(t('复制启动配置', 'Copy launch configuration'), <Copy size={15}/>, () => void bridge.copyText(config)
               .then(() => setNotice(t('已复制启动配置', 'Launch configuration copied')))
               .catch(() => setError(t('复制失败', 'Copy failed'))))}</div>
+            <div><MessageSquare size={15}/><div><strong>{t('发给 Agent 的提示词', 'Prompt for your agent')}</strong>
+              <small>{t('配置后粘贴到对话里，只检查接入，不派工。', 'Paste into chat after setup to check access without dispatching.')}</small></div>
+            {button(t('复制提示词', 'Copy prompt'), <Copy size={15}/>, () => void bridge.copyText(workerPrompt(protocol, language === 'zh'))
+              .then(() => setNotice(t('已复制提示词，发给已配置的 Agent 即可检查接入。', 'Prompt copied. Send it to your configured agent to check setup.')))
+              .catch(() => setError(t('复制失败', 'Copy failed'))))}</div>
+          </div>
+          <LaunchDetails label={t('查看配置与本机指南', 'View configuration and local guide')}>
+          <div className="external-connector-config"><code>{config}</code>
+          </div>
+          <div className="external-connector-row-heading">
+            <strong>{t('含本机路径，请勿公开', 'Contains local paths. Keep private.')}</strong>
+            <button type="button" disabled={locked} onClick={() => void bridge.copyText(workerGuide(format, config, roles[0]))
+              .then(() => setNotice(t('已复制本机指南，请勿公开分享。', 'Local guide copied. Keep it private.')))
+              .catch(() => setError(t('复制失败', 'Copy failed')))}>
+              <Copy size={14}/>{t('复制 Agent 指南', 'Copy agent guide')}</button>
+          </div>
+          <p className="worker-status">{t('本机测试仅检查配对与授权。', 'The local test only checks pairing and access. ')}
+            {protocol === 'acp' ? t('在派工方确认 initialize 和 session/new 成功。', 'Check initialize and session/new in the client.')
+              : protocol === 'run' ? t('先运行 discover，确认返回授权项目。', 'Run discover and verify authorized projects.')
+              : t('刷新派工方工具列表，确认出现 dfsc_discover。若缺失，检查启动路径与 MCP 握手日志。', 'Refresh client tools and look for dfsc_discover. If missing, check paths and MCP handshake logs.')}</p>
+          </LaunchDetails>
           </LaunchDetails>
           {state.binding && <LaunchDetails label={t('协作署名与外观', 'Signature and appearance')}
             tip={t('只改变后续派工消息的署名和样式，不影响历史消息或连接权限。', 'Only changes future message signatures and styling, not history or permissions.')}>
@@ -519,6 +617,8 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
       })}
     </section>}
     {home && <div className="worker-preferences">
+      {onStorage && <button type="button" disabled={locked} onClick={onStorage}>
+        <Layers size={15}/>{t('管理派工存储', 'Manage worker storage')}<ChevronRight size={14}/></button>}
       {state?.binding && <Inventory key={`${state.binding}:${generation.current}`} bridge={bridge} binding={state.binding} index={index} zh={language === 'zh'}/>}
       {state?.enabled && <div className="worker-summary-setting">
         <div>
@@ -563,6 +663,8 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
         ...(createProjects && { createProjects }),
         ...(builtins.length !== workerBuiltins.length && { builtins }),
         ...(requestLimit && { requestLimit: Number(requestLimit) }),
+        ...(dailyLimit && { dailyLimit: Number(dailyLimit) }),
+        ...(poolDefault && { routes: authorized, poolDefault }),
         projects: selected, background, scratch, onDemand, expireReplies, ...(cleanup && { cleanup }), recordConversation, binding: state.binding }, event.currentTarget.querySelector('button[type=submit]')!);
     }}>
       <fieldset className="remote-scope worker-projects" disabled={!allowPair}>
@@ -630,14 +732,38 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
       <details ref={options.details}><summary hidden>{t('高级设置', 'Advanced settings')}</summary>
       <div ref={options.body} inert={!advanced}><div className="worker-launch">
       <div className="worker-fields">
-        <label><span>{t('执行模型', 'Model')}</span><DisclosureSelect value={model} disabled={!allowPair} onChange={e => setModel(e.target.value)}>
+        <label><span>{poolDefault ? t('本机私聊模型', 'Private chat model') : t('执行模型', 'Model')}</span><DisclosureSelect value={model} disabled={!allowPair} onChange={e => setModel(e.target.value)}>
           <option value="step-5">Step 5</option><option value="step-3.7-flash">Step 3.7 Flash</option>
         </DisclosureSelect></label>
+        <label><span>{t('滚动 24 小时请求上限', 'Rolling 24h request limit')}</span>
+          <input type="number" min={1} max={1000000} step={1} disabled={!allowPair}
+            placeholder={t('仅按常规配额', 'Standard quotas only')} value={dailyLimit}
+            onChange={e => setDailyLimit(e.target.value)}/></label>
         <label><span>{t('累计模型请求上限', 'Lifetime model request limit')}</span>
           <input type="number" min={1} max={1000000} step={1} disabled={!allowPair}
             placeholder={t('仅按常规配额', 'Standard quotas only')} value={requestLimit}
             onChange={e => setRequestLimit(e.target.value)}/></label>
       </div>
+      {!!state.routes?.length && <fieldset className="remote-scope worker-model-pool" disabled={!allowPair}>
+          <legend>{t('百工模型池', 'Worker model pool')} <WorkerTip label={t('模型授权', 'Model access')}
+            text={t('来自设置中的模型路由。仅授权本次选中的模型，切换模型不转发历史对话。', 'From Model routing. Only selected models are authorized. Switching starts fresh context.')}/></legend>
+          <div className="worker-switch"><span>{t('默认派工模型', 'Default worker model')}</span>
+            <RoutePicker language={language === 'zh' ? 'zh' : 'en'} label={t('默认派工模型', 'Default worker model')}
+              value={poolDefault ?? 'step'} choices={{ step: model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash' }}
+              resources={models} onChange={id => {
+                setPoolDefault(id === 'step' ? undefined : id);
+                if (id !== 'step' && !routes.includes(id)) setRoutes([...routes, id]);
+              }}/></div>
+          {poolDefault && <label className="worker-switch">{t('允许调用方切换模型', 'Allow caller to switch models')}
+            <button type="button" role="switch" aria-checked={allowSelection} className={`cap-switch${allowSelection ? ' on' : ''}`}
+              onClick={() => setAllowSelection(!allowSelection)}/></label>}
+          {authorized.filter(id => id !== poolDefault).map(id => <div key={id} className="worker-switch"><span>{routeLabel(id)}</span>
+            <button type="button" className="icon-button" aria-label={`${t('移除', 'Remove')} ${routeLabel(id)}`}
+              onClick={() => setRoutes(routes.filter(r => r !== id))}><Minus size={14}/></button></div>)}
+          {poolDefault && allowSelection && models.some(r => !routes.includes(r.ref)) && <RoutePicker add value="" choices={{}}
+            language={language === 'zh' ? 'zh' : 'en'} label={t('添加备选模型', 'Add alternative model')}
+            resources={models.filter(r => !routes.includes(r.ref))} onChange={id => setRoutes([...routes, id])}/>}
+      </fieldset>}
       <fieldset className="remote-scope" disabled={!allowPair}>
         <legend>{t('内置模板', 'Built-in workers')}</legend>
         {workerBuiltins.map(id => <label key={id}><input type="checkbox" checked={builtins.includes(id)}
@@ -693,6 +819,48 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
         <button type="submit" className="primary" disabled={!allowPair || !valid || !name.trim()}>
         <Link2 size={14}/>{t('配对连接', 'Pair connection')}</button></div>
     </form>}
+    {connection && client && <dialog ref={connectionDialog} className="small-dialog worker-connection-dialog"
+      aria-labelledby="worker-connection-title" onCancel={event => { event.preventDefault(); if (!busy || testing) close(); }}
+      onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation(); }}>
+      <header><h2 id="worker-connection-title">{testing ? t('测试连接', 'Test connection')
+        : rotating ? t('轮换凭据', 'Rotate credentials') : t('撤销连接', 'Revoke connection')}</h2>
+        <span><WorkerMark preset={client.preset} avatar={client.appearance?.avatar}/><bdi>{client.name}</bdi><small>{client.id.slice(0, 8)}</small></span>
+      </header>
+      {testing ? <>
+        <strong role="status" className={busy ? '' : error ? 'remote-danger' : 'is-passed'}>
+          {busy ? t('正在核对凭据并查询本机授权…', 'Checking credentials and local access…')
+            : error ? t('连接测试未通过', 'Connection test failed') : t('本机连接测试通过，未调用模型。', 'Local connection verified without a model request.')}
+        </strong>
+        <dl>{[t('连接文件', 'Connection file'), t('本机凭据', 'Local credentials'), t('授权查询', 'Access query')].map((label, i) =>
+          <div key={label}><dt>{label}</dt><dd>{busy ? t('检测中', 'Checking')
+            : !error || i < failedCheck ? <span className="is-passed"><Check size={14}/>{t('通过', 'Passed')}</span>
+            : failedCheck === i ? <span className="remote-danger">{t('失败', 'Failed')}</span>
+            : failedCheck < 0 ? t('未确认', 'Unconfirmed') : t('未检测', 'Not checked')}</dd></div>)}</dl>
+        <p>{t('仅验证 DFSC 本机链路，不代表外部 Agent 已加载工具。', 'This local check does not verify that the external agent loaded its tools.')}</p>
+      </> : <>
+        <strong className="remote-danger"><ShieldAlert size={16}/>{t('此连接正在执行的任务会停止。', 'Active tasks on this connection will stop.')}</strong>
+        {!!affected?.length && <p>{t('运行中或状态未确认', 'Running or unconfirmed')} · {affected.map(r => r.title || r.taskId.slice(0, 8)).join('、')}</p>}
+        <dl>
+          <div><dt>{rotating ? t('保留授权', 'Access kept') : t('撤销授权', 'Access revoked')}</dt>
+            <dd>{[...client.projects.map(p => p.alias || p.path), client.createProjects && t('新建项目', 'Project creation'),
+              client.scratch && t('临时空间', 'Scratch'), client.onDemand && t('按需申请', 'Access requests')].filter(Boolean).join(' · ') || t('无项目', 'No projects')}</dd></div>
+          <div><dt>{t('旧凭据', 'Old credentials')}</dt><dd>{t('立即失效', 'Invalidated')}</dd></div>
+          <div><dt>{t('历史与文件', 'History and files')}</dt><dd>{t('保留在本机', 'Kept locally')}</dd></div>
+        </dl>
+        {rotating ? <>
+          <p>{t('新凭据不继承临时授权、申请或旧任务的结果访问权。', 'New credentials do not inherit temporary grants, requests or access to old results.')}</p>
+          <p>{t('轮换后，复制新的「启动配置」替换派工方的旧配置，再重新连接。', 'After rotation, replace the caller’s launch configuration with the new one and reconnect.')}</p>
+        </> : <p>{t('该 Agent 将无法再通过此连接派工或读取结果。恢复访问需要重新配对。', 'The agent can no longer dispatch or read results through this connection. Pair again to restore access.')}</p>}
+      </>}
+      {error && <p className="remote-danger" role="alert">{error}</p>}
+      <div className="button-row">
+        <button disabled={busy && !testing} onClick={close}>{testing || error ? t('关闭', 'Close') : t('取消', 'Cancel')}</button>
+        {testing ? <button disabled={busy} onClick={() => void act(connection)}><RefreshCw size={14}/>{t('重新测试', 'Retest')}</button>
+          : !error && <button disabled={busy} className={rotating ? 'primary' : 'remote-danger'} onClick={() => void act(connection)}>
+            {rotating ? <KeyRound size={14}/> : <Unlink size={14}/>}
+            {rotating ? t('确认轮换', 'Rotate') : t('确认撤销', 'Revoke')}</button>}
+      </div>
+    </dialog>}
     <details className="remote-confirmation" ref={disclosure.details} onKeyDown={e => {
       if (e.key === 'Escape' && confirmation && !busy) { e.preventDefault(); close(); }
     }}>
@@ -747,11 +915,16 @@ export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge
             <h4><Cpu size={16}/>{t('运行与费用', 'Runtime and costs')}</h4>
             <dl>
               <dt>{t('模型', 'Model')}</dt>
-              <dd>{confirmation.model} · {channel}
+              <dd>{confirmation.poolDefault ? <>{t('默认派工', 'Default worker')} · <span>{routeLabel(confirmation.poolDefault)}</span></> : `${confirmation.model} · ${channel}`}
+                {confirmation.routes?.filter(id => id !== confirmation.poolDefault).map(id => <p key={id}>{t('备选', 'Alternative')} · {routeLabel(id)}</p>)}
+                {confirmation.poolDefault && <p>{t('本机私聊', 'Private chat')} · {confirmation.model} · {channel}</p>}
                 <p>{t('读取的内容会发送给模型服务，可能产生费用。', 'Read content is sent to the model service and may incur charges.')}</p></dd>
               <dt>{t('内置模板', 'Workers')}<WorkerTip label={t('模板标识', 'Worker IDs')} text={templates(confirmation.builtins)}/></dt>
               <dd>{(confirmation.builtins ?? workerBuiltins).map(id => builtinNames[id]).join(' / ')} · ACP: {(confirmation.builtins ?? workerBuiltins)[0]}</dd>
               <dt>{t('后台启动', 'Background')}</dt><dd>{confirmation.background ? t('允许', 'Allowed') : t('不允许', 'Not allowed')}</dd>
+              {confirmation.dailyLimit && <><dt>{t('滚动 24 小时', 'Rolling 24h')}</dt><dd>
+                {t(`所有模型合计 ${confirmation.dailyLimit} 次请求`, `${confirmation.dailyLimit} requests across all models`)}
+              </dd></>}
               {confirmation.requestLimit && <><dt>{t('请求上限', 'Request limit')}</dt><dd>
                 {t(`累计最多 ${confirmation.requestLimit} 次模型请求，不限制费用`, `Up to ${confirmation.requestLimit} model requests, not a spending cap`)}
                 <p>{t('含返工和接管追问。轮换凭据不重置，异常退出可能扣除未用预留。', 'Includes rework and private follow-ups. Credential rotation does not reset the limit. Interrupted runs may forfeit unused reservations.')}</p>

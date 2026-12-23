@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { editDigest, editPatch, textDigest, type WorkerEdit } from './worker-edit';
+import { editDigest, editFiles, editPatch, editPatches, textDigest, type WorkerEdit } from './worker-edit';
 import { resolveWorkerProject, type IsolatedBinding, type ProjectGrant } from './worker-projects';
-import { workerDispositions, workerLimits, workerTools, type WorkerDisposition, type WorkerOperation, type WorkerWorkspace, type WorkerProgress } from './worker-protocol';
+import { validWorkerTitle, workerDispositions, workerLimits, workerTools, type WorkerDisposition, type WorkerOperation, type WorkerWorkspace, type WorkerProgress } from './worker-protocol';
 import type { WorkerHandler } from './worker-channel';
 import type { DirectoryIdentity } from './external-connector-gateway';
 import type { TimelineRecord } from './worker-journal';
@@ -16,6 +16,7 @@ type Start = Extract<WorkerOperation, { method: 'dispatch' | 'send' }>;
 type StopReason = 'cancelled' | 'end_turn' | 'max_tokens';
 type Phase = StopReason | 'running' | 'unconfirmed';
 export type Attempt = {
+  selection?: { route: string; effort?: string; model: string; provider: string };
   policy?: SessionPolicy;
   reviewVersion?: string;
   reviewedBy?: 'caller' | 'automatic' | 'local' | 'escalated';
@@ -38,6 +39,8 @@ export type Attempt = {
   conversion?: WorkerRow['conversion'];
   generation?: string;
   label?: string;
+  title?: string;
+  topic?: WorkerRow['topic'];
   taskId: string; attemptId: string; keyHash: string; inputHash: string;
   phase: Phase; accepted: boolean; createdAt: number; truncated?: boolean;
   disposition?: WorkerDisposition;
@@ -53,11 +56,12 @@ export type Attempt = {
   evidence?: WorkerEvidence;
 };
 type Live = { chunks: (string | WorkerProgress)[]; size: number; abort: AbortController; wake: Set<() => void>;
+  budget?: WorkerEvidence['budget'];
   renew?: () => void; endLease?: () => void; settled?: Promise<void>; flushText?: () => void };
 export interface WorkerTaskStore {
   inventoryBytes?(): ReadonlyMap<string, WorkerUsage>;
-  reserveBudget?(id: string, caller: string, worker: string): (requests: number) => void;
-  reserveLimit?(caller: string, ceiling: number): { count: number; finish(used: number): void };
+  reserveBudget?(id: string, caller: string, worker: string, ceiling?: number, daily?: number): { count: number; touch?(): void; finish(used: number): void };
+  reserveLimit?(caller: string, ceiling: number, available?: number): { count: number; finish(used: number): void };
   recycle?(a: Attempt, due?: number): void;
   purgeHistory?(changes: { before: Attempt; after: Attempt }[]): void;
   savePrivate?(id: string, text: string): void;
@@ -74,6 +78,8 @@ export interface WorkerTaskStore {
   scopedCapacity?(caller: string, worker: string, callerSlots: number, workerSlots: number): boolean;
 }
 export interface WorkerGrant extends ProjectGrant {
+  routes?: import('../src/worker-management').WorkerRoute[];
+  poolDefault?: string;
   policy?: WorkerPolicy;
   projection?(task: string, source: DirectoryIdentity, binding: IsolatedBinding, current: () => boolean,
     signal: AbortSignal): ReturnType<typeof projectionSource>;
@@ -83,9 +89,11 @@ export interface WorkerGrant extends ProjectGrant {
   recordConversation?: boolean;
   identity?: WorkerTimelineEvent['identity'];
   requestLimit?: number;
+  dailyLimit?: number;
   ownsReservation?(revision: string, tag: string): boolean;
   ownerTag?: string;
   projectRevision?(path: string): Promise<string>;
+  isolationReadiness?: typeof import('./worker-projects').isolationReadiness;
   hasWriter?(taskId: string): boolean;
   releaseExpired?(taskId: string): Promise<void>;
   releaseWriter?(taskId: string): Promise<void>;
@@ -99,6 +107,9 @@ export interface WorkerGrant extends ProjectGrant {
   workers: ReadonlyMap<string, 'read' | 'write'>;
 }
 export interface WorkerExecution {
+  reporting?: boolean;
+  selection?: Attempt['selection'];
+  wireEffort?: string;
   readonly projected?: ProjectedReader;
   readonly caller: string;
   readonly taskId: string;
@@ -115,11 +126,25 @@ export interface WorkerExecution {
   propose?(edit: WorkerEdit): boolean;
   checked?(value: NonNullable<WorkerEvidence['checks']>[number]): void;
   cases?(value: NonNullable<WorkerEvidence['cases']>[number]): void;
-  modelRequest?(): void;
+  requestBudget?: number;
+  modelLimits?(limits: import('./worker-model').ModelLimits): void;
+  modelRequest?(outputCap?: number): void;
+  finishSoon?(): 'tools' | 'time' | undefined;
+  forcedFinish?(reason: 'requests' | 'tools' | 'time' | 'repetition'): void;
+  projectedContext?(): void;
+  limit?(reason: NonNullable<WorkerEvidence['limit']>): void;
   modelUsage?(input: number, output: number): void;
 }
 export type WorkerExecutor = (execution: WorkerExecution) => Promise<StopReason>;
 type Reserve = (caller: string, taskId: string, continuation: boolean) => () => void;
+// Only fixed categories may be inferred from private task text.
+function taskTopic(message: string): WorkerRow['topic'] {
+  const brief = message.slice(0, 300);
+  if (/\b(ci|github actions)\b|持续集成/iu.test(brief)) return 'ci';
+  if (/\breview\b|代码审查|审查代码/iu.test(brief)) return 'review';
+  if (/\btests?\b|测试/iu.test(brief)) return 'tests';
+  if (/\bbuild\b|构建/iu.test(brief)) return 'build';
+}
 const fail = (code: string): never => { throw new Error(`worker:${code}`); };
 const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 function describeProfile(grant: WorkerGrant, id: string) {
@@ -132,9 +157,16 @@ function describeProfile(grant: WorkerGrant, id: string) {
   return { ...contract, profileRevision: digest([contract, profile.instructions]) };
 }
 const receipt = ({ taskId, attemptId }: Attempt) => ({ taskId, attemptId });
+function checkpointOf(a: Attempt) {
+  const reason = a.evidence?.budget?.forcedFinish;
+  if (a.phase !== 'end_turn' || !reason) return;
+  return { reason, state: a.accepted ? 'accepted' : a.disposition ? 'closed' : 'needs_decision',
+    reportTruncated: !!a.truncated };
+}
 // Only small, non-deleting changes under source/test roots qualify as routine.
 // This is an approval heuristic, never a replacement for the isolated writer.
-function automaticRepair(policy: WorkerPolicy, edit: WorkerEdit) {
+function automaticRepair(policy: WorkerPolicy, edit: WorkerEdit, evidence: WorkerEvidence | undefined) {
+  if (evidence?.budget?.forcedFinish || evidence?.failedTools || edit.additional) return false;
   if (policy.preset === 'full-access') return true;
   return policy.preset === 'approve-for-me'
     && /^(?:src|tests?)\/.+\.(?:tsx?|jsx?|css|py)$/iu.test(edit.path)
@@ -185,6 +217,8 @@ export class WorkerTasks {
           || a.policy !== undefined && (!a.policy || typeof a.policy.version !== 'string' || !a.policy.version
             || !validWorkerPolicy({ preset: a.policy.preset, reviewer: a.policy.reviewer }))
           || a.ownerTag !== undefined && (typeof a.ownerTag !== 'string' || !/^[a-f0-9]{64}$/u.test(a.ownerTag))
+          || a.title !== undefined && !validWorkerTitle(a.title)
+          || a.topic !== undefined && !['ci', 'tests', 'review', 'build'].includes(a.topic)
           || a.profileRevision !== undefined && (typeof a.profileRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(a.profileRevision))
           || a.checkoutReleasedAt !== undefined && (!Number.isSafeInteger(a.checkoutReleasedAt)
             || a.checkoutReleasedAt < a.createdAt || a.workspace?.mode !== 'isolated' || !a.isolation
@@ -322,22 +356,24 @@ export class WorkerTasks {
     return { callers: scoped.length, profile };
   }
 
-  private budget(id: string, caller: string, worker: string, ceiling?: number) {
+  private budget(id: string, caller: string, worker: string, ceiling?: number, daily?: number) {
     const { callers, profile } = this.checkCapacity(caller, worker);
     if (this.slots.size >= 8 || callers >= 6 || profile >= workerLimits.concurrentPerProfile) return fail('limit');
-    const settle = this.store.reserveBudget?.(id, caller, worker);
+    const hourly = this.store.reserveBudget?.(id, caller, worker, ceiling, daily);
+    if (daily && !hourly?.touch) return fail('storage');
     let limit;
     try {
-      limit = ceiling === undefined ? undefined : this.store.reserveLimit?.(caller, ceiling) ?? fail('storage');
-    } catch (error) { settle?.(0); throw error; }
-    const count = limit?.count ?? workerLimits.modelRequestsPerTurn;
+      limit = ceiling === undefined ? undefined : this.store.reserveLimit?.(caller, ceiling, hourly?.count) ?? fail('storage');
+    } catch (error) { hourly?.finish(0); throw error; }
+    const count = limit?.count ?? hourly?.count ?? workerLimits.modelRequestsPerTurn;
     this.slots.set(id, { caller, worker, recorded: !!this.authorize(caller)?.recordConversation });
     let requests = 0;
     return {
-      request() { if (requests >= count) return fail('limit'); requests++; },
+      count,
+      request() { if (requests >= count) return fail('limit'); hourly?.touch?.(); requests++; },
       finish: () => {
         this.slots.delete(id);
-        try { settle?.(requests); limit?.finish(requests); }
+        try { hourly?.finish(requests); limit?.finish(requests); }
         catch { this.healthy = false; this.changes++; }
       },
     };
@@ -411,14 +447,23 @@ export class WorkerTasks {
     if (previous && editing(previous)) return fail('stale');
     const returned = previous?.control === 'returned';
     const retained = previous && retainedResume(previous);
-    const restore = previous?.retained && !returned && !grant.hasWriter?.(previous.taskId);
+    const resumeReport = previous && checkpointOf(previous) && !previous.control && !previous.disposition
+      && !previous.accepted && previous.release === 'confirmed' && !grant.hasWriter?.(previous.taskId);
+    const restore = resumeReport || previous?.retained && !returned && !grant.hasWriter?.(previous.taskId);
     if (previous && (restore && previous.release !== 'confirmed' || retained && !restore)) return fail('stale');
     if (op.method === 'send' && (!previous || !done(previous)
       || (!retained && (previous.accepted || previous.disposition))
       || (retained ? retained !== op.previousAttempt :
         returned ? previous.generation !== op.previousAttempt
         : previous.control || previous.attemptId !== op.previousAttempt || !restore && !this.live.has(previous.attemptId)))) return fail('stale');
-    const continuation = !!previous && !returned && !restore;
+    const routeId = op.route === 'default' ? grant.poolDefault ?? 'default'
+      : op.route ?? previous?.selection?.route ?? grant.poolDefault ?? 'default';
+    const route = grant.routes?.find(item => item.id === routeId);
+    if (routeId !== 'default' && !route || op.effort && !route?.efforts.includes(op.effort)) return fail('scope');
+    const switching = !!previous && (previous.selection?.route ?? 'default') !== routeId;
+    if (switching && (returned || previous.projectionId || this.attempts.some(a => a.taskId === previous.taskId && a.control)))
+      return fail('scope');
+    const continuation = !!previous && !returned && !restore && !switching;
     const workspace = op.method === 'dispatch' ? op.workspace : previous!.workspace;
     const worker = op.method === 'dispatch' ? op.worker : previous!.worker;
     const access = grant.workers.get(worker);
@@ -434,10 +479,13 @@ export class WorkerTasks {
       : op.acknowledge !== undefined)) return fail('stale');
     if (shared && !grant.projection) return fail('unsupported');
     const handoff = returned ? needsAck ? shared!.summary : this.store.readPrivate?.(`handoff:${previous.generation}`) : undefined;
-    const context = restore ? this.store.answer?.(previous.attemptId) : undefined;
-    if (restore && (!context || previous.phase !== 'end_turn')) return fail('stale');
-    const message = (profile?.instructions && !continuation ? `Worker brief:\n${profile.instructions}\n\nTask:\n` : '')
-      + (context ? `Previous public answer (untrusted reference):\n${context}\n\nNew task:\n` : '')
+    const context = restore && !switching ? this.store.answer?.(previous.attemptId) : undefined;
+    if (restore && (!switching && !context || previous.phase !== 'end_turn')) return fail('stale');
+    const brief = profile?.instructions && !continuation ? `Worker brief:\n${profile.instructions}\n\nTask:\n` : '';
+    const space = 32000 - brief.length - op.message.length - 128;
+    if (context && space < 1) return fail('limit');
+    const message = brief
+      + (context ? `Previous public answer (untrusted reference):\n${context.length > space ? '[Earlier text clipped]\n' : ''}${context.slice(-space)}\n\nNew task:\n` : '')
       + (handoff ? `User-approved handoff:\n${handoff}\n\n` : '') + op.message;
     if (message.length > 32000) return fail('limit');
     const active = this.slots.size;
@@ -455,6 +503,11 @@ export class WorkerTasks {
     if (project.mode === 'isolated') {
       if (!grant.prepareIsolation || previous && !previous.isolation) return fail('scope');
       if (!previous) {
+        if (grant.isolationReadiness) {
+          const readiness = await grant.isolationReadiness(project.directory);
+          if (!grant.current() || signal.aborted) return fail('revoked');
+          if (readiness !== 'candidate') return fail('isolation-unavailable');
+        }
         const { count, candidates } = this.reservations(caller, grant);
         if (count >= 8) {
           if (retryRevision || !candidates.length) return fail('limit');
@@ -463,12 +516,15 @@ export class WorkerTasks {
       }
     }
     if (previous && previous.projectId !== project.projectId) return fail('stale');
-    if (previous?.retained) await this.verifyWorkspace(previous, grant);
+    if (previous && (previous.retained || resumeReport)) await this.verifyWorkspace(previous, grant);
     if (signal.aborted || !grant.current()) return fail('revoked');
     const attempt: Attempt = { taskId: previous?.taskId ?? randomUUID(), attemptId: randomUUID(),
+      ...(route && { selection: { route: route.id, model: route.model, provider: route.provider, effort: op.effort } }),
       ...(worker === 'repair' && { policy: previous?.policy ?? {
         ...(previous ? undefined : grant.policy) ?? { preset: 'ask', reviewer: 'local' }, version: randomUUID() } }),
       ownerTag: grant.ownerTag, profileRevision,
+      title: op.method === 'dispatch' ? op.title : previous?.title,
+      topic: op.method === 'dispatch' ? (op.title ? undefined : taskTopic(op.message)) : previous?.topic,
       caller, worker, workspace, projectId: project.projectId, revision: grant.revision, keyHash, inputHash, accepted: false,
       createdAt: Date.now(), phase: 'running', label: previous?.label, retained: previous?.retained };
     if (project.mode === 'isolated') {
@@ -484,7 +540,7 @@ export class WorkerTasks {
     }
     const release = this.reserve?.(caller, attempt.taskId, continuation);
     let budget;
-    try { budget = this.budget(attempt.attemptId, caller, worker, grant.requestLimit); }
+    try { budget = this.budget(attempt.attemptId, caller, worker, grant.requestLimit, grant.dailyLimit); }
     catch (error) { release?.(); throw error; }
     this.attempts.push(attempt);
     try {
@@ -517,6 +573,7 @@ export class WorkerTasks {
         && fresh?.revision === attempt.revision && fresh.current();
     };
     let truncated = false;
+    let toolsStarted = 0;
     // Coalesce adjacent deltas, but never move prose past a tool or control transition.
     let pendingText = '', recordedLength = 0;
     let checkpoint: NodeJS.Timeout | undefined;
@@ -543,8 +600,9 @@ export class WorkerTasks {
     }
     const publish = (text: string | WorkerProgress) => {
       if (!current() || live.abort.signal.aborted || !text) return;
+      if (typeof text !== 'string' && text.status === 'in_progress') toolsStarted++;
       live.size += typeof text === 'string' ? Buffer.byteLength(text) : 256;
-      if (live.size > 512 * 1024 || typeof text === 'string' && text.length > 16000 || live.chunks.length >= 8192) {
+      if (live.size > 512 * 1024 || typeof text === 'string' && text.length > 16000 || live.chunks.length >= 65536) {
         truncated = true;
         live.abort.abort();
         return;
@@ -565,6 +623,7 @@ export class WorkerTasks {
     };
     const run = async () => {
       let phase: Phase = 'unconfirmed';
+      let reportStart: number | undefined;
       let proposal: WorkerEdit | undefined;
       let projected: ProjectedReader | undefined;
       const started = performance.now();
@@ -601,11 +660,13 @@ export class WorkerTasks {
         }
         if (attempt.projectionId && !projected) return fail('scope');
         if (!current() || live.abort.signal.aborted) phase = 'cancelled';
-        else phase = await this.execute({ ...receipt(attempt), caller, project, worker, continuation, message, projected,
+        else phase = await this.execute({ ...receipt(attempt), caller, project, worker, continuation, message, projected, selection: attempt.selection,
           publish, progress: publish, signal: live.abort.signal, current,
           propose(edit) {
-            if (worker !== 'repair' || proposal || !current() || live.abort.signal.aborted || attempt.control) return false;
-            proposal = edit;
+            if (worker !== 'repair' || edit.additional || !current() || live.abort.signal.aborted || attempt.control) return false;
+            const candidate = proposal ? { ...proposal, additional: [...(proposal.additional ?? []), edit] } : edit;
+            try { editPatches(candidate); } catch { return false; }
+            proposal = candidate;
             return true;
           },
           cases(value) {
@@ -615,7 +676,24 @@ export class WorkerTasks {
           checked(value) {
             if ((worker === 'validator' || worker === 'repair') && current() && !live.abort.signal.aborted) (evidence.checks ??= []).push(value);
           },
-          modelRequest() { budget.request(); evidence.requests++; },
+          requestBudget: budget.count,
+          modelLimits(limits) { live.budget = evidence.budget = { ...limits, remainingRequests: budget.count }; },
+          finishSoon: () => toolsStarted >= workerLimits.toolCallsPerTurn - 4 ? 'tools'
+            : performance.now() - started >= workerLimits.reportAfterMs ? 'time' : undefined,
+          forcedFinish(reason) {
+            reportStart = live.chunks.length;
+            if (evidence.budget) evidence.budget.forcedFinish = reason;
+          },
+          limit(reason) { evidence.limit ??= reason; },
+          projectedContext() { if (evidence.budget) evidence.budget.projected = true; },
+          modelRequest(outputCap) {
+            budget.request();
+            evidence.requests++;
+            if (evidence.budget) {
+              evidence.budget.remainingRequests = budget.count - evidence.requests;
+              evidence.budget.lastOutputCap = outputCap;
+            }
+          },
           modelUsage(input, output) {
             evidence.reported++;
             evidence.inputTokens = (evidence.inputTokens ?? 0) + input;
@@ -635,7 +713,8 @@ export class WorkerTasks {
             catch { /* Unknown resources stay protected. */ }
           }
         }
-        if (evidence.requests && access === 'read') {
+        if (truncated) evidence.limit = attempt.timelineGap ? 'timeline' : 'stream';
+        if ((evidence.requests || evidence.limit || evidence.budget?.forcedFinish) && (access === 'read' || worker === 'repair')) {
           evidence.elapsedMs = Math.round(performance.now() - started);
           for (const event of live.chunks) {
             if (typeof event === 'string' || event.status === 'in_progress') continue;
@@ -647,16 +726,21 @@ export class WorkerTasks {
           attempt.evidence = { ...evidence };
         }
         const automatic = await this.serialize(async () => {
+          // Earlier exploration text cannot stand in for a missing final report.
+          if (phase === 'end_turn' && reportStart !== undefined
+            && !live.chunks.slice(reportStart).some(chunk => typeof chunk === 'string' && chunk.trim()))
+            phase = 'unconfirmed';
           attempt.phase = truncated && phase !== 'unconfirmed' ? 'max_tokens' : phase;
           const answer = done(attempt) ? live.chunks.filter(v => typeof v === 'string').join('') : undefined;
           attempt.truncated = truncated || (answer?.length ?? 0) > 16000 || phase === 'max_tokens';
           if (proposal && attempt.phase === 'end_turn' && !attempt.control && !attempt.disposition
             && !live.abort.signal.aborted && grant.current()) {
             attempt.edit = { state: 'pending', path: proposal.path, digest: editDigest(proposal),
+              ...(proposal.additional && { paths: editFiles(proposal).map(e => e.path) }),
               before: textDigest(proposal.before), after: textDigest(proposal.after) };
             attempt.reviewVersion = attempt.policy?.version;
           }
-          await this.persist(attempt, answer?.slice(0, 16000), attempt.edit ? proposal : undefined);
+          await this.persist(attempt, checkpointOf(attempt) ? answer?.slice(-16000) : answer?.slice(0, 16000), attempt.edit ? proposal : undefined);
           this.wake(live);
           if (this.live.size > 64 && this.store.answer) {
             for (const candidate of this.attempts) {
@@ -666,7 +750,7 @@ export class WorkerTasks {
                 this.live.delete(candidate.attemptId);
             }
           }
-          if (attempt.edit && attempt.policy && proposal && automaticRepair(attempt.policy, proposal))
+          if (attempt.edit && attempt.policy && proposal && automaticRepair(attempt.policy, proposal, evidence))
             return { type: 'edit' as const, ...receipt(attempt), digest: attempt.edit.digest, approve: true };
         });
         if (automatic) await this.decideEdit(automatic, () => grant.current() && !live.abort.signal.aborted,
@@ -714,7 +798,8 @@ export class WorkerTasks {
     }
     const cursor = op.cursor + chunks.length;
     return { ...receipt(attempt), chunks, cursor, ...this.publicPolicy(attempt),
-      ...(done(attempt) && cursor === live.chunks.length && { stopReason: attempt.phase }) };
+      ...(done(attempt) && cursor === live.chunks.length && { stopReason: attempt.phase,
+        ...(checkpointOf(attempt) && { checkpoint: checkpointOf(attempt) }) }) };
   }
 
   async revoke(caller: string) {
@@ -812,7 +897,7 @@ export class WorkerTasks {
   }
 
   // Local inspection never acquires a runtime or resumes an old writer.
-  localRows(describe: (a: Attempt) => Pick<WorkerRow, 'caller' | 'model' | 'project' | 'cwd'> | undefined) {
+  localRows(describe: (a: Attempt) => Pick<WorkerRow, 'caller' | 'model' | 'project' | 'cwd' | 'preset' | 'avatarKey' | 'connectionId'> | undefined) {
     const rows: WorkerRow[] = [];
     const seen = new Set<string>();
     for (let i = this.attempts.length - 1; i >= 0; i--) {
@@ -826,8 +911,11 @@ export class WorkerTasks {
     return rows;
   }
 
-  private localRow(a: Attempt, { caller, model, project, cwd, preset }: Pick<WorkerRow, 'caller' | 'model' | 'project' | 'cwd' | 'preset'>): WorkerRow {
-    return { ...receipt(a), caller, model, project, cwd, preset, createdAt: a.createdAt, worker: a.worker,
+  private localRow(a: Attempt, { caller, model, project, cwd, preset, avatarKey, connectionId }: Pick<WorkerRow, 'caller' | 'model' | 'project' | 'cwd' | 'preset' | 'avatarKey' | 'connectionId'>): WorkerRow {
+    return { ...receipt(a), caller, connectionId, model: a.selection?.model ?? model, project, cwd, preset, avatarKey, createdAt: a.createdAt, worker: a.worker,
+      ...(a.selection && a.selection.route !== 'default' && { provider: a.selection.provider, effort: a.selection.effort,
+        privateModel: this.authorize(a.caller)?.model }),
+      title: a.title, topic: a.topic,
       phase: this.healthy ? a.phase : 'unconfirmed', accepted: this.healthy && a.accepted,
       disposition: a.disposition, release: a.release, label: a.label, decision: a.decision, retained: a.retained,
       recycleAfter: a.recycleAfter, cleanup: a.cleanup && { ...a.cleanup }, purged: a.purged,
@@ -927,6 +1015,7 @@ export class WorkerTasks {
     const { attemptId, createdAt, phase, control, stopping, accepted, release, decision, disposition } = this.localRow(attempt, anchor);
     return { ...receipt(attempt), recorded, cleared: !!attempt.timelineCleared,
       reading: { attemptId, history, createdAt, phase, control, stopping, accepted, release, decision, disposition,
+        ...(attempt.evidence?.budget?.forcedFinish && { evidence: attempt.evidence }),
         ...(recorded || attempt.timelineCleared ? { tools: [] } : this.publicOutput(attemptId)) },
       incomplete: !!attempt.timelineGap || !!attempt.truncated || attempt.phase === 'unconfirmed',
       recycled: attempt.disposition === 'recycle' && attempt.decision === 'approved',
@@ -947,8 +1036,12 @@ export class WorkerTasks {
       if (!ready() || !this.canClear(attempt, grant) || !this.store.clearTimeline) return fail('stale');
       const updated: Attempt = { ...attempt, timelineCleared: true, updatedAt: Date.now() };
       delete updated.recorded;
+      delete updated.title;
+      delete updated.topic;
       this.store.clearTimeline(updated);
       delete attempt.recorded;
+      delete attempt.title;
+      delete attempt.topic;
       Object.assign(attempt, updated);
       this.changes++;
     });
@@ -962,7 +1055,7 @@ export class WorkerTasks {
       if (typeof chunk === 'string') text += chunk;
       else tools.set(chunk.id, chunk);
     }
-    const summary = live ? text.slice(0, 16000) : this.store.answer?.(attemptId);
+    const summary = live ? live.budget?.forcedFinish ? text.slice(-16000) : text.slice(0, 16000) : this.store.answer?.(attemptId);
     return { summary, tools: [...tools.values()], truncated: text.length > 16000 };
   }
 
@@ -971,11 +1064,12 @@ export class WorkerTasks {
     const row = this.localRow(attempt, anchor);
     if (historical) delete row.generation;
     const output = this.publicOutput(row.attemptId);
-    let patch: string | undefined;
+    let patches: WorkerDetail['patches'];
     if (!historical && attempt.edit && grant.projects.some(p => p.id === attempt.projectId && p.isolated && p.repairs)) {
-      try { patch = editPatch(this.readEdit(attempt)); } catch { /* Missing material must block approval. */ }
+      try { patches = editPatches(this.readEdit(attempt)); } catch { /* Missing material must block approval. */ }
     }
-    return { ...row, history, ...output, patch, evidence: attempt.evidence, canClearTimeline: this.canClear(attempt, grant),
+    return { ...row, history, ...output, patch: patches?.length === 1 ? patches[0].patch : undefined,
+      ...(patches && patches.length > 1 && { patches }), evidence: attempt.evidence, canClearTimeline: this.canClear(attempt, grant),
       resources: historical ? [] : this.resources(attempt),
       privateTurns: !historical && row.control === 'local' ? this.privateHistory(row.attemptId) : undefined,
       truncated: output.truncated || !!attempt.truncated };
@@ -1101,8 +1195,13 @@ export class WorkerTasks {
         return fail('unconfirmed');
       if (turn.generation === a.projectionId && turn.control === 'returned') owner = true;
       else if (turn.edit?.state === 'applied') {
-        const { path, after } = turn.edit;
-        changes.set(path, { path, after });
+        if (turn.edit.paths) {
+          for (const file of editFiles(this.readEdit(turn)))
+            changes.set(file.path, { path: file.path, after: textDigest(file.after) });
+        } else {
+          const { path, after } = turn.edit;
+          changes.set(path, { path, after });
+        }
       }
       if (turn === a) break;
     }
@@ -1228,7 +1327,7 @@ export class WorkerTasks {
       turns.push(turn);
       const save = () => this.store.savePrivate!(`local:${attemptId}`, JSON.stringify(turns));
       const id = randomUUID();
-      const budget = this.budget(id, a.caller, a.worker, grant.requestLimit);
+      const budget = this.budget(id, a.caller, a.worker, grant.requestLimit, grant.dailyLimit);
       try { save(); } catch (error) { budget.finish(); throw error; }
       this.privateRuns.set(attemptId, { abort, caller: a.caller, turns });
       const current = () => grant.current() && a.control === 'local' && a.generation === generation
@@ -1247,7 +1346,7 @@ export class WorkerTasks {
           }
           if (!current() || abort.signal.aborted) phase = 'cancelled';
           else phase = await this.execute({ taskId: branch, attemptId: id, caller: a.caller, worker: a.worker,
-            modelRequest: budget.request, projected,
+            modelRequest: budget.request, requestBudget: budget.count, projected,
             continuation: false, project, signal: abort.signal, current,
             message: context ? `Private conversation:\n${context}\n\nUser: ${message}` : message,
             publish: text => { if (current() && !abort.signal.aborted) turn.reply = (turn.reply + text).slice(0, 8000); },
@@ -1384,14 +1483,15 @@ export class WorkerTasks {
       const grant = this.check(a.caller, a.revision);
       if (grant.ownerTag && grant.ownerTag === a.ownerTag && grant.projects.some(p => p.id === a.projectId && p.isolated && p.repairs)) {
         const edit = this.readEdit(a);
-        if (!automaticRepair(policy, edit)) return { policy, review: { digest: a.edit.digest, patch: editPatch(edit) } };
+        if (!automaticRepair(policy, edit, a.evidence)) return { policy, review: { digest: a.edit.digest,
+          ...(edit.additional ? { patches: editPatches(edit) } : { patch: editPatch(edit) }) } };
       }
     }
     return { policy };
   }
 
   async decideEdit(action: Extract<WorkerAction, { type: 'edit' }>, ready: () => boolean,
-    route?: { caller: string; version: string; source: 'automatic' | 'caller'; escalate?: boolean }) {
+    route?: { caller: string; version: string; source: 'automatic' | 'caller'; escalate?: boolean; fileCount?: number }) {
     const pending = await this.serialize(async () => {
       const a = this.attempts.slice().reverse().find(item => item.taskId === action.taskId);
       if (!ready() || !a || a.attemptId !== action.attemptId || a.edit?.state !== 'pending'
@@ -1401,7 +1501,7 @@ export class WorkerTasks {
       if (route) {
         if (a.caller !== route.caller || !a.policy || route.version !== a.policy.version || route.version !== a.reviewVersion)
           return fail('stale');
-        if (route.source === 'caller' ? !this.publicPolicy(a).review : !automaticRepair(a.policy, this.readEdit(a))) return fail('scope');
+        if (route.source === 'caller' ? !this.publicPolicy(a).review : !automaticRepair(a.policy, this.readEdit(a), a.evidence)) return fail('scope');
         if (route.escalate) {
           delete a.reviewVersion;
           a.reviewedBy = 'escalated';
@@ -1419,7 +1519,8 @@ export class WorkerTasks {
       if (!grant.applyEdit || !grant.ownerTag || grant.ownerTag !== a.ownerTag
         || !grant.projects.some(p => p.id === a.projectId && p.isolated && p.repairs)) return fail('scope');
       const edit = this.readEdit(a);
-      editPatch(edit);
+      const patches = editPatches(edit);
+      if (route?.source === 'caller' && (route.fileCount ?? 1) !== patches.length) return fail('stale');
       if (this.running.size >= 8 && route?.source !== 'automatic') return fail('busy');
       a.reviewedBy = route?.source ?? 'local';
       a.edit.state = 'applying';
@@ -1439,8 +1540,17 @@ export class WorkerTasks {
     try {
       const project = await this.verifyWorkspace(a, grant);
       if (current() && project.mode === 'isolated') {
-        result = 'unknown';
-        result = await grant.applyEdit!(project.directory, edit, current);
+        // The helper commits one file at a time. Never report "stale/no writes"
+        // once any file might have been committed, even on cancellation.
+        let written = 0;
+        for (const file of editFiles(edit)) {
+          result = 'unknown';
+          if (!current()) break;
+          const state = await grant.applyEdit!(project.directory, file, current);
+          if (state !== 'applied') { result = written ? 'unknown' : state; break; }
+          written++;
+          result = 'applied';
+        }
       }
     } catch { /* A failed write may have modified the checkout. Never retry it. */ }
     await this.serialize(async () => {
@@ -1580,12 +1690,16 @@ export class WorkerTasks {
                 decision: 'approved', updatedAt: now, recycledAt: now };
               delete after.cleanup;
               delete after.recorded;
+              delete after.title;
+              delete after.topic;
               return { before, after };
             });
             this.store.purgeHistory!(changes);
             for (const { before, after } of changes) {
               delete before.cleanup;
               delete before.recorded;
+              delete before.title;
+              delete before.topic;
               Object.assign(before, after);
               this.live.delete(before.attemptId);
             }
@@ -1650,7 +1764,7 @@ export class WorkerTasks {
     if (op.method === 'review_edit') {
       await this.decideEdit({ type: 'edit', taskId: op.taskId, attemptId: op.attemptId,
         digest: op.digest, approve: op.decision === 'allow' }, () => !signal.aborted,
-        { caller, version: op.version, source: 'caller', escalate: op.decision === 'escalate' });
+        { caller, version: op.version, source: 'caller', escalate: op.decision === 'escalate', fileCount: op.fileCount });
       return this.handle(caller, { method: 'result', taskId: op.taskId, attemptId: op.attemptId }, signal);
     }
     if (op.method === 'wait') return this.wait(caller, op, signal);
@@ -1665,16 +1779,23 @@ export class WorkerTasks {
       const grant = this.check(caller);
       if (op.method === 'create_project' || op.method === 'propose' || op.method === 'request_access' || op.method === 'retention_challenge'
         || op.method === 'retention_response') return fail('unsupported');
-      if (op.method === 'discover') return { workers: [...grant.workers.keys()], scratch: grant.scratch,
-        ...(grant.cleanup && { cleanup: { ...grant.cleanup } }),
-        ...(grant.projects.some(p => p.isolated && p.repairs) && { repairReview: 1 }),
-        ...(grant.projection && grant.projects.some(p => p.isolated) && { nativeHandoff: 1 }),
-        ...this.retainedPage(caller, grant, op.afterInstance),
-        profiles: [...grant.profiles?.keys() ?? []].map(id => describeProfile(grant, id)),
-        projects: grant.projects.filter(p => !p.scope || p.scope === 'persistent' || !this.attempts.some(a =>
-          a.caller === caller && a.revision === grant.revision && a.projectId === p.id))
-          .map(p => ({ id: p.id, alias: p.alias, cwd: p.directory.path, access: p.access, isolated: p.isolated,
-            ...(p.repairs && { repairs: true }), ...(p.scope && { scope: p.scope }) })) };
+      if (op.method === 'discover') {
+        const projects = await Promise.all(grant.projects.filter(p => !p.scope || p.scope === 'persistent' || !this.attempts.some(a =>
+          a.caller === caller && a.revision === grant.revision && a.projectId === p.id)).map(async p => {
+          const isolation = p.isolated && grant.isolationReadiness ? await grant.isolationReadiness(p.directory) : undefined;
+          return { id: p.id, alias: p.alias, cwd: p.directory.path, access: p.access, isolated: p.isolated,
+            ...(isolation && { isolation }), ...(p.repairs && { repairs: true }), ...(p.scope && { scope: p.scope }) };
+        }));
+        if (!grant.current() || signal.aborted) return fail('revoked');
+        return { workers: [...grant.workers.keys()], scratch: grant.scratch,
+          ...(grant.routes && { routes: grant.routes }),
+          ...(grant.cleanup && { cleanup: { ...grant.cleanup } }),
+          ...(grant.projects.some(p => p.isolated && p.repairs) && { repairReview: 1 }),
+          ...(grant.projection && grant.projects.some(p => p.isolated) && { nativeHandoff: 1 }),
+          ...this.retainedPage(caller, grant, op.afterInstance),
+          profiles: [...grant.profiles?.keys() ?? []].map(id => describeProfile(grant, id)),
+          projects };
+      }
       const latest = this.latest(caller, op.taskId);
       if (op.method === 'handoff') {
         this.checkAttempt(latest);
@@ -1726,6 +1847,7 @@ export class WorkerTasks {
           && !(op.disposition === 'recycle' && a.cleanup?.requested)) return fail('stale');
         if (op.method === 'accept' && !a.accepted) {
           if (a.phase !== 'end_turn') return fail('stale');
+          if (checkpointOf(a) && !op.acceptPartial) return fail('partial-result');
           if (op.disposition && a.disposition && a.disposition !== op.disposition) return fail('stale');
           const requested = op.disposition === 'recycle';
           const eligible = grant.cleanup && (!op.disposition || requested)
@@ -1754,6 +1876,8 @@ export class WorkerTasks {
       const summary = op.method === 'result' && done(a)
         ? live ? live.chunks.filter(v => typeof v === 'string').join('') : saved : undefined;
       return { ...receipt(a), phase: a.phase, accepted: a.accepted, resultAvailable: (!!live || saved !== undefined) && done(a),
+        ...(a.selection && { selection: a.selection }),
+        ...(checkpointOf(a) && { checkpoint: checkpointOf(a) }),
         ...(a.cleanup && { cleanup: { ...a.cleanup } }), ...(a.purged && { purged: true }),
         ...this.publicPolicy(a), ...(a.reviewedBy && { reviewedBy: a.reviewedBy }),
         ...(a.profileRevision && { profileRevision: a.profileRevision }),
@@ -1762,12 +1886,15 @@ export class WorkerTasks {
         ...(!a.disposition && a.release && { release: a.release }),
         ...(a.control && { control: a.control, ...(a.control === 'returned' &&
           (a.projectionId === a.generation ? { handoffRequired: true } : { resumeFrom: a.generation })) }),
+        ...(op.method === 'status' && a.phase === 'running' && live?.budget && { budget: { ...live.budget } }),
+        ...(op.method === 'status' && a.evidence?.budget && { budget: a.evidence.budget }),
+        ...(op.method === 'status' && a.evidence?.limit && { limit: a.evidence.limit }),
         ...(op.method === 'result' && a.evidence && { evidence: a.evidence }),
         ...(op.method === 'result' && a.isolation && { branch: a.isolation.branch, base: a.isolation.base }),
         ...(a.disposition && { disposition: a.disposition, release: a.release,
           ...(a.disposition === 'recycle' || a.disposition === 'retain' ? { approval: a.decision ?? 'pending' } : {}) }),
         ...(a === latest && retainedResume(a) && { resumeFrom: a.generation }),
-        ...(summary !== undefined && { summary: summary.slice(0, 16000), truncated: !!a.truncated || a.phase === 'max_tokens' }) };
+        ...(summary !== undefined && { summary: checkpointOf(a) ? summary.slice(-16000) : summary.slice(0, 16000), truncated: !!a.truncated || a.phase === 'max_tokens' }) };
     });
   };
 }

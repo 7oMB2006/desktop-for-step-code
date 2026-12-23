@@ -72,6 +72,11 @@ async function ensureWorkerHost(connection: WorkerConnection) {
 
 export function acpChannel(connection: WorkerConnection): AcpHost {
   return {
+    async routes() {
+      const catalog = await requestWorker(connection, { method: 'discover' });
+      if (!record(catalog)) return invalid();
+      return Array.isArray(catalog.routes) ? catalog.routes : [];
+    },
     createProject: (op, signal) => requestWorker(connection, op, signal),
     retention: (op, signal) => requestWorker(connection, op, signal),
     async handoff(taskId, attemptId, cwd) {
@@ -87,7 +92,8 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
     async isolatedProject(cwd, repair) {
       const catalog = await requestWorker(connection, { method: 'discover' });
       if (!record(catalog) || catalog.nativeHandoff !== 1 || !Array.isArray(catalog.projects)) return invalid();
-      const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd && p.isolated === true);
+      const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd && p.isolated === true
+        && (p.isolation === undefined || p.isolation === 'candidate'));
       if (projects.length !== 1 || typeof projects[0].id !== 'string') return invalid();
       if (repair && (catalog.repairReview !== 1 || projects[0].repairs !== true
         || !Array.isArray(catalog.workers) || !catalog.workers.includes('repair'))) return invalid();
@@ -112,6 +118,8 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
       const receipt = await requestWorker(connection, { ...input, lease: 'wait' }).catch(reason => {
         if (input.method === 'send' && reason instanceof Error && reason.message === 'worker:stale')
           throw new Error('worker:resume-required');
+        if (reason instanceof Error && ['worker:scope', 'worker:limit', 'worker:isolation-unavailable'].includes(reason.message))
+          throw new Error(`not-submitted:${reason.message}`);
         throw reason;
       });
       if (!record(receipt) || typeof receipt.taskId !== 'string' || typeof receipt.attemptId !== 'string') return invalid();
@@ -147,7 +155,8 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
           }
           cursor = update.cursor;
           if (update.stopReason === 'end_turn' || update.stopReason === 'cancelled' || update.stopReason === 'max_tokens')
-            return { taskId, attemptId, stopReason: update.stopReason };
+            return { taskId, attemptId, stopReason: update.stopReason,
+              ...(record(update.checkpoint) && { checkpoint: update.checkpoint }) };
           if (update.stopReason !== undefined) return invalid();
           if (cancelling) await cancelling;
         }

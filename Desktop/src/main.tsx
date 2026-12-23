@@ -522,6 +522,7 @@ function App() {
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [utilityView, setUtilityView] = useState<UtilityView | null>(null);
   const [storageFocusRequest, setStorageFocusRequest] = useState(0);
+  const [storageLedger, setStorageLedger] = useState(false);
   const utilityViewOpen = utilityView !== null;
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteView, setRemoteOpen] = useState<boolean | 'workers' | { taskId: string; binding: string }>(false);
@@ -2184,7 +2185,8 @@ function App() {
   };
   const openUsage = () => openUtilityView('usage');
   const openRuntimeTasks = () => { if (bridge) openUtilityView('tasks'); };
-  const openDeviceStorage = () => {
+  const openDeviceStorage = (ledger = false) => {
+    setStorageLedger(ledger);
     setStorageFocusRequest(n => n + 1);
     openUtilityView('device-storage');
   };
@@ -2230,19 +2232,18 @@ function App() {
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Palette, '外观', 'Appearance'],
     ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
     ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
-    ...(workerIndex.storageBinding ? [['worker-storage', HardDrive, '派工存储', 'Worker storage'] as const] : []),
     ['archived', Archive, '已归档', 'Archived'],
     ['about', Info, '关于', 'About'],
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
   const settingsResults = searchingSettings ? searchSettings(settingsQuery,
     settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language,
-    { runtimeExecution: Boolean(runtimeExecution) }) : [];
+    { runtimeExecution: Boolean(runtimeExecution), workerLedger: Boolean(workerIndex.storageBinding) }) : [];
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
     if (id === 'workers' && workersAvailable) { openRemote(undefined, true); return; }
-    if (id === 'device-storage') { openDeviceStorage(); return; }
+    if (id === 'device-storage') { openDeviceStorage(anchor === 'ledger'); return; }
     mcpEditRequestRevision.current++;
     setCapabilityTarget(undefined);
     setTab(id);
@@ -3567,7 +3568,7 @@ function App() {
         : <div className="approval-notice" role="alert"><span>{t('任务或授权已变化', 'Task or access changed')}</span>
           <button onClick={() => setRemoteOpen(false)}>{t('返回', 'Back')}</button></div>
         : remoteView === 'workers' ? <WorkerWorkbench key={workerReviewRequest} bridge={bridge} language={data.preferences.language}
-          index={workerIndex} onBack={() => setRemoteOpen(false)}/>
+          index={workerIndex} onStorage={workerIndex.storageBinding ? () => openDeviceStorage(true) : undefined} onBack={() => setRemoteOpen(false)}/>
         : <RemoteAccessPanel
         bridge={bridge} language={data.preferences.language} focusSessionId={remotePluginSession}
         onBack={() => { setRemoteOpen(false); if (remotePluginSession) setPluginsOpen(true); }}/>}
@@ -3610,6 +3611,9 @@ function App() {
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/>}
       {utilityView === 'usage' && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUtilityView(null)}/>}
       {utilityView === 'device-storage' && <DeviceStoragePanel language={data.preferences.language}
+        ledgerOpen={storageLedger} onLedger={setStorageLedger}
+        ledger={bridge && workerIndex.storageBinding && <WorkerLedger key={workerIndex.storageBinding} bridge={bridge}
+          zh={zh} binding={workerIndex.storageBinding} index={workerIndex}/>}
         focusRequest={storageFocusRequest} onBack={() => setUtilityView(null)} onManagePlugins={() => openPlugins()}/>}
       <div className="main-content" style={utilityViewOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || utilityViewOpen}>
       <WorkflowCatalogPanel key={`${data.runtimeId ?? data.draftId}:${data.state?.sessionId}`}
@@ -4305,7 +4309,7 @@ function App() {
           <nav aria-label={t('设置分类', 'Settings categories')}>{settingsCategories.map(([id, Icon, zh, en]) =>
             <button key={id} type="button" aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined}
               className={`${tab === id ? 'selected' : ''}${id === 'device-storage' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`}
-              data-tooltip={(id === 'device-storage' || id === 'worker-storage') && compactSidebar ? t(zh, en) : undefined}
+              data-tooltip={id === 'device-storage' && compactSidebar ? t(zh, en) : undefined}
               onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
           )}</nav>
           {searchingSettings && <div className="settings-content settings-search-results">
@@ -4331,12 +4335,6 @@ function App() {
         favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
         location={settingsLocation} onReady={setRouteReady} onProviders={() => selectSettingsTab('providers')}/>
         : tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
-        : tab === 'worker-storage' ? <section className="worker-panel worker-storage">
-          <h3 data-settings-anchor="ledger">{t('当前账号的派工账本', 'Dispatch ledger for this account')}</h3>
-          {bridge && workerIndex.storageBinding
-            ? <WorkerLedger key={workerIndex.storageBinding} bridge={bridge} zh={zh} binding={workerIndex.storageBinding} index={workerIndex}/>
-            : <p role="status">{t('账本不可用', 'Ledger unavailable')}</p>}
-        </section>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
           currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { bindWorkerProject, resolveWorkerProject, taskScratch, type ProjectGrant } from '../electron/worker-projects';
+import { bindWorkerProject, isolationReadiness, resolveWorkerProject, taskScratch, type ProjectGrant } from '../electron/worker-projects';
 import { WorkerTasks, type WorkerGrant } from '../electron/worker-tasks';
 
 async function fixture(t: TestContext) {
@@ -58,6 +58,21 @@ test('scratch binds once per task and rejects another task, collision or directo
   await rename(dir.path, join(root, 'retained'));
   await mkdir(dir.path);
   await assert.rejects(taskScratch(root, id, dir), /scope/);
+});
+
+test('non-Git isolation is rejected before admission without falling back to direct or consuming a temporary grant', async t => {
+  const { project } = await fixture(t);
+  const grant: WorkerGrant = { projects: [{ ...project, isolated: true, scope: 'task' }], scratch: false,
+    prepareIsolation: async () => assert.fail('unexpected checkout'),
+    revision: 'one', current: () => true, workers: new Map([['default', 'read']]), isolationReadiness };
+  const tasks = await WorkerTasks.open({ load: async () => undefined, save: async () => assert.fail('unexpected admission') },
+    () => grant, async () => assert.fail('unexpected model call'));
+  const discover = async () => tasks.handle('caller', { method: 'discover' }, new AbortController().signal) as Promise<any>;
+  assert.equal((await discover()).projects[0].isolation, 'not-git-root');
+  await assert.rejects(tasks.handle('caller', { method: 'dispatch', key: 'test', worker: 'default',
+    workspace: { mode: 'isolated', project: project.id }, message: 'inspect' }, new AbortController().signal), /isolation-unavailable/);
+  await mkdir(join(project.directory.path, '.git'));
+  assert.equal((await discover()).projects[0].isolation, 'candidate');
 });
 
 test('failed preflight consumes no checkout slot; uncertain Git mutations remain reserved after restart', async t => {

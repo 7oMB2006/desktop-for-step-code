@@ -4,12 +4,13 @@ import { dirname, join } from 'node:path';
 import { ConnectorJsonStore, directoryIdentity, assertDirectory, type DirectoryIdentity } from './external-connector-gateway';
 import { workerBuiltins, workerColors, type WorkerAppearance, type WorkerBuiltin, type WorkerAccess } from '../src/worker-management';
 import { WorkerJournal } from './worker-journal';
+import { bindWorkerLaunch } from './worker-launch';
 import { RetentionApprovals } from './worker-approval';
 import { applyWorkerEdit } from './worker-edit';
 import { requestWorker, serveWorkerChannel } from './worker-channel';
 import { sealConnection, unsealConnection } from './worker-key';
-import { workerModelLease, type WorkerAccount } from './worker-model';
-import { bindWorkerProject, checkoutGone, createWorkerProject, inspectIsolation, taskIsolation, taskScratch, type WorkerProject } from './worker-projects';
+import { workerModelLease, workerModelLimits, type WorkerAccount } from './worker-model';
+import { bindWorkerProject, checkoutGone, createWorkerProject, inspectIsolation, isolationReadiness, taskIsolation, taskScratch, type WorkerProject } from './worker-projects';
 import { TaskWorkspaces } from './task-workspaces';
 import { startWorkerRuntime } from './worker-runtime';
 import { WorkerTasks, type WorkerExecution } from './worker-tasks';
@@ -32,6 +33,9 @@ type Client = {
   cleanup?: import('../src/worker-management').WorkerCleanup;
   recordConversation?: boolean;
   requestLimit?: number;
+  dailyLimit?: number;
+  routes?: string[];
+  poolDefault?: string;
   onDemand?: boolean;
   scratch?: boolean;
   background: boolean;
@@ -39,10 +43,13 @@ type Client = {
   account: string; channel: WorkerAccount['channel']; revision: string; endpoint: string; host: WorkerIdentity; cert: string;
 };
 type Access = Omit<WorkerAccess, 'check'> & { revision: string; directory?: DirectoryIdentity };
-type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[] };
+type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[] };
 const validCleanup = (v: Client['cleanup']) => !!v && exact(v, 'days', 'caller') && typeof v.caller === 'boolean'
   && Number.isInteger(v.days) && v.days >= 1 && v.days <= 365;
-const settingsVersion = (clients: Client[]) => clients.some(c => c?.cleanup) ? 7
+const validRoutes = (v: unknown) => Array.isArray(v) && v.length > 0 && v.length <= 16 && new Set(v).size === v.length
+  && Array.from(v).every(id => typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id));
+const settingsVersion = (clients: Client[]) => clients.some(c => c?.poolDefault) ? 9
+  : clients.some(c => c?.routes || c?.dailyLimit) ? 8 : clients.some(c => c?.cleanup) ? 7
   : clients.some(c => c?.createProjects || c?.projects?.length > 16) ? 6
   : clients.some(c => c?.policy) ? 5 : clients.some(c => c?.recordConversation) ? 4
   : clients.some(c => c?.builtins !== undefined) ? 3
@@ -50,6 +57,7 @@ const settingsVersion = (clients: Client[]) => clients.some(c => c?.cleanup) ? 7
 const validBuiltins = (ids: unknown) => Array.isArray(ids) && ids.length > 0 && ids.length <= workerBuiltins.length
   && new Set(ids).size === ids.length && Array.from(ids).every(id => workerBuiltins.includes(id));
 type Runner = {
+  route?: string;
   instructionNames?: string[];
   attemptId: string;
   caller: string; runtime: ReturnType<typeof startWorkerRuntime>; lease: Awaited<ReturnType<typeof workerModelLease>>;
@@ -69,7 +77,9 @@ interface Options {
   root: string;
   runtime: string;
   keyHelper: string;
-  account(): WorkerAccount | undefined;
+  packagedResources?: string;
+  account(): (WorkerAccount & { channel: 'plan' | 'api' | 'fixture' }) | undefined;
+  sources?(secret: string): import('./worker-routes').WorkerSource[];
   available(): boolean;
   allowed(path: string): boolean;
   eligible?(path: string): boolean;
@@ -149,6 +159,9 @@ function parseAction(value: unknown): WorkerAction {
     ...(a.createProjects === true && validWorkerPolicy(a.policy) ? ['createProjects'] : []),
     ...(validBuiltins(a.builtins) ? ['builtins'] : []),
     ...(validLimit(a.requestLimit) ? ['requestLimit'] : []),
+    ...(validLimit(a.dailyLimit) ? ['dailyLimit'] : []),
+    ...(validRoutes(a.routes) ? ['routes'] : []),
+    ...(validRoutes(a.routes) && typeof a.poolDefault === 'string' && a.routes?.includes(a.poolDefault) ? ['poolDefault'] : []),
     ...(typeof a.expireReplies === 'boolean' ? ['expireReplies'] : []),
     ...(validCleanup(a.cleanup) && !a.expireReplies ? ['cleanup'] : []),
     ...(typeof a.recordConversation === 'boolean' ? ['recordConversation'] : []),
@@ -182,6 +195,9 @@ function validateConfig(config: Config) {
       || c.cleanup !== undefined && (!validCleanup(c.cleanup) || c.expireReplies)
       || c.recordConversation !== undefined && typeof c.recordConversation !== 'boolean'
       || c.requestLimit !== undefined && !validLimit(c.requestLimit)
+      || c.dailyLimit !== undefined && !validLimit(c.dailyLimit)
+      || c.routes !== undefined && !validRoutes(c.routes)
+      || c.poolDefault !== undefined && !c.routes?.includes(c.poolDefault)
       || c.builtins !== undefined && !validBuiltins(c.builtins)
       || c.policy !== undefined && !validWorkerPolicy(c.policy)
       || c.onDemand !== undefined && typeof c.onDemand !== 'boolean'
@@ -226,6 +242,7 @@ function validateConfig(config: Config) {
 }
 
 export class WorkerHost {
+  private launchRoot?: string;
   private readonly approvals = new RetentionApprovals();
   private inspections = new Map<string, { token: string; directory: DirectoryIdentity; expires: number }>();
   private bindingKey = randomBytes(32);
@@ -331,13 +348,13 @@ export class WorkerHost {
         if (!client || !this.current(client)) return;
         const profiles = new Map([
           ['default', { name: 'Default', instructions: '' }],
-          ['explorer', { name: 'Explorer', instructions: 'Trace the relevant code paths. Return file references, findings, and open questions.' }],
+          ['explorer', { name: 'Explorer', instructions: 'Trace the relevant code paths. dfsc_search_file also accepts . or a directory ending in / for bounded recursive search (64 entries). Narrow the directory if truncated. Return file references, findings, and open questions.' }],
           ['reviewer', { name: 'Reviewer', instructions: 'Review for correctness and regressions. Order findings by severity, cite evidence, and identify missing tests.' }],
           ['validator', { name: 'Validator', instructions: 'Use dfsc_check_syntax for JavaScript. In isolated checkouts use dfsc_run_cases for standalone .mjs with adjacent .mjs.cases.json. Report failures and untested behavior. Neither verifies the project suite.' }],
         ]);
         for (const id of workerBuiltins) if (client.builtins && !client.builtins.includes(id)) profiles.delete(id);
         if (client.projects.some(p => p.isolated && p.repairs)) profiles.set('repair', {
-          name: 'Repair', instructions: 'Inspect the isolated checkout. Propose one precise file edit for policy review. Never claim a proposal was applied or that tests passed without evidence.',
+          name: 'Repair', instructions: 'Inspect the isolated checkout. Use dfsc_propose_edit once per file, up to 8 distinct small files in one review. Report rejected calls. Never claim a proposal was applied or that tests passed without evidence.',
         });
         for (const p of this.proposals(client)) if (p.state === 'approved') profiles.set(p.id, { name: p.name, instructions: p.instructions });
         return { revision: client.revision, projects: this.grants(client), scratch: !!client.scratch, current: () => this.current(client),
@@ -351,10 +368,12 @@ export class WorkerHost {
           identity: { preset: client.preset, name: client.name, color: workerColors[0], border: 'solid',
             ...this.config.appearances?.[client.id] },
           requestLimit: client.requestLimit,
+          dailyLimit: client.dailyLimit,
           applyEdit: (directory, edit, current) => applyWorkerEdit(join(this.options.runtime, 'windows-worker-edit.exe'),
             directory, edit, () => current() && this.options.available()),
           prepareScratch: (task, previous) => taskScratch(this.options.root, task, previous),
           projectRevision: path => isolated.projectRevision(path),
+          isolationReadiness,
           hasWriter: task => this.runners.has(task),
           releaseExpired: task => this.release(task),
           releaseWriter: task => this.release(task),
@@ -362,7 +381,11 @@ export class WorkerHost {
           projection: (task, source, binding, current, signal) => projectionSource(isolated,
             join(this.options.runtime, 'windows-worker-read.exe'), task, source, binding, current, signal),
           checkoutGone: (task, source, binding, current) => checkoutGone(isolated, task, source, binding, current),
-          model: client.model, profiles, workers: new Map([...profiles.keys()].map(key => [key, 'read' as const])) };
+          poolDefault: client.poolDefault,
+          routes: client.routes && [...(client.poolDefault ? [] : [{ id: 'default', provider: client.channel, model: client.model, efforts: [] }]),
+            ...this.sources(client).map(s => ({ ...s.route, preferred: client.poolDefault === s.route.id || undefined }))],
+          model: client.poolDefault ? this.sources(client).find(s => s.route.id === client.poolDefault)?.route.model : client.model,
+          profiles, workers: new Map([...profiles.keys()].map(key => [key, 'read' as const])) };
       }, execution => this.execute(execution), (caller, taskId, continuation) => {
         const runner = this.runners.get(taskId);
         if (continuation && (!runner || runner.caller !== caller || runner.releasing)) return fail('stale');
@@ -393,7 +416,7 @@ export class WorkerHost {
       if (this.expiryFailure === binding) this.expiryFailure = undefined;
     } catch { this.expiryFailure = binding; }
   }
-  private matchesAccount(client: Client, account = this.options.account()) {
+  private matchesAccount(client: Client, account: WorkerAccount | undefined = this.options.account()) {
     return !!account && account.id === client.account && account.channel === client.channel;
   }
   private projectAllowed(client: Client, project: WorkerProject) {
@@ -538,18 +561,23 @@ export class WorkerHost {
     const key = JSON.stringify([accountBinding, storageBinding, this.config.enabled, this.config.summaries, this.tasks?.version, pendingProfiles,
       [...clients.values()].map(c => [c.revision, grants.get(c.id)?.map(p => p.id)]), pendingAccess]);
     if (this.cachedIndex?.key === key) return this.cachedIndex.value;
+    // Share one avatar per visible pairing, not one pixel buffer per task.
+    const avatars: Record<string, string> = {};
     const rows = clients.size ? this.tasks?.localRows(a => {
       const c = clients.get(a.caller);
       if (!c || c.revision !== a.revision) return;
-      if (a.workspace.mode === 'scratch' && c.scratch) return { caller: c.name, preset: c.preset, model: c.model,
+      const avatar = this.config.appearances?.[c.id]?.avatar;
+      if (avatar) avatars[c.id] = avatar;
+      const caller = { connectionId: c.id, caller: c.name, preset: c.preset, model: c.model, avatarKey: avatar ? c.id : undefined };
+      if (a.workspace.mode === 'scratch' && c.scratch) return { ...caller,
         project: 'scratch', cwd: join(this.options.root, 'scratch', a.taskId) };
       const project = grants.get(c.id)?.find(p => p.id === a.projectId);
       if (!project) return;
       if (a.workspace.mode === 'isolated' && !project.isolated) return;
       const cwd = a.workspace.mode === 'isolated' ? join(this.options.root, 'task-worktrees', a.taskId) : project.directory.path;
-      return { caller: c.name, preset: c.preset, model: c.model, project: project.alias ?? cwd.split('\\').pop() ?? project.id, cwd };
+      return { ...caller, project: project.alias ?? cwd.split('\\').pop() ?? project.id, cwd };
     }) : undefined;
-    const value = { version: randomUUID(), enabled: this.config.enabled, accountBinding, storageBinding, pendingProfiles, pendingAccess, summaries: this.config.summaries !== false, rows: rows ?? [] };
+    const value = { version: randomUUID(), enabled: this.config.enabled, accountBinding, storageBinding, pendingProfiles, pendingAccess, summaries: this.config.summaries !== false, avatars, rows: rows ?? [] };
     this.cachedIndex = { key, value };
     return value;
   }
@@ -768,18 +796,29 @@ export class WorkerHost {
     }, before as string | undefined, filter);
   }
 
+  private sources(client?: Client) {
+    if (!this.config.inventoryKey || client && !client.routes) return [];
+    const items = this.options.sources?.(this.config.inventoryKey) ?? [];
+    return client ? items.filter(s => client.routes!.includes(s.route.id)) : items;
+  }
   snapshot(): WorkerManagementState {
     const account = this.options.account();
+    const routes = account ? this.sources().map(s => s.route) : [];
     return { enabled: this.config.enabled, firstUse: !this.config.enabled && !this.config.inventoryKey,
       summaries: this.config.summaries !== false,
       available: !!this.tasks && !this.stopped && !this.upgrading && this.options.available(),
       channel: account?.channel, binding: this.binding(account),
+      routes,
       otherBindings: this.otherBindings(account),
       expiryFailure: !!account && this.expiryFailure === this.binding(account),
       projects: (this.options.projects?.() ?? []).filter(path => this.options.allowed(path)),
-      command: join(this.options.runtime, 'node', 'node.exe'), entry: join(dirname(this.options.keyHelper), 'dfsc.cjs'),
+      command: join(this.launchRoot ? join(this.launchRoot, 'runtime') : this.options.runtime, 'node', 'node.exe'),
+      entry: join(this.launchRoot ? join(this.launchRoot, 'workers') : dirname(this.options.keyHelper), 'dfsc.cjs'),
+      launchFallback: !!this.options.packagedResources && !!this.config.clients.length && !this.launchRoot,
       clients: this.config.clients.filter(c => account && this.matchesAccount(c, account)).map(c => ({
         proposals: this.proposals(c),
+        routes: c.routes && routes.filter(r => c.routes!.includes(r.id)),
+        poolDefault: c.poolDefault,
         builtins: c.builtins,
         policy: c.policy,
         createProjects: c.createProjects,
@@ -795,6 +834,7 @@ export class WorkerHost {
         revision: c.revision, appearance: this.config.appearances?.[c.id],
         retentionKey: this.approvals.trusted(c.id, c.revision),
         ...(c.requestLimit && { requestLimit: c.requestLimit, remainingRequests: this.remainingRequests(c) }),
+        ...(c.dailyLimit && { dailyLimit: c.dailyLimit, dailyRemaining: this.journal?.dailyRemaining(c.id, c.dailyLimit) }),
         id: c.id, model: c.model, preset: c.preset, name: c.name, connection: join(this.options.root, this.file(c)),
         projects: c.projects.map(p => ({ id: p.id, alias: p.alias, path: p.directory.path, isolated: p.isolated, repairs: p.repairs })),
         background: c.background, listening: this.current(c), connected: this.connected.has(c.revision), dispatched: this.dispatched.has(c.revision),
@@ -805,6 +845,10 @@ export class WorkerHost {
     catch { return undefined; }
   }
   private async listen(client: Client) {
+    if (this.options.packagedResources && !this.launchRoot) {
+      this.launchRoot = await bindWorkerLaunch(dirname(this.options.root), this.options.packagedResources)
+        .catch(() => undefined);
+    }
     if (this.stopped || !this.options.available() || !this.matchesAccount(client)
       || !client.projects.every(project => this.projectAllowed(client, project))) return;
     const server = await serveWorkerChannel(client.endpoint, client.host, new Map([[client.id, client.cert]]),
@@ -831,6 +875,8 @@ export class WorkerHost {
           if (!this.current(client)) return fail('revoked');
           this.connected.add(client.revision);
           if (op.method === 'discover') return { ...result as object,
+            ...(client.dailyLimit && { dailyLimit: client.dailyLimit, dailyRemaining: this.journal?.dailyRemaining(client.id, client.dailyLimit) }),
+            ...(client.requestLimit && { requestLimit: client.requestLimit, remainingRequests: this.remainingRequests(client) }),
             ...(this.approvals.trusted(caller, client.revision) && { retentionApproval: 1 }),
             onDemand: !!client.onDemand,
             ...(client.createProjects && { createProjects: true }),
@@ -917,6 +963,8 @@ export class WorkerHost {
         if (!client || !this.matchesAccount(client) || a.binding !== this.binding(this.options.account())) return fail('stale');
         // Keep listener-bound client objects intact. Only future intents snapshot this presentation.
         await this.save({ ...this.config, appearances: { ...this.config.appearances, [client.id]: a.appearance } });
+        this.cachedIndex = undefined;
+        this.options.invalidated?.();
       } else if (a.type === 'access' || a.type === 'grant') {
         await this.decideAccess(a, ready);
       } else if (a.type === 'decide') {
@@ -966,16 +1014,17 @@ export class WorkerHost {
         const client = this.config.clients.find(c => c.id === a.id);
         if (!client || !this.current(client)) return fail('scope');
         this.connected.delete(client.revision);
-        const file = await new ConnectorJsonStore(this.options.root, this.file(client)).load();
-        const connection = await unsealConnection(this.options.keyHelper, file);
+        const file = await new ConnectorJsonStore(this.options.root, this.file(client)).load().catch(() => fail('test-file'));
+        const connection = await unsealConnection(this.options.keyHelper, file).catch(() => fail('test-credentials'));
         if (connection?.endpoint !== client.endpoint || connection.hostCert !== client.host.cert
           || connection.identity?.cert !== client.cert || !this.current(client)) return fail('revoked');
-        await requestWorker(connection, { method: 'discover' });
+        await requestWorker(connection, { method: 'discover' }).catch(() => fail('test-discover'));
         if (!this.current(client)) return fail('revoked');
       } else if (a.type === 'pair' || a.type === 'rotate') {
         const account = this.options.account();
         if (!this.config.enabled || !account) return fail('unavailable');
         if (a.type === 'pair' && a.binding !== this.binding(account)) return fail('stale');
+        if (a.type === 'pair' && a.routes?.some(id => !this.sources().some(s => s.route.id === id))) return fail('stale');
         const old = a.type === 'rotate' ? this.config.clients.find(c => c.id === a.id) : undefined;
         if (a.type === 'rotate' && (!old || !this.matchesAccount(old))) return fail('scope');
         if (!old && this.config.clients.length >= 16) return fail('limit');
@@ -998,6 +1047,9 @@ export class WorkerHost {
           policy: a.type === 'pair' ? a.policy : old!.policy,
           createProjects: a.type === 'pair' ? a.createProjects : old!.createProjects,
           requestLimit: a.type === 'pair' ? a.requestLimit : old!.requestLimit,
+          dailyLimit: a.type === 'pair' ? a.dailyLimit : old!.dailyLimit,
+          routes: a.type === 'pair' ? a.routes : old!.routes,
+          poolDefault: a.type === 'pair' ? a.poolDefault : old!.poolDefault,
           builtins: a.type === 'pair' ? a.builtins && workerBuiltins.filter(id => a.builtins!.includes(id)) : old!.builtins,
           onDemand: a.type === 'pair' ? !!a.onDemand : !!old!.onDemand,
           endpoint: randomBytes(16).toString('hex'), host, cert: identity.cert,
@@ -1029,6 +1081,21 @@ export class WorkerHost {
       return fail('scope');
     const taskId = execution.taskId;
     let entry = this.runners.get(taskId);
+    const selected = execution.selection;
+    const route = selected?.route ?? 'default';
+    if (route !== 'default') {
+      const source = this.sources(client).find(s => s.route.id === route);
+      if (!source || source.route.model !== selected?.model) return fail('revoked');
+      if (selected.effort) {
+        if (!source.route.efforts.includes(selected.effort)) return fail('scope');
+        execution.wireEffort = source.mapping[selected.effort];
+      }
+    }
+    if (entry && entry.route !== route) {
+      if (execution.continuation || entry.releasing) return fail('stale');
+      await this.release(taskId, entry.attemptId);
+      entry = undefined;
+    }
     if (!entry) {
       if (execution.continuation || this.runners.size + this.starting.size >= 8) return fail('unavailable');
       const start = this.start(client, execution);
@@ -1058,14 +1125,27 @@ export class WorkerHost {
     await directoryIdentity(sessions);
     await mkdir(home, { mode: 0o700 });
     await directoryIdentity(home);
-    const lease = await workerModelLease(client.model, () => this.current(client) ? this.options.account() : undefined,
+    const route = execution.selection?.route ?? 'default';
+    const model = execution.selection?.model ?? client.model;
+    const resolveAccount = () => route === 'default' ? this.options.account()
+      : this.sources(client).find(s => s.route.id === route && s.route.model === model)?.account;
+    const account = resolveAccount();
+    if (!account || !this.current(client) || !execution.current()) return fail('revoked');
+    const limits = await workerModelLimits(model, account, this.options.request, execution.signal);
+    if (!execution.current() || execution.signal.aborted || !this.current(client)) return fail('revoked');
+    if (limits.contextWindow < 8192 || limits.maxTokens < 2) {
+      execution.modelLimits?.(limits);
+      execution.limit?.(limits.contextWindow < 8192 ? 'context' : 'output');
+      return fail('unavailable');
+    }
+    const lease = await workerModelLease(model, () => this.current(client) ? resolveAccount() : undefined,
       this.options.request);
     try {
       if (!execution.current() || execution.signal.aborted || !this.options.available()) return fail('revoked');
       const instructions = await this.options.instructions?.(execution.worker);
       if (!execution.current() || execution.signal.aborted) return fail('revoked');
-      const runtime = startWorkerRuntime(this.options.runtime, home, lease.model, execution.taskId, execution.worker, instructions?.prompt);
-      const entry = { caller: client.id, runtime, lease, attemptId: execution.attemptId, instructionNames: instructions?.names };
+      const runtime = startWorkerRuntime(this.options.runtime, home, lease.model, execution.taskId, execution.worker, instructions?.prompt, limits);
+      const entry = { caller: client.id, route, runtime, lease, attemptId: execution.attemptId, instructionNames: instructions?.names };
       this.runners.set(execution.taskId, entry);
       void runtime.exited.then(() => {
         if (this.runners.get(execution.taskId) === entry) return this.release(execution.taskId);

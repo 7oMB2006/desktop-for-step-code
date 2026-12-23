@@ -50,6 +50,10 @@ export class WorkerJournal implements WorkerTaskStore {
           id TEXT PRIMARY KEY, caller TEXT NOT NULL, worker TEXT NOT NULL,
           started INTEGER NOT NULL, requests INTEGER NOT NULL CHECK(requests BETWEEN 0 AND 32)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS daily_budget (
+          id TEXT PRIMARY KEY, caller TEXT NOT NULL, touched INTEGER NOT NULL,
+          requests INTEGER NOT NULL CHECK(requests BETWEEN 0 AND 64)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS connection_limits (
           caller TEXT PRIMARY KEY, ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 1 AND 1000000),
           remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ceiling)
@@ -120,8 +124,8 @@ export class WorkerJournal implements WorkerTaskStore {
     return Number(row.remaining);
   }
 
-  reserveLimit(caller: string, ceiling: number) {
-    const count = Math.min(workerLimits.modelRequestsPerTurn, this.remaining(caller, ceiling));
+  reserveLimit(caller: string, ceiling: number, available: number = workerLimits.modelRequestsPerTurn) {
+    const count = Math.min(available, workerLimits.modelRequestsPerTurn, this.remaining(caller, ceiling));
     if (!count || this.db.prepare(`UPDATE connection_limits SET remaining=remaining-?
       WHERE caller=? AND ceiling=? AND remaining>=?`).run(count, caller, ceiling, count).changes !== 1)
       throw new Error('worker:limit');
@@ -135,24 +139,53 @@ export class WorkerJournal implements WorkerTaskStore {
     } };
   }
 
-  reserveBudget(id: string, caller: string, worker: string) {
+  dailyRemaining(caller: string, daily: number) {
+    const used = this.db.prepare('SELECT sum(requests) AS total FROM daily_budget WHERE caller=? AND touched>=?')
+      .get(caller, Date.now() - 86400000)!;
+    return Math.max(0, daily - Number(used.total));
+  }
+
+  reserveBudget(id: string, caller: string, worker: string, ceiling?: number, daily?: number) {
     const now = Date.now();
     // Orphan reservations retain their full weight until the rolling window
     // expires. This table is not the retry index or the billing record.
     const cutoff = now - 3600000;
     this.db.prepare('DELETE FROM request_budget WHERE started < ?').run(cutoff);
+    this.db.prepare('DELETE FROM daily_budget WHERE touched < ?').run(now - 86400000);
     const usage = this.db.prepare(`SELECT sum(requests) AS total,
       sum(requests) FILTER (WHERE caller=?) AS scoped,
       sum(requests) FILTER (WHERE caller=? AND worker=?) AS profile FROM request_budget`).get(caller, caller, worker)!;
-    const reserved = workerLimits.modelRequestsPerTurn;
-    if (Number(usage.total) + reserved > 1024 || Number(usage.scoped) + reserved > 512
-      || Number(usage.profile) + reserved > workerLimits.hourlyRequestsPerProfile)
-      throw new Error('worker:limit');
-    this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,?)').run(id, caller, worker, now, reserved);
-    return (requests: number) => {
-      if (requests === 0) this.db.prepare('DELETE FROM request_budget WHERE id=?').run(id);
-      else this.db.prepare('UPDATE request_budget SET requests=? WHERE id=?').run(requests, id);
+    const reserved = Math.min(workerLimits.modelRequestsPerTurn, 1024 - Number(usage.total),
+      512 - Number(usage.scoped), workerLimits.hourlyRequestsPerProfile - Number(usage.profile),
+      daily === undefined ? Infinity : this.dailyRemaining(caller, daily),
+      ceiling === undefined ? Infinity : this.remaining(caller, ceiling));
+    if (reserved <= 0) throw new Error('worker:limit');
+    // Existing journals cap each row at 32. Reserve both halves atomically so
+    // even an older host counts all outstanding credits after a crash.
+    const extra = `${id}:extra`;
+    if (reserved <= 32) this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,?)').run(id, caller, worker, now, reserved);
+    else this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,32),(?,?,?,?,?)')
+      .run(id, caller, worker, now, extra, caller, worker, now, reserved - 32);
+    if (daily) this.db.prepare('INSERT INTO daily_budget VALUES(?,?,?,?)').run(id, caller, now, reserved);
+    // A long turn must not spend credits already released to a different turn.
+    const touch = () => {
+      const at = Date.now();
+      if (this.db.prepare('UPDATE request_budget SET started=max(started,?) WHERE id IN (?,?)')
+        .run(at, id, extra).changes !== (reserved > 32 ? 2 : 1)) throw new Error('worker:limit');
+      if (daily && this.db.prepare('UPDATE daily_budget SET touched=max(touched,?) WHERE id=?')
+        .run(at, id).changes !== 1) throw new Error('worker:limit');
     };
+    const finish = (requests: number) => {
+      if (!Number.isInteger(requests) || requests < 0 || requests > reserved) throw new Error('worker:storage');
+      this.db.prepare(`UPDATE request_budget SET requests=CASE WHEN id=? THEN ? ELSE ? END WHERE id IN (?,?)`)
+        .run(id, Math.min(requests, 32), Math.max(0, requests - 32), id, extra);
+      this.db.prepare('DELETE FROM request_budget WHERE id IN (?,?) AND requests=0').run(id, extra);
+      if (daily) {
+        if (requests) this.db.prepare('UPDATE daily_budget SET requests=? WHERE id=?').run(requests, id);
+        else this.db.prepare('DELETE FROM daily_budget WHERE id=?').run(id);
+      }
+    };
+    return { count: reserved, finish, touch };
   }
 
   private write(a: Attempt, answer?: string, importing = false) {

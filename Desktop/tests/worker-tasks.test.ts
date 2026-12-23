@@ -20,6 +20,79 @@ async function fixture(execute: WorkerExecutor, reserve?: Parameters<typeof Work
   return { ...await open(), open, store, grant };
 }
 
+test('a checkpoint needs explicit acceptance and keeps the final report, not just the first 16K', async () => {
+  const f = await fixture(async e => {
+    e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
+    e.modelRequest?.();
+    e.publish('x'.repeat(16000));
+    e.forcedFinish?.('time');
+    e.publish('check remaining tests');
+    return 'end_turn';
+  });
+  const ref = await f.call(dispatch) as Ref;
+  await f.tasks.flush();
+  const result = await f.call({ method: 'result', ...ref }) as any;
+  assert.deepEqual(result.checkpoint, { state: 'needs_decision', reason: 'time', reportTruncated: true });
+  assert.ok(result.summary.endsWith('check remaining tests'));
+  await assert.rejects(f.call({ method: 'accept', ...ref }), /partial-result/);
+  await f.call({ method: 'accept', ...ref, acceptPartial: true });
+});
+
+test('exploration text cannot replace an empty checkpoint', async () => {
+  const f = await fixture(async e => {
+    e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
+    e.publish('starting investigation');
+    e.forcedFinish?.('time');
+    e.publish('  ');
+    return 'end_turn';
+  });
+  const ref = await f.call(dispatch) as Ref;
+  await f.tasks.flush();
+  const status = await f.call({ method: 'status', taskId: ref.taskId }) as any;
+  assert.equal(status.phase, 'unconfirmed');
+  assert.equal(status.checkpoint, undefined);
+  await assert.rejects(f.call({ method: 'accept', ...ref, acceptPartial: true }), /stale|unconfirmed/);
+});
+
+test('worker pool defaults apply to dispatch and explicit default; removal never falls back to Step', async () => {
+  const calls: unknown[] = [];
+  const f = await fixture(async e => { calls.push([e.selection?.model, e.selection?.effort]); return 'end_turn'; });
+  f.grant.poolDefault = 'primary';
+  f.grant.routes = [{ id: 'primary', model: 'one', provider: 'fixture', efforts: ['high', 'low'] }];
+  await f.call(dispatch);
+  await f.tasks.flush();
+  await f.call({ ...dispatch, key: 'second', route: 'default', effort: 'low' });
+  await f.tasks.flush();
+  f.grant.routes = [];
+  await assert.rejects(f.call({ ...dispatch, key: 'third' }), /scope/);
+  await assert.rejects(f.call({ ...dispatch, key: 'fourth', route: 'default' }), /scope/);
+  assert.deepEqual(calls, [['one', undefined], ['one', 'low']]);
+});
+
+test('only authorized routes and efforts can run; changing route starts clean, retries never reselect', async () => {
+  const calls: unknown[] = [];
+  const f = await fixture(async e => {
+    calls.push([e.selection?.model, e.selection?.effort, e.continuation, e.message]);
+    e.publish('not for the other provider');
+    return 'end_turn';
+  });
+  f.grant.routes = [{ id: 'default', model: 'step-5', provider: 'plan', efforts: [] },
+    { id: 'custom', model: 'other', provider: 'fixture', efforts: ['high'] }];
+  await assert.rejects(f.call({ ...dispatch, route: 'missing' }), /scope/);
+  await assert.rejects(f.call({ ...dispatch, route: 'custom', effort: 'low' }), /scope/);
+  const first = await f.call(dispatch) as Ref;
+  await f.tasks.flush();
+  const send = { method: 'send', key: 'new', taskId: first.taskId, previousAttempt: first.attemptId,
+    message: 'next', route: 'custom', effort: 'high' } as const;
+  const next = await f.call(send) as Ref;
+  await f.tasks.flush();
+  await assert.rejects(f.call({ ...send, route: 'default' }), /key-conflict/);
+  await f.call({ method: 'send', key: 'last', taskId: first.taskId, previousAttempt: next.attemptId, message: 'more' });
+  await f.tasks.flush();
+  assert.deepEqual(calls, [['step-5', undefined, false, dispatch.message], ['other', 'high', false, 'next'],
+    ['other', undefined, true, 'more']]);
+});
+
 test('local history requires the current caller revision, worker and project before reading an old reply', async () => {
   const dir = { path: 'D:\\fixture', dev: '1', ino: '2' };
   const project = { id: 'project', directory: dir, access: 'read', isolated: true } as const;
@@ -101,7 +174,7 @@ test('pinned profiles reject changes before admission but preserve receipts and 
   const discover = async () => (await f.call({ method: 'discover' }) as any).profiles[0];
   const original = await discover();
   assert.equal(original.model, 'step-5');
-  assert.equal(original.limits.modelRequestsPerTurn, 32);
+  assert.equal(original.limits.modelRequestsPerTurn, 64);
   assert.deepEqual(original.skills, []);
   assert.doesNotMatch(JSON.stringify(original), /project-only brief/);
   const op = { ...dispatch, profileRevision: original.profileRevision };
@@ -267,16 +340,28 @@ test('queued local stop revalidates the exact attempt, host transition and calle
   assert.equal(stopped, true);
 });
 
+test('only fixed topics are derived from unlabelled private prompts', async () => {
+  const f = await fixture(async () => 'end_turn');
+  await f.call({ ...dispatch, message: '排查 CI 中 private-identifier 的失败' });
+  const [row] = f.tasks.localRows(() => ({ caller: 'a', model: 'm', project: 'p', cwd: 'c' }));
+  assert.equal(row.topic, 'ci');
+  assert.equal(row.title, undefined);
+  assert.doesNotMatch(JSON.stringify(await f.store.load()), /private-identifier/);
+});
+
 test('desktop labels survive rework but never enter external results or mutate an obsolete attempt', async () => {
   const f = await fixture(async e => { e.publish('answer'); return 'end_turn'; });
-  const ref = await f.call(dispatch) as Ref;
+  const ref = await f.call({ ...dispatch, title: 'Review CI' }) as Ref;
+  await assert.rejects(f.call({ ...dispatch, title: 'Different' }), /key-conflict/);
   const tag = () => f.tasks.labelLocal(ref.taskId, ref.attemptId, 'reference', () => true);
   await tag();
   assert.equal('label' in (await f.call({ method: 'result', ...ref }) as object), false);
   await f.call({ method: 'send', taskId: ref.taskId, previousAttempt: ref.attemptId, key: 'again', message: 'again' });
   await assert.rejects(tag(), /stale/);
   const reopened = await f.open();
-  assert.equal(reopened.tasks.localRows(() => ({ caller: 'a', model: 'm', project: 'p', cwd: 'c' }))[0].label, 'reference');
+  const [row] = reopened.tasks.localRows(() => ({ caller: 'a', model: 'm', project: 'p', cwd: 'c' }));
+  assert.equal(row.label, 'reference');
+  assert.equal(row.title, 'Review CI');
 });
 
 test('release is separate from acceptance, restart cannot confirm an interrupted disposal', async () => {

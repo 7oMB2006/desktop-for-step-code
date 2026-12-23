@@ -30,7 +30,8 @@ export function WorkerNavigationEntry({ index, language, open, onClick }: {
   </button>;
 }
 
-export function WorkerWorkbench({ bridge, language, index, onBack }: {
+export function WorkerWorkbench({ bridge, language, index, onBack, onStorage }: {
+  onStorage?: () => void;
   bridge: DesktopBridge; language: string; index: WorkerIndex; onBack(): void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
@@ -44,7 +45,7 @@ export function WorkerWorkbench({ bridge, language, index, onBack }: {
       <div className="remote-scroll workbench-scroll" ref={scroll} id={id}>
         <div className="remote-page workbench-column">
           <div className="remote-tab-content remote-channel-flow">
-            <WorkerPanel key={index.accountBinding} index={index} bridge={bridge} language={language}/>
+            <WorkerPanel key={index.accountBinding} index={index} bridge={bridge} language={language} onStorage={onStorage}/>
           </div>
         </div>
       </div>

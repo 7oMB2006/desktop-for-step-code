@@ -7,13 +7,86 @@ import { join, resolve } from 'node:path';
 import { ConnectorJsonStore, directoryIdentity } from '../electron/external-connector-gateway';
 import { randomBytes } from 'node:crypto';
 import { WorkerAcp } from '../electron/worker-acp';
-import { serveWorkerChannel } from '../electron/worker-channel';
+import { requestWorker, serveWorkerChannel } from '../electron/worker-channel';
+import { WorkerHost } from '../electron/worker-host';
+import { unsealConnection } from '../electron/worker-key';
+import { buildWindowsWorkerKey } from './build-windows-resident-job.mjs';
 import { acpChannel } from '../electron/worker-client';
 import { WorkerTasks } from '../electron/worker-tasks';
 import { createWorkerIdentity } from '../electron/worker-transport';
 import { startWorkerRuntime } from '../electron/worker-runtime';
 import { checkWorkerSource, runWorkerCases } from '../electron/worker-check';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+
+async function verifyRoutes(runtime: string, profile: string) {
+  const keyHelper = join(profile, 'windows-worker-key.exe');
+  await buildWindowsWorkerKey(keyHelper);
+  const route = { id: 'f'.repeat(64), model: 'fixture-custom', provider: 'Fixture provider', efforts: ['high'] };
+  const requests: { model: string; effort?: string; text: string; url: string }[] = [];
+  const host = new WorkerHost({
+    root: join(profile, 'route-host'), keyHelper, runtime, available: () => true, allowed: () => false,
+    encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+    account: () => ({ id: 'fixture', channel: 'fixture', endpoint: 'https://fixture.invalid/v1', key: 'fake' }),
+    sources: () => [{ route, mapping: { high: 'medium' }, account: {
+      id: route.id, channel: 'custom', endpoint: 'https://custom.invalid/v1', key: 'other',
+      limits: { source: 'configured', contextWindow: 65536, maxTokens: 8192 },
+    } }],
+    request: async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      requests.push({ model: body.model, effort: body.reasoning_effort, text: JSON.stringify(body.messages), url });
+      const chunk = { id: 'answer', object: 'chat.completion.chunk', created: 1, model: body.model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: `answer-${requests.length}` }, finish_reason: 'stop' }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  try {
+    await host.initialize();
+    await host.action({ type: 'enable' });
+    const pair = { type: 'pair', binding: host.snapshot().binding, name: 'test', preset: 'custom',
+      model: 'step-5', projects: [], scratch: true, background: false, dailyLimit: 3 };
+    await assert.rejects(host.action({ ...pair, routes: ['a'.repeat(64)] }), /stale/);
+    const [client] = (await host.action({ ...pair, routes: [route.id] })).clients;
+    const conn = await unsealConnection(keyHelper, JSON.parse(await readFile(client.connection, 'utf8')));
+    const call = (op: Parameters<typeof requestWorker>[1]) => requestWorker(conn, op) as Promise<any>;
+    assert.deepEqual((await call({ method: 'discover' })).routes[1], route);
+    const run = async (op: Parameters<typeof requestWorker>[1]) => {
+      const ref = await call(op);
+      let cursor = 0;
+      const deadline = Date.now() + 60000;
+      for (;;) {
+        assert.ok(Date.now() < deadline, 'route fixture timed out');
+        const update = await call({ method: 'wait', ...ref, cursor });
+        if (update.stopReason) { assert.equal(update.stopReason, 'end_turn'); break; }
+        cursor = update.cursor;
+      }
+      return ref;
+    };
+    const one = await run({ method: 'dispatch', key: 'route1', workspace: { mode: 'scratch' }, worker: 'default', message: 'first-only' });
+    const two = await run({ method: 'send', taskId: one.taskId, previousAttempt: one.attemptId, key: 'route2',
+      message: 'second-only', route: route.id, effort: 'high' });
+    const three = await run({ method: 'send', taskId: one.taskId, previousAttempt: two.attemptId, key: 'route3', message: 'follow-up' });
+    assert.deepEqual(requests.map(r => [r.model, r.effort]), [['step-5', undefined], [route.model, 'medium'], [route.model, undefined]]);
+    assert.equal(requests[1].url, 'https://custom.invalid/v1/chat/completions');
+    assert.doesNotMatch(requests[1].text, /first-only|answer-1/u);
+    assert.match(requests[2].text, /answer-2/u);
+    const result = await call({ method: 'result', ...three });
+    assert.equal(result.checkpoint.reason, 'requests');
+    await assert.rejects(call({ method: 'accept', ...three }), /partial-result/);
+    assert.ok((await call({ method: 'accept', ...three, acceptPartial: true })).accepted);
+    assert.equal((await call({ method: 'discover' })).dailyRemaining, 0);
+    const scoped = (await host.action({ ...pair, name: 'pool', routes: [route.id], poolDefault: route.id })).clients
+      .find(item => item.name === 'pool')!;
+    const scopedConn = await unsealConnection(keyHelper, JSON.parse(await readFile(scoped.connection, 'utf8')));
+    const scopedCall = (op: Parameters<typeof requestWorker>[1]) => requestWorker(scopedConn, op) as Promise<any>;
+    assert.deepEqual((await scopedCall({ method: 'discover' })).routes, [{ ...route, preferred: true }]);
+    const receipt = await scopedCall({ method: 'dispatch', key: 'pool', worker: 'default', workspace: { mode: 'scratch' }, message: 'pool-default' });
+    const update = await scopedCall({ method: 'wait', ...receipt, cursor: 0 });
+    assert.ok(update.stopReason || update.cursor > 0);
+    assert.equal(requests.at(-1)?.model, route.model);
+    assert.match(requests.at(-1)!.text, /pool-default/);
+    console.log('Worker routes: pairing, switched SDK context, effort mapping, daily cap and checkpoint passed (mock providers)');
+  } finally { await host.shutdown(); }
+}
 
 async function verify() {
   const unpacked = process.env.DFSC_VERIFY_WORKER_PACKAGE;
@@ -62,12 +135,14 @@ async function verify() {
   console.log('QuickJS: DFSC frontendPermission 4/4, mutation, invalid data, imports, host APIs, limits, stale and aborted runs passed');
   await writeFile(join(repo, 'note.txt'), 'unmatched-private-line\r\nknown-file-content');
   await writeFile(join(repo, 'read.txt'), 'regular-read-content');
+  await writeFile(join(repo, 'long.txt'), 'excluded-first\n' + '测试材料'.repeat(35).concat('\n').repeat(120));
   await writeFile(join(profile, 'outside.txt'), 'forbidden-outside-content');
   for (const folder of [home, repo]) for (const name of ['AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md'])
     await writeFile(join(folder, name), 'FORBIDDEN-AUTOCONTEXT');
   const directory = await directoryIdentity(repo);
   let n = 0;
   let validating = false, validatorRequests = 0;
+  let pressure = false, pressureRequests = 0;
   const errors: unknown[] = [];
   const cancel = new AbortController();
   const model = createServer(async (request, response) => {
@@ -89,6 +164,24 @@ async function verify() {
         id: 'test', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: 'assistant', content: '' });
+      if (pressure) {
+        pressureRequests++;
+        assert.equal(body.max_completion_tokens ?? body.max_tokens, 8192);
+        assert.doesNotMatch(raw, /excluded-first/);
+        if (pressureRequests === 2) assert.match(JSON.stringify(tool), /More available: offset=41/);
+        if (pressureRequests <= 6) {
+          send({ tool_calls: [{ index: 0, id: `read-${pressureRequests}`, type: 'function',
+            function: { name: 'dfsc_read_file', arguments: JSON.stringify({ path: 'long.txt', offset: 1, limit: 40 }) } }] }, 'tool_calls');
+        } else {
+          assert.match(raw, /Earlier tool output clipped/);
+          assert.match(raw, /测试材料/);
+          if (pressureRequests === 8) assert.match(raw, /first-summary/);
+          send({ content: pressureRequests === 7 ? 'first-summary' : 'reworked' }, 'stop');
+        }
+        response.write('data: {"choices":[],"usage":{"prompt_tokens":62000,"completion_tokens":20,"total_tokens":62020}}\n\n');
+        response.end('data: [DONE]\n\n');
+        return;
+      }
       if (validating) {
         validatorRequests++;
         if (validatorRequests === 1) {
@@ -184,8 +277,19 @@ async function verify() {
     await run('follow-up', 'end_turn');
     assert.equal(updates.map(u => u.content?.text).join(''), 'deniedstill-active');
     assert.equal(validatorRequests, 3);
+    pressure = true;
+    await run('read pages', 'end_turn');
+    await run('summarize earlier evidence', 'end_turn');
+    assert.equal(pressureRequests, 8);
+    assert.match(updates.map(u => u.content?.text).join(''), /first-summaryreworked/);
+    const overflow = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: '测'.repeat(25000) }] }, 'overflow') as any;
+    assert.equal(overflow.result?.stopReason, 'max_tokens');
+    assert.equal(pressureRequests, 8);
+    console.log('Worker: bounded pages, projected tool history and follow-up answer room with stale usage passed');
     console.log('ACP: bounded Explorer search, denied traversal and direct Validator cases refusal with continuation passed');
     console.log('Step SDK: actual restricted tools, forbidden command, auto-context isolation, cancellation and follow-up passed (mock model)', runtime);
+    clearTimeout(timer);
+    await verifyRoutes(runtime, profile);
   } finally {
     clearTimeout(timer);
     agent.close();

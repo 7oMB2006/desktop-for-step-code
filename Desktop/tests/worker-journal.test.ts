@@ -92,7 +92,7 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   });
   let tasks = await open();
   const dispatch = (key: string) => tasks.handle('caller', { method: 'dispatch', worker: 'default',
-    key, workspace: { mode: 'scratch' }, message: 'public request', lease: 'wait' }, new AbortController().signal);
+    key, title: 'Inspect tests', workspace: { mode: 'scratch' }, message: 'public request', lease: 'wait' }, new AbortController().signal);
   const row = (id: string) => tasks.localRows(() => ({ caller: 'test', project: 'test', model: 'step-5', cwd: root }))
     .find(r => r.attemptId === id)!;
   const read = (id: string, cursor = 0) => tasks.localTimeline(row(id), id, cursor);
@@ -139,7 +139,9 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   await tasks.recordExit('caller', third.taskId, third.attemptId);
   assert.deepEqual(read(third.attemptId).events.slice(-2).map(e => e.text), ['end_turn', 'accepted']);
   await assert.rejects(clear(false), /stale/);
+  assert.equal(row(third.attemptId).title, 'Inspect tests');
   await clear();
+  assert.equal(row(third.attemptId).title, undefined);
   assert.equal(read(third.attemptId).cleared, true);
   assert.deepEqual(journal.timeline(third.attemptId, 0), []);
   assert.equal(journal.answer(third.attemptId), 'first paragraphlast');
@@ -178,7 +180,81 @@ test('local timeline commits with intent, preserves order across restart and rec
   assert.throws(() => journal.appendEvent('a', { kind: 'reply', text: 'late' }), /stale/);
 });
 
+test('a released checkpoint resumes from the public report after reopening the encrypted journal', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-checkpoint-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  const project = await bindWorkerProject(root, { id: 'project', access: 'read', isolated: false });
+  const grant: WorkerGrant = { projects: [project], scratch: false, current: () => true, revision: 'one',
+    workers: new Map([['default', 'read']]), hasWriter: () => false };
+  const signal = new AbortController().signal;
+  const tasks = await WorkerTasks.open(journal, () => grant, async e => {
+    e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
+    e.modelRequest?.();
+    e.forcedFinish?.('time');
+    e.publish('remaining: check tests');
+    return 'end_turn';
+  });
+  const ref = await tasks.handle('agent', { method: 'dispatch', key: 'first', message: 'original prompt',
+    worker: 'default', workspace: { mode: 'direct', project: project.id } }, signal) as any;
+  await tasks.flush();
+  await tasks.recordExit('agent', ref.taskId, ref.attemptId);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  const messages: string[] = [];
+  const restarted = await WorkerTasks.open(journal, () => grant, async e => {
+    if (!e.continuation) messages.push(e.message);
+    return 'end_turn';
+  });
+  await restarted.handle('agent', { method: 'send', key: 'second', taskId: ref.taskId,
+    previousAttempt: ref.attemptId, message: 'continue now' }, signal);
+  await restarted.flush();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /remaining: check tests[\s\S]+continue now/);
+  assert.doesNotMatch(messages[0], /original prompt/);
+});
+
 const edit = { path: 'test.js', identity: '1:2:3:4:5:6:7', before: 'x = ;', after: 'x = 1;' };
+test('batch repair binds all files to the approval and freezes partial writes', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-batch-'));
+  const journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  const project = { ...await bindWorkerProject(root, { id: 'project', isolated: true, access: 'read' }), repairs: true };
+  const writes: string[] = [];
+  const grant: WorkerGrant = {
+    ownerTag: 'b'.repeat(64), projects: [project], revision: 'one', scratch: false,
+    policy: { preset: 'approve-for-me', reviewer: 'caller' },
+    workers: new Map([['repair', 'read']]), current: () => true,
+    async prepareIsolation(id, _source, _current, previous) {
+      return previous ?? { directory: project.directory, base: 'a'.repeat(40), branch: `dfsc-task-${id}` };
+    },
+    async applyEdit(_directory, item) { writes.push(item.path); return writes.length === 1 ? 'applied' : 'stale'; },
+  };
+  const tasks = await WorkerTasks.open(journal, () => grant, async e => {
+    assert.ok(e.propose?.(edit));
+    assert.equal(e.propose?.({ ...edit, path: 'TEST.JS' }), false);
+    assert.ok(e.propose?.({ ...edit, path: 'other.js' }));
+    return 'end_turn';
+  });
+  const call = (op: Parameters<typeof tasks.handle>[1]) => tasks.handle('agent', op, new AbortController().signal) as Promise<any>;
+  const ref = await call({ method: 'dispatch', key: 'batch', message: 'fix', worker: 'repair',
+    workspace: { mode: 'isolated', project: project.id } });
+  await tasks.flush();
+  const { policy, review } = await call({ method: 'status', taskId: ref.taskId });
+  assert.equal(review.patches.length, 2);
+  assert.deepEqual(writes, []);
+  const decision = { ...ref, method: 'review_edit', version: policy.version, decision: 'allow' };
+  await assert.rejects(call({ ...decision, digest: editDigest(edit) }), /stale/);
+  await assert.rejects(call({ ...decision, digest: review.digest }), /stale/);
+  await assert.rejects(call({ ...decision, digest: review.digest, fileCount: 3 }), /stale/);
+  assert.deepEqual(writes, []);
+  const result = await call({ ...decision, digest: review.digest, fileCount: 2 });
+  assert.equal(result.edit.state, 'unknown');
+  assert.deepEqual(writes, ['test.js', 'other.js']);
+  await assert.rejects(call({ method: 'accept', ...ref }), /stale/);
+  await assert.rejects(call({ method: 'dispose', ...ref, action: 'archive' }), /stale/);
+});
+
 test('repair presets, delegated review and live session changes are bound to caller, attempt and policy generation', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-review-'));
   const journal = await WorkerJournal.open(root, cipher);
@@ -199,7 +275,13 @@ test('repair presets, delegated review and live session changes are bound to cal
   const gate = new Promise<void>(resolve => { resume = resolve; });
   const tasks = await WorkerTasks.open(journal, () => grant, async e => {
     if (e.message === 'pause') await gate;
-    assert.ok(e.propose?.({ ...edit, path: e.message === 'routine' ? 'src/test.js' : 'package.json' }));
+    assert.ok(e.propose?.({ ...edit, path: ['routine', 'forced'].includes(e.message) ? 'src/test.js' : 'package.json' }));
+    if (e.message === 'forced') {
+      e.modelLimits?.({ contextWindow: 65536, maxTokens: 4096, source: 'fallback' });
+      e.modelRequest?.(4096);
+      e.forcedFinish?.('tools');
+      e.publish('Proposed a fix; tests still pending.');
+    }
     return 'end_turn';
   });
   const call = (op: Parameters<typeof tasks.handle>[1], caller = 'caller') =>
@@ -210,6 +292,11 @@ test('repair presets, delegated review and live session changes are bound to cal
   const first = await start('routine');
   await tasks.flush();
   assert.equal((await status(first)).edit.state, 'applied');
+  const forced = await start('forced');
+  await tasks.flush();
+  assert.equal((await status(forced)).edit.state, 'pending');
+  assert.match((await status(forced)).review.patch, /src\/test\.js/);
+  assert.equal((await status(forced)).budget.forcedFinish, 'tools');
   const second = await start('sensitive');
   await tasks.flush();
   const { policy, review } = await status(second);
@@ -671,25 +758,25 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   let journal = await WorkerJournal.open(root, cipher);
   t.after(async () => { journal.close(); await removeTestProfile(root); });
   t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
-  journal.createLimit('caller', 36);
-  assert.throws(() => journal.createLimit('caller', 36));
-  assert.throws(() => journal.reserveLimit('other', 36), /storage/);
-  assert.throws(() => journal.reserveLimit('caller', 37), /storage/);
-  const interrupted = journal.reserveLimit('caller', 36);
-  const partial = journal.reserveLimit('caller', 36);
-  assert.equal(interrupted.count, 32);
+  journal.createLimit('caller', 68);
+  assert.throws(() => journal.createLimit('caller', 68));
+  assert.throws(() => journal.reserveLimit('other', 68), /storage/);
+  assert.throws(() => journal.reserveLimit('caller', 69), /storage/);
+  const interrupted = journal.reserveLimit('caller', 68);
+  const partial = journal.reserveLimit('caller', 68);
+  assert.equal(interrupted.count, 64);
   assert.equal(partial.count, 4);
-  assert.throws(() => journal.reserveLimit('caller', 36), /limit/);
+  assert.throws(() => journal.reserveLimit('caller', 68), /limit/);
   partial.finish(1);
   assert.throws(() => partial.finish(0), /storage/);
   journal.close();
   t.mock.timers.tick(86400000);
   journal = await WorkerJournal.open(root, cipher);
-  assert.equal(journal.remaining('caller', 36), 3);
+  assert.equal(journal.remaining('caller', 68), 3);
   const source = await bindWorkerProject(root, { id: 'repo', access: 'read', isolated: false });
   let runs = 0;
   const tasks = await WorkerTasks.open(journal, () => ({
-    requestLimit: 36, current: () => true, scratch: false, projects: [source], revision: 'one',
+    requestLimit: 68, current: () => true, scratch: false, projects: [source], revision: 'one',
     workers: new Map([['default', 'read']]), releaseWriter: async () => {},
   }), async e => {
     runs++;
@@ -704,12 +791,12 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   await tasks.flush();
   const next = await call({ method: 'send', taskId: ref.taskId, previousAttempt: ref.attemptId, key: 'second', message: 'verify' });
   await tasks.flush();
-  assert.equal(journal.remaining('caller', 36), 1);
+  assert.equal(journal.remaining('caller', 68), 1);
   await tasks.transfer(next.taskId, next.attemptId, { stop: false }, () => true);
   const generation = (await journal.load()).attempts.at(-1)!.generation!;
   const ask = () => tasks.privateTurn(next.taskId, next.attemptId, generation, 'private', () => true);
   await ask();
-  assert.equal(journal.remaining('caller', 36), 0);
+  assert.equal(journal.remaining('caller', 68), 0);
   await assert.rejects(ask(), /limit/);
   assert.deepEqual(await call(dispatch), ref);
   for (let i = 0; i < 10; i++) await assert.rejects(call({ ...dispatch, key: `full-${i}` }), /limit/);
@@ -719,15 +806,35 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   finally { db.close(); }
 });
 
+test('daily request reservations span profiles and restart and age from the last charged call', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-daily-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
+  const first = journal.reserveBudget('a', 'agent', 'x', undefined, 70);
+  assert.equal(journal.reserveBudget('b', 'agent', 'y', undefined, 70).count, 6);
+  assert.throws(() => journal.reserveBudget('c', 'agent', 'z', undefined, 70), /limit/);
+  t.mock.timers.tick(3000000);
+  first.touch();
+  first.finish(5);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  assert.equal(journal.dailyRemaining('agent', 70), 59);
+  t.mock.timers.tick(83400001);
+  assert.equal(journal.dailyRemaining('agent', 70), 65);
+  t.mock.timers.tick(3000000);
+  assert.equal(journal.dailyRemaining('agent', 70), 70);
+});
+
 test('request reservations survive a crash, settle and age out independently of receipts', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-'));
   let journal = await WorkerJournal.open(root, cipher);
   t.after(async () => { journal.close(); await removeTestProfile(root); });
   t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
-  for (let i = 0; i < 50; i++) journal.reserveBudget(`free${i}`, 'a', 'x')(0);
+  for (let i = 0; i < 50; i++) journal.reserveBudget(`free${i}`, 'a', 'x').finish(0);
   for (const caller of ['a', 'b']) {
     for (const worker of ['x', 'y']) {
-      for (let i = 0; i < 8; i++) journal.reserveBudget(`${caller}${worker}${i}`, caller, worker);
+      for (let i = 0; i < 4; i++) journal.reserveBudget(`${caller}${worker}${i}`, caller, worker);
       assert.throws(() => journal.reserveBudget('overflow', caller, worker), /limit/);
     }
     assert.throws(() => journal.reserveBudget('overflow', caller, 'z'), /limit/);
@@ -736,7 +843,13 @@ test('request reservations survive a crash, settle and age out independently of 
   journal = await WorkerJournal.open(root, cipher);
   assert.throws(() => journal.reserveBudget('overflow', 'new', 'new'), /limit/);
   t.mock.timers.tick(3600001);
-  journal.reserveBudget('after', 'a', 'x')(1);
+  journal.reserveBudget('after', 'a', 'x').finish(45);
+  const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
+  try { assert.equal(db.prepare('SELECT sum(requests) AS used FROM request_budget').get()?.used, 45); }
+  finally { db.close(); }
+  for (let i = 0; i < 3; i++) assert.equal(journal.reserveBudget(`full${i}`, 'a', 'x').count, 64);
+  assert.equal(journal.reserveBudget('partial', 'a', 'x').count, 19);
+  assert.throws(() => journal.reserveBudget('overflow', 'a', 'x'), /limit/);
 });
 
 test('retention and reply recycling require separate local approval and survive restart', async t => {
@@ -922,6 +1035,10 @@ test('accepted history: consent, undo, offline grace, atomic multi-turn purge an
   } finally { db.close(); }
   assert.equal(await tasks.expireReplies(), 1);
   assert.equal(await tasks.expireReplies(), 0);
+  const purged = tasks.localRows(() => ({ caller: 'test', project: 'test', model: 'test', cwd: root }))
+    .find(row => row.attemptId === last.attemptId);
+  assert.ok(purged?.purged);
+  assert.equal(purged.topic, undefined);
   for (const ref of [first, last]) {
     assert.equal(journal.answer(ref.attemptId), undefined);
     assert.deepEqual(journal.timeline(ref.attemptId, 0), []);

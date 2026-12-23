@@ -8,6 +8,7 @@ import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
 import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
+import type { SshWorkspaceBridge } from './ssh-workspace';
 import type { WebRemoteBridge } from './web-remote';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { WorkerBridge } from './worker-management';
@@ -155,6 +156,7 @@ export interface NetworkProbe { outcome: 'reachable' | 'timeout' | 'network'; st
 export interface Preferences { network?: NetworkConfig }
 export interface Preferences { git?: import('./git-preferences').GitPreferences }
 export interface DesktopBridge {
+  ssh: SshWorkspaceBridge;
   networkSettings(): Promise<NetworkConfig>;
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
   testNetwork(url: string): Promise<NetworkProbe>;

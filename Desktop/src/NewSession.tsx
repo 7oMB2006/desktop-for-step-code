@@ -6,6 +6,8 @@ import './new-session.css';
 import { nextGreeting, selectFirstGreeting } from './session-greetings';
 
 interface Props {
+  remote?: boolean;
+  active?: boolean;
   emblem?: ReactNode;
   renderGreeting?: (text: string) => ReactNode;
   language: 'zh' | 'en';
@@ -20,7 +22,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
-export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
+export function NewSession({ remote, active = true, emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
   composing, onSelect, onOpenProject, onOpenChange }: Props) {
   const zh = language === 'zh';
   const [text, setText] = useState(() => selectFirstGreeting(language));
@@ -28,7 +30,10 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
   const [count, setCount] = useState(0);
   const phase = useRef<'typing' | 'holding' | 'deleting' | 'waiting'>('typing');
   const seen = useRef(new Set<string>());
-  const [open, setOpen] = useState(false);
+  const [requested, setOpen] = useState(false);
+  const open = requested && active && !disabled;
+  useLayoutEffect(() => { if (!active || disabled) setOpen(false); }, [active, disabled]);
+  const pickerId = remote ? 'ssh-project-picker' : 'new-session-project-picker';
   const [search, setSearch] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -53,8 +58,8 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
     if (!open) return;
     const place = () => {
       const anchor = trigger.current!.getBoundingClientRect();
-      const top = (document.querySelector('main')?.getBoundingClientRect().top ?? 40) + 12;
-      const bottom = (document.querySelector('.composer')?.getBoundingClientRect().top ?? innerHeight) - 12;
+      const top = (trigger.current?.closest('main')?.getBoundingClientRect().top ?? 40) + 12;
+      const bottom = (trigger.current?.closest('.main-content')?.querySelector('.composer')?.getBoundingClientRect().top ?? innerHeight) - 12;
       const above = anchor.top - top - 8;
       const below = bottom - anchor.bottom - 8;
       const menu = picker.current!;
@@ -84,6 +89,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
   }, [language]);
   useEffect(() => {
     const media = matchMedia('(prefers-reduced-motion: reduce)');
+    if (!active) return;
     if (media.matches || composing) { setCount(text.length); phase.current = 'holding'; return; }
     if (phase.current === 'typing' && count >= text.length) phase.current = 'holding';
     if (phase.current === 'deleting' && count === 0) phase.current = 'waiting';
@@ -95,7 +101,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
       else setCount(value => state === 'deleting' ? value - 1 : value + 1);
     }, delay);
     return () => clearTimeout(timer);
-  }, [text, count, zh, language, composing]);
+  }, [text, count, zh, language, composing, active]);
   useEffect(() => {
     onOpenChange(open);
     if (!open) return;
@@ -123,7 +129,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
     <div className="new-session-project" ref={root}>
       <button ref={trigger} type="button" className="new-session-project-trigger" disabled={disabled}
         aria-label={`${zh ? '会话归属' : 'Session project'}: ${workspace ? title(workspace) : zh ? '独立会话' : 'Independent session'}`}
-        aria-haspopup="dialog" aria-expanded={open} aria-controls="new-session-project-picker"
+        aria-haspopup="dialog" aria-expanded={open} aria-controls={pickerId}
         onClick={() => {
           if (closing.current && picker.current) {
             const element = picker.current;
@@ -138,7 +144,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         {workspace ? <FolderOpen size={16}/> : <MessageSquare size={16}/>}
         <span>{workspace ? title(workspace) : zh ? '独立会话' : 'Independent session'}</span><DisclosureChevron/>
       </button>
-      {open && createPortal(<div ref={picker} style={position} id="new-session-project-picker" className="new-session-project-picker" role="dialog" aria-label={zh ? '选择项目' : 'Choose project'}>
+      {open && createPortal(<div ref={picker} style={position} id={pickerId} className="new-session-project-picker" role="dialog" aria-label={zh ? '选择项目' : 'Choose project'}>
         <label className="new-session-search"><Search size={15}/><input ref={input} aria-label={zh ? '搜索项目' : 'Search projects'}
           placeholder={zh ? '搜索项目' : 'Search projects'} value={search} onChange={event => setSearch(event.target.value)}/></label>
         <div className="new-session-project-list">
@@ -149,7 +155,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         </div>
         <div className="new-session-project-options">
           <button type="button" onClick={() => { close(); onOpenProject(); }}><Plus size={16}/><span>{zh ? '打开新项目…' : 'Open new project...'}</span></button>
-          <button type="button" aria-pressed={!workspace} onClick={() => choose()}><MessageSquare size={16}/><span>{zh ? '独立会话' : 'Independent session'}</span>{!workspace && <Check size={15}/>}</button>
+          {!remote && <button type="button" aria-pressed={!workspace} onClick={() => choose()}><MessageSquare size={16}/><span>{zh ? '独立会话' : 'Independent session'}</span>{!workspace && <Check size={15}/>}</button>}
         </div>
       </div>, document.body)}
     </div>

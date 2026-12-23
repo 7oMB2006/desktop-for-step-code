@@ -99,6 +99,22 @@ export class BrowserTabs {
     this.render();
     this.changed();
   }
+  discardSsh(connection: string, origin?: string) {
+    for (const owner of this.conversations.keys()) {
+      if (!owner.startsWith(`ssh:${connection}:`)) continue;
+      if (!origin) { this.discard(owner); continue; }
+      for (const tab of this.tabs.values()) {
+        if (tab.owner !== owner || tab.previewOrigin !== origin) continue;
+        this.destroy(tab);
+        if (this.conversations.get(owner)?.activeId === tab.info.id) {
+          const next = [...this.tabs.values()].find(t => t.owner === owner);
+          this.conversations.set(owner, { activeId: next?.info.id });
+        }
+      }
+    }
+    this.render();
+    this.changed();
+  }
   private activeTab() {
     const id = this.conversations.get(this.owner)?.activeId;
     return id ? this.tabs.get(id) : undefined;
@@ -162,6 +178,7 @@ export class BrowserTabs {
     return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop);
   }
   private handoffOrigin(tab: Tab) {
+    if (tab.owner.startsWith('ssh:')) return;
     if (tab.view.webContents.isDestroyed() || tab.info.localFile || tab.info.loading || tab.info.error || tab.playwright) return;
     return browserHandoffOrigin(tab.view.webContents.getURL());
   }

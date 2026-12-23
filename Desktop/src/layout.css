@@ -411,6 +411,7 @@ select:disabled { cursor: not-allowed; opacity: .45; }
 .brand > .icon-button { display: none; }
 .conversation-shell { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
 main { position: relative; }
+.conversation-environment:not([hidden]) { display: contents; }
 .main-content { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .conversation { flex: 1; min-width: 0; padding-inline: 14px; scrollbar-width: none; }
 .conversation::-webkit-scrollbar { display: none; }
@@ -873,6 +874,11 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .project-tip-path { justify-content: flex-start; align-items: flex-start; gap: 5px; }
 .project-tip-path > span { flex: 1; min-width: 0; }
 .project-tip-git { border: 0; padding-top: 0; }
+.app-tooltip[data-side=right] {
+  text-align: start; line-height: 1.65; padding: 9px 12px; background: var(--bg);
+  border-color: var(--border); color: var(--muted); box-shadow: 0 4px 14px oklch(0 0 0 / .09);
+}
+.app-tooltip[data-side=right]::first-line { color: var(--ink); font-weight: 600; }
 @keyframes app-tooltip-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 .model-effort { position: relative; min-width: 0; max-width: min(280px, 60%); }
 .model-effort-trigger { display: flex; align-items: center; gap: 8px; height: 29px; min-height: 29px; max-width: 100%; padding: 3px 10px; border: 0; border-radius: 6px; background: var(--surface); font-size: 12px; }

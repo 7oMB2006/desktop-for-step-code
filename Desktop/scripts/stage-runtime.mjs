@@ -6,25 +6,36 @@ import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { assertStagingNodeVersion } from './staging-node-version.mjs';
 import { buildRemoteAdapter } from './build-remote-adapter.mjs';
-import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
+import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
+import { stageSshHelpers } from './stage-ssh-helpers.mjs';
+import { residentRuntimeBaseline } from './runtime-baseline.mjs';
 import { buildWindowsHookJob } from './build-windows-hook-job.mjs';
 import { buildWindowsResidentJob, buildWindowsWorkerRead, buildWindowsWorkerEdit } from './build-windows-resident-job.mjs';
 
-const upstream = resolve(process.argv[2] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
-const runtime = resolve(process.argv[3] ?? 'runtime');
-if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
+const args = process.argv.slice(2);
+const sshHost = args[0] === '--ssh-host';
+if (sshHost) {
+  args.shift();
+  if (args.length !== 2) throw new Error('Usage: pnpm stage:ssh-host <patched Step Code source> <new output directory>');
+  if (!(process.platform === 'linux' && process.arch === 'x64' || process.platform === 'darwin' && process.arch === 'arm64'))
+    throw new Error('Stage the SSH host natively on Linux x64 or macOS ARM64');
+  if (process.versions.node.split('.')[0] !== '24') throw new Error('SSH host staging requires native Node.js 24.x');
+} else if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
+const upstream = resolve(args[0] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
+const runtime = resolve(args[1] ?? 'runtime');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
 const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline();
 const platformManifest = integrationManifest.platforms?.[process.platform];
 const PINNED_COMMIT = integrationManifest.commit;
 const isolatedBaseline = baseline !== defaultRuntimeBaseline;
+if (sshHost && isolatedBaseline) throw new Error('The SSH host requires the default pinned runtime baseline');
 if (isolatedBaseline) {
   const localRuntime = resolve('runtime');
   const beneath = (root, path) => {
     const suffix = relative(root, path);
     return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`);
   };
-  if (!process.argv[3] || beneath(localRuntime, runtime)) {
+  if (!args[1] || beneath(localRuntime, runtime)) {
     throw new Error('Pass a new, explicit runtime output directory for a non-default baseline');
   }
   const actualLocalRuntime = await realpath(localRuntime).catch(error => {
@@ -63,7 +74,7 @@ for (const [name, relative, expected] of patchedFiles) {
   }
   patchedSourceHashes[name] = hash;
 }
-if (isolatedBaseline) await mkdir(runtime);
+if (sshHost || isolatedBaseline) await mkdir(runtime);
 else {
   const existing = await lstat(runtime).catch(error => {
     if (error.code !== 'ENOENT') throw error;
@@ -119,7 +130,8 @@ if (!alreadyStaged) await cp(process.execPath, stagedNode);
 if (!matchingLicense) {
   // The Node distribution ships its own license, which is the exact copy for the
   // bundled binary; the version-tagged remote file is the fallback for a bare node.
-  const licenseText = await readFile(join(dirname(process.execPath), 'LICENSE'), 'utf8').catch(() => undefined)
+  const licenseFile = sshHost ? '../LICENSE' : 'LICENSE';
+  const licenseText = await readFile(join(dirname(process.execPath), licenseFile), 'utf8').catch(() => undefined)
     ?? await (async () => {
       const licenseResponse = await fetch(`https://raw.githubusercontent.com/nodejs/node/${process.version}/LICENSE`);
       if (!licenseResponse.ok) throw new Error('Unable to obtain the matching Node distribution license');
@@ -130,68 +142,75 @@ if (!matchingLicense) {
 // A bundle rebuild can rename chunks or remove obsolete exports. Copying over the
 // old dist would retain those files in the packaged runtime. All source guards and
 // the upstream build above have succeeded before replacing this generated tree.
-await rm(join(runtime, 'step/dist'), { recursive: true, force: true });
+if (!sshHost) await rm(join(runtime, 'step/dist'), { recursive: true, force: true });
 await cp(join(source, 'dist'), join(runtime, 'step/dist'), { recursive: true });
 for (const name of ['package.json', 'README.md']) await cp(join(source, name), join(runtime, 'step', name));
 for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(join(upstream, name), join(runtime, name));
-await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
-await cp('electron/worker-restricted.mjs', join(runtime, 'worker-restricted.mjs'));
-const workerRestrictedSha256 = createHash('sha256').update(await readFile(join(runtime, 'worker-restricted.mjs'))).digest('hex');
-const casesRunner = join(runtime, 'worker-cases.cjs');
-await build({ entryPoints: ['electron/worker-cases.cjs'], outfile: casesRunner, bundle: true, platform: 'node', format: 'cjs' });
-await cp('node_modules/@jitl/quickjs-singlefile-cjs-release-sync/LICENSE', join(runtime, 'worker-cases.LICENSE'));
-const workerCasesSha256 = createHash('sha256').update(await readFile(casesRunner)).digest('hex');
-const windowsWorkerReadSha256 = process.platform === 'win32'
-  ? await buildWindowsWorkerRead(join(runtime, 'windows-worker-read.exe')) : undefined;
-const windowsWorkerEditSha256 = process.platform === 'win32'
-  ? await buildWindowsWorkerEdit(join(runtime, 'windows-worker-edit.exe')) : undefined;
-const refreshSource = join(upstream, 'packages/providers/src/step-provider/login-refresh.ts');
-if (baseline !== 'v017') await build({ entryPoints: [refreshSource], outfile: join(runtime, 'account-refresh.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
-await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
-const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
-await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);
-const windowsHookJobSha256 = process.platform === 'win32'
-  ? await buildWindowsHookJob(join(runtime, 'windows-hook-job.exe'), windowsRuntimeJob) : undefined;
-const windowsResidentJobSha256 = baseline === residentRuntimeBaseline
-  ? await buildWindowsResidentJob(join(runtime, 'windows-resident-job.exe')) : undefined;
-await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
-await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
-await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
-await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
-await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
-await cp('electron/plugin-hooks.mjs', join(runtime, 'plugin-hooks.mjs'));
-await cp('electron/hooks-schema.mjs', join(runtime, 'hooks-schema.mjs'));
-await cp('electron/hook-runtime-schema.mjs', join(runtime, 'hook-runtime-schema.mjs'));
-await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
-await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
-await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));
-await cp('electron/theme-composition.mjs', join(runtime, 'theme-composition.mjs'));
-await cp('electron/plugin-update.mjs', join(runtime, 'plugin-update.mjs'));
-await cp('electron/plugin-schema-update.mjs', join(runtime, 'plugin-schema-update.mjs'));
-await cp('electron/plugin-configuration.mjs', join(runtime, 'plugin-configuration.mjs'));
-await cp('electron/session-import.mjs', join(runtime, 'session-import.mjs'));
-await build({ entryPoints: ['electron/session-import-sources.mjs'], outfile: join(runtime, 'session-import-sources.mjs'),
-  bundle: true, platform: 'node', format: 'esm',
-  banner: { js: "import { createRequire as desktopCreateRequire } from 'node:module'; const require = desktopCreateRequire(import.meta.url);" } });
-await cp('electron/session-history.mjs', join(runtime, 'session-history.mjs'));
-await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join(runtime, 'session-reading-worker.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['./session-history.mjs'] });
-await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
-await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
-await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
-await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
-await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
-await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
-await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
-await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
-await cp('electron/native-step-search.mjs', join(runtime, 'native-step-search.mjs'));
-await cp('electron/runtime-compile-cache.mjs', join(runtime, 'runtime-compile-cache.mjs'));
+await cp('../LICENSE', join(runtime, 'DESKTOP-LICENSE'));
+let windowsResidentJobSha256, workerRestrictedSha256, workerCasesSha256, windowsWorkerReadSha256, windowsWorkerEditSha256;
+const windowsHookJobSha256 = sshHost ? await stageSshHelpers(runtime, stagedNode) : await stageDesktopHelpers();
 await build({ entryPoints: ['electron/project-instructions-extension.ts'], outfile: join(runtime, 'project-instructions.mjs'),
   bundle: true, platform: 'node', format: 'esm', target: 'node24' });
-await cp('../LICENSE', join(runtime, 'DESKTOP-LICENSE'));
-await buildRemoteAdapter(upstream, runtime, integrationManifest);
+
+async function stageDesktopHelpers() {
+  await cp('electron/worker-restricted.mjs', join(runtime, 'worker-restricted.mjs'));
+  workerRestrictedSha256 = createHash('sha256').update(await readFile(join(runtime, 'worker-restricted.mjs'))).digest('hex');
+  const casesRunner = join(runtime, 'worker-cases.cjs');
+  await build({ entryPoints: ['electron/worker-cases.cjs'], outfile: casesRunner, bundle: true, platform: 'node', format: 'cjs' });
+  await cp('node_modules/@jitl/quickjs-singlefile-cjs-release-sync/LICENSE', join(runtime, 'worker-cases.LICENSE'));
+  workerCasesSha256 = createHash('sha256').update(await readFile(casesRunner)).digest('hex');
+  windowsWorkerReadSha256 = process.platform === 'win32'
+    ? await buildWindowsWorkerRead(join(runtime, 'windows-worker-read.exe')) : undefined;
+  windowsWorkerEditSha256 = process.platform === 'win32'
+    ? await buildWindowsWorkerEdit(join(runtime, 'windows-worker-edit.exe')) : undefined;
+  await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
+  const refreshSource = join(upstream, 'packages/providers/src/step-provider/login-refresh.ts');
+  if (baseline !== 'v017') await build({ entryPoints: [refreshSource], outfile: join(runtime, 'account-refresh.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
+  await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
+  const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
+  await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);
+  const hookJobSha256 = process.platform === 'win32'
+    ? await buildWindowsHookJob(join(runtime, 'windows-hook-job.exe'), windowsRuntimeJob) : undefined;
+  if (baseline === residentRuntimeBaseline)
+    windowsResidentJobSha256 = await buildWindowsResidentJob(join(runtime, 'windows-resident-job.exe'));
+  await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
+  await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
+  await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
+  await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
+  await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
+  await cp('electron/plugin-hooks.mjs', join(runtime, 'plugin-hooks.mjs'));
+  await cp('electron/hooks-schema.mjs', join(runtime, 'hooks-schema.mjs'));
+  await cp('electron/hook-runtime-schema.mjs', join(runtime, 'hook-runtime-schema.mjs'));
+  await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
+  await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
+  await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));
+  await cp('electron/theme-composition.mjs', join(runtime, 'theme-composition.mjs'));
+  await cp('electron/plugin-update.mjs', join(runtime, 'plugin-update.mjs'));
+  await cp('electron/plugin-schema-update.mjs', join(runtime, 'plugin-schema-update.mjs'));
+  await cp('electron/plugin-configuration.mjs', join(runtime, 'plugin-configuration.mjs'));
+  await cp('electron/session-import.mjs', join(runtime, 'session-import.mjs'));
+  await build({ entryPoints: ['electron/session-import-sources.mjs'], outfile: join(runtime, 'session-import-sources.mjs'),
+    bundle: true, platform: 'node', format: 'esm',
+    banner: { js: "import { createRequire as desktopCreateRequire } from 'node:module'; const require = desktopCreateRequire(import.meta.url);" } });
+  await cp('electron/session-history.mjs', join(runtime, 'session-history.mjs'));
+  await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join(runtime, 'session-reading-worker.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['./session-history.mjs'] });
+  await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
+  await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
+  await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
+  await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
+  await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
+  await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
+  await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
+  await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
+  await cp('electron/native-step-search.mjs', join(runtime, 'native-step-search.mjs'));
+  await cp('electron/runtime-compile-cache.mjs', join(runtime, 'runtime-compile-cache.mjs'));
+  await buildRemoteAdapter(upstream, runtime, integrationManifest);
+  return hookJobSha256;
+}
+
 const require = createRequire(join(source, 'package.json'));
 async function resolvePackageDirectory(name) {
   let directory = dirname(require.resolve(name));
@@ -218,5 +237,6 @@ await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstrea
   platform: process.platform, arch: process.arch, node: process.version, nodeSha256, windowsHookJobSha256, windowsResidentJobSha256,
   windowsWorkerReadSha256, windowsWorkerEditSha256, workerRestrictedSha256, workerCasesSha256,
   entry: 'step/dist/bundle/step.js',
+  ...(sshHost ? { layout: 'dfsc-ssh-host-v1' } : {}),
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
-console.log(`Staged Step Code ${commit} with ${process.version}`);
+console.log(`Staged ${sshHost ? 'DFSC SSH host, Step Code' : 'Step Code'} ${commit} with ${process.version}`);

@@ -328,7 +328,7 @@ export function WorkerConversation(props: Props) {
   const latest = turns.at(-1);
   const author = latest?.detail.attemptId === attemptId ? latest.events[0]?.identity : undefined;
   const review = row.edit?.state === 'pending' || (!row.decision && ['retain', 'recycle'].includes(row.disposition ?? ''));
-  const actionable = !end && !row.nativePhase && (review || !row.accepted && !row.disposition && row.phase !== 'unconfirmed'
+  const actionable = !row.authorizationStale && !end && !row.nativePhase && (review || !row.accepted && !row.disposition && row.phase !== 'unconfirmed'
     && (!row.control || row.control === 'local') && !['applying', 'unknown'].includes(row.edit?.state ?? ''));
   const direct = actionable && !review && !row.control && row.phase !== 'running';
   useLayoutEffect(() => {
@@ -428,9 +428,9 @@ export function WorkerConversation(props: Props) {
       {direct && takeover?.attempt === attemptId && takeover.failed && <div className="composer-wrap" role="alert">
         {zh ? '接管未确认，请在任务详情中核对控制权。' : 'Takeover unconfirmed. Check control in task details.'}
       </div>}
-      {!end && (row.control === 'local' || row.control === 'taking' || !row.control && !row.accepted && !row.disposition && row.phase !== 'unconfirmed') &&
+      {!row.authorizationStale && !end && (row.control === 'local' || row.control === 'taking' || !row.control && !row.accepted && !row.disposition && row.phase !== 'unconfirmed') &&
         <NativeControls key={`${attemptId}:${row.nativePhase === 'review' ? row.generation : 'coding'}`} {...props} reading={native}/>}
-      {!failed && !end && !row.nativePhase && (row.control === 'local' || row.control === 'converting') && row.generation &&
+      {!row.authorizationStale && !failed && !end && !row.nativePhase && (row.control === 'local' || row.control === 'converting') && row.generation &&
         <Conversion key={`conversion:${attemptId}`} {...{ row, turns, bridge, binding, zh }}/>}
     </section>
     {(rail || controls && actionable && !direct) && <WorkerInspector inline controls={controls && (review || row.control === 'local')}

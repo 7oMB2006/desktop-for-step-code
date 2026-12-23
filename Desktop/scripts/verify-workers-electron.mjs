@@ -562,9 +562,87 @@ async function fullAcceptance(initial) {
   assert.equal(client.recordConversation, true);
   assert.equal(await panel.locator('.worker-history input').first().isChecked(), true);
   assert.equal(client.remainingRequests, 2);
+  await panel.getByRole('button', { name: '运行与存储详情' }).click();
   await panel.getByText(/请求可用 2 \/ 2/u).waitFor();
   assert.ok(client.listening && !client.connected && !client.dispatched);
   const path = client.connection;
+  const editor = panel.locator('dialog.worker-access-dialog');
+  const openGrant = async name => {
+    await panel.locator('.worker-access-row').filter({ has: page.getByText(name, { exact: true }) }).click();
+    await editor.waitFor();
+  };
+  const saveGrant = async () => {
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await editor.waitFor({ state: 'detached' });
+    return (await state()).clients[0];
+  };
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('9');
+  await editor.getByRole('button', { name: '取消' }).click();
+  assert.equal((await state()).clients[0].authorizationRevision, client.authorizationRevision);
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('9');
+  assert.equal((await saveGrant()).remainingRequests, 9);
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('2');
+  assert.equal((await saveGrant()).remainingRequests, 2);
+  await openGrant('默认派工模型');
+  const trigger = editor.getByRole('button', { name: '默认派工模型' });
+  for (const width of [720, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, width === 720 ? 'dark' : 'light');
+    await assertFocusVisible(page, trigger, `connection model ${width}`);
+    const before = await trigger.boundingBox();
+    await trigger.click();
+    await editor.locator('.routing-picker').waitFor();
+    const after = await trigger.boundingBox();
+    assert.ok(Math.abs(before.x - after.x) < 1 && Math.abs(before.y - after.y) < 1);
+    await editor.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-chat' }).click();
+    await editor.getByRole('button', { name: '全选', exact: true }).click();
+    await capture(`connection-model-${width}.png`);
+    await editor.getByRole('button', { name: '清空', exact: true }).click();
+    assert.equal(await editor.getByRole('switch', { name: /fixture-alternative/u }).getAttribute('aria-checked'), 'false');
+    await trigger.click();
+    await editor.locator('.routing-modes').getByRole('button', { name: 'Step 5', exact: true }).click();
+  }
+  await editor.getByRole('button', { name: '取消' }).click();
+  await openGrant('可用模型');
+  await trigger.click();
+  await editor.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-chat' }).click();
+  await editor.getByRole('button', { name: '全选', exact: true }).click();
+  assert.equal((await saveGrant()).routeIds.length, 2);
+  await openGrant('默认派工模型');
+  await trigger.click();
+  await editor.locator('.routing-modes').getByRole('button', { name: 'Step 5', exact: true }).click();
+  assert.equal((await saveGrant()).poolDefault, undefined);
+  for (const alias of ['edited', client.projects[0].alias]) {
+    await openGrant('项目权限');
+    await editor.getByLabel('项目别名').fill(alias);
+    assert.equal((await saveGrant()).projects[0].alias, alias);
+  }
+  await panel.getByRole('button', { name: 'Worker 管理' }).click();
+  await panel.getByRole('button', { name: '新建模板' }).click();
+  await editor.getByLabel('模板名称').fill('Local evidence');
+  await editor.getByLabel('工作指令').fill('List files only.');
+  await saveGrant();
+  await openGrant('Local evidence');
+  await editor.getByLabel('工作指令').fill('Read one file.');
+  await saveGrant();
+  assert.equal((await state()).templates[0].instructions, 'Read one file.');
+  await panel.getByRole('button', { name: '外部 Agent', exact: true }).click();
+  for (const enabled of [true, false]) {
+    await openGrant('Worker 模板');
+    await editor.getByRole('switch', { name: 'Local evidence' }).click();
+    const changed = await saveGrant();
+    assert.equal(!!changed.customTemplates?.length, enabled);
+    assert.equal(changed.revision, client.revision);
+    assert.equal(changed.connection, path);
+    assert.deepEqual(changed.builtins, ['explorer']);
+  }
+  assert.equal(calls, 0);
+  checks.push('in-place model, project, quota and template editing preserves the pairing without model calls');
+  await page.setViewportSize({ width: 720, height: 820 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   const appearance = panel.getByRole('button', { name: '协作署名与外观' });
   await appearance.click();
   await panel.getByRole('textbox', { name: '显示名称' }).fill('Custom caller');
@@ -673,8 +751,12 @@ async function fullAcceptance(initial) {
   await page.locator('.sidebar').getByRole('button', { name: '模板待审批 · 1' }).click();
   await action({ type: 'summaries', enabled: true });
   await panel.getByRole('button', { name: /Worker test.*待审批/u, expanded: false }).click();
-  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).click();
-  await panel.getByRole('button', { name: '批准只读模板' }).click();
+  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).waitFor();
+  await panel.getByRole('button', { name: 'Worker 管理' }).click();
+  await openGrant('Evidence');
+  await editor.getByRole('button', { name: '批准只读模板' }).click();
+  await editor.waitFor({ state: 'detached' });
+  await panel.getByRole('button', { name: '外部 Agent', exact: true }).click();
   await panel.getByRole('button', { name: /Evidence · 已批准/u }).waitFor();
   const updatedCatalog = await cli(path, 'discover');
   assert.ok(updatedCatalog.workers.includes(proposed.id));
@@ -1254,25 +1336,25 @@ async function fullAcceptance(initial) {
   assert.equal(await cli(isolated.connection, 'dispatch', editInput, false), 'worker:scope');
   await assert.rejects(action({ ...pair, binding: (await state()).binding,
     projects: [{ path: other, alias: 'other', repairs: true }] }), /invalid-input/);
-  const editor = (await action({ ...pair, binding: (await state()).binding,
+  const repairClient = (await action({ ...pair, binding: (await state()).binding,
     projects: [{ path: other, alias: 'other', isolated: true, repairs: true }] })).clients.at(-1);
-  const repairCatalog = await cli(editor.connection, 'discover');
+  const repairCatalog = await cli(repairClient.connection, 'discover');
   assert.equal(repairCatalog.projects[0].repairs, true);
   assert.ok(repairCatalog.profiles.find(p => p.id === 'repair').tools.includes('dfsc_propose_edit'));
-  assert.equal(await cli(editor.connection, 'dispatch', { ...editInput, workspace: { mode: 'direct', project: 'other' } }, false), 'worker:scope');
-  const edited = await cli(editor.connection, 'dispatch', editInput);
+  assert.equal(await cli(repairClient.connection, 'dispatch', { ...editInput, workspace: { mode: 'direct', project: 'other' } }, false), 'worker:scope');
+  const edited = await cli(repairClient.connection, 'dispatch', editInput);
   const completeEdit = async item => {
     for (let i = 0, cursor = 0; i < 16; i++) {
-      const update = await cli(editor.connection, 'wait', { ...item, cursor });
+      const update = await cli(repairClient.connection, 'wait', { ...item, cursor });
       cursor = update.cursor;
       if (update.stopReason) break;
     }
-    return cli(editor.connection, 'result', item);
+    return cli(repairClient.connection, 'result', item);
   };
   const proposedEdit = await completeEdit(edited);
   assert.equal(proposedEdit.edit?.state, 'pending');
   assert.doesNotMatch(JSON.stringify(proposedEdit), /private-source-marker|const value/u);
-  assert.equal(await cli(editor.connection, 'accept', edited, false), 'worker:stale');
+  assert.equal(await cli(repairClient.connection, 'accept', edited, false), 'worker:stale');
   await assert.rejects(action({ type: 'edit', ...edited, digest: '0'.repeat(64), approve: true }), /stale/);
   const editRoot = join(profile, 'workers-v1', 'task-worktrees', edited.taskId);
   assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), broken);
@@ -1282,19 +1364,19 @@ async function fullAcceptance(initial) {
   await dialog.getByRole('button', { name: '应用到隔离工作树' }).click();
   await dialog.getByText('已写入隔离工作树并回读确认', { exact: true }).waitFor();
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
-  const applied = await cli(editor.connection, 'result', edited);
+  const applied = await cli(repairClient.connection, 'result', edited);
   const fixed = broken.replace('= ;', '= 42;');
   assert.equal(applied.edit.state, 'applied');
   assert.equal(applied.edit.after, createHash('sha256').update(fixed).digest('hex'));
   assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), fixed);
   assert.equal(await readFile(join(other, 'broken.cjs'), 'utf8'), broken);
   await assert.rejects(action({ type: 'edit', ...edited, digest: applied.edit.digest, approve: true }), /stale/);
-  const follow = await cli(editor.connection, 'send', { taskId: edited.taskId, previousAttempt: edited.attemptId,
+  const follow = await cli(repairClient.connection, 'send', { taskId: edited.taskId, previousAttempt: edited.attemptId,
     key: 'after-repair', message: 'verify-repaired-file' });
   const checked = await completeEdit(follow);
   assert.equal(checked.evidence.checks[0].exitCode, 0);
   assert.equal(checked.evidence.checks[0].sha256, applied.edit.after);
-  assert.equal((await cli(editor.connection, 'accept', follow)).accepted, true);
+  assert.equal((await cli(repairClient.connection, 'accept', follow)).accepted, true);
   assert.equal(calls, 30);
   checks.push('repair: explicit isolated grant, local diff approval, guarded write, unchanged source, matching syntax digest and separate acceptance');
   if (process.env.DFSC_VERIFY_CODEX_EXE) {

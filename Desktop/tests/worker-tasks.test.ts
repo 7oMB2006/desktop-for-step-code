@@ -54,6 +54,36 @@ test('exploration text cannot replace an empty checkpoint', async () => {
   await assert.rejects(f.call({ method: 'accept', ...ref, acceptPartial: true }), /stale|unconfirmed/);
 });
 
+test('authorization generations fence old actions without reopening durable dispatch keys', async () => {
+  let runs = 0;
+  const f = await fixture(async e => { runs++; e.publish('review'); return 'end_turn'; });
+  const initial = '00000000-0000-4000-8000-000000000001';
+  const updated = '00000000-0000-4000-8000-000000000002';
+  f.grant.authorizationRevision = initial;
+  const op = { ...dispatch, authorizationRevision: initial };
+  const ref = await f.call(op) as Ref;
+  await f.tasks.flush();
+  f.grant.authorizationRevision = updated;
+  assert.deepEqual(await f.call(op), ref);
+  await assert.rejects(f.call({ ...op, message: 'different intent' }), /key-conflict/);
+  await assert.rejects(f.call({ ...op, key: 'old-acp-first-prompt' }), /authorization-changed/);
+  await assert.rejects(f.call({ method: 'send', taskId: ref.taskId, previousAttempt: ref.attemptId,
+    key: 'followup', message: 'follow up', authorizationRevision: updated }), /authorization-changed/);
+  await assert.rejects(f.call({ method: 'accept', ...ref }), /stale/);
+  await assert.rejects(f.tasks.transfer(ref.taskId, ref.attemptId, { stop: false }, () => true), /stale/);
+  assert.equal((await f.call({ method: 'result', ...ref }) as { summary: string }).summary, 'review');
+  f.grant.workers = new Map();
+  await assert.rejects(f.call({ method: 'result', ...ref }), /scope/);
+  const [row] = f.tasks.localRows(() => ({ caller: 'Owner', model: 'unused', cwd: '', project: 'scratch' }));
+  assert.equal(row.authorizationStale, true);
+  assert.equal(f.tasks.localDetail(row).summary, 'review');
+  assert.deepEqual(f.tasks.localDetail(row).resources, []);
+  f.grant.workers = new Map([['default', 'read']]);
+  const reopened = await f.open();
+  assert.deepEqual(await reopened.call({ ...op, authorizationRevision: updated }), ref);
+  assert.equal(runs, 1);
+});
+
 test('worker pool defaults apply to dispatch and explicit default; removal never falls back to Step', async () => {
   const calls: unknown[] = [];
   const f = await fixture(async e => { calls.push([e.selection?.model, e.selection?.effort]); return 'end_turn'; });

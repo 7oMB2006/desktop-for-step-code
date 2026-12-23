@@ -40,8 +40,8 @@ export type WorkerOperation =
   | { method: 'request_access'; key: string; cwd: string; reason: string }
   | { method: 'discover'; afterInstance?: string }
   | { method: 'propose'; key: string; name: string; instructions: string }
-  | { method: 'dispatch'; route?: string; effort?: string; key: string; worker: string; title?: string; profileRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
-  | { method: 'send'; route?: string; effort?: string; key: string; taskId: string; previousAttempt: string; message: string; lease?: 'wait'; intent?: 'rework'; acknowledge?: string }
+  | { method: 'dispatch'; route?: string; effort?: string; key: string; worker: string; title?: string; profileRevision?: string; authorizationRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
+  | { method: 'send'; route?: string; effort?: string; key: string; taskId: string; previousAttempt: string; authorizationRevision?: string; message: string; lease?: 'wait'; intent?: 'rework'; acknowledge?: string }
   | { method: 'status'; taskId: string }
   | { method: 'result'; taskId: string; attemptId?: string }
   | { method: 'wait'; taskId: string; attemptId: string; cursor: number }
@@ -52,6 +52,11 @@ export type WorkerOperation =
 function invalid(): never { throw new Error('worker:invalid-input'); }
 function selection(p: Record<string, unknown>) {
   return { ...(p.route !== undefined && { route: id(p.route) }), ...(p.effort !== undefined && { effort: id(p.effort) }) };
+}
+function authorization(p: Record<string, unknown>) {
+  if (p.authorizationRevision === undefined) return {};
+  if (typeof p.authorizationRevision !== 'string' || !/^[0-9a-f-]{36}$/u.test(p.authorizationRevision)) return invalid();
+  return { authorizationRevision: p.authorizationRevision };
 }
 function lease(value: unknown) {
   if (value === undefined) return {};
@@ -150,21 +155,21 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, ...(p.afterInstance !== undefined && { afterInstance: id(p.afterInstance) }) };
     }
     case 'dispatch': {
-      const p = object(params, 'key', 'workspace', 'worker', 'message', 'lease', 'profileRevision', 'title', 'route', 'effort');
+      const p = object(params, 'key', 'workspace', 'worker', 'message', 'lease', 'profileRevision', 'title', 'route', 'effort', 'authorizationRevision');
       if (p.title !== undefined && !validWorkerTitle(p.title)) return invalid();
       if (p.profileRevision !== undefined && (typeof p.profileRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(p.profileRevision))) return invalid();
       return { method, ...lease(p.lease), key: id(p.key), worker: p.worker === undefined ? 'default' : id(p.worker),
         ...(typeof p.title === 'string' && { title: p.title.trim() }),
         ...(typeof p.profileRevision === 'string' && { profileRevision: p.profileRevision }),
-        workspace: workspace(p.workspace), message: message(p.message), ...selection(p) };
+        workspace: workspace(p.workspace), message: message(p.message), ...selection(p), ...authorization(p) };
     }
     case 'send': {
-      const p = object(params, 'key', 'taskId', 'previousAttempt', 'message', 'lease', 'intent', 'acknowledge', 'route', 'effort');
+      const p = object(params, 'key', 'taskId', 'previousAttempt', 'message', 'lease', 'intent', 'acknowledge', 'route', 'effort', 'authorizationRevision');
       if (p.acknowledge !== undefined && (typeof p.acknowledge !== 'string' || !/^[a-f0-9]{64}$/u.test(p.acknowledge))) return invalid();
       if (p.intent !== undefined && p.intent !== 'rework') return invalid();
       return { method, ...lease(p.lease), key: id(p.key), taskId: id(p.taskId), previousAttempt: id(p.previousAttempt), message: message(p.message),
         ...(p.acknowledge !== undefined && { acknowledge: p.acknowledge }),
-        ...(p.intent === 'rework' && { intent: 'rework' as const }), ...selection(p) };
+        ...(p.intent === 'rework' && { intent: 'rework' as const }), ...selection(p), ...authorization(p) };
     }
     case 'wait': {
       const p = object(params, 'taskId', 'attemptId', 'cursor');

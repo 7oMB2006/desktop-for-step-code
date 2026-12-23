@@ -63,6 +63,8 @@ export function useWorkerIndex(bridge?: WorkerBridge) {
 }
 
 export function workerStatus(row: WorkerRow, zh: boolean) {
+  if (row.authorizationStale) return needsReview(row) ? (zh ? '授权已变更 · 待核对' : 'Access changed · Check status')
+    : (zh ? '授权已变更 · 只读' : 'Access changed · Read only');
   if (row.nativePhase) return ({
     reserved: zh ? '正在启动' : 'Starting', active: zh ? '本机控制' : 'Local control',
     draining: zh ? '正在停止' : 'Stopping', review: zh ? '待核对交还' : 'Review return',
@@ -102,7 +104,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
   const scroll = useRef<HTMLDivElement>(null);
   const [detail, setDetail] = useState<WorkerDetail>();
   const [view, setView] = useState(initialAttempt ?? row.attemptId);
-  const current = detail?.attemptId === row.attemptId && view === row.attemptId;
+  const current = !row.authorizationStale && !detail?.authorizationStale && detail?.attemptId === row.attemptId && view === row.attemptId;
   const evidence = detail?.evidence;
   const proposal = detail?.edit;
   const changes = useMemo(() => {

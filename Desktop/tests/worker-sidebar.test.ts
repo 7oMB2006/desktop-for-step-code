@@ -7,6 +7,15 @@ const row = (n: number): WorkerRow => ({ taskId: `task-${n}`, attemptId: `attemp
   caller: 'Agent', project: 'demo', worker: 'explorer', cwd: 'D:\\Example', model: 'step-5',
   phase: 'running', accepted: false, stopping: false });
 
+test('old authorization keeps history but only uncertain releases still require inspection', () => {
+  const task: WorkerRow = { ...row(1), authorizationStale: true, phase: 'end_turn', control: 'frozen' };
+  const index = { enabled: true, summaries: true, rows: [task] };
+  assert.equal(projectWorkerRows(index, 'daily', '', '').pending, 0);
+  assert.deepEqual(projectWorkerRows(index, 'external', '', '').rows, [task]);
+  task.release = 'unknown';
+  assert.equal(projectWorkerRows(index, 'daily', '', '').pending, 1);
+});
+
 test('readable worker titles preserve alias and receipt search without changing retention labels', () => {
   const task = { ...row(1), project: 'project-12' };
   const index = { enabled: true, summaries: true, rows: [task] };

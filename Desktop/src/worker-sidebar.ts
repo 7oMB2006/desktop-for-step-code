@@ -22,9 +22,10 @@ export function workerTitle(row: WorkerRow, zh: boolean) {
 }
 
 export const needsReview = (row: WorkerRow) => row.phase === 'unconfirmed' || row.release === 'unknown'
-  || row.edit?.state === 'pending' || row.edit?.state === 'unknown' || row.edit?.state === 'applying'
+  || row.edit?.state === 'unknown' || row.edit?.state === 'applying'
+  || !row.authorizationStale && (row.edit?.state === 'pending'
   || row.control === 'frozen' || row.control === 'local' || row.control === 'converting'
-  || !row.decision && (row.disposition === 'retain' || row.disposition === 'recycle');
+  || !row.decision && (row.disposition === 'retain' || row.disposition === 'recycle'));
 const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replaceAll('\\', '/');
 export function projectWorkerRows(index: WorkerIndex, source: WorkerSource, query: string, label: string) {
   const terms = normalize(query).trim().split(/\s+/u).filter(Boolean);

@@ -173,6 +173,43 @@ test('capacity pressure releases only a verified absent, accepted and idle check
   await assert.rejects(submit('0'), /revoked/);
 });
 
+test('a retired grant can release verified missing worktrees without accepting old tasks or probing revoked roots', async t => {
+  const { project } = await fixture(t);
+  let stored: unknown, inspected = 0;
+  let grant: WorkerGrant = { projects: [{ ...project, isolated: true }], scratch: false,
+    revision: randomUUID(), authorizationRevision: randomUUID(), current: () => true, workers: new Map([['default', 'read']]),
+    async prepareIsolation(task, directory) { return { directory, base: 'a'.repeat(40), branch: `dfsc-task-${task}` }; },
+    async checkoutGone() { inspected++; return true; } };
+  const open = () => WorkerTasks.open({ load: async () => structuredClone(stored),
+    save: async state => { stored = structuredClone(state); } }, () => grant, async () => 'end_turn');
+  let tasks = await open();
+  const call = (op: Parameters<typeof tasks.handle>[1]) => tasks.handle('caller', op, new AbortController().signal) as Promise<any>;
+  const submit = (key: string) => call({ method: 'dispatch', key, worker: 'default',
+    workspace: { mode: 'isolated', project: grant.projects[0].id }, message: 'inspect' });
+  const refs = [];
+  for (let i = 0; i < 8; i++) {
+    const ref = await submit(String(i));
+    refs.push(ref);
+    await tasks.flush();
+    await tasks.recordExit('caller', ref.taskId, ref.attemptId);
+  }
+  await assert.rejects(submit('next'), /limit/);
+  grant.authorizationRevision = randomUUID();
+  const other = await fixture(t);
+  grant = { ...grant, projects: [{ ...other.project, id: 'different', isolated: true }] };
+  await assert.rejects(submit('next'), /limit/);
+  assert.equal(inspected, 0);
+  grant = { ...grant, projects: [{ ...project, id: 'readded', isolated: true }] };
+  await submit('next');
+  await tasks.flush();
+  assert.equal(inspected, 1);
+  tasks = await open();
+  await assert.rejects(call({ method: 'accept', ...refs[0] }), /stale|scope/);
+  await assert.rejects(call({ method: 'result', ...refs[0] }), /scope/);
+  grant = { ...grant, projects: [{ ...project, isolated: true }] };
+  assert.equal((await call({ method: 'result', ...refs[0] })).accepted, false);
+});
+
 test('discovery by alias and exact directory share one grant, never siblings or children', async t => {
   const { grant, path, root } = await fixture(t);
   const direct = await resolveWorkerProject(grant, { mode: 'direct', cwd: path }, 'read');

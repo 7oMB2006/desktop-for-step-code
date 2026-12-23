@@ -1,4 +1,4 @@
-import type { WorkerBuiltin, WorkerManagementState } from './worker-management';
+import type { WorkerManagementState } from './worker-management';
 
 export type WorkerProtocol = 'mcp' | 'acp' | 'run';
 type WorkerLaunch = WorkerProtocol | 'servers';
@@ -35,7 +35,7 @@ export const workerInstructions = 'DFSC is a local Step coding worker. Use dfsc_
   + 'Verify evidence independently before dfsc_accept. For corrections use dfsc_send before acceptance. '
   + 'If disconnected or the user takes control, check dfsc_status; never blindly resubmit.';
 
-export function workerGuide(format: WorkerLaunch, config: string, worker: WorkerBuiltin) {
+export function workerGuide(format: WorkerLaunch, config: string, worker: string) {
   const steps = format === 'acp'
     ? 'Use ACP stdio v1. initialize, then session/new with authorized absolute cwd and mcpServers: []. '
       + 'Only send a text session/prompt with model-use approval. end_turn is not acceptance. '

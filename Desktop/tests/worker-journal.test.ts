@@ -16,6 +16,8 @@ import { editDigest, editPatch } from '../electron/worker-edit';
 import { unsealConnection } from '../electron/worker-key';
 import { requestWorker } from '../electron/worker-channel';
 import { acpChannel } from '../electron/worker-client';
+import { WorkerAcp } from '../electron/worker-acp';
+import type { WorkerSource } from '../electron/worker-routes';
 
 // Protocol tests run before Desktop is built, so never use a helper left in dist.
 let keyHelper: string;
@@ -297,6 +299,10 @@ test('repair presets, delegated review and live session changes are bound to cal
   assert.equal((await status(forced)).edit.state, 'pending');
   assert.match((await status(forced)).review.patch, /src\/test\.js/);
   assert.equal((await status(forced)).budget.forcedFinish, 'tools');
+  const checkpoint = await status(forced);
+  await call({ method: 'review_edit', ...forced, version: checkpoint.policy.version, digest: checkpoint.review.digest, decision: 'deny' });
+  await assert.rejects(call({ method: 'accept', ...forced }), /partial-result/);
+  await call({ method: 'accept', ...forced, acceptPartial: true });
   const second = await start('sensitive');
   await tasks.flush();
   const { policy, review } = await status(second);
@@ -1488,6 +1494,144 @@ test('limited pairing uses a fail-closed settings version until the last limited
   await host.action({ type: 'revoke', id: limited.id });
   assert.equal(await version(), 1);
   await host.action({ type: 'test', id: plain.id });
+});
+
+test('connection authorization changes in place and rejects old ACP, stale drafts and unavailable routes', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-edit-authorization-'));
+  const first = join(root, 'first'), second = join(root, 'second');
+  await Promise.all([mkdir(first), mkdir(second)]);
+  const route = 'a'.repeat(64);
+  const fixture = { id: 'fixture', channel: 'fixture', endpoint: '', key: '' } as const;
+  let account: 'fixture' | 'api' = 'fixture';
+  let sources: WorkerSource[] = [{ route: { id: route, model: 'custom', provider: 'fixture', efforts: [] }, account: fixture, mapping: {} }];
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
+    allowed: p => p === first || p === second, eligible: p => p === first || p === second,
+    sources: () => sources, request: async () => assert.fail('unexpected model request'),
+    account: () => ({ ...fixture, channel: account }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const binding = () => host.snapshot().binding;
+  const [original] = (await host.action({ type: 'pair', binding: binding(), name: 'fixture', preset: 'custom',
+    model: 'step-5', projects: [{ path: first, alias: 'first' }], background: false })).clients;
+  const descriptor = await readFile(original.connection, 'utf8');
+  const connection = await unsealConnection(keyHelper, JSON.parse(descriptor));
+  const discover = () => requestWorker(connection, { method: 'discover' }) as Promise<any>;
+  const publicKey = Buffer.alloc(32, 7).toString('base64url');
+  await host.action({ type: 'retention-trust', id: original.id, revision: original.revision, binding: binding(), publicKey });
+  const initial = await discover();
+  const acp = new WorkerAcp(acpChannel(connection), () => {});
+  await acp.receive({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const session = await acp.receive({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: first, mcpServers: [] } }) as any;
+  assert.ok(session.result.sessionId);
+
+  const action = { type: 'authorization', id: original.id, revision: original.revision,
+    authorizationRevision: original.authorizationRevision, binding: binding(), model: 'step-5',
+    projects: [{ path: first, alias: 'first' }] };
+  const unchanged = (await host.action(action)).clients[0];
+  assert.equal(unchanged.authorizationRevision, original.authorizationRevision);
+  assert.equal(unchanged.connected, true);
+  const nextAction = { ...action, model: 'step-3.7-flash', routes: [route], poolDefault: route,
+    projects: [{ path: second, alias: 'second', isolated: true, repairs: true }], builtins: ['reviewer'], requestLimit: 13, dailyLimit: 3 };
+  const edited = (await host.action(nextAction)).clients[0];
+  assert.equal(edited.connection, original.connection);
+  assert.equal(await readFile(original.connection, 'utf8'), descriptor);
+  assert.equal(edited.revision, original.revision);
+  assert.notEqual(edited.authorizationRevision, original.authorizationRevision);
+  assert.equal(edited.retentionKey, publicKey);
+  assert.equal(edited.remainingRequests, 13);
+  assert.equal(edited.dailyRemaining, 3);
+  assert.equal(edited.projects[0].path, second);
+  assert.notEqual(edited.projects[0].id, initial.projects[0].id);
+  await assert.rejects(host.action(nextAction), /stale/);
+  const blocked = await acp.receive({ jsonrpc: '2.0', id: 3, method: 'session/prompt',
+    params: { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'read' }] } }) as any;
+  assert.match(blocked.error.message, /authorization changed.*no task submitted/i);
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'legacy-acp', worker: 'reviewer', lease: 'wait',
+    workspace: { mode: 'direct', cwd: second }, message: 'do not start' }), /authorization-changed/);
+  const fresh = await discover();
+  assert.deepEqual(fresh.workers, ['reviewer', 'repair']);
+  assert.equal(fresh.routes[0].model, 'custom');
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'old-project', worker: 'reviewer',
+    workspace: { mode: 'direct', cwd: first }, message: 'do not start' }), /scope/);
+  sources = [];
+  await assert.rejects(requestWorker(connection, { method: 'dispatch', key: 'stale-default', worker: 'reviewer',
+    workspace: { mode: 'direct', cwd: second }, message: 'do not start' }), /scope/);
+  assert.deepEqual(host.snapshot().clients[0].routeIds, [route]);
+  const closed = (await host.action({ ...nextAction, authorizationRevision: edited.authorizationRevision, projects: [], builtins: [] })).clients[0];
+  assert.deepEqual(closed.projects, []);
+  assert.deepEqual((await discover()).workers, []);
+  await host.shutdown();
+  host = open();
+  await host.initialize();
+  assert.equal(host.snapshot().clients[0].authorizationRevision, closed.authorizationRevision);
+  assert.equal(host.snapshot().clients[0].connection, original.connection);
+  assert.deepEqual((await discover()).projects, []);
+  await host.invalidate();
+  account = 'api';
+  await host.resumeAccount();
+  await assert.rejects(host.action({ ...nextAction, binding: binding(), authorizationRevision: closed.authorizationRevision }), /stale/);
+});
+
+test('local templates are account-scoped, revision-bound and do not enable another connection proposal', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-local-templates-'));
+  const repo = join(root, 'repo');
+  await mkdir(repo);
+  let channel: 'fixture' | 'api' = 'fixture';
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true, allowed: p => p === repo,
+    request: async () => assert.fail('unexpected model request'),
+    account: () => ({ id: 'fixture', channel, endpoint: '', key: '' }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const binding = () => host.snapshot().binding;
+  const create = { type: 'template', binding: binding(), name: '  Read project  ', instructions: 'Read tree\r\nSummarize.' };
+  await assert.rejects(host.action({ ...create, instructions: '/resume' }), /invalid-input/);
+  const [template] = (await host.action(create)).templates!;
+  assert.equal(template.name, 'Read project');
+  assert.equal(template.instructions, 'Read tree\nSummarize.');
+  const config = { type: 'pair', binding: binding(), name: 'fixture', preset: 'custom', model: 'step-5',
+    background: false, projects: [{ path: repo, alias: 'repo' }], builtins: [], customTemplates: [template.id],
+    templateRevisions: { [template.id]: template.revision } };
+  const [first] = (await host.action(config)).clients;
+  const read = async (client: typeof first) => unsealConnection(keyHelper, JSON.parse(await readFile(client.connection, 'utf8')));
+  const connection = await read(first);
+  assert.equal(await acpChannel(connection).checkDirectory(repo), template.id);
+  const old = host.snapshot().templates![0];
+  const edit = { ...create, ...old, instructions: 'Summarize the repository.' };
+  const [, second] = (await host.action(config)).clients;
+  await assert.rejects(host.action(edit), /stale/);
+  const edited = await host.action({ ...edit, affected: host.snapshot().templates![0].affected });
+  assert.equal(edited.templates![0].affected.length, 2);
+  assert.ok(edited.clients.every(c => c.authorizationRevision !== [first, second].find(p => p.id === c.id)?.authorizationRevision));
+  await assert.rejects(host.action(config), /stale/);
+  const proposal = await requestWorker(connection, { method: 'propose', key: 'name', name: 'ReadOnly',
+    instructions: 'Read files and summarize.' }) as { id: string };
+  await host.action({ type: 'profile', id: first.id, proposal: proposal.id, approve: true });
+  const discover = (conn = connection) => requestWorker(conn, { method: 'discover' }) as Promise<any>;
+  assert.ok((await discover()).workers.includes(proposal.id));
+  assert.ok(!(await discover(await read(second))).workers.includes(proposal.id));
+  const current = host.snapshot().clients[0];
+  const update = { ...config, type: 'authorization', id: current.id, revision: current.revision,
+    authorizationRevision: current.authorizationRevision, disabledProposals: [proposal.id],
+    templateRevisions: { [template.id]: edited.templates![0].revision } };
+  const { name: _name, preset: _preset, background: _background, ...authorization } = update;
+  await host.action(authorization);
+  assert.deepEqual((await discover()).workers, [template.id]);
+  await host.shutdown();
+  host = open();
+  await host.initialize();
+  assert.deepEqual((await discover()).workers, [template.id]);
+  await host.invalidate();
+  channel = 'api';
+  assert.deepEqual(host.snapshot().templates, []);
+  await assert.rejects(host.action({ ...config, binding: binding() }), /stale/);
 });
 
 test('upgrade blocks background launch and existing connections until rollback', {

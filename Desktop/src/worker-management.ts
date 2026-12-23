@@ -18,6 +18,16 @@ export interface WorkerProposal {
   id: string; key: string; name: string; instructions: string; revision: string;
   state: 'pending' | 'approved' | 'rejected';
 }
+export interface WorkerAuthorizationRef { id: string; revision: string; authorizationRevision: string }
+export interface WorkerTemplate {
+  id: string; revision: string; name: string; instructions: string; affected: WorkerAuthorizationRef[];
+}
+export type WorkerProjectAuthorization = { path: string; alias: string; isolated?: boolean; repairs?: boolean };
+export type WorkerAuthorization = {
+  model: string; routes?: string[]; poolDefault?: string; builtins?: WorkerBuiltin[];
+  customTemplates?: string[]; templateRevisions?: Record<string, string>; disabledProposals?: string[];
+  projects: WorkerProjectAuthorization[]; requestLimit?: number; dailyLimit?: number;
+};
 export const workerProjectLimit = 128;
 export const workerCreationLimit = 16;
 export interface WorkerCleanup { days: number; caller: boolean }
@@ -61,12 +71,15 @@ export type WorkerAction =
   | { type: 'profile'; id: string; proposal: string; approve: boolean }
   | { type: 'enable' | 'disable' }
   | { type: 'revoke-other-bindings'; confirmation: string }
-  | { type: 'pair'; dailyLimit?: number; routes?: string[]; poolDefault?: string; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; builtins?: WorkerBuiltin[]; projects: { path: string; alias: string; isolated?: boolean; repairs?: boolean }[]; model: string; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; requestLimit?: number; binding: string }
+  | ({ type: 'authorization'; binding: string } & WorkerAuthorizationRef & WorkerAuthorization)
+  | { type: 'template'; binding: string; id?: string; revision?: string; name: string; instructions: string; affected?: WorkerAuthorizationRef[] }
+  | ({ type: 'pair'; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
   | { type: 'protect-reply'; taskId: string; attemptId: string }
   | { type: 'revoke' | 'rotate' | 'test'; id: string };
 export interface WorkerManagementState {
   firstUse?: boolean;
   routes?: WorkerRoute[];
+  templates?: WorkerTemplate[];
   enabled: boolean;
   expiryFailure?: boolean;
   summaries: boolean;
@@ -81,11 +94,14 @@ export interface WorkerManagementState {
   clients: {
     id: string; name: string; preset: WorkerPreset; model: string; connection: string;
     routes?: WorkerRoute[];
+    routeIds?: string[];
     poolDefault?: string;
-    revision: string; appearance?: WorkerAppearance; policy?: WorkerPolicy;
+    revision: string; authorizationRevision?: string; appearance?: WorkerAppearance; policy?: WorkerPolicy;
+    customTemplates?: string[];
+    disabledProposals?: string[];
     createProjects?: boolean;
     retentionKey?: string;
-    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean }[];
+    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean; created?: boolean }[];
     listening: boolean; connected: boolean; dispatched: boolean; background: boolean;
     scratch: boolean;
     expireReplies: boolean;
@@ -100,6 +116,7 @@ export interface WorkerManagementState {
 }
 export type WorkerSource = 'daily' | 'external' | 'all';
 export interface WorkerRow {
+  authorizationStale?: true;
   connectionId?: string;
   avatarKey?: string;
   title?: string;

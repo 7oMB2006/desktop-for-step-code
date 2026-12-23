@@ -1404,6 +1404,11 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
 }, residentDaily || residentRequested ? receive => residentRuntime?.create(receive)
   ?? new RpcProcess(receive, 256 * 1024 * 1024, true) : undefined, {
+  windowsJobVerifier: releaseBound || dedicatedCandidate ? () => {
+    const path = join(runtimeRoot, 'windows-hook-job.exe');
+    if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('capability:release-unconfirmed');
+    return path;
+  } : undefined,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,

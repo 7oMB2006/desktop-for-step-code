@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { backgroundEnvironment, completionNotice, expectNotices } from './fixtures/background-environment';
+import { backgroundEnvironment, backgroundJobVerifier, completionNotice, expectNotices } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
@@ -30,6 +30,7 @@ test(`${process.platform} RPC without trusted stop observes independent service 
   const executable = mac ? process.env.DFSC_TEST_MACOS_TASK_NODE || process.execPath : process.execPath;
   const entry = join(profile, 'runtime', 'step', 'dist', 'bundle', 'step.js');
   const pool = new SessionRuntimes(() => {}, undefined, {
+    windowsJobVerifier: backgroundJobVerifier,
     backgroundAvailable: () => false,
     backgroundCommandsAvailable: () => true,
     idleLimit: () => 0,

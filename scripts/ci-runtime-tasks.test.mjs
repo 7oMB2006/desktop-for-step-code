@@ -8,6 +8,7 @@ test('dedicated task matrix selects real CLI and completion notices without inhe
   const runtime = 'runtime';
   const standalone = taskCase('standalone', runtime);
   assert.equal(standalone.env.DFSC_TEST_BACKGROUND_COMMAND_ENTRY, join(runtime, 'step/dist/bundle/step.js'));
+  assert.equal(standalone.env.DFSC_TEST_BACKGROUND_JOB_VERIFIER, join(runtime, 'windows-hook-job.exe'));
   assert.equal(standalone.env.DFSC_TEST_BACKGROUND_NOTICES, '1');
   assert.deepEqual(standalone.tests, ['tests/background-task-rpc.test.ts', 'tests/background-command-runtime.test.ts',
     'tests/background-task-macos-rpc.test.ts']);

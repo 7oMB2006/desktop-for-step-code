@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { backgroundEnvironment } from './fixtures/background-environment';
+import { backgroundEnvironment, backgroundJobVerifier } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
@@ -27,6 +27,7 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
   const workspace = join(profile, 'workspace');
   const entry = join(profile, 'runtime', 'step', 'dist', 'bundle', 'step.js');
   const pool = new SessionRuntimes(() => {}, undefined, {
+    windowsJobVerifier: backgroundJobVerifier,
     backgroundAvailable: () => false,
     backgroundCommandsAvailable: () => true,
     idleLimit: () => 0,

@@ -28,7 +28,10 @@ const evidence = {
 export function taskCase(name, runtime) {
   assert.ok(Object.hasOwn(cases, name), 'Unknown task case');
   const env = { DFSC_TEST_BACKGROUND_NOTICES: '1' };
-  if (name === 'standalone') env.DFSC_TEST_BACKGROUND_COMMAND_ENTRY = join(runtime, 'step/dist/bundle/step.js');
+  if (name === 'standalone') Object.assign(env, {
+    DFSC_TEST_BACKGROUND_COMMAND_ENTRY: join(runtime, 'step/dist/bundle/step.js'),
+    DFSC_TEST_BACKGROUND_JOB_VERIFIER: join(runtime, 'windows-hook-job.exe'),
+  });
   else Object.assign(env, {
     DFSC_TEST_TASK_RESOURCES_RUNTIME: runtime,
     DFSC_TEST_TASK_RESOURCES_CLI: '1',
@@ -67,7 +70,7 @@ async function main([mode, input, destination, ...extra]) {
   const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
   const node = join(runtime, 'node/node.exe');
   assert.equal(await sha256File(node), await sha256File(process.execPath));
-  for (const [file, key] of [['windows-resident-job.exe', 'windowsResidentJobSha256'],
+  for (const [file, key] of [['windows-hook-job.exe', 'windowsHookJobSha256'], ['windows-resident-job.exe', 'windowsResidentJobSha256'],
     ['windows-task-resources.exe', 'taskResourceHelperSha256']])
     assert.equal(await sha256File(join(runtime, file)), manifest[key]);
   const runtimeTreeSha256 = await sha256Tree(runtime);

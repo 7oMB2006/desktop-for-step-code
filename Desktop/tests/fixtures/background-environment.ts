@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { isolatedEnvironment } from '../../electron/runtime';
 
 export const expectNotices = process.env.DFSC_TEST_BACKGROUND_NOTICES === '1';
+export const backgroundJobVerifier = () => process.env.DFSC_TEST_BACKGROUND_JOB_VERIFIER;
 
 export function completionNotice(last: string, receipt: string, slot: number, seen: Set<number>) {
   if (!expectNotices || !last.includes('<background-command-notice')) return false;

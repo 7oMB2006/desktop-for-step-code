@@ -667,7 +667,8 @@ try {
   await sshTab.click();
   assert.deepEqual(await sshTab.evaluate(tab => [
     tab.previousElementSibling?.getAttribute('aria-label'), tab.nextElementSibling?.getAttribute('aria-label'),
-  ]), ['Built-in browser', 'Plugins']);
+    tab.nextElementSibling?.nextElementSibling?.getAttribute('aria-label'),
+  ]), ['Built-in browser', 'Integrations', 'Plugins']);
   await sshTab.locator('.ssh-folder-icon .lucide-globe').waitFor();
   await until(async () => await selectMenu('SSH host').inputValue() === stored.hosts[0].id,
     'the saved host selection to load after reopen');

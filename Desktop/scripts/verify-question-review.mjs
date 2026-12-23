@@ -121,6 +121,12 @@ try {
     if (approval) {
       const permission = page.locator('.permission-approval');
       await permission.waitFor();
+      const { requests: [request] } = await page.evaluate(() => window.desktop.snapshot());
+      const outsideWorkspace = /^Outside the workspace: (.+)$/m.exec(request.message ?? '')?.[1];
+      if (outsideWorkspace) {
+        const scope = permission.locator('.permission-approval-target').filter({ hasText: '工作区外路径' });
+        assert.equal(await scope.locator('code').textContent(), outsideWorkspace);
+      }
       await permission.getByRole('button', { name: '批准本次操作', exact: true }).click();
     }
     await dialog.waitFor({ timeout: 60000 });

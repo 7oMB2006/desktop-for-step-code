@@ -83,6 +83,40 @@ test('ordinary writes keep their complete structured parameters and English loca
   assert.match(result.reason, /permission settings/);
 });
 
+test('v030 approvals keep the outside-workspace path visible independently of recovered inputs', () => {
+  const path = 'C:\\Users\\Test User\\outside\\note.md';
+  const reason = 'write_file can modify the workspace or execute a command';
+  const r = request(`${reason}\nOutside the workspace: ${path}`, 'Approve', 'write_file');
+  const history = messages({ path: '../outside/note.md', content: 'fixture' }, callId, 'write_file');
+  const result = permissionApprovalPresentation(r, history, 'en', 'worker-1')!;
+  assert.equal(result.category, 'ordinary');
+  assert.equal(result.target, '../outside/note.md');
+  assert.equal(result.outsideWorkspace, path);
+  assert.equal(result.rawMessage, r.message);
+  assert.equal(permissionApprovalPresentation(r, [], 'zh', 'worker-1')!.outsideWorkspace, path);
+  const autoReason = 'write_file writes outside the workspace; explicit approval is required.';
+  const auto = request(`${autoReason}\nOutside the workspace: ${path}`, 'Approve', 'write_file');
+  assert.equal(permissionApprovalPresentation(auto, [], 'en')!.outsideWorkspace, path);
+  assert.equal(permissionApprovalPresentation(request(autoReason, 'Approve', 'write_file'), [], 'en'), undefined);
+  assert.equal(permissionApprovalPresentation(request(`Unknown reason\nOutside the workspace: ${path}`, 'Approve', 'write_file'), [], 'en'), undefined);
+  assert.equal(permissionApprovalPresentation(request(`${reason}\nOutside the workspace: ${path}\nUnknown detail`, 'Approve', 'write_file'), [], 'en'), undefined);
+});
+
+test('fused approvals separate the workspace notice from the verification command', () => {
+  const reason = 'write_file can modify the workspace or execute a command';
+  const command = 'printf checked\n\nprintf again';
+  const outside = '/outside/a, /outside/b';
+  const suffix = `\nOutside the workspace: ${outside}`;
+  const r = request(`${reason}\nthen_run: ${command}${suffix}`, 'Approve', 'write_file');
+  const review = permissionApprovalPresentation(r, [], 'en')!;
+  assert.equal(review.verificationCommand, command);
+  assert.equal(review.outsideWorkspace, outside);
+  const legacyInput = messages({ then_run: command + suffix }, callId, 'write_file');
+  const legacy = permissionApprovalPresentation(r, legacyInput, 'en', 'worker-1')!;
+  assert.equal(legacy.verificationCommand, command + suffix);
+  assert.equal(legacy.outsideWorkspace, undefined);
+});
+
 test('fused file approvals preserve the complete embedded command, including blank lines and redaction', () => {
   const command = 'printf checked\n\nprintf second\nAPI_KEY=private-value printf safe';
   for (const name of ['write_file', 'edit_file']) {

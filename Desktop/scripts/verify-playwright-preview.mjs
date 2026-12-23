@@ -226,6 +226,7 @@ verification: try {
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
+  let unacknowledgedRedirectSnapshot;
   backend = createServer(async (request, response) => {
     try {
       let data = '';
@@ -271,6 +272,17 @@ verification: try {
         assert.match(system, /If the user says they will submit, fill and verify, then stop without submitting/);
       }
       providerSteps.push([scenario, stage, last?.tool_call_id]);
+      // A provider retry can repeat the request before consuming its SSE reply.
+      // Replay only this final read-only snapshot, never a browser mutation.
+      if (scenario === 'sharedSubmit' && stage === 9 && pendingTools.has('pw-call-sharedSubmit-8')
+        && data === unacknowledgedRedirectSnapshot?.request) {
+        const reply = unacknowledgedRedirectSnapshot.reply;
+        unacknowledgedRedirectSnapshot = undefined;
+        console.log('Fixture repeated the exact post-redirect model request; returning the same read-only snapshot call once.');
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(reply);
+        return;
+      }
       if (scenario === 'stopped' && stage === 9) {
         for (const [index, label] of [[6, 'warnings'], [7, 'screenshot'], [8, 'network']]) {
           const id = `pw-call-stopped-${index}`;
@@ -323,8 +335,10 @@ verification: try {
           return { index, id, type: 'function', function: call };
         });
         stages[scenario] += count;
-        response.end(chunk({ tool_calls: calls })
-          + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+        const reply = chunk({ tool_calls: calls }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n';
+        if (scenario === 'sharedSubmit' && stage === 8 && operations[stage][0] === 'snapshot')
+          unacknowledgedRedirectSnapshot = { request: data, reply };
+        response.end(reply);
       };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       if (scenario === 'stopped' && stage === 1) { response.write(chunk({ role: 'assistant' })); afterStart = send; }
@@ -902,6 +916,7 @@ verification: try {
   resumeSubmit();
   await page.getByText('Fixture sharedSubmit verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('sharedSubmit:snapshot'), /Untouched/);
+  assert.deepEqual(submissions, [{ method: 'POST', body: { name: 'Agent submitted', choice: 'second' } }]);
   assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).getURL(), samePage), `${handoffOrigin}/?same-final`);
   assert.equal((await handoffState()).activeId, prefilled.activeId);
   assert.equal(await countApprovals(), shareApprovals);

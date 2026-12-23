@@ -592,7 +592,8 @@ try {
   await main.getByRole('button', { name: 'MiniChat', exact: true }).click();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat').showInactive());
   await mini.getByRole('button', { name: '停止此轮', exact: true }).click();
-  await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  await waitForSessionFixtureSnapshot(mini, snapshot => snapshot.runtimeId === runningBeforeMinimize.runtimeId
+    && snapshot.state?.isStreaming === false, 'MiniChat streaming stops before approval');
   // A genuine write-file approval remains pending when the mini window is hidden.
   await editor.fill('MINI-APPROVAL'); await editor.press('Enter');
   await mini.locator('.permission-approval').waitFor();
@@ -602,7 +603,11 @@ try {
   await main.getByRole('button', { name: 'MiniChat', exact: true }).click();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat').showInactive());
   await mini.locator('.permission-approval').getByRole('button', { name: '批准本次操作', exact: true }).click();
-  await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  const isApprovalWrite = message => message.role === 'toolResult' && message.toolCallId === 'mini-write';
+  const approved = await waitForSessionFixtureSnapshot(mini, snapshot =>
+    snapshot.runtimeId === pending.runtimeId && snapshot.state?.isStreaming === false
+      && snapshot.messages.some(isApprovalWrite), 'MiniChat approved write settles');
+  assert.equal(approved.messages.find(isApprovalWrite).isError, false, 'The approved tool call must actually succeed');
   assert.equal(await readFile(join(workspace, 'mini-approved.txt'), 'utf8'), 'Explicit MiniChat approval');
   assert.equal((await main.evaluate(() => window.desktop.snapshot())).requests.length, 0);
   // Independent reading survives reload; Return explicitly transfers it to main.

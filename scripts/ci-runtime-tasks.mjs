@@ -27,10 +27,10 @@ const evidence = {
 
 export function taskCase(name, runtime) {
   assert.ok(Object.hasOwn(cases, name), 'Unknown task case');
-  const env = { DFSC_TEST_BACKGROUND_NOTICES: '1' };
+  const env = { DFSC_TEST_BACKGROUND_NOTICES: '1',
+    DFSC_TEST_BACKGROUND_JOB_VERIFIER: join(runtime, 'windows-hook-job.exe') };
   if (name === 'standalone') Object.assign(env, {
     DFSC_TEST_BACKGROUND_COMMAND_ENTRY: join(runtime, 'step/dist/bundle/step.js'),
-    DFSC_TEST_BACKGROUND_JOB_VERIFIER: join(runtime, 'windows-hook-job.exe'),
   });
   else Object.assign(env, {
     DFSC_TEST_TASK_RESOURCES_RUNTIME: runtime,

@@ -430,7 +430,37 @@ try {
       await row.and(page.locator('[aria-current="page"]')).waitFor();
     } else await page.evaluate(id => window.desktop.navigateSession(id), tree.id);
     const selected = await waitForSessionFixtureSnapshot(page, state =>
-      state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`);
+      state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`).catch(async error => {
+      if (verifyRestart && !page.isClosed()) {
+        const navigation = await page.evaluate(async targetId => {
+          const status = document.querySelector('.session-reading-status')?.textContent ?? '';
+          const banner = document.querySelector('.app-error-banner');
+          const message = banner?.querySelector('.app-error-message')?.textContent ?? '';
+          const knownErrors = [
+            'Workspace operation in progress', 'Shared settings operation in progress', 'Undo in progress',
+            'Session navigation was cancelled', 'Conversation state changed; try again',
+            'This session history is unavailable', 'Session history identity changed',
+            'Window reloaded; retry the current action', 'Runtime timed out:', 'Runtime exited',
+            'Session runtime stopped during startup', 'Session operation cancelled',
+          ];
+          const snapshot = await window.desktop.snapshot();
+          return {
+            status: status.startsWith('Runtime disconnected') ? 'disconnected'
+              : status.startsWith('Connecting runtime') ? 'connecting' : status ? 'other' : 'absent',
+            busy: Boolean(document.querySelector('.session-navigation-pending[aria-busy="true"]')),
+            history: Boolean(document.querySelector('.session-reading-preview')),
+            unavailable: Boolean(document.querySelector('.session-reading-unavailable')),
+            runtimeCount: snapshot.runtimes.length,
+            targetPresent: snapshot.runtimes.some(runtime => runtime.sessionId === targetId),
+            targetSelected: snapshot.state?.sessionId === targetId,
+            error: banner?.getAttribute('data-kind') === 'workspace' ? 'workspace'
+              : banner ? knownErrors.find(known => message.includes(known)) ?? 'other' : 'absent',
+          };
+        }, tree.id).catch(() => ({ status: 'page-unavailable' }));
+        console.error('[v018-process] navigation diagnostic:', JSON.stringify(navigation));
+      }
+      throw error;
+    });
     assert.ok(selected.runtimeId);
     assert.equal(selected.runtimes.find(runtime => runtime.runtimeId === selected.runtimeId)?.cwd, workspace);
     return selected.runtimeId;

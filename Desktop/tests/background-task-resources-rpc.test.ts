@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { backgroundEnvironment, completionNotice, expectNotices } from './fixtures/background-environment';
+import { backgroundEnvironment, backgroundJobVerifier, completionNotice, expectNotices } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { ResidentRuntime } from '../electron/resident-runtime';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
@@ -38,6 +38,7 @@ test('real RPC task identity isolates sessions and stops only the selected proce
   const pool = new SessionRuntimes(() => {}, cli ? undefined : receive => resident.create(receive), {
     backgroundAvailable: () => false,
     backgroundCommandsAvailable: () => true,
+    windowsJobVerifier: backgroundJobVerifier,
     idleLimit: () => 0,
     stopResident: () => resident.stopEmpty(),
   });

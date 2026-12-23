@@ -17,6 +17,7 @@ test('dedicated task matrix selects real CLI and completion notices without inhe
     assert.deepEqual(tests, ['tests/background-task-resources-rpc.test.ts']);
     assert.deepEqual(env, {
       DFSC_TEST_BACKGROUND_NOTICES: '1', DFSC_TEST_TASK_RESOURCES_RUNTIME: runtime,
+      DFSC_TEST_BACKGROUND_JOB_VERIFIER: join(runtime, 'windows-hook-job.exe'),
       DFSC_TEST_TASK_RESOURCES_CLI: '1', DFSC_TEST_TASK_RESOURCES_FALLBACK: name === 'fallback' ? '1' : '0',
       DFSC_TEST_TASK_RESOURCES_CRASH: name === 'host' || name === 'keeper' ? name : '',
     });

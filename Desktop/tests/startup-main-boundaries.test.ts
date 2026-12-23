@@ -307,7 +307,7 @@ test('Darwin refuses resident startup before initializing the app or reading the
     'name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
 });
 
-test('background acceptance, Windows previews and the daily candidate skip the system toast probe; normal stock still requests notifications', () => {
+test('only stock and hosted source acceptance can probe native toasts outside background mode', () => {
   const expression = find(main, node => ts.isNewExpression(node)
     && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
   const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
@@ -317,14 +317,17 @@ test('background acceptance, Windows previews and the daily candidate skip the s
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
     'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance', 'dedicatedCandidate', 'releaseRehearsal', 'sourceRelease',
-    'releaseBound', 'requestedProfile',
+    'releaseBound', 'requestedProfile', 'acceptanceMode',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, background, source, release, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, source, release, mode, expected } of [
     { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', expected: [] },
+    { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', mode: 'isolated-ci', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, expected: ['probe', options] },
     { platform: 'win32', preview: false, request: false, source: true, testProfile: 'test', expected: [] },
+    { platform: 'win32', preview: false, request: false, source: true, testProfile: 'test', mode: 'isolated-ci', expected: ['probe', options] },
+    { platform: 'win32', preview: false, request: false, source: true, testProfile: 'test', mode: 'background', background: true, expected: [] },
     { platform: 'win32', preview: false, request: false, background: true, expected: [] },
     { platform: 'win32', preview: true, request: false, expected: [] },
     { platform: 'win32', preview: true, request: true, expected: [] },
@@ -341,7 +344,7 @@ test('background acceptance, Windows previews and the daily candidate skip the s
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
       { isPackaged: !source }, (...parts: string[]) => parts.join('/'), (path: string) => path, background, false, false, source,
-      release || source, testProfile)(options);
+      release || source, testProfile, mode ?? 'gui')(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }

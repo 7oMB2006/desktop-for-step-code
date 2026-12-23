@@ -470,7 +470,7 @@ test('Hooks and Cron reject same-commit previews and require explicit background
     for (const env of [{}, { ...exe, DESKTOP_ACCEPTANCE_MODE: 'foreground' }, { ...exe, DESKTOP_VERIFY_RUNTIME: root }])
       assert.match(probe(flag, env).stderr, /packaged background runtime candidate/);
     if (process.platform === 'win32' && process.arch === 'x64')
-      assert.match(probe(flag, exe).stderr, /ae5bfddb/, 'A commit without the reviewed patched tree is insufficient');
+      assert.match(probe(flag, exe).stderr, new RegExp(candidate.tree), 'A commit without the reviewed patched tree is insufficient');
   } finally { await removeTestProfile(root); }
 });
 

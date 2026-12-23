@@ -1533,8 +1533,11 @@ const notifications = new DesktopNotifications({
   workers: () => runtimes.workers,
   foreground: isForegroundSession,
   create: options => {
-    // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
-    if (backgroundAcceptance || isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
+    // Probing Windows toasts registers shell state. Only hosted source CI exercises
+    // it from an isolated profile, using the isolated shell identity above.
+    const hostedSourceAcceptance = sourceRelease && acceptanceMode === 'isolated-ci';
+    if (backgroundAcceptance || (isolatedWindowsShell && !hostedSourceAcceptance) || residentDaily
+      || !Notification.isSupported()) return undefined;
     return new Notification(process.platform === 'win32' ? options : {
       ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
     });

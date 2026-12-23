@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { candidateRuntimeBaseline, defaultRuntimeBaseline, readRuntimeBaseline, rollbackRuntimeBaseline, windowsReleaseBaseline } from '../Desktop/scripts/runtime-baseline.mjs';
 import inventory from './ci-windows-upstream.json' with { type: 'json' };
@@ -89,7 +90,13 @@ export async function runWindowsUpstream(source, output, baseline, stage) {
   };
   verify();
   await mkdir(output);
-  const home = await mkdtemp(join(output, 'home-'));
+  // A fixture under the Desktop repo inherits its writable Git worktree root.
+  const scratch = await realpath(tmpdir());
+  const gitRoot = resolve(import.meta.dirname, '..');
+  const scratchRelative = relative(gitRoot, scratch);
+  assert.ok(isAbsolute(scratchRelative) || scratchRelative === '..' || scratchRelative.startsWith(`..${sep}`),
+    'Upstream test profiles must be outside the Desktop repository');
+  const home = await mkdtemp(join(scratch, 'dfsc-upstream-home-'));
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles.*|programw6432|processor_architecture)$/i.test(key))),
     HOME: home, USERPROFILE: home, APPDATA: join(home, 'Roaming'), LOCALAPPDATA: join(home, 'Local'),

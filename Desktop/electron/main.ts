@@ -381,7 +381,7 @@ const testUserData = (() => {
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
     return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
-    ]);
+    ], { allowParentAlias: releaseBound && !releaseRehearsal && !developmentSource });
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);

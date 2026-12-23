@@ -74,7 +74,8 @@ test('permission management only accepts current projected targets, separates pr
   const owner = { pluginId: scope.pluginId, instance: scope.instance, fingerprint: scope.fingerprint };
   let cleared = 0;
   const options = { account: { id: scope.accountId, channel: 'plan' as const, region: 'cn' as const },
-    workspace: scope.workspace, shared: true, current: valid, clear: async () => { cleared++; }, invalidate() {} };
+    workspace: scope.workspace, shared: true, current: valid, clear: async () => { cleared++; },
+    clearBackground: async () => assert.fail('No wallpaper permission'), invalidate() {} };
   const request = (input: Parameters<typeof permissionPanel>[0]) => permissionPanel(input, owner, pkg, undefined, policies, options);
   const first = await request({ ref: 'fixture', action: 'read' });
   assert.deepEqual([...new Set(first.rows.map(row => row.entry))].sort(), ['managed:webui', 'static:webui']);
@@ -92,6 +93,26 @@ test('permission management only accepts current projected targets, separates pr
   const revoked = await request({ ref: 'fixture', revision: reset.revision, action: 'revoke' });
   assert.equal(revoked.rows.some(r => r.decision), false);
   assert.equal(revoked.usage.limits.requests, 3);
+});
+
+test('wallpaper memory is clearable without a model grant or frontend storage declaration', async t => {
+  const { policies } = await fixture(t);
+  for (const mixed of [false, true]) {
+    const pkg: PluginPackage = { ref: 'fixture', provenance: 'recorded', documentation: {}, tutorials: [], links: [],
+      warnings: [], webui: { port: 3100, path: '/', guide: 'guide.md', auth: 'local-ticket-v1', managedEntry: 'entry.js',
+        host: { version: 1, permissions: ['appearance.background.apply'], storage: mixed ? ['plugin'] : undefined } } };
+    const events: string[] = [];
+    const options = { workspace: scope.workspace, shared: mixed, current: valid,
+      account: mixed ? { id: scope.accountId, channel: 'plan' as const, region: 'cn' as const } : undefined,
+      clear: async () => { events.push('storage'); }, clearBackground: async () => { events.push('wallpaper'); },
+      invalidate: () => { events.push('invalidate'); } };
+    const state = await permissionPanel({ ref: 'fixture', action: 'read' }, scope, pkg, undefined, policies, options);
+    assert.deepEqual(state.rows, []);
+    assert.equal(state.backgroundAdjustments, true);
+    assert.equal(state.storage, mixed);
+    await permissionPanel({ ref: 'fixture', action: 'clear', revision: state.revision }, scope, pkg, undefined, policies, options);
+    assert.deepEqual(events, mixed ? ['invalidate', 'storage', 'wallpaper'] : ['wallpaper']);
+  }
 });
 
 test('concurrent single-use asks are not shared; revocation invalidates pending approval', async t => {

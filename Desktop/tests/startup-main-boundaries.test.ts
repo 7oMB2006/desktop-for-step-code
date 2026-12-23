@@ -219,6 +219,23 @@ test('main-window activation keeps ordinary GUI behavior and does nothing in bac
   assert.deepEqual(calls, ['restore', 'show', 'focus']);
 });
 
+test('quit tracing stays opt-in in background and legacy no-focus fixtures, never ordinary GUI', () => {
+  const declarations = ['backgroundAcceptance', 'legacyNoFocus', 'noAcceptanceFocus', 'traceFixtureQuit']
+    .map(name => find(main, node => ts.isVariableDeclaration(node) && node.name.getText(main) === name).getText(main));
+  const enabled = new Function('acceptanceMode', 'process',
+    javascript(`const ${declarations.join(', ')}; return traceFixtureQuit;`));
+  const check = (env: NodeJS.ProcessEnv) => enabled(desktopAcceptanceMode(env, 'fixture'), { env });
+  const profile = { DESKTOP_TEST_USER_DATA: 'fixture' };
+  const ci = { ...profile, DESKTOP_ACCEPTANCE_MODE: 'isolated-ci', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' };
+  const trace = { CI_DFSC_QUIT_TRACE: '1' };
+  const noFocus = { DESKTOP_TEST_NO_FOCUS: '1' };
+  assert.equal(check({ ...trace, ...noFocus }), false);
+  assert.equal(check(profile), false);
+  assert.equal(check({ ...profile, ...trace }), true);
+  assert.equal(check({ ...ci, ...trace }), false);
+  assert.equal(check({ ...ci, ...trace, ...noFocus }), true);
+});
+
 for (const method of ['cloneSession', 'branchSession']) {
   test(`actual main ${method} copies Workflow bindings from authoritative history even when the UI snapshot is empty`, async () => {
     const clause = find(main, node => ts.isCaseClause(node)

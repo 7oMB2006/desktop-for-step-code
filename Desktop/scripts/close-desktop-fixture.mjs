@@ -66,25 +66,61 @@ export function releaseExitedFixturePipes(app) {
 export async function closeDesktopFixtureAndWait(app, timeout = 30000) {
   const child = app.process();
   const context = app.context();
+  const trace = process.env.CI_DFSC_QUIT_TRACE === '1';
+  const callsite = trace ? new Error('Fixture shutdown requested here') : undefined;
+  let fixtureStage = 'starting';
+  let hostStage = 'not-observed';
+  let partialLine = '';
+  const onHostTrace = chunk => {
+    const lines = (partialLine + chunk.toString()).split(/\r?\n/);
+    partialLine = lines.pop();
+    // Do not retain or print unrelated application stderr.
+    if (partialLine.length > 64) partialLine = '!';
+    for (const line of lines) {
+      const match = /^DFSC fixture quit stage: ([a-z-]{1,32})$/.exec(line);
+      if (!match) continue;
+      if (match[1] !== 'failed') hostStage = match[1];
+      console.error(line);
+    }
+  };
+  if (trace) child.stderr?.on('data', onHostTrace);
+  let contextFinished = false;
+  let launcherFinished = child.exitCode !== null;
+  let controllerFinished = false;
   let onContextClose;
   const contextClosed = new Promise(resolve => {
-    onContextClose = resolve;
+    onContextClose = () => { contextFinished = true; resolve(); };
     context.once('close', onContextClose);
   });
   let onExit;
   const exited = new Promise(resolve => {
-    if (child.exitCode !== null) resolve();
-    else { onExit = resolve; child.once('exit', onExit); }
+    if (launcherFinished) resolve();
+    else {
+      onExit = () => { launcherFinished = true; resolve(); };
+      child.once('exit', onExit);
+    }
   });
   let timer;
+  let timeoutMessage;
   try {
     await Promise.race([
-      Promise.all([closeDesktopFixture(app), exited, contextClosed]),
+      Promise.all([closeDesktopFixture(app, stage => { fixtureStage = stage; })
+        .then(() => { controllerFinished = true; }), exited, contextClosed]),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Fixture shutdown timed out after ${timeout}ms`)), timeout);
+        timer = setTimeout(() => {
+          timeoutMessage = `Fixture shutdown timed out after ${timeout}ms `
+            + `(controllerClosed=${controllerFinished}, launcherExited=${launcherFinished}, contextClosed=${contextFinished}, `
+            + `fixtureStage=${fixtureStage}, hostStage=${hostStage})`;
+          reject(new Error(timeoutMessage));
+        }, timeout);
       }),
     ]);
+  } catch (error) {
+    // The market verifier may make another close attempt in its finally block.
+    if (callsite) console.error(timeoutMessage ?? `Fixture shutdown failed (${fixtureStage}, ${hostStage})`, callsite.stack);
+    throw error;
   } finally {
+    if (trace) child.stderr?.off('data', onHostTrace);
     clearTimeout(timer);
     context.off('close', onContextClose);
     if (onExit) child.off('exit', onExit);
@@ -92,7 +128,8 @@ export async function closeDesktopFixtureAndWait(app, timeout = 30000) {
 }
 
 // Isolated fixtures must still exercise orderly shutdown and flush their saved state.
-export async function closeDesktopFixture(app) {
+export async function closeDesktopFixture(app, onStage = () => {}) {
+  onStage('inspector');
   const inspector = process.platform === 'win32' && typeof app.evaluate === 'function'
     ? await app.evaluate(({ app }) => ({ pid: process.pid, debugPort: process.debugPort,
       userData: app.getPath('userData') })).catch(() => undefined) : undefined;
@@ -102,6 +139,7 @@ export async function closeDesktopFixture(app) {
   }
   const disposeInspector = inspector ? releaseExitedFixtureInspector(app, inspector) : () => {};
   const pages = app.windows();
+  onStage('quit-review-setup');
   for (const page of pages) {
     await page.evaluate(() => {
       if (!window.desktop) return;
@@ -117,6 +155,7 @@ export async function closeDesktopFixture(app) {
     }).catch(() => {});
   }
   const dispose = releaseExitedFixturePipes(app);
+  onStage('app-close');
   try { await app.close(); }
   finally { dispose(); disposeInspector(); }
 }

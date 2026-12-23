@@ -1,6 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { desktopCommand, desktopCommands, isStatusCommand } from '../src/composer-commands';
+import { desktopCommand, desktopCommands, discoveryToken, insertSkill, isStatusCommand, skillMatches } from '../src/composer-commands';
+
+test('dollar completion searches only skills and keeps shell, costs and existing commands intact', () => {
+  for (const text of ['$100', '$PATH', '${env}', 'x$review', 'echo $$', '/skill:test $', '/status $']) {
+    assert.equal(discoveryToken(text, text.length), null, text);
+  }
+  assert.equal(discoveryToken('/rev', 4)?.mode, '/');
+  assert.equal(discoveryToken('@', 1)?.mode, '@');
+  assert.equal(discoveryToken('$', 1)?.mode, '$');
+  const skill = { source: 'skill', name: 'skill:frontend-design', description: '设计界面' };
+  assert.ok(skillMatches(skill, 'fdes'));
+  assert.ok(skillMatches(skill, '界面'));
+  assert.ok(!skillMatches({ ...skill, source: 'prompt' }, ''));
+  assert.ok(!skillMatches(skill, 'xyz'));
+  const input = '帮我用$fdes 改首页';
+  const token = discoveryToken(input, 8)!;
+  assert.equal(token.query, 'fdes');
+  const prefix = '/skill:frontend-design';
+  assert.deepEqual(insertSkill(input, token.start, token.end, prefix),
+    { text: `${prefix} 帮我用 改首页`, caret: prefix.length + 4 });
+  assert.equal(insertSkill('use $f now', 4, 6, prefix).text, `${prefix} use now`);
+});
 
 test('Desktop discovers the pinned core CLM commands absent from upstream get_commands', () => {
   const original = [{ name: 'goal', source: 'extension' }, { name: 'daily', source: 'prompt' },

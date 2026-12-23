@@ -1,0 +1,177 @@
+.git-history {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+.git-history :is(h3, p, ul) {
+  margin: 0;
+}
+.git-history-toolbar,
+.git-history-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.git-history-toolbar button[aria-pressed="true"],
+.git-history-list button[aria-pressed="true"] {
+  background: var(--control-bg, var(--surface));
+  border-color: var(--primary);
+}
+.git-history-viewport {
+  min-width: 0;
+  max-height: clamp(282px, 45dvh, 438px);
+  padding: 4px 12px 10px;
+  overflow: auto;
+  scrollbar-width: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.git-history-viewport[data-pannable] {
+  cursor: grab;
+  user-select: none;
+}
+.git-history-viewport[data-panning],
+.git-history-viewport[data-panning] * {
+  cursor: grabbing;
+}
+.git-history-graph {
+  --git-lane-main: var(--primary);
+  --git-lane-1: #2563a7;
+  --git-lane-2: #28734e;
+  --git-lane-3: #905318;
+  --git-lane-4: #7845a5;
+  --git-lane-5: #11737d;
+  position: relative;
+}
+:root[data-theme="dark"] .git-history-graph {
+  --git-lane-1: #82b7f3;
+  --git-lane-2: #70cea0;
+  --git-lane-3: #e4a469;
+  --git-lane-4: #bc9ae7;
+  --git-lane-5: #76ced7;
+}
+.git-history-graph [data-lane-color="0"] { --git-lane: var(--git-lane-main); }
+.git-history-graph [data-lane-color="1"] { --git-lane: var(--git-lane-1); }
+.git-history-graph [data-lane-color="2"] { --git-lane: var(--git-lane-2); }
+.git-history-graph [data-lane-color="3"] { --git-lane: var(--git-lane-3); }
+.git-history-graph [data-lane-color="4"] { --git-lane: var(--git-lane-4); }
+.git-history-graph [data-lane-color="5"] { --git-lane: var(--git-lane-5); }
+.git-history-graph svg {
+  position: absolute;
+  inset: 0;
+  fill: none;
+  pointer-events: none;
+}
+.git-history-graph path {
+  stroke: var(--git-lane, var(--muted));
+  stroke-width: 2px;
+}
+.git-history-graph :is(.is-boundary, .is-worktree) {
+  stroke-dasharray: 2 3;
+}
+.git-history-node {
+  position: absolute;
+  transform: translate(-50%, -12px);
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 4px;
+  row-gap: 3px;
+  line-height: 16px;
+  width: 132px;
+  padding: 3px 1px;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  text-align: center;
+}
+.git-history-node > .git-history-marker {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--git-lane, var(--muted));
+  border-radius: 50%;
+  background: var(--bg);
+}
+.git-history-node[aria-pressed="true"] > .git-history-marker {
+  background: var(--git-lane);
+}
+.git-history-node[aria-current="location"] {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.git-history-node[aria-current="location"] > code {
+  grid-column: 2;
+}
+.git-history-node[aria-current="location"] > :is(.git-history-marker, .git-history-node-ref) {
+  grid-column: 1 / -1;
+}
+.git-history-node > .git-history-head {
+  align-self: center;
+  justify-self: start;
+  padding-inline: 3px;
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 9px;
+  line-height: 14px;
+  font-weight: 600;
+}
+.git-history-node :is(code, bdi) {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 2px;
+  background: var(--bg);
+}
+.git-history-node > .git-history-node-ref {
+  color: var(--git-lane);
+}
+.git-history-worktree {
+  color: var(--muted);
+}
+.git-history-worktree > .git-history-marker {
+  border-style: dashed;
+}
+.git-history-list,
+.git-history-files,
+.git-history-refs {
+  list-style: none;
+  padding: 4px;
+  max-height: 280px;
+  overflow: auto;
+}
+.git-history-list > li,
+.git-history-files > li {
+  padding-block: 2px;
+}
+.git-history-list button,
+.git-history-files button {
+  max-width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.git-history-list small {
+  display: inline-block;
+  padding-inline: 4px;
+}
+.git-history-details {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.git-history-details label {
+  display: grid;
+  gap: 5px;
+  padding-inline: 4px;
+}
+.git-history-refs > li {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: baseline;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}

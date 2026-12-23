@@ -295,7 +295,19 @@ try {
   assert.match(await installConfirmation.innerText(), /fixture-market.*example/s);
   assert.match(await installConfirmation.innerText(), /不提供恶意插件沙箱/);
   await installConfirmation.getByRole('button', { name: '安装插件', exact: true }).click();
-  await page.getByRole('heading', { name: 'Example plugin', exact: true }).waitFor();
+  const installedManifest = join(profile, 'step-runtime', 'plugins', 'example', 'step.plugin.json');
+  try {
+    await page.getByRole('heading', { name: 'Example plugin', exact: true }).waitFor();
+    assert.equal(JSON.parse(await readFile(installedManifest, 'utf8')).id, 'example');
+  } catch (error) {
+    // Plugin messages collapse before the locator timeout. Inspect the retained error, not just visible alerts.
+    console.error('Example installation:', {
+      manifestPresent: await readFile(installedManifest).then(() => true, () => false),
+      pending: await page.locator('.pc-catalog-scroll[aria-busy=true]').count() > 0,
+      errors: await page.locator('.pc-messages-popover .cap-error').allTextContents(),
+    });
+    throw error;
+  }
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
   await page.getByRole('tab', { name: /^已安装/ }).click();
   const examplePanel = page.locator('.pc-plugin-row').filter({ hasText: 'Example plugin' });

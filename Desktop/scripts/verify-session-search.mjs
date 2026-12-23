@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { outlineWidthsAtScale } from './assert-focus-visible.mjs';
+import { clickWithSessionSearchDiagnostics } from './session-search-click-diagnostics.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-search-')));
 const project = join(profile, 'project');
@@ -136,12 +137,15 @@ try {
   await search.fill('登录');
   assert.equal(await rowIds().then(ids => ids.length), 2);
   const alpha = tree.locator('[data-reorder-id="search-alpha"] > button').first();
-  const openLabelMenu = async () => {
+  const openLabelMenu = async (trace) => {
     // Search expands the filtered group; a pending tree scroll dismisses its menu.
     await settleLayout(alpha);
     await alpha.scrollIntoViewIfNeeded();
     await settleLayout(alpha);
-    await alpha.click({ button: 'right' });
+    if (trace) {
+      trace.mark('right-click');
+      await clickWithSessionSearchDiagnostics(page, () => alpha.click({ button: 'right' }), trace.timeline);
+    } else await alpha.click({ button: 'right' });
     await labelMenu.waitFor();
   };
   const titleX = () => alpha.locator(':scope > span').first().evaluate(text => text.getBoundingClientRect().x);
@@ -266,27 +270,42 @@ try {
   assert.deepEqual(storedLabels.bySession['search-alpha'], ['resume', 'status-yellow', custom.id]);
   phase = 'bounded label popovers';
   for (const [theme, width] of [['light', 1200], ['dark', 600]]) {
+    const timeline = width < 760 && process.platform === 'darwin' && executablePath ? [] : null;
+    const started = performance.now();
+    const mark = step => timeline?.push([step, Math.round(performance.now() - started)]);
+    mark('resize');
     const size = await app.evaluate(({ BrowserWindow }, width) => {
       const window = BrowserWindow.getAllWindows()[0];
       window.setSize(width, 660);
       return window.getContentSize();
     }, width);
     await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, size);
+    mark('viewport-ready');
     await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
     await page.locator(`:root[data-theme="${theme}"]`).waitFor();
+    mark('theme-ready');
     if (width < 760) {
       await page.waitForFunction(() => document.querySelector('.app')?.classList.contains('sidebar-compact'));
+      mark('compact-ready');
       const toggle = page.locator('.window-sidebar-toggle');
-      if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+      if (await toggle.getAttribute('aria-expanded') === 'false') {
+        mark('sidebar-toggle');
+        await toggle.click();
+        mark('sidebar-toggle-returned');
+      } else mark('sidebar-toggle-not-needed');
     }
     // Native resize can change the sidebar mode before its entrance finishes.
     await settleLayout(searchToggle);
+    mark('search-toggle');
     await searchToggle.click();
+    mark('search-toggle-returned');
     await search.fill('修复登录');
+    mark('query-filled');
     await page.waitForFunction(() => {
       const rows = document.querySelectorAll('.workspace-tree .session-row');
       return rows.length === 1 && rows[0].getAttribute('data-reorder-id') === 'search-alpha';
     });
+    mark('target-found');
     if (width < 760) {
       const toggle = page.locator('.window-sidebar-toggle');
       const sidebar = page.locator('.sidebar');
@@ -295,7 +314,7 @@ try {
       assert.equal(await sidebar.evaluate(element => element.inert), true);
       await toggle.click();
     }
-    await openLabelMenu();
+    await openLabelMenu(timeline ? { timeline, mark } : undefined);
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();

@@ -42,6 +42,7 @@ input.on('line', line => {
       if (shuttingDown) throw new CapabilityError('operation-denied');
       active = new AbortController();
       const data = request.type === 'catalog' ? await manager.catalog()
+        : request.type === 'draft-skills' ? await manager.draftSkills()
         : request.type === 'skill-detail' ? await manager.skillDetail(request.skillId)
         : request.type === 'skill-file' ? await manager.skillFile(request.skillId, request.fileId)
         : request.type === 'skill-migration-scan' ? await manager.scanSkillMigration(request.path)
@@ -49,6 +50,7 @@ input.on('line', line => {
         : request.type === 'skill-migration-file' ? await manager.fileSkillMigration(request.path, request.fingerprint, request.file)
         : request.type === 'skill-migration-apply' ? await manager.applySkillMigration(request.items)
         : request.type === 'desktop-catalog' ? await manager.desktopCatalog()
+        : request.type === 'github-installation' ? await manager.githubInstallation()
         : request.type === 'host-descriptor' ? await manager.hostDescriptor(request.input)
         : request.type === 'target-catalog' ? await manager.targetCatalog(request.input)
         : request.type === 'initialize' ? await manager.initialize()

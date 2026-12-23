@@ -15,7 +15,7 @@ import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { WorkerHubIcon, WorkerNavigationEntry, WorkerWorkbench } from './WorkerWorkbench';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
+import { BarChart3, Blocks, GitPullRequest, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
 import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNativePanelOverlap } from './native-viewport';
@@ -32,7 +32,8 @@ import { reviewActive, reviewErrorText } from './completion-review';
 import { planExecutionResponses } from './plan-execution';
 import { PlanExecution } from './PlanExecution';
 import { PlanReview } from './PlanReview';
-import { ClipboardCheck, SlidersHorizontal } from 'lucide-react';
+import { ClipboardCheck, GitFork, SlidersHorizontal } from 'lucide-react';
+import { TaskWorktreeManager } from './TaskWorktreeManager';
 import { QuestionReview } from './QuestionReview';
 import { QuestionContext } from './QuestionTool';
 import { questionnaire, type QuestionDraft } from './questionnaire';
@@ -129,6 +130,17 @@ import { LiveTurnChanges } from './LiveTurnChanges';
 import { QueuePreview } from './QueuePreview';
 import { ComposerContextBar, ComposerPreparationStatus } from './ComposerContextBar';
 import { ReviewPanel } from './ReviewPanel';
+import { GitWorkbenchPanel } from './GitWorkbenchPanel';
+import { GitHistory, GitHistoryGitHubLabel } from './GitHistory';
+import { GitPreferencesSettings } from './GitPreferencesSettings';
+import { gitTemplateDefaults, gitTemplatesFor } from './git-preferences';
+import { GitHubMark, useGitHubStatus } from './github-workspace-ui';
+import { Collaboration, IntegrationSettings } from './Collaboration';
+import type { GitHubWorkspaceTarget } from './GitHubWorkspace';
+import { GitHubBranchPanel } from './GitHubBranchPanel';
+import type { GitHubScope } from './github-contract';
+import type { GitRepositoryGuidance, GitWorkbenchScope } from './git-workbench-scope';
+import type { DraftWorkspaceTarget, RepositoryWorkbenchStatus } from './contracts';
 import { SummaryBoard } from './SummaryBoard';
 import { AccountSettings, ProviderIcon, StepPlatformIcon } from './AccountSettings';
 import { ProviderSettings } from './ProviderSettings';
@@ -141,7 +153,7 @@ import { PluginCenter } from './PluginCenter';
 import { PluginActionGroup, PluginShortcutIcon } from './PluginActionGroup';
 import { PluginSidebarPanel } from './PluginSidebarPanel';
 import { RightRailCustomization, type RightRailCustomizationItem } from './RightRailCustomization';
-import { moveRightRailItem, normalizeRightRailLayout, rightRailPluginEntries, rightRailPluginKey, toggleRightRailItem, visibleRightRailItems,
+import { moveRightRailItem, normalizeRightRailLayout, rightRailPluginEntries, rightRailPluginKey, toggleRightRailItem, visibleRightRailItems, workerRailItem,
   resetBuiltins, type RightRailBuiltin, type RightRailLayout, type RightRailPluginEntry } from './right-rail-preferences';
 import { PluginWorkspace } from './PluginWorkspace';
 import { PluginWindowApp } from './PluginWindowApp';
@@ -151,6 +163,7 @@ import './plugin-surfaces.css';
 import { capabilityCommand, type CapabilityTarget } from './capability-command';
 import { MigrationSettings } from './MigrationSettings';
 import { NewSession } from './NewSession';
+import { ComposerWorkspace } from './ComposerWorkspace';
 import { TaskWorkspaceDetails } from './TaskWorkspaceDetails';
 import { FirstRun } from './FirstRun';
 import { useAppUpdates } from './AppUpdates';
@@ -207,6 +220,7 @@ import { CronManager } from './CronManager';
 import { SidebarTaskActions } from './ScheduledTasks';
 import { SitesWorkbench } from './SitesWorkbench';
 import { IconButton } from './IconButton';
+import { useQuickCommands } from './QuickCommands';
 import { SessionLabelContext } from './SessionLabelContext';
 import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds } from './session-labels';
 import { EstimateRules } from './EstimateRules';
@@ -216,7 +230,7 @@ import type { QuitReviewState } from './quit-confirmation';
 const bridge = window.desktop;
 const isMini = bridge?.surface === 'mini';
 document.documentElement.dataset.windowSurface = bridge?.surface ?? 'main';
-type UtilityView = 'usage' | 'tasks' | 'device-storage';
+type UtilityView = 'usage' | 'tasks' | 'device-storage' | { project: string; trigger?: HTMLElement };
 registerPluginThemes(window.desktopTheme?.themePacks ?? []);
 // Seed the placeholder with the main-process-resolved theme so the first React
 // write matches the bootstrap instead of flipping to a system guess before the
@@ -524,6 +538,11 @@ function App() {
   const [storageFocusRequest, setStorageFocusRequest] = useState(0);
   const [storageLedger, setStorageLedger] = useState(false);
   const utilityViewOpen = utilityView !== null;
+  const worktreeView = utilityView && typeof utilityView === 'object' ? utilityView : null;
+  useEffect(() => {
+    if (worktreeView && !data.preferences.workspaces.some(path => workspaceKey(path) === workspaceKey(worktreeView.project)))
+      setUtilityView(null);
+  }, [worktreeView, data.preferences.workspaces]);
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteView, setRemoteOpen] = useState<boolean | 'workers' | { taskId: string; binding: string }>(false);
   const remoteOpen = Boolean(remoteView);
@@ -573,11 +592,15 @@ function App() {
     return () => { live = false; void bridge.workerNative({ ...ref, open: false }).catch(() => {}); };
   }, [workerBrowserOpen, workerOwner, collaboration?.binding, workerRow?.attemptId, bridge]);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
+  const [pluginPage, setPluginsOpen] = useState<boolean | GitHubWorkspaceTarget>(false);
+  const pluginsOpen = Boolean(pluginPage);
+  const githubTarget = typeof pluginPage === 'object' ? pluginPage : undefined;
   const workersAvailable = !isMini && bridge?.platform === 'win32';
   const [workerReviewRequest, setWorkerReviewRequest] = useState(0);
-  const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
+  const [githubWorkbenchRemote, setGitHubWorkbenchRemote] = useState<GitHubScope>();
+  const [githubWorkbenchVersion, setGitHubWorkbenchVersion] = useState(0);
   const [railPlugins, setRailPlugins] = useState<RightRailPluginEntry[]>([]);
   const [railConfigOpen, setRailConfigOpen] = useState(false);
   const [editedRailLayout, setEditedRailLayout] = useState<RightRailLayout>();
@@ -625,6 +648,8 @@ function App() {
   const globalInstructionsEditor = useGlobalInstructionsEditor(bridge, settingsOpen && tab === 'instructions');
   const [capabilityTarget, setCapabilityTarget] = useState<CapabilityTarget>();
   const [capabilityRevision, setCapabilityRevision] = useState(0);
+  const { status: githubStatus, refresh: refreshGitHubStatus, revision: githubCatalogRevision } = useGitHubStatus(bridge, !isMini, capabilityRevision);
+  const githubWorkbenchKey = `${githubCatalogRevision}:${githubWorkbenchVersion}`;
   const [details, setDetails] = useState('');
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
   const [feedbackTarget, setFeedbackTarget] = useState<{ runtimeId: string; sessionId: string } | null>(null);
@@ -640,8 +665,67 @@ function App() {
   const [liveChangesOpen, setLiveChangesOpen] = useState(false);
   type ContextView = 'context' | 'status' | 'clm';
   type RememberedRightPanel = 'auto' | 'turns' | 'summary' | 'browser' | 'plugin-sidebar' | ContextView | null;
-  type RightPanel = RememberedRightPanel | 'review' | 'terminal' | 'file' | 'subagent' | 'btw';
+  type RightPanel = RememberedRightPanel | 'git' | 'review' | 'terminal' | 'file' | 'subagent' | 'btw';
   const panelOwner = composerKey(composerOwner(data));
+  const [gitProject, setGitProject] = useState<string>();
+  const [gitGuidance, setGitGuidance] = useState<{ key: string; value: GitRepositoryGuidance }>();
+  const [collaborationProvider, setCollaborationProvider] = useState<'github' | 'gitlab'>();
+  const [collaborationBusy, setCollaborationBusy] = useState(false);
+  const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number; grouped?: boolean; hosting?: 'github' | 'gitlab' }>>(() => new Map());
+  const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
+  const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
+  const activeGitProject = !data.independent && selectedProject
+    ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(selectedProject))
+    : undefined;
+  const linkedDraft = data.draftWorkspaceTarget?.kind === 'existing' ? data.draftWorkspaceTarget : undefined;
+  const linkedSession = data.state?.sessionId ? data.preferences.workspaceSessionWorktrees?.[data.state.sessionId] : undefined;
+  const sessionGitPath = data.taskWorkspace?.path ?? linkedSession?.path;
+  const railGitPath = linkedDraft ? undefined : sessionGitPath ?? activeGitProject;
+  const railGitScope = useMemo<GitWorkbenchScope | undefined>(() => linkedDraft ? undefined : sessionGitPath
+    ? data.runtimeId && !data.draftId ? { kind: 'session', runtimeId: data.runtimeId } : undefined
+    : activeGitProject ? { kind: 'project', path: activeGitProject } : undefined,
+  [activeGitProject, sessionGitPath, linkedDraft, data.runtimeId, data.draftId]);
+  const gitPath = gitProject ?? railGitPath;
+  const gitTemplateProject = gitProject ?? activeGitProject;
+  const gitScope = useMemo<GitWorkbenchScope | undefined>(() => gitProject ? { kind: 'project', path: gitProject }
+    : railGitScope, [gitProject, railGitScope]);
+  const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => {
+    if (!gitScope || !gitTemplateProject) return;
+    // A conversation may share the primary checkout and still override the project's account.
+    const sessionId = !gitProject && !data.draftId ? data.state?.sessionId : undefined;
+    if (gitScope.kind === 'session' && !sessionId) return;
+    const remote = githubWorkbenchRemote?.workspace === gitTemplateProject && githubWorkbenchRemote.sessionId === sessionId
+      ? githubWorkbenchRemote.remote : undefined;
+    return { workspace: gitTemplateProject, sessionId, remote };
+  }, [gitTemplateProject, gitScope, gitProject, data.draftId, data.state?.sessionId, githubWorkbenchRemote]);
+  const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
+    setGitBadges(current => {
+      const next = new Map(current);
+      if (status.state === 'ready') next.set(path, { branch: status.branch, count: status.changedCount, grouped: status.grouped, hosting: status.hosting });
+      else next.delete(path);
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (!bridge?.repositoryStatus || isMini || !railGitPath || !railGitScope) return;
+    let valid = true;
+    let revision = 0;
+    const read = () => {
+      const request = ++revision;
+      void bridge.repositoryStatus(railGitScope).then(status => {
+        if (valid && request === revision) updateGitBadge(railGitPath, status);
+      }).catch(() => {
+        if (valid && request === revision) setGitBadges(current => {
+          const next = new Map(current);
+          next.delete(railGitPath);
+          return next;
+        });
+      });
+    };
+    read();
+    window.addEventListener('focus', read);
+    return () => { valid = false; window.removeEventListener('focus', read); };
+  }, [railGitPath, railGitScope, bridge, data.messages.length, isMini, updateGitBadge]);
   const [panelState, setPanelState] = useState<{ owner?: string; selected: RightPanel; remembered: Map<string, RememberedRightPanel> }>(
     () => ({ selected: 'auto', remembered: new Map() }));
   const panelSelection = panelState.owner === panelOwner ? panelState.selected
@@ -708,7 +792,7 @@ function App() {
     });
   }, [panelOwner]);
   const [statusRevision, setStatusRevision] = useState(0);
-  type ExpandableRightPanel = 'context' | 'review' | 'terminal' | 'browser' | 'plugin-sidebar' | 'file' | 'subagent' | 'btw';
+  type ExpandableRightPanel = 'context' | 'git' | 'review' | 'terminal' | 'browser' | 'plugin-sidebar' | 'file' | 'subagent' | 'btw';
   const [expandedRightPanel, setExpandedRightPanel] = useState<ExpandableRightPanel | null>(null);
   const previewOwnerFor = (snapshot: Snapshot) => JSON.stringify([composerKey(composerOwner(snapshot)),
     workspaceKey(snapshot.projectPath ?? snapshot.preferences.workspace ?? '')]);
@@ -1012,6 +1096,14 @@ function App() {
   const [renameSaving, setRenameSaving] = useState(false);
   const renameLock = useRef(false);
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
+  const projectMenu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = projectMenu.current;
+    if (!menu || contextMenu?.type !== 'workspace') return;
+    menu.style.left = `${Math.max(8, Math.min(contextMenu.x, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(contextMenu.y, innerHeight - menu.offsetHeight - 8))}px`;
+    menu.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
+  }, [contextMenu]);
   const closeSessionContext = (restoreFocus: boolean) => {
     const trigger = contextMenu?.trigger;
     setContextMenu(null);
@@ -1223,10 +1315,27 @@ function App() {
   const visibleRightPanel = workerOwner ? workerTool ?? null : isMini || desktopSideOpen && !navigationTarget || sitesOpen || utilityViewOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
     ? null : navigationTarget ? navigationSummary ? 'summary' : null
       : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+  const guidanceScope = useMemo<GitWorkbenchScope | undefined>(() => {
+    if (!githubTarget) return visibleRightPanel === 'git' ? gitScope : undefined;
+    const { workspace, sessionId } = githubTarget.scope;
+    if (!workspace) return;
+    if (!sessionId) return { kind: 'project', path: workspace };
+    if (!data.draftId && data.runtimeId && data.state?.sessionId === sessionId && activeGitProject === workspace)
+      return { kind: 'session', runtimeId: data.runtimeId };
+  }, [githubTarget, visibleRightPanel, gitScope, data.draftId, data.runtimeId, data.state?.sessionId, activeGitProject]);
+  const guidanceKey = JSON.stringify(guidanceScope);
+  useEffect(() => {
+    if (!bridge?.repositoryGitGuidance || !guidanceScope) return;
+    let active = true;
+    void bridge.repositoryGitGuidance(guidanceScope).then(value => {
+      if (active) setGitGuidance({ key: guidanceKey, value });
+    }).catch(() => { if (active) setGitGuidance(undefined); });
+    return () => { active = false; };
+  }, [bridge, guidanceScope, guidanceKey]);
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
-    (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
+    (visibleRightPanel === 'context' || visibleRightPanel === 'git' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
       || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
   const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
@@ -1345,6 +1454,8 @@ function App() {
     const escape = (event: KeyboardEvent) => {
       if (event.target instanceof Element && event.target.closest('.xterm')) return;
       if (event.key === 'Escape' && !event.defaultPrevented) {
+        // Let the topmost native popover dismiss even before its first focus frame.
+        if (document.querySelector('.app-menu:popover-open')) return;
         const inTerminal = event.target instanceof Element && event.target.closest('#terminal-panel');
         if (terminalDock === 'bottom' && terminalOpen && (inTerminal || !visibleRightPanel)) {
           event.preventDefault();
@@ -1421,6 +1532,26 @@ function App() {
   const commandContext = useMemo(() => ({ usage: contextUsage, language: data.preferences.language }),
     [contextUsage, data.preferences.language]);
   const workspaceTitle = (path: string) => data.preferences.workspaceNames?.[workspaceKey(path)] || basename(path);
+  const githubContextSession = contextMenu?.type === 'session' ? data.sessions.find(session => session.id === contextMenu.id && session.path && !session.independent) : undefined;
+  const githubContextPath = contextMenu?.type === 'workspace' ? contextMenu.id : githubContextSession?.workspacePath ?? githubContextSession?.cwd;
+  const githubContextProject = githubContextPath && data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(githubContextPath));
+  const openGitHubWorkspace = (scope: GitHubScope, pull?: GitHubWorkspaceTarget['pull'], session?: Session) => {
+    session ??= scope.sessionId ? data.sessions.find(item => item.id === scope.sessionId) : undefined;
+    pluginOpener.current = contextMenu?.trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setSitesOpen(false); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
+    setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
+    setDesktopMainId(undefined); setDesktopSideId(undefined);
+    setPluginsOpen({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
+  };
+  const closeGitHubWorkspace = () => { closePluginMain(); setGitHubWorkbenchVersion(value => value + 1); };
+  function openGitWorkbench(path?: string) {
+    setGitProject(path);
+    setCompactSidebarOpen(false);
+    setSitesOpen(false); setUtilityView(null); setRemoteOpen(false); setScheduledOpen(false); setPluginsOpen(false); setFulltextOpen(false);
+    setDesktopSideId(undefined);
+    setDetails('');
+    setRightPanel('git');
+  }
   const showOperationError = (error: unknown, path = unavailableDirectory(error)) => {
     if (path) { setWorkspaceAttemptIssue(path); setError(''); }
     else setError(composerErrorText(error, latestData.current.preferences.language));
@@ -1609,13 +1740,13 @@ function App() {
     // Include events that arrived between the navigation snapshot and its paint.
     if (succeeded) void run(refresh);
   };
-  const navigateSession = async (session: Session, cronRuntimeId?: string) => {
+  const navigateSession = async (session: Session, cronRuntimeId?: string, keepUtility = false) => {
     setSitesOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
     setFulltextOpen(false);
     setSearchLocation(undefined);
-    setUtilityView(null);
+    if (!keepUtility) setUtilityView(null);
     if (!cronRuntimeId) setScheduledOpen(false);
     if (!bridge || switching.current && !navigationPending.current) return false;
     if (!cronRuntimeId && !navigationPending.current && session.id === view.current.sessionId && data.status === 'connected') return true;
@@ -2224,11 +2355,12 @@ function App() {
     ['model-routing', Route, '模型路由', 'Model routing'],
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
+    ...(!isMini ? [['integrations', Blocks, '集成', 'Integrations'] as const] : []),
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
     ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
     ...(workersAvailable ? [['workers', WorkerHubIcon, '天工·百工', 'Workers'] as const] : []),
-    ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SettingsIcon, '通用', 'General'],
+    ['instructions', FileText, '全局指令', 'Global instructions'], ['git', GitBranch, 'Git', 'Git'], ['general', SettingsIcon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Palette, '外观', 'Appearance'],
     ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
     ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
@@ -2981,8 +3113,10 @@ function App() {
   const taskWorkspaceSessionId = data.state?.sessionId;
   const taskWorkspaceDraftId = data.draftId;
   const taskWorkspaceOption = bridge && !isMini && taskWorkspaceDraftId && data.draftTaskWorkspace !== undefined
-    ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
-      onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
+    ? { isolated: data.draftTaskWorkspace, target: data.draftWorkspaceTarget,
+      choices: () => bridge.draftWorkspaceChoices(taskWorkspaceDraftId), onError: setError,
+      onChange: (isolated: boolean, target?: DraftWorkspaceTarget) =>
+        void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated, target)) }
     : undefined;
   const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
@@ -3082,8 +3216,8 @@ function App() {
       } },
     ] },
   ];
-  const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen && !workerOwner || pluginsOpen || fulltextOpen;
-  const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen && !workerOwner || (pluginsOpen && !githubTarget) || fulltextOpen;
+  const railInert = railHidden || collaborationBusy || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const floatingPanelOpen = projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || pluginMenuOpen
     || Boolean(contextMenu) || Boolean(imageMenu);
   const panelOverlap = useNativePanelOverlap(floatingPanelOpen && !details
@@ -3091,11 +3225,21 @@ function App() {
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(coding?.requests.length) || Boolean(quitReview.request) || handleBlocked
     || panelOverlap || feedbackOpen
     || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
-    || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
-  const railTool = (id: RightRailBuiltin, title: string, panel: string, icon: React.ReactNode) => ({
+    || Boolean(githubTarget) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
+  const railTool = (id: Exclude<RightRailBuiltin, 'collaboration'>, title: string, panel: string, icon: React.ReactNode) => ({
     title, panel, icon, pressed: !details && visibleRightPanel === id,
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
   });
+  const gitOpen = !details && visibleRightPanel === 'git';
+  const composerBadge = railGitPath && railGitScope ? gitBadges.get(railGitPath) : undefined;
+  const railBadge = gitOpen && gitPath ? gitBadges.get(gitPath) : composerBadge;
+  const hosting = githubTarget ? collaborationProvider : railBadge?.hosting;
+  const collaborationTitle = t('代码协作', 'Code collaboration');
+  const collaborationHint = `${collaborationTitle} · ${hosting === 'github' ? 'GitHub' : hosting === 'gitlab' ? 'GitLab' : 'GitHub / GitLab'}`;
+  const gitTitle = t('Git 工作台', 'Git workbench');
+  const gitHint = railBadge ? `${gitTitle} · ${railBadge.branch ?? 'HEAD'} · ${railBadge.grouped
+    ? t(`${railBadge.count} 项改动`, `${railBadge.count} changes`) : t(`${railBadge.count} 个文件有改动`,
+    `${railBadge.count} ${railBadge.count === 1 ? 'file' : 'files'} changed`)}` : gitTitle;
   const railTools = {
     summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
       if (navigationPending.current) {
@@ -3109,6 +3253,21 @@ function App() {
     btw: { ...railTool('btw', t('旁问', 'Side question'), 'btw-panel', <MessageCircleQuestion size={18}/>),
       disabled: !connected || loading || Boolean(data.state?.isCompacting) },
     review: railTool('review', t('变更', 'Changes'), 'review-panel', <FileDiff size={18} strokeWidth={1.5}/>),
+    git: { ...railTool('git', gitTitle, 'git-panel', <GitBranch size={18}/>),
+      disabled: !gitOpen && (!railGitScope || loading || !bridge),
+      action: () => { if (gitOpen) closeRightPanel(); else if (railGitScope) openGitWorkbench(); } },
+    collaboration: {
+      title: collaborationTitle, panel: 'collaboration-workspace', pressed: Boolean(githubTarget),
+      icon: hosting === 'github' ? <GitHubMark size={18}/> : hosting === 'gitlab'
+        ? <span className="gitlab-mark" aria-hidden="true"/> : <GitPullRequest size={18}/>,
+      disabled: !bridge || (loading && !githubTarget),
+      action: () => {
+        if (githubTarget) return closeGitHubWorkspace();
+        if (gitOpen && gitProject) return openGitHubWorkspace({ workspace: gitProject });
+        const workspace = activeGitProject ?? (data.preferences.workspaces.length === 1 ? data.preferences.workspaces[0] : '');
+        openGitHubWorkspace({ workspace, sessionId: activeGitProject && !data.draftId ? data.state?.sessionId : undefined });
+      },
+    },
     terminal: { ...railTool('terminal', t('终端', 'Terminal'), 'terminal-panel', <Terminal size={18}/>),
       pressed: terminalOpen, action: toggleTerminal },
     browser: railTool('browser', t('浏览器', 'Browser'), 'browser-panel', <Globe size={18}/>),
@@ -3270,6 +3429,9 @@ function App() {
     handleScrollIntent('backward');
     setQuotes(value => value.some(item => sameQuoteSelection(item, quote)) ? value : [...value, quote]);
   };
+  const quick = useQuickCommands(isMini || navigationTarget ? undefined : bridge, data.projectPath,
+    data.draftId ?? data.state?.sessionId ?? '', zh, composerToolsBlocked || preparingFirstSend || speechActive || !!composer.conflict,
+    draft, changeComposerDraft, setError);
   const workflowCatalogOpen = Boolean(workflowCatalogRequest && workflowCatalogRequest.runtimeId === data.runtimeId
     && workflowCatalogRequest.sessionId === data.state?.sessionId && !navigationTarget && !settingsOpen
     && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
@@ -3331,6 +3493,7 @@ function App() {
         setFeedbackTarget(null);
         document.querySelector<HTMLButtonElement>(bridge.platform === 'darwin' ? '[data-menu="application"]' : '[data-menu="help"]')?.focus();
       }}/>}
+    {quick.panel}
     {sessionMove && <SessionMoveDialog session={sessionMove.session} preferences={data.preferences} platform={bridge?.platform}
       initialDestination={sessionMove.destination} onCancel={() => setSessionMove(null)}
       onConfirm={async destination => {
@@ -3367,18 +3530,41 @@ function App() {
     {imageMenu && <ImageContextMenu target={imageMenu} language={data.preferences.language}
       canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
-    {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
+    {contextMenu?.type === 'workspace' && <div ref={projectMenu} className="sidebar-context project-context" role="menu" onPointerDown={e => e.stopPropagation()}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Escape') {
+          event.preventDefault(); event.stopPropagation(); setContextMenu(null); contextMenu.trigger?.focus({ preventScroll: true });
+          return;
+        }
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        event.preventDefault();
+        items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+          : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length]?.focus();
+      }}>
       <button role="menuitem" disabled={!bridge || loading || Boolean(navigationTarget)} onClick={() => {
         setEditProject({ path: contextMenu.id, trigger: contextMenu.trigger });
         setContextMenu(null);
       }}><SettingsIcon size={15}/>{t('编辑项目…', 'Edit project...')}</button>
       <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={!bridge || loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
+      {githubContextProject && <button role="menuitem" disabled={loading} onClick={() => {
+        setContextMenu(null);
+        openGitHubWorkspace({ workspace: githubContextProject });
+      }}><GitPullRequest size={15}/>{t('代码协作', 'Code collaboration')}</button>}
+      <button role="menuitem" disabled={!bridge || loading} onClick={() => {
+        openGitWorkbench(contextMenu.id); setContextMenu(null);
+      }}><GitBranch size={15}/>{t('打开 Git 工作台', 'Open Git workbench')}</button>
         <button role="menuitem" onClick={() => {
           const key = workspaceKey(contextMenu.id);
           const next = pinnedWorkspaces.has(key) ? [...pinnedWorkspaces].filter(path => path !== key) : [...pinnedWorkspaces, key];
           setContextMenu(null); void setPreference({ pinnedWorkspaces: next });
         }}>{pinnedWorkspaces.has(workspaceKey(contextMenu.id)) ? <PinOff size={15}/> : <Pin size={15}/>}
           {pinnedWorkspaces.has(workspaceKey(contextMenu.id)) ? t('取消置顶', 'Unpin project') : t('置顶项目', 'Pin project')}</button>
+        <button role="menuitem" disabled={!bridge || loading || isMini} onClick={() => {
+          setContextMenu(null); openUtilityView({ project: contextMenu.id, trigger: contextMenu.trigger });
+        }}><GitFork size={15}/>{t('工作树', 'Worktrees')}</button>
         <button role="menuitem" onClick={() => { const path = contextMenu.id; setContextMenu(null); void run(() => bridge!.openWorkspaceFolder(path)); }}><FolderOpen size={15}/>{t('在资源管理器中打开', 'Open in Explorer')}</button>
         <button role="menuitem" disabled={!bridge || loading} onClick={() => { const path = contextMenu.id; setContextMenu(null); void repairProject(path); }}><FolderSearch size={15}/>{t('重新定位目录…', 'Locate folder...')}</button>
         <div className="context-separator"/>
@@ -3388,6 +3574,11 @@ function App() {
       id={contextMenu.id} language={data.preferences.language} state={sessionLabels}
       close={closeSessionContext} onAction={action => bridge.changeSessionLabel(contextMenu.id, action)}>
         <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
+        {githubContextProject && githubContextSession && <button role="menuitem" disabled={loading} onClick={async () => {
+          closeSessionContext(false);
+          if (!await navigateSession(githubContextSession)) return;
+          openGitHubWorkspace({ workspace: githubContextProject, sessionId: githubContextSession.id }, undefined, githubContextSession);
+        }}><GitPullRequest size={15}/>{t('代码协作', 'Code collaboration')}</button>}
         <button role="menuitem" disabled={!bridge || loading || !data.sessions.some(session => session.id === contextMenu.id && session.path
           && !archived.has(session.id) && data.preferences.workspaces.some(path => session.independent
             || workspaceKey(path) !== workspaceKey(session.workspacePath ?? session.cwd))) ||
@@ -3416,12 +3607,12 @@ function App() {
     </SessionLabelContext>}
     {error && (settingsOpen || removeProject || mcpEdit || requests.length > 0) && <div className="modal-error" role="alert"><AlertCircle size={16}/><span>{reviewErrorText(error, zh)}</span><IconButton title="Dismiss" onClick={() => setError('')}><X size={16}/></IconButton></div>}
     {!isMini && compactSidebar && <button type="button" className="sidebar-backdrop" aria-label={t('关闭侧栏', 'Close sidebar')} aria-hidden={!compactSidebarOpen} inert={!compactSidebarOpen} onClick={() => setCompactSidebarOpen(false)}/>}
-    {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
+    {!isMini && <aside className="sidebar" inert={collaborationBusy || settingsOpen || Boolean(removeProject) || !sidebarVisible}>
       <div className="sidebar-identity"><img src="./StepCode.svg" width="26" height="26" alt=""/><span className="sidebar-wordmark"><img className="wordmark-light" src="./wordmark-light.png" alt="Desktop for Step Code"/><img className="wordmark-dark" src="./wordmark-dark.png" alt="Desktop for Step Code"/></span>
         {bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack)) &&
           <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || utilityViewOpen}/>}
       </div>
-      <SidebarTaskActions selected={scheduledOpen} pluginsSelected={pluginsOpen && !desktopMainId} language={data.preferences.language} disabled={!bridge || loading} onNewSession={() => { if (bridge && !loading) void newSession(); }}
+      <SidebarTaskActions selected={scheduledOpen} pluginsSelected={pluginPage === true && !desktopMainId} language={data.preferences.language} disabled={!bridge || loading} onNewSession={() => { if (bridge && !loading) void newSession(); }}
         pluginsAttention={!navigationTarget && startupNeedsAttention(data.state?.desktopStartup)}
         onSearchChange={setSessionQuery}
         sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
@@ -3433,7 +3624,7 @@ function App() {
         onUsage={() => { if (utilityView === 'usage') { setUtilityView(null); setCompactSidebarOpen(false); } else openUsage(); }}
         onRuntimeTasks={() => { if (utilityView === 'tasks') setUtilityView(null); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
-        onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
+        onPlugins={() => { if (pluginPage === true && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         workerRows={workerIndex.enabled && bridge ? <WorkerSidebar index={workerIndex}
           source={workerSource} onSource={setWorkerSource} language={data.preferences.language}
@@ -3480,10 +3671,30 @@ function App() {
       <CronManager bridge={bridge} onReturnToConversation={() => setScheduledOpen(false)} onOpenHost={async (session, runtimeId) => {
         if (!await navigateSession(session, runtimeId)) throw new Error('Cron host changed; refresh before opening');
       }}/></main>}
-    {pluginsVisited && bridge && <main hidden={!pluginsOpen || Boolean(desktopMainId)} inert={!pluginsOpen || Boolean(desktopMainId) || settingsOpen || Boolean(removeProject)}>
+    {bridge && githubTarget && <main id="collaboration-workspace" inert={settingsOpen || Boolean(removeProject)}>
+      {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
+        <button disabled={collaborationBusy} onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
+      <Collaboration bridge={bridge} target={githubTarget} language={data.preferences.language}
+        busy={collaborationBusy} onBusy={setCollaborationBusy}
+        onProvider={setCollaborationProvider}
+        projects={data.preferences.workspaces.map(path => ({ path, label: workspaceTitle(path) }))}
+        onProject={workspace => setPluginsOpen({ scope: { workspace }, workspaceName: workspaceTitle(workspace) })}
+        revision={githubWorkbenchVersion}
+        key={JSON.stringify(githubTarget.scope)}
+        resolvePullTemplate={({ issueNumber, branch }) => {
+          const defaults = gitTemplateDefaults(data.preferences.git, workspaceKey(githubTarget.scope.workspace), {
+            project: githubTarget.workspaceName, branch, issue: issueNumber ? String(issueNumber) : undefined,
+            title: githubTarget.sessionName, slug: githubTarget.sessionName?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+          });
+          const template = gitGuidance && gitGuidance.key === guidanceKey ? gitGuidance.value.pullTemplate : undefined;
+          return template ? { ...defaults, prBody: template.body, source: template.path } : defaults;
+        }}
+        onClose={closeGitHubWorkspace} onSettings={provider => { selectSettingsTab('integrations', `${provider}-accounts`); void openSettings(); }}/>
+    </main>}
+    {pluginsVisited && bridge && <main hidden={pluginPage !== true || Boolean(desktopMainId)} inert={pluginPage !== true || Boolean(desktopMainId) || settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
         <button onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
-      <PluginCenter bridge={bridge} language={data.preferences.language} currentVersion={appUpdate?.currentVersion} active={pluginsOpen && !desktopMainId} busy={anyBusy || busy || loading}
+      <PluginCenter bridge={bridge} language={data.preferences.language} currentVersion={appUpdate?.currentVersion} active={pluginPage === true && !desktopMainId} busy={anyBusy || busy || loading}
         startup={navigationTarget ? undefined : data.state?.desktopStartup}
         startupDisabled={busy || loading || Boolean(data.pendingMessages?.length) || requests.length > 0}
         runtimeId={data.runtimeId} settings={settings ?? undefined} target={capabilityTarget?.page === 'plugins' ? capabilityTarget : undefined}
@@ -3610,6 +3821,24 @@ function App() {
       {utilityView === 'tasks' && <RuntimeTasksView language={data.preferences.language} onBack={() => setUtilityView(null)} currentRuntimeId={data.runtimeId}
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/>}
       {utilityView === 'usage' && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUtilityView(null)}/>}
+      {worktreeView && bridge && <TaskWorktreeManager key={worktreeView.project} project={worktreeView.project}
+        projectName={workspaceTitle(worktreeView.project)} language={data.preferences.language}
+        onClose={() => {
+          setUtilityView(null);
+          const opener = worktreeView.trigger;
+          (opener?.isConnected && !opener.closest('[inert], [hidden]') && opener.getClientRects().length
+            ? opener : document.querySelector<HTMLButtonElement>('.window-sidebar-toggle'))?.focus({ preventScroll: true });
+        }}
+        onOpen={async (id, path, current) => {
+          const matches = (session: Session) => session.id === id && workspaceKey(session.cwd) === workspaceKey(path);
+          const session = latestData.current.sessions.find(matches) ?? (await bridge.sessions()).find(matches);
+          if (!current()) return;
+          if (!session || !await navigateSession(session, undefined, true)) throw new Error('Task session unavailable');
+          if (!current()) return;
+          setUtilityView(null);
+          requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(
+            `.session-row[data-reorder-id="${CSS.escape(id)}"] > button`)?.focus({ preventScroll: true }));
+        }}/>}
       {utilityView === 'device-storage' && <DeviceStoragePanel language={data.preferences.language}
         ledgerOpen={storageLedger} onLedger={setStorageLedger}
         ledger={bridge && workerIndex.storageBinding && <WorkerLedger key={workerIndex.storageBinding} bridge={bridge}
@@ -3709,9 +3938,9 @@ function App() {
             workspace={data.projectPath ?? data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)}
             workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
-            taskWorkspace={taskWorkspaceOption}
+            shortcuts={quick.home}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
-            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div
+            onOpenProject={() => void openProject()} onOpenChange={setProjectPickerOpen}/> : <div
               key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
               data-transcript-session={transcriptSession}>
             <QuestionContext.Provider value={savedReading ? readingQuestionContext : questionContext}>
@@ -3777,7 +4006,18 @@ function App() {
             {t(`此草稿包含 ${navigationInput?.quotes.length ?? 0} 条引用及 ${navigationInput?.attachments.length ?? 0} 个附件`,
               `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
         </div>}
+        {!navigationTarget && taskWorkspaceOption?.isolated && <p id="composer-worktree-note" role="status">
+          {taskWorkspaceOption.target?.kind === 'base'
+            ? t(`发送时从 ${taskWorkspaceOption.target.sha.slice(0, 8)} 创建独立工作区，未提交的改动不会带入。工具访问权限不变。`,
+              `Sending creates a worktree from ${taskWorkspaceOption.target.sha.slice(0, 8)} without uncommitted changes. Tool permissions stay the same.`)
+            : t('发送时从当前提交创建独立工作区，未提交的改动不会带入。工具访问权限不变。',
+              'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
+        </p>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
+        {!savedReading && !queuedMessages.length && taskWorkspaceOption &&
+          <ComposerWorkspace key={`${panelOwner}:${activeGitProject}`} language={data.preferences.language} branch={composerBadge?.branch}
+            option={taskWorkspaceOption} disabled={!bridge || loading || preparingFirstSend}
+            onInspect={() => openGitWorkbench()}/>}
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>
         <QuotePreview quotes={quotes} language={data.preferences.language}
           onHighlight={setFocusedQuoteId}
@@ -3812,7 +4052,9 @@ function App() {
         </div>
         {awayFromBottom && <ScrollToBottomButton language={data.preferences.language} onClick={returnToBottom}/>}
         </ComposerContextBar>}
-        <ComposerMenu draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+        <ComposerMenu favorites={quick.favorites} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+          capabilityRevision={capabilityRevision}
+          draftSkills={data.draftId ? bridge?.draftSkills : undefined}
           scope={visibleSessionId ?? data.draftId ?? ''} disabled={composerToolsBlocked}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
           canAddFiles={attachments.length < MAX_ATTACHMENTS}
@@ -3996,14 +4238,14 @@ function App() {
       }}/>
     {details && !utilityViewOpen && !remoteOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
     {!isMini && <><CodingPanelServices.Provider value={services}>
-    <ConversationNavigationPanel key={`turns:${workerOwner}`} open={visibleRightPanel === 'turns' && !details} replaced={inspectionOpen || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
+    <ConversationNavigationPanel key={`turns:${workerOwner}`} open={visibleRightPanel === 'turns' && !details} replaced={inspectionOpen || visibleRightPanel === 'git' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       overlay={!summarySpace} turns={workerOwner ? nativeTurns : turns} scrollRef={workerOwner ? workerScroll : scroll} language={data.preferences.language} onClose={closeRightPanel}
       onSelect={index => {
         if (workerOwner) scrollToTurn(workerScroll.current, index);
         else { handleScrollIntent('backward'); scrollToTurn(scroll.current, index); }
         if (window.innerWidth <= 900) closeRightPanel();
       }}/>
-    <ReviewPanel key={`review:${workerOwner}`} open={visibleRightPanel === 'review' && !details} replaced={inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
+    <ReviewPanel key={`review:${workerOwner}`} open={visibleRightPanel === 'review' && !details} replaced={inspectionOpen || visibleRightPanel === 'git' || visibleRightPanel === 'turns' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       repositoryRequest={workerOwner ? 1 : repositoryRequest?.runtimeId === data.runtimeId ? repositoryRequest?.sequence : undefined}
       onRepositoryRequestHandled={workerOwner ? undefined : sequence => setRepositoryRequest(value =>
         value && value.runtimeId === data.runtimeId && value.sequence === sequence ? undefined : value)}
@@ -4016,8 +4258,35 @@ function App() {
       onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'review')}
       overlay={!summarySpace} runtimeId={workerOwner ? coding?.runtimeId : data.runtimeId} messages={workerOwner ? coding?.messages ?? [] : data.messages} busy={workerOwner ? !!coding?.busy : busy} language={data.preferences.language}
       onClose={closeRightPanel} onError={setError}/>
+    {visibleRightPanel === 'git' && !details && gitScope && <GitWorkbenchPanel
+      key={`${panelOwner}:${gitScope.kind}:${gitPath}`} scope={gitScope}
+      busy={gitPath ? Boolean(data.runtimes?.some(runtime => (runtime.status === 'running' || runtime.status === 'waiting')
+        && workspaceKey(runtime.cwd) === workspaceKey(gitPath)))
+        || (gitPath === railGitPath && busy) : busy}
+      overlay={!summarySpace} expanded={inspectorExpanded} width={gitWidth} layout={panelPreferences.diffLayout}
+      onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'git')}
+      onWidthChange={value => { if (value !== 'fullscreen') setGitWidth(value); setExpandedRightPanel(value === 'fullscreen' ? 'git' : null); }}
+      onStatus={status => { if (gitPath) updateGitBadge(gitPath, status); }}
+      preferences={gitTemplatesFor(data.preferences.git, gitTemplateProject ? workspaceKey(gitTemplateProject) : undefined)}
+      guidance={gitGuidance && gitGuidance.key === JSON.stringify(gitScope) ? gitGuidance.value.documents : undefined}
+      templateContext={gitPath ? { project: workspaceTitle(gitProject ?? activeGitProject ?? gitPath),
+        ...(gitPath === railGitPath && (current || data.state?.sessionName) ? {
+          title: activeTitle, slug: activeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+        } : {}) } : undefined}
+      identityScope={githubStatus?.enabled ? githubWorkbenchScope : undefined} identityRevision={githubWorkbenchKey}
+      onIdentityChanged={() => setGitHubWorkbenchVersion(value => value + 1)}
+      onManageIdentity={() => { selectSettingsTab('integrations', 'github-accounts'); void openSettings(); }}
+      github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
+        bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} branch={status.branch} language={data.preferences.language}
+        onRemote={remote => setGitHubWorkbenchRemote({ ...githubWorkbenchScope, remote })} onOpen={openGitHubWorkspace}/> : undefined}
+      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status?.head ?? null} currentBranch={status?.branch}
+        changedCount={status?.changedCount} refresh={refresh} layout={panelPreferences.diffLayout}
+        language={data.preferences.language} onError={setError}
+        commitLabel={bridge && githubWorkbenchScope && githubStatus?.enabled ? commit =>
+          <GitHistoryGitHubLabel key={`${commit.sha}:${githubWorkbenchKey}`} bridge={bridge} scope={githubWorkbenchScope} commitSha={commit.sha}/> : undefined}/>}
+      language={data.preferences.language} onClose={closeRightPanel} onError={setError}/>}
     <div ref={terminalRightHost} className="terminal-right-slot"/>
-    <TerminalPanel open={terminalOpen} replaced={terminalDock === 'right' && (inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details))}
+    <TerminalPanel open={terminalOpen} replaced={terminalDock === 'right' && (inspectionOpen || visibleRightPanel === 'git' || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details))}
       dock={terminalDock} onDockChange={changeTerminalDock} height={panelPreferences.terminalHeight}
       onHeightChange={terminalHeight => void setPreference({ terminalHeight })}
       bottomHost={terminalBottomHost} rightHost={terminalRightHost} onResizeActive={setHandleBlocked}
@@ -4026,7 +4295,7 @@ function App() {
       onToggleExpanded={() => setExpandedRightPanel(expandedRightPanel === 'terminal' ? null : 'terminal')}
       overlay={!summarySpace} runtimeId={data.runtimeId} cwd={data.preferences.workspace} language={data.preferences.language}
       onClose={closeTerminal} onError={setError}/>
-    {workerTerminalOpen && collaboration && workerRow?.generation && <TerminalPanel key={workerOwner}
+    {workerTerminalOpen && collaboration && workerRow?.generation && <TerminalPanel key={`terminal:${workerOwner}`}
       native={{ binding: collaboration.binding, taskId: workerRow.taskId, attemptId: workerRow.attemptId, generation: workerRow.generation }}
       open replaced={false} rightHost={terminalRightHost} width={terminalWidth} onWidthChange={setTerminalWidth}
       expanded={inspectorExpanded} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'terminal')}
@@ -4049,7 +4318,7 @@ function App() {
         if (value !== 'fullscreen') setPluginSidebarWidth(value);
         setExpandedRightPanel(value === 'fullscreen' ? 'plugin-sidebar' : null);
       }}/>
-    {services && workerOwner ? <TakeoverFiles key={workerOwner} owner={workerOwner} preview={services.preview}
+    {services && workerOwner ? <TakeoverFiles key={`files:${workerOwner}`} owner={workerOwner} preview={services.preview}
       open={workerTool === 'file'} replaced={!!workerTool && workerTool !== 'file'}
       overlay={!summarySpace} expanded={inspectorExpanded && workerTool === 'file'} language={data.preferences.language}
       width={data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}
@@ -4090,11 +4359,11 @@ function App() {
         return true;
       }}
       openImage={openImage}/>
-    {!details && visibleRightPanel && ['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'review', 'subagent', 'btw'].includes(visibleRightPanel) && <RightPanelHandle key={visibleRightPanel}
+    {!details && visibleRightPanel && ['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'git', 'review', 'subagent', 'btw'].includes(visibleRightPanel) && <RightPanelHandle key={visibleRightPanel}
       panel={visibleRightPanel} language={data.preferences.language} onClose={closeRightPanel} onBlocked={setHandleBlocked}
-      standard={visibleRightPanel === 'browser' || visibleRightPanel === 'plugin-sidebar' ? 620 : visibleRightPanel === 'file' ? 540 : visibleRightPanel === 'btw' ? 440 : ['terminal', 'review'].includes(visibleRightPanel) ? 500 : 344}
-      wide={['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'review', 'btw'].includes(visibleRightPanel)}
-      value={inspectorExpanded ? 'fullscreen' : visibleRightPanel === 'browser' ? browserWidth : visibleRightPanel === 'plugin-sidebar' ? pluginSidebarWidth : visibleRightPanel === 'btw' ? btwWidth : visibleRightPanel === 'terminal' ? terminalWidth : visibleRightPanel === 'context' ? contextWidth : visibleRightPanel === 'review' ? reviewWidth : visibleRightPanel === 'file' && data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}
+      standard={visibleRightPanel === 'browser' || visibleRightPanel === 'plugin-sidebar' ? 620 : visibleRightPanel === 'file' ? 540 : visibleRightPanel === 'btw' ? 440 : ['terminal', 'git', 'review'].includes(visibleRightPanel) ? 500 : 344}
+      wide={['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'git', 'review', 'btw'].includes(visibleRightPanel)}
+      value={inspectorExpanded ? 'fullscreen' : visibleRightPanel === 'browser' ? browserWidth : visibleRightPanel === 'plugin-sidebar' ? pluginSidebarWidth : visibleRightPanel === 'btw' ? btwWidth : visibleRightPanel === 'terminal' ? terminalWidth : visibleRightPanel === 'context' ? contextWidth : visibleRightPanel === 'git' ? gitWidth : visibleRightPanel === 'review' ? reviewWidth : visibleRightPanel === 'file' && data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}
       onChange={(value: RightPanelWidth) => {
         if (value !== 'fullscreen') {
           if (visibleRightPanel === 'browser') setBrowserWidth(value);
@@ -4102,13 +4371,14 @@ function App() {
           if (visibleRightPanel === 'btw') setBtwWidth(value);
           if (visibleRightPanel === 'terminal') setTerminalWidth(value);
           if (visibleRightPanel === 'context') setContextWidth(value);
+          if (visibleRightPanel === 'git') setGitWidth(value);
           if (visibleRightPanel === 'review') setReviewWidth(value);
           if (visibleRightPanel === 'file') void setPreference({ filePreviewWidth: value });
         }
         setExpandedRightPanel(value === 'fullscreen' ? visibleRightPanel as ExpandableRightPanel : null);
       }}/>}
     <SubagentPanel key={`agents:${workerOwner}`} open={visibleRightPanel === 'subagent' && !details}
-      replaced={inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'btw' || Boolean(details)}
+      replaced={inspectionOpen || visibleRightPanel === 'git' || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'btw' || Boolean(details)}
       expanded={inspectorExpanded && visibleRightPanel === 'subagent'} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'subagent')}
       overlay={!summarySpace} language={data.preferences.language}
       {...(workerOwner ? {
@@ -4131,7 +4401,7 @@ function App() {
       onAgent: (id: string) => { setSelectedWorkflowAgent(id); setSelectedBackgroundAgent(undefined); setSubagentView('agent'); },
       })}
       openImage={openImage} onClose={closeRightPanel} onError={setError}/>
-    <div className={`summary-track ${visibleRightPanel === 'context' && contextWidth === 'wide' ? 'is-context-wide' : ''} ${inspectionOpen && summarySpace && !details ? 'is-docked' : ''} ${visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || details ? 'is-replaced' : ''}`}>
+    <div className={`summary-track ${visibleRightPanel === 'context' && contextWidth === 'wide' ? 'is-context-wide' : ''} ${inspectionOpen && summarySpace && !details ? 'is-docked' : ''} ${visibleRightPanel === 'turns' || visibleRightPanel === 'git' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || details ? 'is-replaced' : ''}`}>
       {visibleRightPanel === 'summary' && !details && <div className="summary-region">
         <aside className="summary-board" aria-label={t('摘要', 'Summary')} id="summary-board">
           {workerOwner ? <SummaryBoard key={workerOwner} runtimeId={coding?.runtimeId} sessionId={coding?.sessionId}
@@ -4183,6 +4453,7 @@ function App() {
       <div className="right-tool-rail-list" onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
         {railOrder.map(id => {
           if (workerOwner) {
+            if (!workerRailItem(id)) return null;
             const tool = railTools[id as RightRailBuiltin], pressed = id === workerTool;
             if (!tool) return null;
             return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={id === 'terminal' ? 'worker-terminal-panel' : tool.panel}
@@ -4192,20 +4463,20 @@ function App() {
           const plugin = pluginsByRailId.get(id);
           if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left" disabled={Boolean(navigationTarget)}
             aria-controls="plugin-sidebar-panel" aria-pressed={!details && visibleRightPanel === 'plugin-sidebar' && activePluginRailId === id}
-            onClick={() => void openPinnedFrontend(id)}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
+            onClick={() => { if (githubTarget) setPluginsOpen(false); void openPinnedFrontend(id); }}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
           const tool = railTools[id as RightRailBuiltin];
           if (!tool) return null;
-          return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
+          return <IconButton key={id} title={tool.title} data-tooltip={id === 'git' ? gitHint : id === 'collaboration' ? collaborationHint : tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
             disabled={Boolean(navigationTarget) && id !== 'summary' || 'disabled' in tool && tool.disabled}
             data-workflow-running={(id === 'subagent' && Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount))) || undefined}
-            onClick={tool.action}>{tool.icon}</IconButton>;
+            onClick={() => { if (githubTarget && id !== 'collaboration') setPluginsOpen(false); tool.action(); }}>{tool.icon}</IconButton>;
         })}
       </div>
-      {<RightRailCustomization language={data.preferences.language} items={workerOwner ? configItems.filter(item => item.kind === 'builtin') : configItems} active={!railInert && !navigationTarget}
+      {<RightRailCustomization language={data.preferences.language} items={workerOwner ? configItems.filter(item => workerRailItem(item.id)) : configItems} active={!railInert && !navigationTarget}
         disabled={!bridge || Boolean(navigationTarget)} onOpenChange={setRailConfigOpen}
         onToggle={id => saveRightRail(layout => toggleRightRailItem(layout, id))}
         onMove={(id, target, after) => saveRightRail(layout =>
-          moveRightRailItem(layout, id, visibleRightRailItems(layout, workerOwner ? new Map() : pluginsByRailId), target, after))}
+          moveRightRailItem(layout, id, workerOwner ? visibleRightRailItems(layout, new Map()).filter(workerRailItem) : visibleRightRailItems(layout, pluginsByRailId), target, after))}
         onReset={() => saveRightRail(layout => workerOwner ? resetBuiltins(layout) : normalizeRightRailLayout())}/>}
     </nav></>}
     {preview && <div className="attachment-preview-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) closePreview(); }}>
@@ -4335,12 +4606,28 @@ function App() {
         favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
         location={settingsLocation} onReady={setRouteReady} onProviders={() => selectSettingsTab('providers')}/>
         : tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
+        : tab === 'integrations' && bridge ? <IntegrationSettings bridge={bridge} status={githubStatus}
+          key={settingsLocation?.anchor} initial={settingsLocation?.anchor === 'gitlab-accounts' ? 'gitlab' : 'github'}
+          language={data.preferences.language} onChanged={async () => {
+            setGitHubWorkbenchVersion(value => value + 1);
+            await refreshGitHubStatus();
+          }}/>
+        : tab === 'git' && bridge ? <GitPreferencesSettings language={data.preferences.language} value={data.preferences.git}
+          projects={data.preferences.workspaces.map(path => ({ id: workspaceKey(path), name: workspaceTitle(path) }))}
+          save={async (project, templates) => {
+            const path = project === null ? null : data.preferences.workspaces.find(item => workspaceKey(item) === project);
+            if (path === undefined) throw new Error('Project is no longer registered');
+            const preferences = await bridge.saveGitTemplates(path, templates);
+            setData(current => ({ ...current, preferences }));
+          }}/>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
+          favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
           currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId
-            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName } : undefined}/>
+            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName,
+              model: data.modelSelection || data.state.modelAvailabilityIssue ? undefined : data.state.model } : undefined}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
-        : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
+        : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} quickCommands={quick.visibility} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
         <ThemeSettings preferences={data.preferences} systemDark={systemDark} language={data.preferences.language} packs={data.themePacks}
           loadScene={bridge?.themeScene} loadPoster={bridge?.themePoster} onChange={patch => void setPreference(patch)}/>
         {!isMini && bridge && <>
@@ -4384,7 +4671,7 @@ function App() {
       {tab === 'import' && bridge ? <MigrationSettings bridge={bridge} language={data.preferences.language}
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
-      : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
+      : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
         applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
         onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
@@ -4431,7 +4718,7 @@ function App() {
           <label>{t('参数（JSON 数组）', 'Arguments (JSON array)')}<textarea value={mcpEdit.args} onChange={e => setMcpEdit({ ...mcpEdit, args: e.target.value })}/></label>
         </>}
         <label>{t('新增或替换环境变量（JSON）', 'Add or replace environment variables (JSON)')}<textarea value={mcpEdit.secrets} onChange={e => setMcpEdit({ ...mcpEdit, secrets: e.target.value })}/></label>
-        <label className="checkbox"><input type="checkbox" checked={mcpEdit.config.enabled !== false} onChange={e => setMcpEdit({ ...mcpEdit, config: { ...mcpEdit.config, enabled: e.target.checked } })}/>{t('启用', 'Enabled')}</label>
+        <label className="checkbox"><input type="checkbox" role="switch" checked={mcpEdit.config.enabled !== false} onChange={e => setMcpEdit({ ...mcpEdit, config: { ...mcpEdit.config, enabled: e.target.checked } })}/>{t('启用', 'Enabled')}</label>
         <button className="primary" onClick={() => void saveMcp()}>{t('保存', 'Save')}</button>
       </section>
     </div>}

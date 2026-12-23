@@ -51,6 +51,9 @@ import { PastedTextAttachments } from './pasted-text-attachments';
 import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
 import { PluginConnections } from './plugin-connection';
+import { registerGitHubIpc } from './github-ipc';
+import { registerGitLabIpc } from './gitlab-ipc';
+import { resolveGitHubScope } from './github-scope';
 import { pluginWindowMethodAllowed } from './plugin-window-policy';
 import { parseWindowPresentation } from './window-presentation';
 import { composerKey, type ComposerOwner, type WindowPresentation } from '../src/window-conversation';
@@ -110,7 +113,7 @@ import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackgro
   type BackgroundSource } from './plugin-background';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
-import { subagentModelCatalog } from '../src/subagent-role-models';
+import { subagentModelCatalog, subagentModelLevels } from '../src/subagent-role-models';
 import { defaultModelPreference, modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { isStepPreview } from '../src/step-host-catalog';
@@ -140,6 +143,12 @@ import { installCrashLog } from './crash-log';
 import { isPermissionPreset } from './permission-status';
 import { TurnUndoStore } from './turn-undo';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
+import { repositoryStatusForWorkbench, untrackedChildren } from './repository-status';
+import { GitWorkbenchService } from './git-workbench';
+import { gitHistory, gitHistoryCommit } from './git-history';
+import { readGitGuidance } from './git-guidance';
+import { normalizeGitPreferences, parseGitTemplates } from '../src/git-preferences';
+import { sessionGitTemplates } from './git-template-tool';
 import { sessionSummary } from './session-summary';
 import { submittedInputContent } from '../src/template-input';
 import { clmSnapshot } from './clm';
@@ -211,10 +220,10 @@ import type { StartupFailure } from '../src/startup-recovery-contract';
 import { startupPluginUpdateRecoveryNotice } from '../src/startup-recovery-copy';
 import { FirstRun } from './first-run';
 import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } from '../src/contracts';
-import type { BrowserAction } from '../src/contracts';
+import type { BrowserAction, DraftWorkspaceChoices, DraftWorkspaceTarget } from '../src/contracts';
 import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
-import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
+import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
 import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
@@ -223,6 +232,8 @@ import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, migrateWorkspaceI
 import { MAX_PROJECT_SOURCE_FOLDERS, projectSourceFolders } from '../src/project-source-folders';
 import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, sourceFolderOnDisk, sourceFoldersInput } from './project-source-folders';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
+import { prepareSessionMove, recoverSessionMove } from './session-move-files';
+import { QuickCommandStore } from './quick-commands';
 import { allSessionLabels, changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
@@ -252,6 +263,7 @@ const backgroundAcceptance = acceptanceMode === 'background';
 const legacyNoFocus = (acceptanceMode === 'isolated-ci' || acceptanceMode === 'foreground')
   && process.env.DESKTOP_TEST_NO_FOCUS === '1';
 const noAcceptanceFocus = backgroundAcceptance || legacyNoFocus;
+const traceFixtureQuit = noAcceptanceFocus && process.env.CI_DFSC_QUIT_TRACE === '1';
 if (backgroundAcceptance) {
   installBackgroundDesktopGuards();
   if (process.platform === 'darwin') app.once('will-finish-launching', () => app.setActivationPolicy('prohibited'));
@@ -275,6 +287,7 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+let moveRecoveryBlocked = false;
 if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
     || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
   refuseResidentPackage('The task preview requires its isolated Windows runtime');
@@ -449,7 +462,9 @@ let startupFailure: StartupFailure = 'INIT_FAILED';
 let startupWorkspaceIssue: string | undefined;
 let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Model[]; thinkingLevel?: string;
   permissionPreset?: PermissionPreset; launch?: LaunchState; modelChanged?: boolean; permissionChanged?: boolean; thinkingChanged?: boolean;
-  isolatedTask?: boolean; taskCandidate?: TaskWorkspace } | undefined = { id: randomUUID() };
+  isolatedTask?: boolean; taskCandidate?: TaskWorkspace; workspaceTarget?: DraftWorkspaceTarget;
+  targetProject?: string } | undefined = { id: randomUUID() };
+const draftChoices = new WeakMap<NonNullable<typeof sessionDraft>, { project: string; options: DraftWorkspaceChoices }>();
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
 const suggestionRequests = new Map<Surface, { id: string; senderId: number; controller: AbortController }>();
@@ -502,6 +517,11 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   pluginFrontendIpc?.closeInvalid();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
+const repositoryStatusReads = new Map<string, ReturnType<typeof repositoryStatusForWorkbench>>();
+const gitWorkbench = new GitWorkbenchService();
+let resolveGitIdentity: ReturnType<typeof registerGitHubIpc>;
+const gitApprovalOwners = new Map<string, { owner: string; deadline: number }>();
+let gitTemplateWrites: Promise<unknown> = Promise.resolve();
 function replaceMiniRuntime(worker: SessionRuntime) {
   const previous = miniView.worker;
   if (!previous || previous === worker || previous.state?.sessionId !== worker.state?.sessionId) return;
@@ -700,7 +720,8 @@ async function localSessionSources(worker: SessionRuntime, allowed = () => true)
   const task = isTaskWorktreePath(worker.cwd) ? await taskWorkspaces.find(id, worker.cwd).catch(() => undefined) : undefined;
   if (isTaskWorktreePath(worker.cwd) && !task) return [];
   const settings = preferences.workspaceSourceFolders?.[pathKey(project)];
-  const paths = foldersOutsideCwd(settings ?? projectSourceFolders(preferences, project, process.platform), worker.cwd, task?.project);
+  const original = task?.project ?? preferences.workspaceSessionWorktrees?.[id]?.project;
+  const paths = foldersOutsideCwd(settings ?? projectSourceFolders(preferences, project, process.platform), worker.cwd, original);
   const available = (await Promise.all(paths.map(async path => !isPrivateSourceFolder(path) && await isAvailableSourceFolder(path)
     ? path : undefined))).filter((path): path is string => Boolean(path));
   return current() && settings === preferences.workspaceSourceFolders?.[pathKey(project)] ? available : [];
@@ -715,6 +736,11 @@ async function authorizedTaskProject(project: string, directory = primaryWorkspa
   return canonical;
 }
 async function verifyTaskSession(id: string, cwd: string, requireProject = false) {
+  const linked = preferences.workspaceSessionWorktrees?.[id];
+  if (linked) {
+    if (pathKey(cwd) !== pathKey(linked.path) || isPrivateSourceFolder(cwd)) throw new Error('Worktree directory changed');
+    await taskWorkspaces.verifyChoice(linked.project, linked);
+  }
   const record = await taskWorkspaces.find(id).catch(error => {
     if (isTaskWorktreePath(cwd)) throw error;
     return undefined;
@@ -744,6 +770,7 @@ async function taskRepositoryGit(worker: SessionRuntime) {
   return task ? taskWorkspaces.diffGit(task) : undefined;
 }
 const preferencesFile = join(app.getPath('userData'), 'preferences.json');
+const quickCommands = new QuickCommandStore(join(app.getPath('userData'), 'quick-commands.json'));
 const firstRun = new FirstRun(app.getPath('userData'));
 const nodePath = join(runtimeRoot, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
 const decodeThemeImage = (bytes: Buffer) => {
@@ -754,7 +781,7 @@ const decodeThemeImage = (bytes: Buffer) => {
 };
 const themePacks = new ThemePacks(join(dataRoot, 'plugins'), decodeThemeImage);
 const customBackground = new CustomBackgroundStore(app.getPath('userData'), decodeThemeImage);
-const pluginBackground = new PluginBackground(() => publishCustomBackground());
+const pluginBackground = new PluginBackground(() => publishCustomBackground(), customBackground);
 let backgroundState: CustomBackgroundState = { ...customBackground.state(), available: false };
 function permitsPluginBackground(kind: 'image' | 'video') {
   const selected = preferences.theme;
@@ -995,6 +1022,10 @@ const authEnvironment = () => {
     ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
   };
 };
+// New worktrees receive a session ID only after launch. Use the verified owner at the call site.
+const sessionEnvironment = (cwd: string, owner?: string | null) => ({
+  ...authEnvironment(), ...sessionGitTemplates(preferences, cwd, owner),
+});
 const searchWeb = createWebSearch(providerFetch, nativeStepSearch(nodePath, join(runtimeRoot, 'native-step-search.mjs'),
   join(runtimeRoot, 'step/dist/bundle/index.js'), dataRoot, () => ({ ...network.environment(env), DFSC_WEB_SEARCH_ROUTING: undefined })));
 const webSearchRuntimeReady = () => runtimeManifest.patches?.includes('desktop-web-search') === true;
@@ -1614,7 +1645,7 @@ const pluginUpdates = new PluginUpdateCoordinator({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -1635,7 +1666,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -1690,7 +1721,8 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
 }, (binding, request) => {
   if (request.permission === backgroundPermission) {
     const source = binding.backgroundSource;
-    if (!source || !source.current()) throw new FrontendFailure('UNAVAILABLE');
+    if (!source || source.pluginId !== binding.pluginId || source.instance !== binding.instance
+      || !source.current()) throw new FrontendFailure('UNAVAILABLE');
     const input = backgroundIntent(request.input);
     const presentation = backgroundPresentation(binding.viewId);
     const current = () => presentation && binding.current() && source.current()
@@ -2863,7 +2895,7 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
   if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
   const worker = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
-    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
+    { ...sessionEnvironment(plan.workspace, sessionProject(preferences, plan.sessionId, plan.workspace)), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
   const rpc = worker.rpc;
   let activated = false;
   try {
@@ -3317,6 +3349,46 @@ function cachedSessions(): Session[] {
     if (worker.mobileProposal && worker.state?.sessionId) sessions.delete(worker.state.sessionId);
   return [...sessions.values()];
 }
+function registeredTaskWorktreeProject(project: string) {
+  const registered = preferences.workspaces.find(path => pathKey(path) === pathKey(project));
+  if (!registered) throw new Error('Unknown workspace');
+  return registered;
+}
+const taskWorktreeReads = new Map<string, Promise<ProjectTaskWorktree[]>>();
+function projectTaskWorktrees(project: string) {
+  const key = pathKey(project);
+  const current = taskWorktreeReads.get(key);
+  if (current) return current;
+  const pending = readProjectTaskWorktrees(project).finally(() => taskWorktreeReads.delete(key));
+  taskWorktreeReads.set(key, pending);
+  return pending;
+}
+async function readProjectTaskWorktrees(project: string): Promise<ProjectTaskWorktree[]> {
+  const entries = await taskWorkspaces.inventory(project);
+  registeredTaskWorktreeProject(project);
+  if (!entries.length) return [];
+  const cached = new Map(cachedSessions().map(session => [session.id, session]));
+  const needsHistory = entries.some(({ sessionId }) => !cached.has(sessionId));
+  const list = needsHistory ? await listSessions().catch(() => undefined) : undefined;
+  registeredTaskWorktreeProject(project);
+  const sessions = list ? new Map(list.map(session => [session.id, session])) : cached;
+  const workers = new Map([...runtimes.workers.values()].filter(worker => worker.state?.sessionId)
+    .map(worker => [worker.state!.sessionId!, worker]));
+  return entries.map(({ sessionId, workspace, git }) => {
+    const record = sessions.get(sessionId);
+    const session = record && pathKey(record.cwd) === pathKey(workspace.path) ? record : undefined;
+    const runtime = workers.get(sessionId);
+    const worker = runtime && pathKey(runtime.cwd) === pathKey(workspace.path) ? runtime : undefined;
+    const connected = worker?.status === 'connected';
+    const activity = !worker ? 'not-open' : !connected ? 'unknown' : worker.pendingUI.size ? 'waiting'
+      : runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive ? 'running' : 'idle';
+    return {
+      sessionId, path: workspace.path, branch: workspace.branch, activity, git,
+      session: connected || session?.path && existsSync(session.path) ? 'available' : !needsHistory || list ? 'missing' : 'unknown',
+      title: worker?.state?.sessionName || session?.name || (worker && firstUserText(worker.messages)) || session?.firstMessage || undefined,
+    };
+  });
+}
 function remoteSessions() {
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
     && !preferences.archivedSessionIds?.includes(session.id))
@@ -3329,7 +3401,8 @@ function remoteSessions() {
 }
 function remoteProjects() {
   const sessions = remoteSessions();
-  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)), ...sessions.map(session => session.workspace)])].map(workspace => ({
+  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)),
+    ...sessions.filter(session => !preferences.workspaceSessionWorktrees?.[session.sessionId]).map(session => session.workspace)])].map(workspace => ({
     workspace, name: preferences.workspaceNames?.[pathKey(workspace)]
       || sessions.find(session => session.workspace === workspace)?.workspaceName || basename(workspace),
   }));
@@ -3401,7 +3474,7 @@ async function prepareRemoteWorker(sessionId: string | undefined, workspace: str
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
-    const environment = { ...authEnvironment(), ...movedSessionEnvironment() };
+    const environment = { ...sessionEnvironment(cwd, sessionProject(preferences, sessionId, saved?.workspacePath ?? cwd)), ...movedSessionEnvironment() };
     const worker = sessionId && sessionPath
       ? await runtimes.prepareSaved(nodePath, entry, cwd, environment, { id: sessionId, path: sessionPath }, false, mobileProposal)
       : await runtimes.prepare(nodePath, entry, cwd, environment, undefined, undefined, false, undefined, mobileProposal);
@@ -3453,6 +3526,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, projectPath, themePacks: themePacks.packs,
     draftTaskWorkspace: surface === 'main' && draft?.workspace ? Boolean(draft.isolatedTask) : undefined,
+    draftWorkspaceTarget: surface === 'main' ? draft?.workspaceTarget : undefined,
     taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
     customBackground: backgroundState, providerSettingsPending, providerApplyFailed, providerUpdate: providerUpdate(),
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
@@ -3596,7 +3670,7 @@ async function performProviderSettings(commitSensitive?: () => Promise<void>, re
   }
   for (const worker of workers) {
     const oldTransport = worker.rpc;
-    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment(),
+    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(worker.cwd, workerProject(worker)),
       { allowUnavailableModel: true });
     previousCatalogVersions.delete(oldTransport);
     if (worker.pendingModel && !worker.models.some(m => m.provider === worker.pendingModel?.model.provider && m.id === worker.pendingModel?.model.id))
@@ -3731,7 +3805,7 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
   // identity check would turn a rejected directory into a new valid cwd.
   signal?.throwIfAborted();
   const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), task.path,
-    authEnvironment(), history?.file, undefined, true, history ? { sessionId: history.id, workspace: task, signal } : { candidate: task, signal });
+    sessionEnvironment(task.path, project), history?.file, undefined, true, history ? { sessionId: history.id, workspace: task, signal } : { candidate: task, signal });
   try {
     if (!worker.state?.sessionId || history && (worker.state.sessionId !== history.id || !taskHookWorkspaces.current(worker))
       || pathKey(worker.cwd) !== pathKey(task.path))
@@ -3792,7 +3866,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
         : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          { ...sessionEnvironment(canonical, sessionProject(preferences, id, target.workspacePath ?? canonical)), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
           { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
@@ -3821,7 +3895,7 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
 const miniNavigation = new SessionNavigation(prepareSession,
   ({ worker, value }) => commitSessionNavigation(worker, value, 'mini'), () => {}, { settled: recycleSessionRuntimes });
 async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main',
-  taskId?: string, projectPath?: string | null, savedId?: string) {
+  taskId?: string, projectPath?: string | null, savedId?: string, linked?: Extract<DraftWorkspaceTarget, { kind: 'existing' }>) {
   if (transition) throw new Error('Workspace operation in progress');
   transition = true;
   try {
@@ -3837,12 +3911,26 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     status = 'connecting';
     if (!task) await capabilityService.recover();
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
-    const environment = { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) };
+    const environment = { ...sessionEnvironment(canonical, project), ...(resetPermission ? movedSessionEnvironment() : {}) };
+    if (linked) {
+      if (!project || sessionPath || surface !== 'main' || isPrivateSourceFolder(canonical) || pathKey(canonical) !== pathKey(linked.path))
+        throw new Error('Invalid worktree selection');
+      await taskWorkspaces.verifyChoice(await authorizedTaskProject(project), linked);
+    }
     const worker = task && taskId && sessionPath ? await startTaskWorker(task, { id: taskId, file: sessionPath })
       : savedId && sessionPath ? await runtimes.prepareSaved(nodePath, entry, canonical, environment, { id: savedId, path: sessionPath }, true)
       : surface === 'mini' ? await runtimes.prepare(nodePath, entry, canonical, environment, sessionPath, undefined, true)
       : await runtimes.open(nodePath, entry, canonical, environment, sessionPath, undefined, true,
-        peer => (workerProject(peer) ?? null) === project);
+        peer => !linked && (workerProject(peer) ?? null) === project);
+    if (linked && project) {
+      const id = worker.state?.sessionId;
+      if (!id || pathKey(worker.cwd) !== pathKey(linked.path)) {
+        await runtimes.remove(worker);
+        throw new Error('Worktree session changed during startup');
+      }
+      preferences.workspaceSessionWorktrees = { ...preferences.workspaceSessionWorktrees,
+        [id]: { project: primaryWorkspace(project), path: linked.path, identity: linked.identity } };
+    }
     const requestedProject = project;
     if (!task && requestedProject && rememberProject && (requestedProject !== canonical || !registeredWorkspace(preferences, requestedProject))) {
       project = await editWorkspaceMembership(async () => {
@@ -3908,6 +3996,8 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
       launch: previous?.launch ?? emptyLaunch() };
     if (selected && previous?.workspace && pathKey(selected) === pathKey(previous.workspace)) {
       next.isolatedTask = previous.isolatedTask;
+      next.workspaceTarget = previous.workspaceTarget;
+      next.targetProject = previous.targetProject;
       next.taskCandidate = previous.taskCandidate;
     }
     const selectedModel = previous?.modelChanged
@@ -3957,6 +4047,64 @@ function sitePreviewKey(value: unknown) {
   return value;
 }
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
+async function projectGitDirectory(project: string) {
+  const directory = primaryWorkspace(project);
+  const cwd = await workspaceDirectory(directory);
+  return { cwd, isCurrent: async () => preferences.workspaces.includes(project)
+    && primaryWorkspace(project) === directory
+    && await realpath(directory).then(value => pathKey(value) === pathKey(cwd), () => false)
+    && preferences.workspaces.includes(project) && primaryWorkspace(project) === directory };
+}
+
+async function gitTarget(raw: unknown, surface: Surface) {
+  if (surface !== 'main' || !raw || typeof raw !== 'object') throw new Error('Git workbench is unavailable in this window');
+  const scope = raw as { kind?: unknown; path?: unknown; runtimeId?: unknown };
+  const sender = window.webContents;
+  const generation = rendererGenerations.get(sender.id);
+  const windowCurrent = () => !sender.isDestroyed() && window.webContents === sender
+    && rendererGenerations.get(sender.id) === generation && !quitting && !quitPending && !updateInstalling;
+  if (scope.kind === 'project') {
+    const requested = text(scope.path, 4096);
+    const project = preferences.workspaces.find(path => path === requested);
+    if (!project) throw new Error('Project is no longer registered');
+    const target = await projectGitDirectory(project);
+    return { cwd: target.cwd, owner: JSON.stringify([generation, 'project', project, target.cwd]),
+      isCurrent: async () => windowCurrent() && await target.isCurrent() && windowCurrent() };
+  }
+  if (scope.kind !== 'session') throw new Error('Invalid Git workbench selection');
+  const runtimeId = text(scope.runtimeId, 80);
+  const worker = runtimes.require(runtimeId);
+  const cwd = worker.cwd;
+  const sessionId = worker.state?.sessionId;
+  const rpc = worker.rpc;
+  if (!sessionId) throw new Error('Git workbench requires a saved session');
+  const current = () => windowCurrent() && runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
+    && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
+    && worker.cwd === cwd && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+  const linked = preferences.workspaceSessionWorktrees?.[sessionId];
+  const project = workerProject(worker);
+  return {
+    cwd, owner: JSON.stringify([generation, 'session', runtimeId, sessionId]),
+    isCurrent: async () => {
+      if (!project || !current() || preferences.workspaceSessionWorktrees?.[sessionId] !== linked) return false;
+      const managed = await verifyTaskSession(sessionId, cwd, true);
+      if (linked && managed) return false;
+      const target = await projectGitDirectory(project);
+      // Ordinary sessions can also request project guidance from the GitHub workspace.
+      if (!await samePath(target.cwd, linked?.project ?? managed?.project ?? cwd)) return false;
+      return await target.isCurrent() && current() && workerProject(worker) === project
+        && preferences.workspaceSessionWorktrees?.[sessionId] === linked;
+    },
+  };
+}
+
+async function gitTargetIdle(cwd: string) {
+  if (transition || undoBusy || settingsMutation) return false;
+  const active = [...runtimes.workers.values()].filter(worker => worker.busy || worker.submissions || worker.runActive
+    || worker.stopping || worker.mutating || worker.operations || worker.state?.isCompacting);
+  const same = await Promise.all(active.map(worker => samePath(worker.cwd, cwd)));
+  return !same.some(Boolean);
+}
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
 let routingCatalog: { account: string; models: Model[] } | undefined;
 function currentRoutingModels() {
@@ -4153,6 +4301,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
   }
   if (updateInstalling && !['updateState', 'snapshot', 'systemTheme'].includes(method)) throw new Error('Update installation in progress');
   if (method === 'linkPreview') return linkPreview(args[0]);
+  async function personalRoleContext() {
+    if (!runtimeManifest.patches?.includes('desktop-personal-policy')) return undefined;
+    const worker = runtimes.workers.get(selectedRuntime(surface) ?? '');
+    const rpc = worker?.rpc;
+    const sessionId = worker?.state?.sessionId;
+    const live = () => worker && !selectedDraft(surface) && !readingSelections.has(readingOwner())
+      && worker.id === selectedRuntime(surface) && runtimes.workers.get(worker.id) === worker
+      && worker.status === 'connected' && !worker.mutating && !worker.stopping
+      && worker.rpc === rpc && sessionId && worker.state?.sessionId === sessionId;
+    const summary = live() ? await rpc?.request('get_desktop_summary', {}, 5000).catch(() => undefined) : undefined;
+    const project = (await viewSnapshot(undefined, false)).projectPath ?? undefined;
+    const roleTools = live() && summary?.sessionId === sessionId && Array.isArray(summary?.roleTools)
+      ? summary.roleTools.map(({ name, server }: { name: string; server: string }) => ({ name, server })) : [];
+    return { policyAvailable: true, project, roleTools };
+  }
   switch (method) {
     case 'miniChatState': return miniChat!.state();
     case 'miniChatOpen': {
@@ -4546,14 +4709,50 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           : 'Build a new StepPage site locally without publishing it yet.\n\nSite requirements:';
       return choose ? chooseSessionProject(window, surface, prompt) : beginSession(workspace, surface, false, prompt);
     }
+    case 'draftWorkspaceChoices':
     case 'setDraftTaskWorkspace': {
       const id = text(args[0], 80), isolated = args[1];
       const draft = selectedDraft(surface);
       if (surface !== 'main' || transition || deletingArchived || !draft?.workspace || draft.id !== id
-        || creatingDrafts.has(id) || typeof isolated !== 'boolean') throw new Error('This project draft is no longer active');
-      if (isolated) await authorizedTaskProject(draft.workspace);
-      if (transition || selectedDraft(surface) !== draft || creatingDrafts.has(id)) throw new Error('This project draft changed');
+        || creatingDrafts.has(id)) throw new Error('This project draft is no longer active');
+      const project = primaryWorkspace(draft.workspace);
+      const current = () => !transition && !deletingArchived && selectedDraft(surface) === draft && !creatingDrafts.has(id)
+        && draft.workspace && registeredWorkspace(preferences, draft.workspace) && primaryWorkspace(draft.workspace) === project;
+      if (method === 'draftWorkspaceChoices') {
+        await authorizedTaskProject(draft.workspace);
+        if (!current()) throw new Error('This project draft changed');
+        const options = await taskWorkspaces.choices(project);
+        options.worktrees = options.worktrees.filter(tree => !isPrivateSourceFolder(tree.path));
+        if (!current()) throw new Error('This project draft changed');
+        draftChoices.set(draft, { project, options });
+        return options;
+      }
+      if (typeof isolated !== 'boolean') throw new Error('Invalid workspace mode');
+      const requested = args[2] as DraftWorkspaceTarget | undefined;
+      let target: DraftWorkspaceTarget | undefined;
+      if (requested !== undefined) {
+        const offered = draftChoices.get(draft);
+        if (offered?.project !== project) throw new Error('Refresh the workspace choices');
+        if (isolated && requested?.kind === 'base') {
+          const branch = offered.options.branches.find(item => item.name === requested.name && item.sha === requested.sha);
+          if (branch) target = { kind: 'base', ...branch };
+        } else if (!isolated && requested?.kind === 'existing') {
+          const tree = offered.options.worktrees.find(item => item.identity === requested.identity
+            && item.path === requested.path && item.branch === requested.branch);
+          if (tree) target = { kind: 'existing', ...tree };
+        }
+        if (!target) throw new Error('Invalid workspace selection');
+      }
+      if (isolated || target) await authorizedTaskProject(draft.workspace);
+      if (target?.kind === 'existing') await taskWorkspaces.verifyChoice(project, target);
+      if (!current()) throw new Error('This project draft changed');
+      if (draft.workspaceTarget?.kind === 'base' || target?.kind === 'base') {
+        if (draft.workspaceTarget?.kind !== 'base' || target?.kind !== 'base'
+          || target.name !== draft.workspaceTarget.name || target.sha !== draft.workspaceTarget.sha) draft.taskCandidate = undefined;
+      }
       draft.isolatedTask = isolated;
+      draft.workspaceTarget = target;
+      draft.targetProject = target ? project : undefined;
       return viewSnapshot(undefined, false);
     }
     case 'chooseSessionProject': return chooseSessionProject(originWindow(), surface);
@@ -4646,7 +4845,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (draft.workspace && !registeredWorkspace(preferences, draft.workspace)) throw new Error('Unknown workspace');
       if (creatingDrafts.has(draftId)) throw new Error('This draft is already being created in another window');
       const isolated = draft.isolatedTask === true;
-      if (isolated && (surface !== 'main' || !draft.workspace || transition || deletingArchived))
+      const target = draft.workspaceTarget;
+      if ((isolated || target) && (surface !== 'main' || !draft.workspace || transition || deletingArchived))
         throw new Error('Create this isolated task in the main project window');
       if (isolated) transition = true;
       creatingDrafts.add(draftId);
@@ -4660,15 +4860,18 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (selectedDraft(surface) !== draft) throw new Error('This session draft is no longer active');
         if (draft.model && !draft.models?.some(model => model.provider === draft.model!.provider && model.id === draft.model!.id))
           throw unavailableModel(draft.model, preferences.language);
+        if (target && (!draft.workspace || primaryWorkspace(draft.workspace) !== draft.targetProject))
+          throw new Error('Project directory changed. Select a worktree again.');
         if (isolated) {
           const project = await authorizedTaskProject(draft.workspace!);
           if (draft.taskCandidate?.project !== project) draft.taskCandidate = undefined;
-          candidate = draft.taskCandidate ??= await taskWorkspaces.create(project);
+          candidate = draft.taskCandidate ??= await taskWorkspaces.create(project, target?.kind === 'base' ? target : undefined);
         }
         if (candidate) {
           worker = await startTaskWorker(candidate, undefined, undefined, draft.workspace);
         } else {
-          created = await (draft.workspace ? connect(primaryWorkspace(draft.workspace), undefined, true, false, surface, undefined, draft.workspace)
+          created = await (target?.kind === 'existing' ? connect(target.path, undefined, false, false, surface, undefined, draft.workspace, undefined, target)
+            : draft.workspace ? connect(primaryWorkspace(draft.workspace), undefined, true, false, surface, undefined, draft.workspace)
             : newIndependentSession(surface));
           worker = runtimes.require(created.runtimeId);
         }
@@ -5004,6 +5207,115 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       summary.status = { ...summary.status, ...build, sourceFolders };
       return summary;
     }
+    case 'repositoryStatus':
+    case 'repositoryUntrackedChildren':
+    case 'repositoryGitDetails':
+    case 'repositoryGitGuidance':
+    case 'repositoryGitDiff':
+    case 'repositoryGitPrepare':
+    case 'repositoryGitPreviewDiff':
+    case 'repositoryGitApply':
+    case 'repositoryGitHistory':
+    case 'repositoryGitCommit': {
+      const target = await gitTarget(args[0], surface);
+      const { cwd, owner, isCurrent } = target;
+      if (!await isCurrent()) throw new Error('Git workbench target changed');
+      let result: unknown;
+      switch (method) {
+        case 'repositoryStatus': {
+          let pending = repositoryStatusReads.get(cwd);
+          if (!pending) {
+            pending = repositoryStatusForWorkbench(cwd);
+            repositoryStatusReads.set(cwd, pending);
+            const captured = pending;
+            void pending.finally(() => {
+              if (repositoryStatusReads.get(cwd) === captured) repositoryStatusReads.delete(cwd);
+            }).catch(() => {});
+          }
+          result = await pending;
+          break;
+        }
+        case 'repositoryGitGuidance':
+          result = await readGitGuidance(cwd);
+          break;
+        case 'repositoryUntrackedChildren':
+          result = await untrackedChildren(cwd, text(args[1], 4096), args[2]);
+          break;
+        case 'repositoryGitDetails':
+          result = await gitWorkbench.details(cwd);
+          break;
+        case 'repositoryGitDiff':
+          result = await gitWorkbench.diff(cwd, args[1], text(args[2], 4096));
+          break;
+        case 'repositoryGitHistory':
+          result = await gitHistory(cwd, args[1]);
+          break;
+        case 'repositoryGitCommit':
+          result = await gitHistoryCommit(cwd, text(args[1], 64),
+            args[2] === undefined ? undefined : text(args[2], 64), args[3] === undefined ? undefined : text(args[3], 4096));
+          break;
+        case 'repositoryGitPrepare': {
+          if (!await gitTargetIdle(cwd)) throw new Error('The project is busy. Wait before changing Git state.');
+          const approval = await gitWorkbench.prepare(cwd, args[1], () => resolveGitIdentity(args[1].identity, cwd));
+          if (!await isCurrent()) throw new Error('Git workbench target changed');
+          const now = Date.now();
+          for (const [id, entry] of gitApprovalOwners) {
+            if (entry.deadline <= now || gitApprovalOwners.size >= 128) gitApprovalOwners.delete(id);
+          }
+          gitApprovalOwners.set(approval.id, { owner, deadline: now + 5 * 60_000 });
+          return approval;
+        }
+        case 'repositoryGitPreviewDiff':
+        case 'repositoryGitApply': {
+          const id = text(args[1], 128);
+          const approvalOwner = gitApprovalOwners.get(id);
+          if (approvalOwner?.owner !== owner || approvalOwner.deadline <= Date.now()) throw new Error('Git preview expired. Review the operation again.');
+          if (method === 'repositoryGitPreviewDiff') {
+            result = await gitWorkbench.previewDiff(cwd, id, text(args[2], 4096));
+            break;
+          }
+          gitApprovalOwners.delete(id);
+          const validate = async () => await isCurrent() && await gitTargetIdle(cwd);
+          if (!await validate()) throw new Error('The project changed or is busy. Review the operation again.');
+          return gitWorkbench.apply(cwd, id, async approval => {
+            if (approval.operation.kind.startsWith('stage-') || approval.operation.kind.startsWith('unstage-')) return true;
+            if (!await validate()) return false;
+            const zh = preferences.language === 'zh';
+            const answer = await dialog.showMessageBox(window, {
+              type: 'warning', title: approval.title, message: approval.message,
+              detail: approval.detail, buttons: [zh ? '取消' : 'Cancel', zh ? '确认执行' : 'Confirm'],
+              defaultId: 0, cancelId: 0, noLink: true,
+            });
+            return answer.response === 1;
+          }, validate);
+        }
+      }
+      if (!await isCurrent()) throw new Error('Git workbench target changed');
+      return result;
+    }
+    case 'saveGitTemplates': {
+      if (surface !== 'main') throw new Error('Git settings are available in the main window');
+      const path = args[0] === null ? null : text(args[0], 4096);
+      const templates = parseGitTemplates(args[1]);
+      const operation = gitTemplateWrites.catch(() => {}).then(async () => {
+        if (path !== null && !preferences.workspaces.includes(path)) throw new Error('Project is no longer registered');
+        const previous = preferences.git;
+        const next = normalizeGitPreferences(previous);
+        if (path === null) next.defaults = templates;
+        else if (Object.keys(templates).length) next.projects[pathKey(path)] = templates;
+        else delete next.projects[pathKey(path)];
+        preferences.git = next;
+        try { await savePreferences(); }
+        catch (error) {
+          preferences.git = previous;
+          throw error;
+        }
+        emit({ type: 'desktop_preferences', preferences });
+        return preferences;
+      });
+      gitTemplateWrites = operation;
+      return operation;
+    }
     case 'repositoryDiff': {
       const worker = runtimes.require(text(args[0], 80));
       const git = await taskRepositoryGit(worker);
@@ -5084,11 +5396,35 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (worker?.state?.sessionId && !selectedDraft(surface) && isTaskWorktreePath(worker.cwd))
         return handle('openTaskWorkspaceFolder', [worker.state.sessionId], surface);
       const draft = selectedDraft(surface);
-      const directory = draft ? (draft.workspace && primaryWorkspace(draft.workspace)) : worker?.cwd;
+      const linked = draft?.workspaceTarget?.kind === 'existing' ? draft.workspaceTarget : undefined;
+      if (linked && draft?.workspace) await taskWorkspaces.verifyChoice(primaryWorkspace(draft.workspace), linked);
+      const directory = linked?.path ?? (draft ? (draft.workspace && primaryWorkspace(draft.workspace)) : worker?.cwd);
       if (!directory) throw new Error('No active working directory');
       const error = await shell.openPath(directory);
       if (error) throw new Error(error);
       return null;
+    }
+    case 'projectTaskWorktrees': {
+      if (surface !== 'main' || args.length !== 1 || !taskCurrent()) throw new Error('task:unavailable');
+      await startup;
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const entries = await projectTaskWorktrees(registeredTaskWorktreeProject(text(args[0], 2048)));
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      return entries;
+    }
+    case 'openProjectTaskWorktreeFolder': {
+      if (surface !== 'main' || args.length !== 2 || !taskCurrent()) throw new Error('task:unavailable');
+      await startup;
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const project = registeredTaskWorktreeProject(text(args[0], 2048));
+      const task = await taskWorkspaces.find(text(args[1], 300));
+      if (!task || pathKey(task.project) !== pathKey(project)) throw new Error('Task worktree does not belong to this project');
+      await taskWorkspaces.verify(task);
+      registeredTaskWorktreeProject(project);
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const error = await shell.openPath(task.path);
+      if (error) throw new Error(error);
+      return;
     }
     case 'openTaskWorkspaceFolder': {
       const id = text(args[0], 300);
@@ -5172,6 +5508,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) {
           sessionDraft.workspace = nextProject;
           sessionDraft.isolatedTask = undefined;
+          sessionDraft.workspaceTarget = undefined;
+          sessionDraft.targetProject = undefined;
           sessionDraft.taskCandidate = undefined;
         }
         startupError = undefined;
@@ -5282,7 +5620,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               const validatePaused = () => { validate(true, true); runtimes.assertUpdateRestorable(worker); };
               validatePaused();
               await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
-                ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+                ...sessionEnvironment(worker.cwd, workerProject(worker)), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
               }, { manualRestart: { approval, validate: validatePaused } });
               restored = true;
             } finally {
@@ -5303,6 +5641,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       } finally { restartPending = false; }
     }
     case 'moveSessionToProject': {
+      if (moveRecoveryBlocked) throw new Error('attachment-recovery');
       if (transition || deletingArchived || sessionNavigation.busy || quitting || quitPending)
         throw new Error('Wait for the current workspace operation to finish');
       const id = text(args[0], 200), destination = registeredWorkspace(preferences, text(args[1], 4096));
@@ -5312,6 +5651,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!destination) throw new Error('Unknown destination project');
       transition = true;
       const sources = [...runtimes.workers.values()].filter(worker => worker.state?.sessionId === id);
+      let finishMove: Awaited<ReturnType<typeof prepareSessionMove>>;
       let prepared: typeof runtimes.active;
       let committed = false;
       let locked = false;
@@ -5367,8 +5707,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Validate a new cwd-bound transport before changing the durable association.
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
+        if (residentPatch) {
+          finishMove = await prepareSessionMove(dataRoot, { file: path, sessionId: id, cwd: target.cwd, destination: canonical },
+            input => admin.request('stage_session_move', input, 60000));
+        }
         prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
+          { ...sessionEnvironment(canonical, destination), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
         if (prepared.state?.sessionId !== id || prepared.permissionPreset !== 'ask')
           throw new Error('Could not verify the destination conversation and approval policy');
@@ -5404,8 +5748,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             else await pluginHosts.attach(prepared);
           }
         } finally {
-          if (locked) for (const worker of sources) worker.mutating = false;
-          transition = false;
+          try { await finishMove?.(committed); }
+          catch {
+            moveRecoveryBlocked = true;
+            if (!committed) throw new Error('attachment-recovery');
+          }
+          finally {
+            if (locked) for (const worker of sources) worker.mutating = false;
+            transition = false;
+          }
         }
       }
     }
@@ -5517,7 +5868,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         copyPath = await managedSessionFile(join(dataRoot, 'sessions'), copy.path);
         if (!copy.id || copy.id === target.id || source?.leafId && copy.sourceLeafId !== source.leafId) throw new Error('Session history changed; try again');
         await capabilityService.recover();
-        const worker = await runtimes.open(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd, authEnvironment(),
+        const worker = await runtimes.open(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd, sessionEnvironment(cwd, target.workspacePath),
           copyPath, { kind: 'open-copy', sessionId: copy.id, permissionPreset: source?.permissionPreset, name });
         copyOpened = true;
         await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
@@ -5574,7 +5925,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           copyPath = written;
         }
         if (source.rpc !== sourceRpc || source.status !== 'connected') throw new Error('Source runtime stopped during branching');
-        const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, authEnvironment(),
+        const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, sessionEnvironment(source.cwd, workerProject(source)),
           copyPath ?? sessionPath, copy ? { kind: 'open-copy', sessionId: copy.id, permissionPreset: branch.permissionPreset, name } : branch);
         copyOpened = true;
         await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
@@ -5739,6 +6090,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         return true;
       } finally { transition = false; }
+    }
+    case 'quickCommands': {
+      const draft = selectedDraft(surface), worker = draft ? undefined : runtimes.active;
+      const task = worker?.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, worker.cwd) : undefined;
+      const project = draft ? draft.workspace : worker
+        ? task ? sessionProject(preferences, worker.state?.sessionId, task.project) : workerProject(worker) : undefined;
+      if (args[0] !== project || draft !== selectedDraft(surface) || !draft && worker !== runtimes.active)
+        throw new Error('Project changed');
+      return quickCommands.request(project && pathKey(project), args[1]);
     }
     case 'projectInstructions': {
       const owner = args[0];
@@ -6155,12 +6515,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const available = runtimeManifest.patches?.includes('desktop-custom-subagents') === true;
       const nameMappingAvailable = available && runtimeManifest.patches?.includes('desktop-subagent-display-names') === true;
       const pluginAuthorityAvailable = available && runtimeManifest.patches?.includes('desktop-plugin-subagent-authority') === true;
-      return { available, nameMappingAvailable, pluginAuthorityAvailable, roles: available ? await admin.request('subagent_definitions') : [] };
+      const personal = available && runtimeManifest.patches?.includes('desktop-personal-policy') ? await personalRoleContext() : undefined;
+      return { available, nameMappingAvailable, pluginAuthorityAvailable, ...personal,
+        roles: available ? await admin.request('subagent_definitions') : [] };
     }
     case 'saveSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
       const current = await viewSnapshot(undefined, false);
-      return admin.request('save_subagent_definition', { input: args[0], models: [...subagentModelCatalog(current.models).keys()] });
+      const models = subagentModelCatalog(current.models);
+      const model = models.get(args[0]?.model);
+      const context = args[0]?.profile === 'selected' ? await personalRoleContext() : undefined;
+      if (args[0]?.profile === 'selected' && !context) throw new Error('Unsupported personal role policy');
+      return admin.request('save_subagent_definition', { input: args[0], models: [...models.keys()],
+        context: context && { ...context, levels: model ? subagentModelLevels(model) : [] } });
     }
     case 'removeSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
@@ -6447,7 +6814,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           // Empty runtimes advertise a future history path before the first persisted turn.
           const sessionPath = login && current.state?.sessionFile && existsSync(current.state.sessionFile)
             ? current.state.sessionFile : undefined;
-          if (!sessionPath && isTaskWorktreePath(current.cwd)) await beginSession(preferences.workspace);
+          if (!sessionPath && (isTaskWorktreePath(current.cwd) || preferences.workspaceSessionWorktrees?.[current.state?.sessionId ?? '']))
+            await beginSession(preferences.workspace);
           else await connect(current.cwd, sessionPath, false, false, 'main',
             isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined, workerProject(current) ?? null, current.state?.sessionId);
         }
@@ -6466,6 +6834,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const catalog = await capabilityService.catalog();
       await localPluginWatch.reconcile(catalog.marketplaces);
       return catalog;
+    }
+    case 'draftSkills': {
+      if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
+      return capabilityService.draftSkills();
     }
     case 'hookSettings': return hooks.settings();
     case 'hookSaveUser': return hooks.saveUser(args[0]);
@@ -6727,6 +7099,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
             invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
             clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
+            clearBackground: () => pluginBackground.track(customBackground.clearPluginAdjustments(owner, current)),
             clearFiles: async area => {
               capabilityService.assertWebuiStopped(owner.pluginId);
               await webuiStorage(dataRoot, owner.instance, area, current);
@@ -6851,7 +7224,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         assertCustomBackgroundWritable();
         const patch = validateBackgroundPatch(input.patch);
         if (patch.enabled === false) pluginBackground.clear(state => state.revision === input.pluginRevision);
-        else pluginBackground.update(input.pluginRevision, patch);
+        else await pluginBackground.update(input.pluginRevision, patch);
         return backgroundState;
       }
       return changeCustomBackground(() => customBackground.save(input.patch));
@@ -7206,6 +7579,11 @@ app.on('before-quit', event => {
   }
   void (async () => {
     let quitStage = 'review';
+    const advanceQuit = (stage: string) => {
+      quitStage = stage;
+      if (traceFixtureQuit) console.error(`DFSC fixture quit stage: ${stage}`);
+    };
+    advanceQuit(quitStage);
     try {
       const reasons = { ...quitReasons(runtimes, transition), coldSubmissions: coldSubmissions.count };
       if (!sessionEnding && needsQuitReview(reasons) && window && !window.isDestroyed()) {
@@ -7226,31 +7604,31 @@ app.on('before-quit', event => {
           }
         } else if (!await quitReview.ask(reasons)) { quitPending = false; restartAfterStartupQuit = false; return; }
       }
-      quitStage = 'capability-writer';
+      advanceQuit('capability-writer');
       detachColdNavigation('main'); detachColdNavigation('mini');
       await capabilityGate.whenIdle();
-      quitStage = 'terminals';
+      advanceQuit('terminals');
       await terminals.stopAll();
-      quitStage = 'windows';
+      advanceQuit('windows');
       pluginBackground.clear();
       frontendBroker.invalidate();
       await pluginBackground.drain();
       await miniChat?.dispose();
       pluginWindows?.dispose();
       pluginFrontends?.invalidate();
-      quitStage = 'session-imports';
+      advanceQuit('session-imports');
       await sessionImports.close();
-      quitStage = 'remote';
+      advanceQuit('remote');
       await remote.shutdown();
       await webRemote.stop();
-      quitStage = 'external-connectors';
+      advanceQuit('external-connectors');
       await workerHost.shutdown(!sessionEnding);
       await externalConnectors.shutdown();
-      quitStage = 'services';
+      advanceQuit('services');
       await pluginReloads.close();
       await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), bvrBridge.stop(), pluginHosts.close()]);
       await network.stop();
-      quitStage = 'persistence';
+      advanceQuit('persistence');
       await runtimeExecution?.flush();
       await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
       await conversationTiming.flush();
@@ -7263,6 +7641,7 @@ app.on('before-quit', event => {
       pluginSidebar?.dispose();
       await Promise.all([hooks.dispose(), hookRuntime.dispose()]);
       quitting = true;
+      advanceQuit('app-quit');
       app.quit();
     } catch (error) {
       quitPending = false;
@@ -7272,6 +7651,7 @@ app.on('before-quit', event => {
       if (startupCancelled) startupWindow?.fail('STOP_FAILED');
       else if (!sessionEnding) showMainWindow();
       void crashLog.record('quit-failure', error, { stage: quitStage });
+      if (traceFixtureQuit) console.error('DFSC fixture quit stage: failed');
       emit({ type: 'desktop_error', message: quitStage === 'terminals'
         ? preferences.language === 'zh' ? '无法结束终端，请关闭终端后重试退出。' : 'Could not stop terminals. Close them and try exiting again.'
         : preferences.language === 'zh' ? '退出未完成，窗口已保留。请重试退出；若仍失败，可查看诊断日志。'
@@ -7372,6 +7752,8 @@ else app.whenReady().then(async () => {
     hookWorkspaceGenerations = restoreHookWorkspaceGenerations(storedGenerations, next.workspaces);
     preferences = next;
   } catch {}
+  try { await recoverSessionMove(dataRoot, preferences.workspaceSessionRedirects); }
+  catch { moveRecoveryBlocked = true; }
   preferences.sessionLabels = normalizeSessionLabels(preferences.sessionLabels);
   startupCheckpoint('network');
   preferences.autoGenerateSessionTitles = preferences.autoGenerateSessionTitles !== false;
@@ -7379,6 +7761,7 @@ else app.whenReady().then(async () => {
   if (!workerNetworkStarted) await network.start(preferences.network ?? { mode: 'system', proxyUrl: '' });
   startupCheckpoint('appearance');
   preferences = migrateWorkspaceIdentity(preferences);
+  if (preferences.git !== undefined) preferences.git = normalizeGitPreferences(preferences.git);
   Object.assign(preferences, normalizePanelPreferences(preferences));
   if (preferences.rightRail !== undefined) preferences.rightRail = normalizeRightRailLayout(preferences.rightRail);
   Object.assign(preferences, notificationPreferences(preferences));
@@ -7472,6 +7855,30 @@ else app.whenReady().then(async () => {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
+  const hosting: Omit<Parameters<typeof registerGitHubIpc>[0], 'installation'> = {
+    window, root: dataRoot, language: () => preferences.language,
+    generation: () => rendererGenerations.get(window.webContents.id),
+    available: () => !quitting && !quitPending && !updateInstalling,
+    resolveScope: scope => resolveGitHubScope(scope, {
+      key: pathKey,
+      registered: requested => preferences.workspaces.find(path => pathKey(path) === pathKey(requested)),
+      primary: projectGitDirectory,
+      activeSession: () => {
+        if (sessionDraft || quitting || quitPending || updateInstalling || window.isDestroyed()) return;
+        const worker = runtimes.active;
+        const contents = window.webContents;
+        if (worker && runtimes.workers.get(worker.id) === worker && !worker.stopping
+          && !readingSelections.has(`${contents.id}:${rendererGenerations.get(contents.id)}:main`)) return worker;
+      },
+      sessionOwner: (worker, id) => workerProject(worker)
+        ?? (preferences.workspaceSessionProjects?.[id] !== undefined || isIndependentPath(worker.cwd) ? null : undefined),
+      linked: id => preferences.workspaceSessionWorktrees?.[id],
+      verifyTaskSession,
+      samePath,
+    }),
+  };
+  resolveGitIdentity = registerGitHubIpc({ ...hosting, installation: () => capabilityService.githubInstallation() });
+  registerGitLabIpc(hosting);
   const watchBackgroundVisibility = (view: BrowserWindow) => {
     const publish = () => {
       if (!view.isDestroyed() && !view.webContents.isDestroyed()) view.webContents.send('runtime-event', {
@@ -7957,7 +8364,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'draftSkills', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
@@ -7987,6 +8394,7 @@ else app.whenReady().then(async () => {
       const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
       if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
       if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
+        'projectTaskWorktrees', 'openProjectTaskWorktreeFolder',
         'runtimeTasks', 'runtimeTaskAction', 'managedTaskAction', 'retryProviderSettings', 'clm', 'clmAction', 'saveProvider', 'deleteProvider'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
         if (shared && (settingsMutation || speechSaving || capabilityGate.active || !capabilityService.available))

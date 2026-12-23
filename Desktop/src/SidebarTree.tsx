@@ -220,11 +220,11 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
       <div className={`workspace-heading ${id === key(preferences.workspace ?? '') ? 'current' : ''}`}
         onContextMenu={event => {
           event.preventDefault();
-          actions.context({ type: 'workspace', id: group.path, x: Math.max(8, Math.min(event.clientX, innerWidth - 206)),
-            y: Math.max(8, Math.min(event.clientY, innerHeight - 230)),
+          actions.context({ type: 'workspace', id: group.path, x: event.clientX, y: event.clientY,
             trigger: event.currentTarget.querySelector<HTMLButtonElement>('.workspace-toggle') ?? undefined });
         }}>
         <button className="workspace-toggle" aria-label={title(group.path)} aria-expanded={expanded}
+          data-tooltip={title(group.path)} data-tooltip-project={group.path} data-project-language={preferences.language}
           aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle(id); }}
           aria-keyshortcuts={searching ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} onKeyDown={event => {
             if (searching || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
@@ -237,8 +237,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
           disabled={!available || loading} onClick={() => actions.create(group.path)}><Plus size={15}/></IconButton>
         <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" onClick={event => {
           const rect = event.currentTarget.getBoundingClientRect();
-          actions.context({ type: 'workspace', id: group.path, x: Math.min(rect.right, innerWidth - 206),
-            y: Math.min(rect.bottom, innerHeight - 230), trigger: event.currentTarget });
+          actions.context({ type: 'workspace', id: group.path, x: rect.right, y: rect.bottom, trigger: event.currentTarget });
         }}><MoreHorizontal size={15}/></IconButton>
       </div>
       <div className="workspace-disclosure" aria-hidden={!expanded} inert={!expanded}>

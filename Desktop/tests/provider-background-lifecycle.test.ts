@@ -53,6 +53,7 @@ function fixture() {
     externallyOwned: () => false, providerSettingsPending: true, validateRuntimeWorkspace: () => {},
     selectedDraft: () => undefined, projectProviders: () => effects.push('project'), authData: {},
     dataRoot: 'fixture', nodePath: '', runtimeRoot: '', join: () => '', authEnvironment: () => ({}),
+    sessionEnvironment: () => ({}), workerProject: () => undefined,
     emit: () => {}, args: ['r', 's', 'on'], text: (x: string) => x, hasBackgroundWork: () => false,
   };
   const api = runInNewContext(ts.transpile(code, { target: ts.ScriptTarget.ES2022 }), context);

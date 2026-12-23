@@ -56,7 +56,7 @@ export function ProviderThinkingSettings({ model, api, baseUrl, index, language,
       <summary><DisclosureChevron/>{t('自定义思考控制', 'Customize thinking control')}</summary>
       <div className="provider-thinking-edit">
         <p className="provider-capability-note provider-thinking-manual">{t('按供应商文档添加档位及发送值，尚未验证接口支持。', 'Add levels and request values from the provider documentation. Endpoint support is unverified.')}</p>
-        {api === 'anthropic-messages' && <label className="provider-checkbox"><input type="checkbox" disabled={!selected.length} checked={model.thinkingControl?.adaptive === true}
+        {api === 'anthropic-messages' && <label className="provider-checkbox"><input type="checkbox" role="switch" disabled={!selected.length} checked={model.thinkingControl?.adaptive === true}
           onChange={event => onChange({ thinkingControl: { source: 'manual', levels: selected, mapping, adaptive: event.target.checked } })}/>{t('接口支持 adaptive 思考与 effort 参数', 'Endpoint supports adaptive thinking and effort')}</label>}
         <span className="provider-capability-note">{t('请求字段', 'Request field')}: <code>{api === 'openai-completions' ? 'reasoning_effort' : api === 'openai-responses' ? 'reasoning.effort' : model.thinkingControl?.adaptive ? 'output_config.effort' : t('未启用', 'Inactive')}</code>
           {api === 'anthropic-messages' && !model.thinkingControl?.adaptive && t(' · 预算控制暂不接入，当前使用服务默认；请先添加档位并确认 adaptive 支持', ' · Budget controls are unavailable; service default is used until adaptive support is configured')}</span>

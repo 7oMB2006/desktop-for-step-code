@@ -65,6 +65,19 @@ test('relocation carries collapsed state and removal clears only that project', 
   assert.deepEqual(source.collapsedWorkspaces, ['d:/old', 'd:/other', '__independent__']);
 });
 
+test('Git templates follow the project handle, not its configured source folder', () => {
+  const git = { defaults: { prTitle: 'Default' }, projects: { 'd:/old': { prTitle: 'Project' } } };
+  const source = { ...base(), git };
+  const moved = relocateWorkspace(source, 'D:\\Old', 'D:\\New', sessions);
+  assert.deepEqual(moved.git?.projects, { 'd:/new': { prTitle: 'Project' } });
+  const logical = { ...source, workspaceSourceFolders: { 'd:/old': { primary: 'D:\\Source', additional: [] } } };
+  const movedSource = relocateWorkspace(logical, 'D:\\Old', 'D:\\New', []);
+  assert.equal(movedSource.workspaceSourceFolders?.['d:/old']?.primary, 'D:\\New');
+  assert.deepEqual(movedSource.git, git);
+  assert.deepEqual(removeWorkspace(movedSource, 'D:\\Old').git, { defaults: git.defaults, projects: {} });
+  assert.deepEqual(source.git, git);
+});
+
 test('macOS case-distinct projects keep separate names, pins, selection and history redirects', () => {
   const p: Preferences = { theme: 'light', language: 'en', workspaces: ['/Work/Foo', '/Work/foo'],
     workspace: '/Work/foo', workspaceNames: { '/Work/Foo': 'Upper', '/Work/foo': 'Lower' },

@@ -1601,6 +1601,7 @@ async function nativeAcceptance(isolated) {
     data: '$dfscPid=$PID; Write-Output ("clear-" + "marker"); Write-Output "next"\r' });
   const rows = terminal.locator('.xterm-rows');
   await rows.getByText('clear-marker', { exact: true }).first().waitFor();
+  assert.equal(await terminal.count(), 1, 'A takeover has exactly one private terminal panel');
   await terminal.getByRole('button', { name: '清空终端' }).click();
   await rows.getByText('clear-marker', { exact: true }).first().waitFor({ state: 'hidden' });
   await page.keyboard.type('if ($PID -eq $dfscPid) { "same-" + "shell" }');

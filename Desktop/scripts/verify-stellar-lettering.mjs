@@ -35,7 +35,7 @@ try {
     return text?.textContent && text.textContent === document.querySelector('.new-session h1')?.getAttribute('aria-label');
   });
   const geometry = () => page.locator('.new-session').evaluate(e => Object.fromEntries(
-    ['.empty-symbol', 'h1', '.new-session-project', '.new-session-settings'].map(selector => {
+    ['.empty-symbol', 'h1', '.new-session-project'].map(selector => {
       const r = e.querySelector(selector).getBoundingClientRect();
       return [selector, [r.x, r.y, r.width, r.height]];
     })));

@@ -4,7 +4,7 @@ import type { Stats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import {
   DEFAULT_BACKGROUND_OPTIONS, normalizeBackgroundOptions, validateBackgroundPatch,
-  type BackgroundImageDescriptor, type StoredBackgroundState,
+  type BackgroundImageDescriptor, type BackgroundOptions, type StoredBackgroundState,
 } from '../src/custom-background';
 import { plainFile } from './plugin-files.mjs';
 import {
@@ -27,6 +27,16 @@ const record = (value: unknown): value is Record<string, unknown> =>
 const validInstance = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(value);
 const assetName = (revision: string) => `image-${revision}.png`;
+const pluginFile = 'plugin-adjustments-v1.json';
+const maxAdjustments = 256;
+type Adjustments = Partial<Omit<BackgroundOptions, 'enabled'>>;
+type Installation = { pluginId: string; instance: string };
+const installationPrefix = (owner: Installation) =>
+  `${createHash('sha256').update(JSON.stringify([owner.pluginId, owner.instance])).digest('hex')}:`;
+export function adjustmentKey(owner: Installation, digest: string) {
+  const prefix = installationPrefix(owner);
+  return prefix + createHash('sha256').update(prefix).update(digest).digest('hex');
+}
 
 function descriptor(value: unknown): BackgroundImageDescriptor | undefined {
   if (value === undefined) return;
@@ -46,6 +56,7 @@ export class CustomBackgroundStore {
   private parentIdentity?: Stats;
   private directoryIdentity?: Stats;
   private current: StoredBackgroundState = { options: { ...DEFAULT_BACKGROUND_OPTIONS } };
+  private adjustments = new Map<string, Adjustments>();
 
   constructor(userData: string, private readonly decodeImage: ThemeImageDecoder) {
     this.userData = resolve(userData);
@@ -103,6 +114,7 @@ export class CustomBackgroundStore {
     this.initialized = true;
     try {
       await this.directory(true);
+      await this.loadAdjustments();
       let bytes: Buffer;
       try { bytes = await this.leaf('state.json', 16384); }
       catch (error: any) { if (error.code === 'ENOENT') return; throw error; }
@@ -137,12 +149,55 @@ export class CustomBackgroundStore {
 
   initialize(): Promise<StoredBackgroundState> { return this.enqueue(async () => this.state()); }
 
+  private async loadAdjustments() {
+    try {
+      const entries: unknown = JSON.parse((await this.leaf(pluginFile, 256 * 1024)).toString('utf8'));
+      if (!Array.isArray(entries) || entries.length > maxAdjustments) return;
+      for (const entry of entries) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string'
+          || !/^[a-f0-9]{64}:[a-f0-9]{64}$/u.test(entry[0])) continue;
+        try {
+          const patch = validateBackgroundPatch(entry[1]);
+          if (!('enabled' in patch)) this.adjustments.set(entry[0], patch);
+        } catch { /* Ignore only this invalid adjustment. */ }
+      }
+    } catch { /* Missing or unreadable plugin preferences never disable personal backgrounds. */ }
+  }
+
+  pluginAdjustments(key: string): Adjustments { return { ...this.adjustments.get(key) }; }
+
+  savePluginAdjustments(key: string, patch: Adjustments) {
+    return this.enqueue(async () => {
+      const next = new Map(this.adjustments);
+      next.delete(key);
+      next.set(key, { ...this.adjustments.get(key), ...patch });
+      if (next.size > maxAdjustments) next.delete(next.keys().next().value!);
+      await this.writeMetadata(pluginFile, [...next]);
+      this.adjustments = next;
+    });
+  }
+
+  clearPluginAdjustments(owner: Installation, current: () => boolean) {
+    const prefix = installationPrefix(owner);
+    return this.enqueue(async () => {
+      if (!current()) throw failure('stale');
+      const next = new Map([...this.adjustments].filter(([key]) => !key.startsWith(prefix)));
+      if (next.size === this.adjustments.size) return;
+      await this.writeMetadata(pluginFile, [...next], current);
+      this.adjustments = next;
+    });
+  }
+
   protected async writeState(next: StoredBackgroundState): Promise<void> {
+    const saved: SavedBackground = { schemaVersion: 2, options: next.options,
+      ...(next.image ? { image: next.image } : {}) };
+    await this.writeMetadata('state.json', saved);
+  }
+
+  private async writeMetadata(name: 'state.json' | typeof pluginFile, saved: unknown, current?: () => boolean) {
     const directory = await this.directory(true);
     const temporary = `state-${randomUUID()}.tmp`;
     const target = join(this.root, temporary);
-    const saved: SavedBackground = { schemaVersion: 2, options: next.options,
-      ...(next.image ? { image: next.image } : {}) };
     let created = false;
     try {
       const handle = await open(target, 'wx', 0o600);
@@ -151,10 +206,11 @@ export class CustomBackgroundStore {
       finally { await handle.close(); }
       await this.directory(false, directory);
       try {
-        const current = await lstat(join(this.root, 'state.json'));
+        const current = await lstat(join(this.root, name));
         if (!current.isFile() || current.isSymbolicLink()) throw failure();
       } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
-      await rename(target, join(this.root, 'state.json'));
+      if (current && !current()) throw failure('stale');
+      await rename(target, join(this.root, name));
       created = false;
       await this.directory(false, directory);
     } catch {

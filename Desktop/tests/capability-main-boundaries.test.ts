@@ -203,7 +203,7 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
 test('actual main passive capability reads never trigger pending provider application or recovery', async () => {
   const f = ipcFixture();
   for (const method of [
-    'capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginChoosePath', 'pluginWindowOpen',
+    'capabilityCatalog', 'draftSkills', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginChoosePath', 'pluginWindowOpen',
     'pluginFrontend', 'browserLayout', 'pluginSidebarList', 'pluginSidebarLayout',
     'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
     'themeScene', 'themePoster', 'themeImage',
@@ -451,15 +451,16 @@ test('opening a legacy workspace alias normalizes registration while configured 
     const samePath = async (a, b) => await realpath(a) === await realpath(b);
     const isTaskWorktreePath = () => false, isIndependentPath = () => false, text = value => value;
     let generations = new Map([[pathKey(alias), 'original-generation']]), transition = false, status;
-    const runtimes = { open: async (_node, _entry, cwd) => ({ cwd, state: { sessionId: 'new' } }), recycle: async () => {} };
+    const runtimes = { open: async (_node, _entry, cwd, env) => ({ cwd, env, state: { sessionId: 'new' } }), recycle: async () => {} };
     const capabilityService = { recover: async () => {} }, selectRuntime = () => {}, savePreferences = async () => {};
     const editWorkspaceMembership = action => action();
     const saveWorkspacePreferences = async (update, change) => {
       preferences = update(preferences);
       generations = nextHookWorkspaceGenerations(generations, preferences.workspaces, change);
     };
-    const authEnvironment = () => ({}), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
+    const sessionEnvironment = (cwd, owner) => ({ cwd, owner }), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
     const snapshot = async worker => ({
+      launch: worker.env,
       preferences: { ...preferences, workspace: worker.cwd },
       projectPath: sessionProject(preferences, worker.state.sessionId, worker.cwd),
       generations,
@@ -490,6 +491,7 @@ test('opening a legacy workspace alias normalizes registration while configured 
   assert.deepEqual(withSources.preferences.workspaceSourceFolders, configured.workspaceSourceFolders);
   assert.equal(withSources.preferences.workspace, canonical);
   assert.equal(withSources.projectPath, alias);
+  assert.deepEqual(withSources.launch, { cwd: canonical, owner: alias });
   assert.equal(withSources.generations.get(alias), 'original-generation');
 });
 
@@ -610,8 +612,8 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
       plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
     const pluginBackground = new PluginBackground(() => {});
-    pluginBackground.set({ pluginId: target.pluginId, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
-      'Sample background', { size: 1, async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
+    pluginBackground.set({ pluginId: target.pluginId, instance: target.instance, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, digest: 'a'.repeat(64), async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
     let release!: (value: typeof target) => void;
     const verified = new Promise<typeof target>(resolve => { release = resolve; });
     const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
@@ -1114,7 +1116,7 @@ for (const exitConfirmed of [true, false]) {
     await assert.rejects(service.initialize(), /management-committed/);
     let settle!: () => void;
     const settled = new Promise<void>(resolve => { settle = resolve; });
-    const create = new Function('capabilityService', 'settle', 'pluginBackground', javascript(`
+    const create = new Function('capabilityService', 'settle', 'pluginBackground', 'traceFixtureQuit', 'console', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = false;
       const workerOnly = false;
       const startupCancelled = false;
@@ -1149,7 +1151,8 @@ for (const exitConfirmed of [true, false]) {
         quitting: () => quitting, pending: () => quitPending,
       };
     `));
-    const f = create(service, settle, new PluginBackground(() => {}));
+    const quitTrace: string[] = [];
+    const f = create(service, settle, new PluginBackground(() => {}), true, { error: (message: string) => quitTrace.push(message) });
     f.start();
     await settled;
     assert.equal(f.state.prevented, 1);
@@ -1157,6 +1160,9 @@ for (const exitConfirmed of [true, false]) {
     assert.equal(f.state.quits, exitConfirmed ? 1 : 0);
     assert.equal(f.state.errors, exitConfirmed ? 0 : 1);
     assert.deepEqual(f.state.diagnostics, exitConfirmed ? [] : [{ kind: 'quit-failure', stage: 'services' }]);
+    assert.equal(quitTrace[0], 'DFSC fixture quit stage: review');
+    assert.ok(quitTrace.includes('DFSC fixture quit stage: services'));
+    assert.equal(quitTrace.at(-1), `DFSC fixture quit stage: ${exitConfirmed ? 'app-quit' : 'failed'}`);
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
@@ -1184,8 +1190,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     const backgroundCleanupStarted = new Promise<void>(resolve => { startBackground = resolve; });
     const backgroundCleanup = new Promise<void>(resolve => { finishBackground = resolve; });
     const pluginBackground = new PluginBackground(() => {});
-    pluginBackground.set({ pluginId: 'sample', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
-      'Sample background', { size: 1, async dispose() {
+    pluginBackground.set({ pluginId: 'sample', instance: 'installation', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, digest: 'a'.repeat(64), async dispose() {
         events.push('background-cleanup-started');
         startBackground();
         await backgroundCleanup;
@@ -1199,7 +1205,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     } };
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
-      'disposeStarted', 'disposal', 'runtimeExecution', 'pluginBackground', javascript(`
+      'disposeStarted', 'disposal', 'runtimeExecution', 'pluginBackground', 'traceFixtureQuit', 'console', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const workerOnly = false;
       const sessionEnding = false, transition = false, window = undefined;
@@ -1238,7 +1244,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       return { detached, start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution, pluginBackground);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution, pluginBackground,
+      false, { error: (message: string) => events.push(message) });
     f.start();
     assert.equal(f.pending(), true);
     assert.deepEqual(f.detached, ['main', 'mini'], 'Close cold navigation on both surfaces before draining the writer');

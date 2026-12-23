@@ -404,7 +404,8 @@ try {
       'the new conversation draft', 10000);
     // The main-process draft can become observable before React replaces the preview surface.
     await page.waitForFunction(node => !node.isConnected && document.querySelector('.new-chat')?.disabled === false, oldPanel);
-    if (await rail.getAttribute('aria-pressed') === 'false') await rail.click();
+    await panel.waitFor({ state: 'hidden' });
+    await rail.and(page.locator('[aria-pressed="false"]')).click();
   } finally {
     await oldPanel.dispose();
   }

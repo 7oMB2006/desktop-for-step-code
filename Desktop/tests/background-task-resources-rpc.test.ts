@@ -151,11 +151,20 @@ test('real RPC task identity isolates sessions and stops only the selected proce
       } else {
         assert.equal(crash, 'keeper');
         const ps = join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-        const { stdout } = await promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command',
-          `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${hostPid}" | Where-Object { $_.Name -eq 'windows-resident-job.exe' -and $_.CommandLine -match '\\s+hold\\s+' } | ForEach-Object { $_.ProcessId }`],
-        { windowsHide: true, timeout: 10000 });
+        const query = () => promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command',
+          `Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${hostPid}' -Property ProcessId,ExecutablePath,CommandLine -ErrorAction Stop | Where-Object { $_.ExecutablePath -eq $env:DFSC_FIXTURE_KEEPER_PATH -and $_.CommandLine -match '\\s+hold\\s+' } | ForEach-Object { $_.ProcessId }`],
+        { windowsHide: true, timeout: 30000, signal: t.signal,
+          env: { ...process.env, DFSC_FIXTURE_KEEPER_PATH: join(runtime, 'windows-resident-job.exe') } });
+        const { stdout } = await query().catch((error: NodeJS.ErrnoException & { killed?: boolean }) => {
+          // An overloaded runner can time out a read-only CIM query. Never retry the kill.
+          if (!error.killed || t.signal.aborted || a.rpc.pid !== hostPid || !alive(hostPid)) throw error;
+          return query();
+        });
         const keepers = stdout.trim().split(/\s+/).filter(Boolean).map(Number);
         assert.equal(keepers.length, 1);
+        assert.ok(Number.isSafeInteger(keepers[0]) && keepers[0] > 0 && keepers[0] !== hostPid);
+        assert.equal(a.rpc.pid, hostPid);
+        assert.ok(alive(hostPid));
         process.kill(keepers[0]);
       }
       await waitFor(`${crash} failure reclaims background process`, () => !alive(pidA));

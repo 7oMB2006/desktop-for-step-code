@@ -226,7 +226,6 @@ verification: try {
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
-  let unacknowledgedRedirectSnapshot;
   backend = createServer(async (request, response) => {
     try {
       let data = '';
@@ -272,17 +271,6 @@ verification: try {
         assert.match(system, /If the user says they will submit, fill and verify, then stop without submitting/);
       }
       providerSteps.push([scenario, stage, last?.tool_call_id]);
-      // A provider retry can repeat the request before consuming its SSE reply.
-      // Replay only this final read-only snapshot, never a browser mutation.
-      if (scenario === 'sharedSubmit' && stage === 9 && pendingTools.has('pw-call-sharedSubmit-8')
-        && data === unacknowledgedRedirectSnapshot?.request) {
-        const reply = unacknowledgedRedirectSnapshot.reply;
-        unacknowledgedRedirectSnapshot = undefined;
-        console.log('Fixture repeated the exact post-redirect model request; returning the same read-only snapshot call once.');
-        response.writeHead(200, { 'content-type': 'text/event-stream' });
-        response.end(reply);
-        return;
-      }
       if (scenario === 'stopped' && stage === 9) {
         for (const [index, label] of [[6, 'warnings'], [7, 'screenshot'], [8, 'network']]) {
           const id = `pw-call-stopped-${index}`;
@@ -296,7 +284,7 @@ verification: try {
           const fixtureId = value => typeof value === 'string' && /^pw-call-[A-Za-z]+-\d+$/.test(value)
             ? value.slice(0, 80) : undefined;
           console.error('Fixture tool sequence mismatch:', JSON.stringify({
-            scenario, stage,
+            scenario, stage, requestBytes: Buffer.byteLength(data), messageCount: payload.messages.length,
             pending: [...pendingTools.keys()].map(fixtureId).filter(Boolean).slice(-20),
             messages: payload.messages.slice(-30).map(message => ({
               role: ['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) ? message.role : 'other',
@@ -335,10 +323,7 @@ verification: try {
           return { index, id, type: 'function', function: call };
         });
         stages[scenario] += count;
-        const reply = chunk({ tool_calls: calls }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n';
-        if (scenario === 'sharedSubmit' && stage === 8 && operations[stage][0] === 'snapshot')
-          unacknowledgedRedirectSnapshot = { request: data, reply };
-        response.end(reply);
+        response.end(chunk({ tool_calls: calls }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
       };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       if (scenario === 'stopped' && stage === 1) { response.write(chunk({ role: 'assistant' })); afterStart = send; }
@@ -372,8 +357,9 @@ verification: try {
   await mkdir(join(root, 'sessions'), { recursive: true });
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [] }));
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+  // Keep the long browser history and native tool results in context; this fixture does not model compaction.
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: { baseUrl: `${model}/v1`, api: 'openai-completions',
-    apiKey: 'local-test-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 2048 }] } } }));
+    apiKey: 'local-test-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 100000, maxTokens: 2048 }] } } }));
   for (const id of ['playwright-a', 'playwright-b']) {
     const timestamp = new Date().toISOString();
     await writeFile(join(root, 'sessions', `${id}.jsonl`), [

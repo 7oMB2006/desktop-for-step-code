@@ -53,6 +53,8 @@ For upgrades, open **Settings → About**. Supported installations can download 
 
 ### Data and Troubleshooting
 
+Windows: [Delegate to DFSC Workers](docs/DFSC_WORKERS.md) via MCP, ACP or CLI. [Agent skill](skills/dfsc-worker/SKILL.md).
+
 Desktop uses `%APPDATA%\Desktop for Step Code` on Windows and `~/Library/Application Support/Desktop for Step Code/` on macOS, not your personal Step Code CLI profile. Windows user encryption or macOS Keychain-backed encryption protects the saved Step credentials; it does not protect against arbitrary software running as the same user. Signing out clears the saved Step credentials. Check the `logs/` subdirectory for crash reports before reinstalling. Concurrent sessions do not provide file locks or transaction isolation.
 
 Open **Settings → Plugins → Installed → StepPage** to prepare the official bundle explicitly with bundled Node. Setup does not run silently or copy a personal StepPage profile. See [StepPage setup and limits](docs/STEPPAGE.md).

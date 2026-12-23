@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, ChevronsRight, Folder, FolderSearch, Hand, Send, Square, Undo2, X } from 'lucide-react';
 import type { WorkerAction, WorkerBridge, WorkerCheckoutReport, WorkerDetail, WorkerIndex, WorkerRow, WorkerSource } from './worker-management';
-import { needsReview, projectWorkerRows } from './worker-sidebar';
+import { needsReview, projectWorkerRows, workerContext, workerRole, workerTitle } from './worker-sidebar';
 import { WorkerMark } from './WorkerIdentity';
 import { SessionSearchText } from './SessionSearchText';
 import { DisclosureSelect } from './DisclosureSelect';
@@ -63,6 +63,8 @@ export function useWorkerIndex(bridge?: WorkerBridge) {
 }
 
 export function workerStatus(row: WorkerRow, zh: boolean) {
+  if (row.authorizationStale) return needsReview(row) ? (zh ? '授权已变更 · 待核对' : 'Access changed · Check status')
+    : (zh ? '授权已变更 · 只读' : 'Access changed · Read only');
   if (row.nativePhase) return ({
     reserved: zh ? '正在启动' : 'Starting', active: zh ? '本机控制' : 'Local control',
     draining: zh ? '正在停止' : 'Stopping', review: zh ? '待核对交还' : 'Review return',
@@ -76,9 +78,10 @@ export function workerStatus(row: WorkerRow, zh: boolean) {
   })[row.control];
   if (row.stopping) return zh ? '停止中' : 'Stopping';
   if (needsReview(row)) return zh ? '待核对' : 'Review required';
+  if (row.accepted && row.release === 'confirmed') return zh ? '已验收 · 已释放' : 'Accepted · Released';
   if (row.accepted) return zh ? '已验收' : 'Accepted';
   return ({ running: zh ? '运行中' : 'Running', cancelled: zh ? '已停止' : 'Stopped',
-    end_turn: zh ? '未验收' : 'Not accepted', max_tokens: zh ? '达到上限' : 'Limit reached',
+      end_turn: zh ? '待验收' : 'Awaiting acceptance', max_tokens: zh ? '达到上限' : 'Limit reached',
     unconfirmed: zh ? '结果不明' : 'Unconfirmed' })[row.phase];
 }
 
@@ -101,10 +104,22 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
   const scroll = useRef<HTMLDivElement>(null);
   const [detail, setDetail] = useState<WorkerDetail>();
   const [view, setView] = useState(initialAttempt ?? row.attemptId);
-  const current = detail?.attemptId === row.attemptId && view === row.attemptId;
+  const current = !row.authorizationStale && !detail?.authorizationStale && detail?.attemptId === row.attemptId && view === row.attemptId;
   const evidence = detail?.evidence;
   const proposal = detail?.edit;
-  const change = useMemo(() => proposal && parseToolPatch(detail?.patch, proposal.digest), [detail?.patch, proposal?.digest]);
+  const changes = useMemo(() => {
+    if (!proposal) return;
+    const patches = detail?.patches ?? [{ path: proposal.path, patch: detail?.patch }];
+    const paths = proposal.paths ?? [proposal.path];
+    if (!patches.length || paths.length !== patches.length) return;
+    const files = [];
+    for (const [i, { path, patch }] of patches.entries()) {
+      const change = parseToolPatch(patch, `${proposal.digest}:${i}`);
+      if (!change || paths[i] !== path) return;
+      files.push({ path, edits: [change], added: change.added, removed: change.removed });
+    }
+    return files;
+  }, [detail?.patch, detail?.patches, proposal]);
   const editing = proposal && ['pending', 'applying', 'unknown'].includes(proposal.state);
   const [unavailable, setUnavailable] = useState(false);
   const [stop, setStop] = useState<'pending' | 'error'>();
@@ -170,7 +185,8 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
       onClick={() => { if (target) { setClearing(false); setView(target); setFailure(false); setLabelState(undefined); } }}>{icon}</button>;
   const content = <>
     <header className={inline ? 'right-panel-header' : undefined}><h2 id="worker-title">{controls
-      ? (zh ? '协作操作' : 'Collaboration') : (zh ? '外部任务' : 'External task')} · {row.taskId.slice(0, 8)}</h2>
+      ? row.control === 'local' ? (zh ? '本机私聊' : 'Private chat') : (zh ? '核对申请' : 'Review request')
+      : `${zh ? '外部任务' : 'External task'} · ${row.taskId.slice(0, 8)}`}</h2>
       <button className="icon-button" aria-label={controls ? (zh ? '关闭操作' : 'Close actions') : (zh ? '关闭任务详情' : 'Close task details')} onClick={close}><X size={16}/></button></header>
     {unavailable && <p role="alert">{zh ? '任务或授权已变化，请重新打开。' : 'Task or access changed. Reopen the task.'}</p>}
     {!controls && detail && detail.history.total > 1 && <nav className="worker-attempts" aria-label={zh ? '轮次记录' : 'Attempt history'}>
@@ -182,7 +198,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
     </nav>}
     {detail && <div className="workbench-scroll-frame">
       <div className="workbench-scroll" id="worker-detail-scroll" ref={scroll}><div className="worker-content">
-        {!controls && <><strong>{detail.caller} · {detail.worker} · {detail.model}</strong>
+        {!controls && <><strong>{detail.caller} · {workerRole(detail.worker, zh)} · {detail.model}</strong>
         <p>{detail.project} · {detail.cwd}</p>
         {detail.branch && <p>{detail.branch} · {detail.base}</p>}
         <p>{new Date(detail.createdAt).toLocaleString()} · {workerStatus(detail, zh)}</p>
@@ -223,14 +239,15 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
           ? (zh ? '允许原连接以后带本轮公开回答继续任务。不保留运行进程。' : 'Allow the original connection to resume with this public reply, without keeping a process alive.')
           : (zh ? '仅清除百工账本中本轮回答，不可撤销。保留请求记录、用量和工程文件。' : 'Permanently remove only this reply from the worker journal. Keep receipts, usage and project files.')}</p>}
         {proposal && <>
-          <strong>{zh ? '隔离修复' : 'Isolated repair'} · <bdi>{proposal.path}</bdi></strong>
+          <strong>{zh ? '隔离修复' : 'Isolated repair'} · <bdi>{proposal.paths?.join(', ') ?? proposal.path}</bdi></strong>
+          {proposal.paths && <p>{zh ? '整组审批，逐文件写入。中断时可能只写入部分文件。' : 'Reviewed together, written individually. Interruption can leave partial changes.'}</p>}
           <p role="status">{zh ? ({ pending: '等待本机核对，尚未写入', applying: '正在应用修复', applied: '已写入隔离工作树并回读确认',
             rejected: '已拒绝修复', stale: '原文件或授权已变化，未写入', unknown: '写入未确认，请人工核对工作树' })[proposal.state] : proposal.state}</p>
-          {!current ? <>
+          {!current && proposal.paths ? null : !current ? <>
             <p>{zh ? '修复前' : 'Before'} SHA-256 · <code>{proposal.before}</code></p>
             <p>{zh ? '提案' : 'Proposed'} SHA-256 · <code>{proposal.after}</code></p>
-          </> : change ? <FilePreview file={{ path: proposal.path, edits: [change], added: change.added, removed: change.removed }}
-            language={language} onError={() => setFailure(true)}/> : <p>{zh ? '差异不可用' : 'Diff unavailable'}</p>}
+          </> : changes ? changes.map(file => <FilePreview key={file.path} file={file}
+            language={language} onError={() => setFailure(true)}/>) : <p>{zh ? '差异不可用' : 'Diff unavailable'}</p>}
         </>}
         {!controls && <>{detail.tools.map(tool => <p key={tool.id}>{zh ? (tool.action === 'search' ? '搜索文件' : tool.action === 'cases' ? '函数回归' : tool.action === 'propose' ? '提出修复' : tool.action === 'check' ? '语法检查' : tool.action === 'read' ? '读取文件' : '列出目录') : tool.action}
           {' · '}{zh ? (tool.status === 'completed' ? '完成' : tool.status === 'failed' ? '失败' : '执行中') : tool.status}</p>)}
@@ -305,7 +322,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
     {current && proposal?.state === 'pending' && <footer>
       <button disabled={pending} onClick={() => void act({ ...ref, type: 'edit', digest: proposal.digest, approve: false })}>
         {zh ? '拒绝修复' : 'Reject repair'}</button>
-      <button disabled={pending || !change} onClick={() => void act({ ...ref, type: 'edit', digest: proposal.digest, approve: true })}>
+      <button disabled={pending || !changes} onClick={() => void act({ ...ref, type: 'edit', digest: proposal.digest, approve: true })}>
         {zh ? '应用到隔离工作树' : 'Apply to isolated worktree'}</button>
     </footer>}
     {current && detail && !editing && !detail.accepted && !detail.disposition && detail.phase !== 'unconfirmed' && <footer>
@@ -333,7 +350,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
     }}><Square size={14}/>{stop === 'pending' || detail.stopping ? (zh ? '停止中' : 'Stopping') : (zh ? '停止任务' : 'Stop task')}</button>}
     </footer>}
   </>;
-  if (inline) return <aside className={`worker-inspector worker-rail${controls ? ' worker-control-dock' : ''}`} aria-labelledby="worker-title"
+  if (inline) return <aside className="worker-inspector worker-rail" aria-labelledby="worker-title"
     onKeyDown={event => { if (event.key === 'Escape' && !confirm) close(); }}>{content}</aside>;
   return createPortal(<dialog ref={dialog} className="pc-dialog worker-inspector" aria-labelledby="worker-title"
     onCancel={event => { event.preventDefault(); close(); }}>{content}</dialog>, document.body);
@@ -350,7 +367,10 @@ export function WorkerSidebar({ index, source, onSource, language, query, label,
   useEffect(() => setLimit(25), [source, query, label]);
   const { rows, active, pending } = useMemo(() => projectWorkerRows(index, source, query, label), [index, source, query, label]);
   const groups = new Map<string, WorkerRow[]>();
+  const titleCounts = new Map<string, number>();
   for (const row of rows.slice(0, limit)) {
+    const text = workerTitle(row, zh);
+    titleCounts.set(text, (titleCounts.get(text) ?? 0) + 1);
     const key = daily ? '' : row.cwd;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(row);
@@ -385,16 +405,19 @@ export function WorkerSidebar({ index, source, onSource, language, query, label,
         {cwd && <div className="worker-project" title={cwd}><Folder size={13}/><span>{entries[0].branch
           ? `${entries[0].project} · ${zh ? '隔离工作树' : 'Worktree'}` : cwd.split(/[\\/]/u).pop()}</span></div>}
         {entries.map(row => {
-          const text = `${row.caller} · ${row.project} · ${row.taskId.slice(0, 6)}`;
+          const text = workerTitle(row, zh);
+          const context = row.title || row.topic ? ` · ${workerContext(row, zh)}` : '';
+          const description = `${text}${context} · ${workerStatus(row, zh)} · ${new Date(row.createdAt).toLocaleString()} · ${row.taskId.slice(0, 8)}`;
           const activity = needsReview(row) ? 'waiting' : row.phase === 'running' ? 'running' : row.phase === 'cancelled' ? 'interrupted' : 'idle';
           return <div className="session-row" key={row.taskId} data-worker-task={row.taskId}><button onClick={() => open(row.taskId)}
             aria-current={selected === row.taskId ? 'page' : undefined}
-            data-tooltip={`${text} · ${row.worker} · ${workerStatus(row, zh)}`} aria-label={`${text} · ${workerStatus(row, zh)}`}>
+            data-tooltip={description} aria-label={description}>
             <i className="worker-caller-mark" aria-hidden="true">
-              <WorkerMark preset={row.preset}/>
+              <WorkerMark preset={row.preset} avatar={row.avatarKey ? index.avatars?.[row.avatarKey] : undefined}/>
               {activity !== 'idle' && <i className={`session-activity ${activity}`}/>}
             </i>
             <span className={activity === 'running' ? 'worker-live' : ''}><SessionSearchText text={text} query={query}/></span>
+            {(titleCounts.get(text) ?? 0) > 1 && <small className="worker-task-ref">#{row.taskId.slice(0, 6)}</small>}
           </button></div>;
         })}
       </div>)}

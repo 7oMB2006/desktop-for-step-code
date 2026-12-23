@@ -459,6 +459,44 @@ async function fullAcceptance(initial) {
   const ceiling = panel.getByRole('spinbutton', { name: '累计模型请求上限' });
   assert.equal(await ceiling.inputValue(), '');
   await ceiling.fill('2');
+  const rolling = panel.getByRole('spinbutton', { name: '滚动 24 小时请求上限' });
+  await rolling.fill('12');
+  const pool = panel.getByRole('button', { name: '默认派工模型' });
+  const routeLabel = 'Local fixture · fixture-chat · high';
+  const switchModels = panel.getByRole('switch', { name: '允许调用方切换模型' });
+  const removeModel = panel.getByRole('button', { name: '移除 Local fixture · fixture-alternative' });
+  assert.equal(await pool.getAttribute('aria-description'), 'Step 5');
+  await pool.click();
+  await panel.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-chat' }).click();
+  assert.equal(await switchModels.getAttribute('aria-checked'), 'false');
+  await switchModels.click();
+  await removeModel.waitFor();
+  await switchModels.click();
+  assert.equal(await removeModel.count(), 0);
+  await switchModels.click();
+  await removeModel.click();
+  assert.equal(await removeModel.count(), 0);
+  await panel.getByRole('button', { name: '添加备选模型' }).click();
+  await panel.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-alternative' }).click();
+  await removeModel.waitFor();
+  for (const width of [720, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, width === 720 ? 'dark' : 'light');
+    await pool.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await assertFocusVisible(page, pool, `worker model pool ${width}`);
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await capture(`model-pool-${width}.png`);
+  }
+  await submit.click();
+  await panel.locator('.worker-review').getByText(routeLabel, { exact: true }).waitFor();
+  await panel.locator('.worker-review').getByText('所有模型合计 12 次请求').waitFor();
+  await panel.getByRole('button', { name: '取消' }).press('Escape');
+  await pool.click();
+  await panel.locator('.routing-modes').getByRole('button', { name: 'Step 5', exact: true }).click();
+  await rolling.fill('');
+  assert.equal((await state()).clients.length, 0);
+  checks.push('optional model selection and removal, rolling limit and confirmation without pairing');
+  if (process.argv.includes('--pair-only')) return;
   await panel.getByRole('checkbox', { name: '通用 · default' }).uncheck();
   await panel.getByText('至少选择一个模板').waitFor();
   await panel.getByRole('checkbox', { name: '探索 · explorer' }).check();
@@ -524,9 +562,87 @@ async function fullAcceptance(initial) {
   assert.equal(client.recordConversation, true);
   assert.equal(await panel.locator('.worker-history input').first().isChecked(), true);
   assert.equal(client.remainingRequests, 2);
+  await panel.getByRole('button', { name: '运行与存储详情' }).click();
   await panel.getByText(/请求可用 2 \/ 2/u).waitFor();
   assert.ok(client.listening && !client.connected && !client.dispatched);
   const path = client.connection;
+  const editor = panel.locator('dialog.worker-access-dialog');
+  const openGrant = async name => {
+    await panel.locator('.worker-access-row').filter({ has: page.getByText(name, { exact: true }) }).click();
+    await editor.waitFor();
+  };
+  const saveGrant = async () => {
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await editor.waitFor({ state: 'detached' });
+    return (await state()).clients[0];
+  };
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('9');
+  await editor.getByRole('button', { name: '取消' }).click();
+  assert.equal((await state()).clients[0].authorizationRevision, client.authorizationRevision);
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('9');
+  assert.equal((await saveGrant()).remainingRequests, 9);
+  await openGrant('资源额度');
+  await editor.getByLabel('累计模型请求上限').fill('2');
+  assert.equal((await saveGrant()).remainingRequests, 2);
+  await openGrant('默认派工模型');
+  const trigger = editor.getByRole('button', { name: '默认派工模型' });
+  for (const width of [720, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, width === 720 ? 'dark' : 'light');
+    await assertFocusVisible(page, trigger, `connection model ${width}`);
+    const before = await trigger.boundingBox();
+    await trigger.click();
+    await editor.locator('.routing-picker').waitFor();
+    const after = await trigger.boundingBox();
+    assert.ok(Math.abs(before.x - after.x) < 1 && Math.abs(before.y - after.y) < 1);
+    await editor.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-chat' }).click();
+    await editor.getByRole('button', { name: '全选', exact: true }).click();
+    await capture(`connection-model-${width}.png`);
+    await editor.getByRole('button', { name: '清空', exact: true }).click();
+    assert.equal(await editor.getByRole('switch', { name: /fixture-alternative/u }).getAttribute('aria-checked'), 'false');
+    await trigger.click();
+    await editor.locator('.routing-modes').getByRole('button', { name: 'Step 5', exact: true }).click();
+  }
+  await editor.getByRole('button', { name: '取消' }).click();
+  await openGrant('可用模型');
+  await trigger.click();
+  await editor.locator('.routing-picker .model-picker-select').filter({ hasText: 'fixture-chat' }).click();
+  await editor.getByRole('button', { name: '全选', exact: true }).click();
+  assert.equal((await saveGrant()).routeIds.length, 2);
+  await openGrant('默认派工模型');
+  await trigger.click();
+  await editor.locator('.routing-modes').getByRole('button', { name: 'Step 5', exact: true }).click();
+  assert.equal((await saveGrant()).poolDefault, undefined);
+  for (const alias of ['edited', client.projects[0].alias]) {
+    await openGrant('项目权限');
+    await editor.getByLabel('项目别名').fill(alias);
+    assert.equal((await saveGrant()).projects[0].alias, alias);
+  }
+  await panel.getByRole('button', { name: 'Worker 管理' }).click();
+  await panel.getByRole('button', { name: '新建模板' }).click();
+  await editor.getByLabel('模板名称').fill('Local evidence');
+  await editor.getByLabel('工作指令').fill('List files only.');
+  await saveGrant();
+  await openGrant('Local evidence');
+  await editor.getByLabel('工作指令').fill('Read one file.');
+  await saveGrant();
+  assert.equal((await state()).templates[0].instructions, 'Read one file.');
+  await panel.getByRole('button', { name: '外部 Agent', exact: true }).click();
+  for (const enabled of [true, false]) {
+    await openGrant('Worker 模板');
+    await editor.getByRole('switch', { name: 'Local evidence' }).click();
+    const changed = await saveGrant();
+    assert.equal(!!changed.customTemplates?.length, enabled);
+    assert.equal(changed.revision, client.revision);
+    assert.equal(changed.connection, path);
+    assert.deepEqual(changed.builtins, ['explorer']);
+  }
+  assert.equal(calls, 0);
+  checks.push('in-place model, project, quota and template editing preserves the pairing without model calls');
+  await page.setViewportSize({ width: 720, height: 820 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   const appearance = panel.getByRole('button', { name: '协作署名与外观' });
   await appearance.click();
   await panel.getByRole('textbox', { name: '显示名称' }).fill('Custom caller');
@@ -544,15 +660,48 @@ async function fullAcceptance(initial) {
   await panel.locator('.worker-appearance canvas').waitFor();
   await panel.getByRole('button', { name: '保存外观' }).click();
   await panel.locator('.worker-client canvas').waitFor();
-  assert.equal((await state()).clients[0].appearance.avatar.length, 5464);
+  const sampleAvatar = (await state()).clients[0].appearance.avatar;
+  assert.equal(sampleAvatar.length, 5464);
   await appearance.click();
   await panel.getByRole('button', { name: '启动配置' }).click();
-  await panel.getByRole('combobox', { name: '协议入口' }).selectOption('run');
+  await panel.getByRole('button', { name: '查看配置与本机指南' }).click();
+  assert.equal(await panel.getByRole('combobox', { name: '配置格式' }).inputValue(), 'servers');
+  const wrapped = JSON.parse(await panel.locator('code').innerText());
+  assert.deepEqual(Object.values(wrapped.mcpServers), [{ type: 'stdio', command: initial.command, args: [initial.entry, 'mcp', '--connection', path] }]);
+  await panel.getByRole('combobox', { name: '配置格式' }).selectOption('mcp');
+  assert.deepEqual(JSON.parse(await panel.locator('code').innerText()).args, [initial.entry, 'mcp', '--connection', path]);
+  await panel.getByRole('button', { name: 'CLI · 脚本调用' }).click();
   const config = JSON.parse(await panel.locator('code').innerText());
   assert.deepEqual(config.args, [initial.entry, 'run', '--json', '--connection', path]);
   assert.equal(config.command, initial.command);
+  await panel.getByRole('button', { name: 'ACP · 原生成员' }).click();
+  const acpConfig = JSON.parse(await panel.locator('code').innerText());
+  const probe = resolve('../skills/dfsc-worker/scripts/probe.mjs');
+  for (const [launch, stage] of [[wrapped, 'dfsc_discover'], [config, 'discover'], [acpConfig, 'session/new']]) {
+    const diagnostics = execFileSync(process.execPath, [probe], {
+      cwd: repo, input: JSON.stringify(launch), windowsHide: true, encoding: 'utf8', timeout: 40000,
+    });
+    assert.ok(diagnostics.includes(`OK ${stage}`));
+    assert.ok(!diagnostics.includes(path) && !diagnostics.includes(repo));
+  }
+  assert.equal(calls, 0);
+  checks.push('local MCP, CLI and ACP diagnostics use exported configs without dispatch or path disclosure');
+  await panel.getByRole('button', { name: 'MCP · 工具调用' }).click();
+  assert.equal(await panel.getByRole('combobox', { name: '配置格式' }).inputValue(), 'mcp');
+  await panel.getByRole('button', { name: '查看配置与本机指南' }).click();
   await panel.getByRole('button', { name: '测试连接' }).click();
   await panel.getByText('本机连接测试通过，未调用模型。').waitFor();
+  const diagnostic = panel.getByRole('dialog', { name: '测试连接' });
+  assert.equal(await diagnostic.getByText('通过', { exact: true }).count(), 3);
+  await diagnostic.getByRole('button', { name: '关闭' }).click();
+  for (const name of ['轮换凭据', '撤销连接']) {
+    const opener = panel.getByRole('button', { name, exact: true });
+    await opener.click();
+    const modal = panel.getByRole('dialog', { name });
+    await modal.getByRole('button', { name: '取消' }).press('Escape');
+    await modal.waitFor({ state: 'hidden' });
+    await assertFocusVisible(page, opener, name);
+  }
   await panel.locator('article').scrollIntoViewIfNeeded();
   await capture('connection.png');
   assert.equal(calls, 0);
@@ -595,22 +744,26 @@ async function fullAcceptance(initial) {
   const proposed = await cli(path, 'propose', proposal);
   assert.equal(proposed.state, 'pending');
   assert.equal(await cli(path, 'propose', { ...proposal, instructions: 'changed' }, false), 'worker:key-conflict');
-  const custom = { ...dispatch, worker: proposed.id };
+  const custom = { ...dispatch, worker: proposed.id, title: '排查 Windows CI 失败' };
   assert.equal(await cli(path, 'dispatch', custom, false), 'worker:scope');
   await action({ type: 'summaries', enabled: false });
   await page.getByRole('button', { name: '侧栏', exact: true, expanded: false }).click();
   await page.locator('.sidebar').getByRole('button', { name: '模板待审批 · 1' }).click();
   await action({ type: 'summaries', enabled: true });
   await panel.getByRole('button', { name: /Worker test.*待审批/u, expanded: false }).click();
-  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).click();
-  await panel.getByRole('button', { name: '批准只读模板' }).click();
+  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).waitFor();
+  await panel.getByRole('button', { name: 'Worker 管理' }).click();
+  await openGrant('Evidence');
+  await editor.getByRole('button', { name: '批准只读模板' }).click();
+  await editor.waitFor({ state: 'detached' });
+  await panel.getByRole('button', { name: '外部 Agent', exact: true }).click();
   await panel.getByRole('button', { name: /Evidence · 已批准/u }).waitFor();
   const updatedCatalog = await cli(path, 'discover');
   assert.ok(updatedCatalog.workers.includes(proposed.id));
   const approved = updatedCatalog.profiles.find(p => p.id === proposed.id);
   assert.equal(approved.model, 'step-5');
   assert.deepEqual(approved.skills, []);
-  assert.equal(approved.limits.modelRequestsPerTurn, 32);
+  assert.equal(approved.limits.modelRequestsPerTurn, 64);
   assert.match(approved.profileRevision, /^[a-f0-9]{64}$/u);
   assert.doesNotMatch(JSON.stringify(updatedCatalog), /fixture-profile-brief/u);
   assert.equal(await cli(path, 'dispatch', { ...custom, profileRevision: '0'.repeat(64) }, false), 'worker:stale');
@@ -631,8 +784,12 @@ async function fullAcceptance(initial) {
   assert.equal(result.summary, 'worker-verified');
   assert.ok(result.evidence.elapsedMs >= 0);
   assert.deepEqual(result.evidence, { requests: 2, reported: 2, inputTokens: 40, outputTokens: 10,
+    budget: { contextWindow: 65536, maxTokens: 8192, source: 'fallback', remainingRequests: 0, lastOutputCap: 8192, forcedFinish: 'requests' },
     reads: 1, lists: 0, failedTools: 0, access: 'restricted-read', elapsedMs: result.evidence.elapsedMs });
   assert.equal((await state()).clients[0].dispatched, true);
+  const titled = await page.evaluate(async id => (await window.desktop.workerIndex()).rows.find(r => r.taskId === id), receipt.taskId);
+  assert.equal(titled.title, custom.title);
+  assert.equal(titled.label, undefined);
   await cli(path, 'dispose', { ...receipt, action: 'recycle' }, false);
   const archive = { ...receipt, action: 'archive' };
   assert.equal((await cli(path, 'dispose', archive)).release, 'confirmed');
@@ -751,11 +908,14 @@ async function fullAcceptance(initial) {
   const refs = [];
   for (let i = 1; i <= 4; i++) {
     const key = `hold-task-${i}`;
-    refs.push(await cli(background.connection, 'dispatch', { ...dispatch, key, message: key }));
+    refs.push(await cli(background.connection, 'dispatch', { ...dispatch, key, message: key,
+      ...(i === 4 && { title: '排查 Windows CI 失败' }) }));
     await count(Math.min(i, 3));
   }
   await sidebar.getByRole('button', { name: '外部 Agent · 4 运行中', exact: true }).waitFor();
   await count(3);
+  await sidebar.getByText('排查 Windows CI 失败', { exact: true }).waitFor();
+  assert.equal(await sidebar.locator('.worker-task-ref').count(), 2);
   assert.equal(await sidebar.locator('.worker-caller-mark [data-preset="Codex"]').count(), 3);
   assert.equal(await sidebar.locator('.worker-caller-mark .session-activity.running').count(), 3);
   assert.equal(await sidebar.locator('.worker-live').first().evaluate(el => getComputedStyle(el).animationName), 'none');
@@ -824,7 +984,7 @@ async function fullAcceptance(initial) {
   await privateDock.waitFor();
   await question.fill('private-probe');
   await privateDock.click();
-  await page.locator('.worker-control-dock textarea').waitFor();
+  await page.locator('.worker-conversation > .worker-rail textarea').waitFor();
   assert.equal(await question.inputValue(), 'private-probe');
   await details.click();
   await dialog.getByRole('button', { name: '关闭任务详情' }).waitFor();
@@ -851,9 +1011,12 @@ async function fullAcceptance(initial) {
   const returned = await cli(background.connection, 'status', { taskId: first.taskId });
   assert.equal(returned.control, 'returned');
   await action({ type: 'appearance', binding: (await state()).binding, id: background.id, revision: background.revision,
-    appearance: { name: 'Codex CI', border: 'dashed', color: '#168578' } });
+    appearance: { name: 'Codex CI', border: 'dashed', color: '#168578', avatar: sampleAvatar } });
+  const callerCanvas = sidebar.locator(`[data-worker-task="${first.taskId}"] .worker-caller-mark canvas`);
+  await callerCanvas.waitFor();
+  assert.deepEqual(await callerCanvas.evaluate(el => [...el.getContext('2d').getImageData(0, 0, 1, 1).data]), [22, 133, 120, 255]);
   assert.equal(await cli(background.connection, 'send', rework, false), 'worker:stale');
-  const next = await cli(background.connection, 'send', { ...rework, previousAttempt: returned.resumeFrom });
+  const next = await cli(background.connection, 'send', { ...rework, intent: 'rework', previousAttempt: returned.resumeFrom });
   await transcript.locator(`[data-attempt="${next.attemptId}"]`).waitFor();
   assert.equal(await dialog.locator('textarea').count(), 0);
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
@@ -870,6 +1033,8 @@ async function fullAcceptance(initial) {
   await transcript.getByText('after-return', { exact: true }).waitFor();
   assert.equal(await transcript.locator('.worker-turn').count(), 2);
   assert.deepEqual(await transcript.locator('.worker-signature bdi').allTextContents(), ['Worker test', 'Codex CI']);
+  await transcript.locator('.worker-divider-caller').filter({ hasText: 'Codex CI' }).locator('canvas').first().waitFor();
+  assert.equal(await transcript.locator('.worker-signature [data-preset="Codex"]').count(), 1);
   assert.equal(await transcript.locator('.worker-request').last().getAttribute('data-border'), 'dashed');
   await transcript.locator('.worker-local-history').getByText('private-probe', { exact: true }).waitFor();
   assert.doesNotMatch(await transcript.innerText(), /approved-brief/u);
@@ -916,10 +1081,16 @@ async function fullAcceptance(initial) {
   await previousTurn.click();
   await dialog.getByText('worker-verified', { exact: true }).waitFor();
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
-  await page.locator('.worker-top').getByRole('button', { name: '接管与停止' }).click();
-  await dialog.getByRole('button', { name: '本机接管' }).click();
-  await dialog.getByRole('textbox', { name: '本机追问' }).waitFor();
-  await capture('worker-control-dock.png');
+  const localInput = page.locator('.worker-native .composer-input');
+  await localInput.fill('unsent-takeover-draft');
+  const callsBeforeTakeover = calls;
+  await page.locator('.worker-top').getByRole('button', { name: '本机接管' }).click();
+  await privateDock.waitFor();
+  assert.equal(await dialog.count(), 0);
+  assert.equal(await localInput.textContent(), 'unsent-takeover-draft');
+  assert.equal(calls, callsBeforeTakeover);
+  await capture('worker-direct-takeover.png');
+  await localInput.fill('');
   await page.getByRole('button', { name: '转为普通会话', exact: true }).click();
   await page.locator('.worker-transfer').getByRole('checkbox').first().check();
   await page.getByRole('button', { name: '确认单向转入' }).click();
@@ -981,10 +1152,11 @@ async function fullAcceptance(initial) {
   const searchStorage = settingsDialog.getByRole('searchbox', { name: '搜索设置' });
   await searchStorage.fill('派工账本');
   await searchStorage.press('Enter');
-  const storage = settingsDialog.locator('.worker-storage');
+  const device = page.locator('.device-storage-panel');
+  const storage = device.locator('.worker-storage');
   await storage.locator('.worker-storage-usage').waitFor();
   await storage.getByText(/回收待审批/u).waitFor();
-  assert.equal(await storage.locator('dd').count(), 3);
+  assert.equal(await storage.locator('.worker-storage-usage dd').count(), 3);
   assert.doesNotMatch(await storage.innerText(), /private-probe|worker-verified|scratch-empty/u);
   for (const width of [640, 1280]) {
     await page.setViewportSize({ width, height: 820 });
@@ -1003,8 +1175,13 @@ async function fullAcceptance(initial) {
   assert.ok(afterRecycle.replies < beforeRecycle.replies);
   assert.equal(afterRecycle.privateBytes, beforeRecycle.privateBytes);
   assert.equal(afterRecycle.attempts, beforeRecycle.attempts);
-  await settingsDialog.locator('header').first().getByRole('button', { name: '关闭', exact: true }).click();
-  await settingsDialog.waitFor({ state: 'detached' });
+  const leaveLedger = async () => {
+    await device.getByRole('button', { name: '返回设备存储' }).click();
+    await device.locator('[data-storage-area="workers"]').waitFor();
+    await device.getByRole('button', { name: '返回会话' }).click();
+    await device.waitFor({ state: 'detached' });
+  };
+  await leaveLedger();
   checks.push('settings storage search, narrow layout, scoped byte breakdown and owner-mediated recycling preserve private evidence');
   assert.equal((await cli(scratch.connection, 'result', blankRef)).resultAvailable, false);
   assert.deepEqual(await cli(scratch.connection, 'dispatch', blank), blankRef);
@@ -1098,8 +1275,7 @@ async function fullAcceptance(initial) {
   await dialog.getByText('third-ok', { exact: true }).waitFor();
   await dialog.getByRole('button', { name: '核查工作树' }).waitFor();
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
-  await settingsDialog.locator('header').first().getByRole('button', { name: '关闭', exact: true }).click();
-  await settingsDialog.waitFor({ state: 'detached' });
+  await leaveLedger();
   checks.push('storage opens an exact old attempt without checkout controls; jump to latest restores current actions');
   assert.equal(calls, 19);
   checks.push('retained acceptance seals the prior result, rotates the cursor and restores only the latest public answer');
@@ -1160,25 +1336,25 @@ async function fullAcceptance(initial) {
   assert.equal(await cli(isolated.connection, 'dispatch', editInput, false), 'worker:scope');
   await assert.rejects(action({ ...pair, binding: (await state()).binding,
     projects: [{ path: other, alias: 'other', repairs: true }] }), /invalid-input/);
-  const editor = (await action({ ...pair, binding: (await state()).binding,
+  const repairClient = (await action({ ...pair, binding: (await state()).binding,
     projects: [{ path: other, alias: 'other', isolated: true, repairs: true }] })).clients.at(-1);
-  const repairCatalog = await cli(editor.connection, 'discover');
+  const repairCatalog = await cli(repairClient.connection, 'discover');
   assert.equal(repairCatalog.projects[0].repairs, true);
   assert.ok(repairCatalog.profiles.find(p => p.id === 'repair').tools.includes('dfsc_propose_edit'));
-  assert.equal(await cli(editor.connection, 'dispatch', { ...editInput, workspace: { mode: 'direct', project: 'other' } }, false), 'worker:scope');
-  const edited = await cli(editor.connection, 'dispatch', editInput);
+  assert.equal(await cli(repairClient.connection, 'dispatch', { ...editInput, workspace: { mode: 'direct', project: 'other' } }, false), 'worker:scope');
+  const edited = await cli(repairClient.connection, 'dispatch', editInput);
   const completeEdit = async item => {
     for (let i = 0, cursor = 0; i < 16; i++) {
-      const update = await cli(editor.connection, 'wait', { ...item, cursor });
+      const update = await cli(repairClient.connection, 'wait', { ...item, cursor });
       cursor = update.cursor;
       if (update.stopReason) break;
     }
-    return cli(editor.connection, 'result', item);
+    return cli(repairClient.connection, 'result', item);
   };
   const proposedEdit = await completeEdit(edited);
   assert.equal(proposedEdit.edit?.state, 'pending');
   assert.doesNotMatch(JSON.stringify(proposedEdit), /private-source-marker|const value/u);
-  assert.equal(await cli(editor.connection, 'accept', edited, false), 'worker:stale');
+  assert.equal(await cli(repairClient.connection, 'accept', edited, false), 'worker:stale');
   await assert.rejects(action({ type: 'edit', ...edited, digest: '0'.repeat(64), approve: true }), /stale/);
   const editRoot = join(profile, 'workers-v1', 'task-worktrees', edited.taskId);
   assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), broken);
@@ -1188,19 +1364,19 @@ async function fullAcceptance(initial) {
   await dialog.getByRole('button', { name: '应用到隔离工作树' }).click();
   await dialog.getByText('已写入隔离工作树并回读确认', { exact: true }).waitFor();
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
-  const applied = await cli(editor.connection, 'result', edited);
+  const applied = await cli(repairClient.connection, 'result', edited);
   const fixed = broken.replace('= ;', '= 42;');
   assert.equal(applied.edit.state, 'applied');
   assert.equal(applied.edit.after, createHash('sha256').update(fixed).digest('hex'));
   assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), fixed);
   assert.equal(await readFile(join(other, 'broken.cjs'), 'utf8'), broken);
   await assert.rejects(action({ type: 'edit', ...edited, digest: applied.edit.digest, approve: true }), /stale/);
-  const follow = await cli(editor.connection, 'send', { taskId: edited.taskId, previousAttempt: edited.attemptId,
+  const follow = await cli(repairClient.connection, 'send', { taskId: edited.taskId, previousAttempt: edited.attemptId,
     key: 'after-repair', message: 'verify-repaired-file' });
   const checked = await completeEdit(follow);
   assert.equal(checked.evidence.checks[0].exitCode, 0);
   assert.equal(checked.evidence.checks[0].sha256, applied.edit.after);
-  assert.equal((await cli(editor.connection, 'accept', follow)).accepted, true);
+  assert.equal((await cli(repairClient.connection, 'accept', follow)).accepted, true);
   assert.equal(calls, 30);
   checks.push('repair: explicit isolated grant, local diff approval, guarded write, unchanged source, matching syntax digest and separate acceptance');
   if (process.env.DFSC_VERIFY_CODEX_EXE) {

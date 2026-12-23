@@ -17,7 +17,7 @@ type Translate = (zh: string, en: string) => string;
 const sizeUnits = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 const areaGroups = [
   { id: 'install', label: ['应用与 Harness', 'App and Harness'], areas: ['app', 'runtime'] },
-  { id: 'conversations', label: ['会话与工作区', 'Chats and workspaces'], areas: ['sessions', 'workspaces', 'worktrees'] },
+  { id: 'conversations', label: ['会话与工作区', 'Chats and workspaces'], areas: ['sessions', 'workspaces', 'worktrees', 'workers'] },
   { id: 'plugins', label: ['插件', 'Plugins'], areas: ['plugins'] },
   { id: 'other', label: ['其他', 'Other'], areas: ['runtime-cache', 'updates', 'other'] },
 ] as const satisfies readonly { id: string; label: readonly [string, string]; areas: readonly DeviceStorageAreaId[] }[];
@@ -172,7 +172,8 @@ function CleanupRow({ id, label, detail, measure, language, t, folder, confirmin
   </li>;
 }
 
-export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlugins }: {
+export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlugins, ledger, ledgerOpen, onLedger }: {
+  ledger: React.ReactNode; ledgerOpen: boolean; onLedger: (open: boolean) => void;
   language: string; focusRequest: number; onBack: () => void; onManagePlugins: () => void;
 }) {
   const zh = language === 'zh';
@@ -216,15 +217,16 @@ export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlu
   }, []);
   useEffect(() => {
     alive.current = true;
-    void refresh();
+    if (!ledgerOpen) void refresh();
     return () => { alive.current = false; scanGeneration.current++; };
-  }, [refresh]);
+  }, [refresh, ledgerOpen]);
   // Let the closing settings dialog restore focus before moving it to this view.
   useEffect(() => {
     panel.current?.focus({ preventScroll: true });
-  }, [focusRequest]);
+  }, [focusRequest, ledgerOpen]);
 
   const goBack = () => {
+    if (ledgerOpen) { onLedger(false); return; }
     const settingsButton = document.querySelector<HTMLButtonElement>('.sidebar-settings');
     const target = settingsButton?.getClientRects().length && !settingsButton.disabled && !settingsButton.closest('[hidden], [inert]')
       ? settingsButton : document.querySelector<HTMLButtonElement>('.window-sidebar-toggle');
@@ -263,6 +265,7 @@ export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlu
     app: [t('应用本体', 'Desktop app'), t('安装目录，不含内置 Harness', 'Install folder, excluding the bundled Harness')],
     runtime: [t('内置 Harness', 'Bundled Harness'), t('Step Code 运行时及依赖', 'Step Code runtime and dependencies')],
     sessions: [t('会话', 'Conversations'), t('本机历史记录', 'Local conversation history')],
+    workers: [t('天工·百工', 'DFSC Workers'), t('本机派工数据与托管目录，包含所有账号', 'Local dispatch data and managed folders across accounts')],
     plugins: [t('插件', 'Plugins'), t('已安装插件和本地市场', 'Installed plugins and local marketplaces')],
     workspaces: [t('独立工作区', 'Independent workspaces'), t('应用创建的独立会话目录', 'Folders created for independent conversations')],
     worktrees: [t('Git 工作树', 'Git worktrees'), t('仅统计 DFSC 托管的任务目录', 'DFSC-managed task folders only')],
@@ -316,6 +319,16 @@ export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlu
       } else goBack();
     }
   }}>
+    {ledgerOpen ? <>
+      <WorkbenchHeading title={t('派工账本', 'Dispatch ledger')} icon={Layers}
+        backLabel={t('返回设备存储', 'Back to device storage')} onBack={goBack}/>
+      <div className="workbench-scroll device-storage-scroll">
+        <section className="workbench-column worker-panel worker-storage">
+          <h3>{t('当前账号的派工账本', 'Dispatch ledger for this account')}</h3>
+          {ledger || <p role="status">{t('账本不可用', 'Ledger unavailable')}</p>}
+        </section>
+      </div>
+    </> : <>
     <WorkbenchHeading title={title} icon={HardDrive} backLabel={t('返回会话', 'Back to conversation')} onBack={goBack}>
       <div className="workbench-actions device-storage-scan">
         {!initialScan && <span role="status">{scanning ? t('正在统计…', 'Scanning...') : !scanFailed && updateTime ? t(`更新于 ${updateTime}`, `Updated at ${updateTime}`) : null}</span>}
@@ -387,6 +400,10 @@ export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlu
                     ? <span className="device-storage-size" data-measured="false">{t('未打包，不计入总量', 'Not packaged (excluded)')}</span>
                     : <StorageSize measure={snapshot.areas[id]} language={language} t={t}/>}
                   {folder && <FolderShortcut id={folder} label={areaInfo[id][0]} t={t}/>}
+                  {id === 'workers' && ledger && <button type="button" disabled={blocked}
+                    className="device-storage-action device-storage-manage" onClick={() => { closeConfirmation(false); onLedger(true); }}>
+                    {t('派工账本', 'Dispatch ledger')}<ChevronRight size={13} aria-hidden="true"/>
+                  </button>}
                   {id === 'plugins' && <button type="button" className="device-storage-action device-storage-manage" onClick={onManagePlugins}>
                     {t('管理插件', 'Manage plugins')}<ChevronRight size={13} aria-hidden="true"/>
                   </button>}
@@ -402,5 +419,6 @@ export function DeviceStoragePanel({ language, focusRequest, onBack, onManagePlu
         messageCount={0} contentSelector=".device-storage-content"/>
       </div>
     </PageLoadingState>
+    </>}
   </section>;
 }

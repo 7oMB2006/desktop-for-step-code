@@ -61,7 +61,6 @@ type Live = { chunks: (string | WorkerProgress)[]; size: number; abort: AbortCon
 export interface WorkerTaskStore {
   inventoryBytes?(): ReadonlyMap<string, WorkerUsage>;
   reserveBudget?(id: string, caller: string, worker: string, ceiling?: number, daily?: number): { count: number; touch?(): void; finish(used: number): void };
-  reserveLimit?(caller: string, ceiling: number, available?: number): { count: number; finish(used: number): void };
   recycle?(a: Attempt, due?: number): void;
   purgeHistory?(changes: { before: Attempt; after: Attempt }[]): void;
   savePrivate?(id: string, text: string): void;
@@ -359,21 +358,20 @@ export class WorkerTasks {
   private budget(id: string, caller: string, worker: string, ceiling?: number, daily?: number) {
     const { callers, profile } = this.checkCapacity(caller, worker);
     if (this.slots.size >= 8 || callers >= 6 || profile >= workerLimits.concurrentPerProfile) return fail('limit');
-    const hourly = this.store.reserveBudget?.(id, caller, worker, ceiling, daily);
-    if (daily && !hourly?.touch) return fail('storage');
-    let limit;
-    try {
-      limit = ceiling === undefined ? undefined : this.store.reserveLimit?.(caller, ceiling, hourly?.count) ?? fail('storage');
-    } catch (error) { hourly?.finish(0); throw error; }
-    const count = limit?.count ?? hourly?.count ?? workerLimits.modelRequestsPerTurn;
+    const reservation = this.store.reserveBudget?.(id, caller, worker, ceiling, daily);
+    if ((ceiling !== undefined || daily !== undefined) && !reservation?.touch) {
+      reservation?.finish(0);
+      return fail('storage');
+    }
+    const count = reservation?.count ?? workerLimits.modelRequestsPerTurn;
     this.slots.set(id, { caller, worker, recorded: !!this.authorize(caller)?.recordConversation });
     let requests = 0;
     return {
       count,
-      request() { if (requests >= count) return fail('limit'); hourly?.touch?.(); requests++; },
+      request() { if (requests >= count) return fail('limit'); reservation?.touch?.(); requests++; },
       finish: () => {
         this.slots.delete(id);
-        try { hourly?.finish(requests); limit?.finish(requests); }
+        try { reservation?.finish(requests); }
         catch { this.healthy = false; this.changes++; }
       },
     };

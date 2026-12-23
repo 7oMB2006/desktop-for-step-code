@@ -65,7 +65,7 @@ test('native reservation is exclusive, fences v2 return and freezes on restart w
   assert.equal((status as { control: string }).control, 'frozen');
   assert.ok(!JSON.stringify(status).includes(ticket.id));
   const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
-  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3); }
+  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 4); }
   finally { db.close(); }
 });
 
@@ -149,7 +149,7 @@ test('dispatch projects only opted-in public history; restart, retries and viewi
   assert.equal(executions, 3);
   assert.throws(() => journal.appendEvent(third.attemptId, { kind: 'request', text: 'late' }), /stale/);
   const db = new DatabaseSync(join(root, 'tasks.sqlite'), { readOnly: true });
-  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2); }
+  try { assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 4); }
   finally { db.close(); }
 });
 
@@ -760,13 +760,11 @@ test('connection ceilings limit concurrent turns, rework and private follow-ups 
   t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
   journal.createLimit('caller', 68);
   assert.throws(() => journal.createLimit('caller', 68));
-  assert.throws(() => journal.reserveLimit('other', 68), /storage/);
-  assert.throws(() => journal.reserveLimit('caller', 69), /storage/);
-  const interrupted = journal.reserveLimit('caller', 68);
-  const partial = journal.reserveLimit('caller', 68);
+  const interrupted = journal.reserveBudget('interrupted', 'caller', 'default', 68);
+  const partial = journal.reserveBudget('partial', 'caller', 'explorer', 68);
   assert.equal(interrupted.count, 64);
   assert.equal(partial.count, 4);
-  assert.throws(() => journal.reserveLimit('caller', 68), /limit/);
+  assert.throws(() => journal.reserveBudget('blocked', 'caller', 'default', 68), /limit/);
   partial.finish(1);
   assert.throws(() => partial.finish(0), /storage/);
   journal.close();
@@ -824,6 +822,63 @@ test('daily request reservations span profiles and restart and age from the last
   assert.equal(journal.dailyRemaining('agent', 70), 65);
   t.mock.timers.tick(3000000);
   assert.equal(journal.dailyRemaining('agent', 70), 70);
+});
+
+test('changing or removing ceilings does not reset cumulative or daily usage', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-edits-'));
+  let journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  t.mock.timers.enable({ apis: ['Date'], now: 10000000 });
+  journal.reserveBudget('first', 'caller', 'default').finish(53);
+  journal.reserveBudget('second', 'caller', 'explorer').finish(27);
+  assert.equal(journal.remaining('caller', 100), 20);
+  assert.equal(journal.dailyRemaining('caller', 100), 20);
+  assert.equal(journal.remaining('caller', 50), 0);
+  assert.throws(() => journal.reserveBudget('low-total', 'caller', 'default', 50), /limit/);
+  assert.throws(() => journal.reserveBudget('low-daily', 'caller', 'default', undefined, 50), /limit/);
+  journal.reserveBudget('uncapped', 'caller', 'default').finish(5);
+  journal.close();
+  journal = await WorkerJournal.open(root, cipher);
+  assert.equal(journal.remaining('caller', 100), 15);
+  const last = journal.reserveBudget('last', 'caller', 'default', 120, 100);
+  assert.equal(last.count, 15);
+  assert.throws(() => journal.reserveBudget('blocked', 'caller', 'explorer', 120, 100), /limit/);
+  last.finish(3);
+  assert.equal(journal.remaining('caller', 120), 32);
+  assert.equal(journal.dailyRemaining('caller', 100), 12);
+});
+
+test('migration preserves legacy debits and merges known uncapped usage without double counting', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-budget-migrate-'));
+  t.after(() => removeTestProfile(root));
+  t.mock.timers.enable({ apis: ['Date'], now: 100000000 });
+  (await WorkerJournal.open(root, cipher)).close();
+  const legacy = new DatabaseSync(join(root, 'tasks.sqlite'));
+  try {
+    legacy.exec(`PRAGMA user_version=3; DROP TABLE connection_usage;
+      CREATE TABLE connection_limits (caller TEXT PRIMARY KEY, ceiling INTEGER, remaining INTEGER) STRICT;
+      INSERT INTO connection_limits VALUES('limited',100,20);
+      INSERT INTO daily_budget VALUES('limited-turn','limited',99000000,15),('known','uncapped',99000000,8);
+      INSERT INTO request_budget VALUES('limited-turn','limited','default',99000000,15),
+        ('known','uncapped','default',99000000,8),('split','uncapped','default',99000000,32),
+        ('split:extra','uncapped','default',99000000,13),('too-old','expired','default',1000000,17);`);
+  } finally { legacy.close(); }
+  for (let i = 0; i < 2; i++) {
+    const journal = await WorkerJournal.open(root, cipher);
+    try {
+      assert.equal(journal.remaining('limited', 120), 40);
+      assert.equal(journal.dailyRemaining('limited', 100), 85);
+      assert.equal(journal.remaining('uncapped', 100), 47);
+      assert.equal(journal.dailyRemaining('uncapped', 100), 47);
+      assert.equal(journal.dailyRemaining('expired', 100), 100);
+    } finally { journal.close(); }
+  }
+  const probe = new DatabaseSync(join(root, 'tasks.sqlite'));
+  try {
+    assert.equal(probe.prepare('PRAGMA user_version').get()?.user_version, 4);
+    probe.exec('PRAGMA user_version=5');
+  } finally { probe.close(); }
+  await assert.rejects(WorkerJournal.open(root, cipher), /storage/);
 });
 
 test('request reservations survive a crash, settle and age out independently of receipts', async t => {

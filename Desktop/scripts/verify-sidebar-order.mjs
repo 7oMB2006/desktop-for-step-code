@@ -340,7 +340,12 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.collapsedWorkspaces.includes(key(projects[2])), false);
   assert.equal(await page.locator('.right-tool-rail').evaluate(element => element.getBoundingClientRect().top), railTop,
     'a main-view warning never displaces the fixed right rail');
-  assert.equal(await banner.evaluate(element => element.parentElement.tagName), 'MAIN');
+  assert.equal(await banner.evaluate(element => {
+    const parent = element.parentElement;
+    return parent?.matches('.conversation-environment:not([hidden])')
+      && getComputedStyle(parent).display === 'contents'
+      && parent.parentElement?.matches('main[data-coding][data-environment="local"]');
+  }), true, 'the warning belongs to the local conversation in the coding main');
   assert.match(await banner.innerText(), /项目目录不可用/);
   assert.doesNotMatch(await banner.innerText(), /Error invoking remote method|ENOENT/);
   await page.locator('.right-tool-rail').getByRole('button', { name: '摘要', exact: true }).click();

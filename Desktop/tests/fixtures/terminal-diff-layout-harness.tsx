@@ -96,10 +96,9 @@ window.desktop = {
   terminalPasteText: async () => '',
   copyText: async (text: string) => { await navigator.clipboard?.writeText(text); },
   rightPanelWidthMenu: async () => 'wide',
-  repositoryDiff: async () => ({ state: 'ready', branch: 'feat/session-status', base: 'main', revision: '4ad87bf',
+  repositoryDiff: async (_id: string, base = 'main') => ({ state: 'ready', branch: 'feat/session-status', base, bases: ['main', 'HEAD'], revision: '4ad87bf',
     added: edit.added, removed: edit.removed, files: [{ path: 'src/session-status.ts', status: 'M', added: edit.added, removed: edit.removed, binary: false }] }),
   repositoryFileDiff: async () => ({ path: 'src/session-status.ts', rows: edit.rows, added: edit.added, removed: edit.removed }),
-  reviewMenu: async (_id: string | undefined, kind: string, value: string) => kind === 'source' ? value === 'turn' ? 'branch' : 'turn' : 'main',
 } as unknown as DesktopBridge;
 
 function Harness() {

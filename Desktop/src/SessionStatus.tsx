@@ -26,7 +26,8 @@ export function SessionStatus({ snapshot, title, onError, revision = 0, busy }: 
   const canRead = connected && !snapshot.draftId && Boolean(snapshot.runtimeId && state?.sessionId);
   const project = snapshot.projectPath ?? (snapshot.draftId ? snapshot.preferences.workspace : undefined);
   const folders = project && projectSourceFolders(snapshot.preferences, project, window.desktop?.platform ?? 'win32');
-  const cwd = (snapshot.draftId && folders ? folders.primary : snapshot.preferences.workspace) || undefined;
+  const cwd = snapshot.draftWorkspaceTarget?.kind === 'existing' ? snapshot.draftWorkspaceTarget.path
+    : (snapshot.draftId && folders ? folders.primary : snapshot.preferences.workspace) || undefined;
   const detailKey = JSON.stringify([snapshot.runtimeId, state?.sessionId, model?.provider, model?.id, snapshot.launch?.plan, revision, canRead, project, folders]);
   const [reading, setReading] = useState<{ key: string; data?: SessionStatusDetails; failed?: boolean }>({ key: '' });
   const details = reading.key === detailKey ? reading.data : undefined;

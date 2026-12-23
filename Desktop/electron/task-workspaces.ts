@@ -10,9 +10,11 @@ import type { RepositoryDiffGit } from './repository-diff';
 const execute = promisify(execFile);
 const taskBranch = /^dfsc-task-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
 const fileIdentity = /^\d+:\d+$/u;
+const commitId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const limit = 4 * 1024 * 1024;
 const disabledOptions = '.git-options-disabled';
 const managedDirectory = 'task-worktrees';
+const inventoryWorkers = 3;
 const gitEnvironmentKeys = /^(?:path|pathext|systemroot|systemdrive|windir|comspec|tmp|tmpdir|temp)$/iu;
 
 export type TaskWorkspace = Readonly<{
@@ -26,6 +28,17 @@ export type TaskWorkspace = Readonly<{
 }>;
 
 type Binding = { sessionId: string; workspace: TaskWorkspace };
+export type TaskWorkspaceInventoryEntry = Readonly<Binding & {
+  git: { state: 'ready'; dirty: boolean; uniqueCommits: number } | { state: 'unavailable' };
+}>;
+
+export type TaskWorkspaceBaseBranch = Readonly<{ name: string; sha: string }>;
+type CreationSelection = TaskWorkspaceBaseBranch | { id: string; authorize(): Promise<void>; record(base: string): Promise<void> };
+// Session and worker services share the same repository's Git registration files.
+const creating = new Map<string, Promise<TaskWorkspace>>();
+export type TaskWorkspaceChoice = Readonly<{ path: string; branch: string; identity: string }>;
+export type TaskWorkspaceChoices = { branches: TaskWorkspaceBaseBranch[]; worktrees: TaskWorkspaceChoice[] };
+
 type Git = (cwd: string, ...args: string[]) => Promise<string>;
 
 const key = (path: string) => normalizedWorkspaceKey(path, process.platform);
@@ -155,25 +168,38 @@ function gitIn(root: string, maxBuffer = limit, timeout = 60_000): Git {
 
 // Inspect only key names from a regular, local config. An explicit non-repository
 // git-dir prevents Git discovery from loading the config before we check includes.
-async function assertLocalConfig(git: Git, root: string, common: string, directory = common) {
+async function assertLocalConfigFile(git: Git, root: string, path: string, optional = false) {
+  const info = await existingPath(path);
+  if (!info && optional) return false;
+  if (!info?.isFile() || info.size > limit) throw new Error('Invalid local Git configuration');
   const noRepository = join(root, '.unused-git-directory');
   if (await existingPath(noRepository)) throw new Error('Invalid task workspace metadata');
-  for (const path of [join(common, 'config'), join(directory, 'config.worktree')]) {
-    const info = await existingPath(path);
-    if (!info && path === join(directory, 'config.worktree')) continue;
-    if (!info?.isFile() || info.size > limit) throw new Error('Invalid local Git configuration');
-    const keys = await git(root, `--git-dir=${noRepository}`, 'config', '--file', path,
-      '--no-includes', '--null', '--name-only', '--get-regexp', '^(include(if[.].*)?[.]path|filter[.].+[.](clean|process|smudge|required))$')
-      .catch(error => { if (error instanceof GitFailure && error.code === 1) return ''; throw error; });
-    if (keys.startsWith('include') || keys.includes('\0include')) throw new Error('Task workspaces require a self-contained Git configuration');
-    if (keys) throw new Error('Task workspaces do not support repositories with checkout filters');
-  }
+  const keys = await git(root, `--git-dir=${noRepository}`, 'config', '--file', path,
+    '--no-includes', '--null', '--name-only', '--get-regexp', '^(include(if[.].*)?[.]path|filter[.].+[.](clean|process|smudge|required))$')
+    .catch(error => { if (error instanceof GitFailure && error.code === 1) return ''; throw error; });
+  if (keys.startsWith('include') || keys.includes('\0include')) throw new Error('Task workspaces require a self-contained Git configuration');
+  if (keys) throw new Error('Task workspaces do not support repositories with checkout filters');
+  return true;
+}
+
+async function assertLocalConfig(git: Git, root: string, common: string, directory = common) {
+  await assertLocalConfigFile(git, root, join(common, 'config'));
+  await assertLocalConfigFile(git, root, join(directory, 'config.worktree'), true);
 }
 
 async function linkedGitDirectory(path: string) {
   const marker = outputPath(await regularFile(join(path, '.git'), 32_768));
   if (!marker.startsWith('gitdir: ') || marker.length === 8) throw new Error('Invalid task workspace registration');
   return resolve(path, marker.slice(8));
+}
+
+async function checkedBranchCommit(git: Git, project: string, name: string) {
+  const ref = `refs/heads/${name}`;
+  await git(project, 'check-ref-format', ref);
+  const sha = outputPath(await git(project, 'show-ref', '--verify', '--hash', ref));
+  const commit = outputPath(await git(project, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`));
+  if (!commitId.test(sha) || sha !== commit) throw new Error('The local branch has no Git commit');
+  return sha;
 }
 
 function validSessionId(id: unknown): id is string {
@@ -218,6 +244,154 @@ export class TaskWorkspaces {
     return gitIn(root);
   }
 
+  private async choiceRepository(project: string) {
+    const projectIdentity = await directoryIdentity(project);
+    const common = join(project, '.git');
+    const commonIdentity = await directoryIdentity(common);
+    if (await existingPath(join(common, 'commondir'))) throw new Error('Select a repository with its own local .git directory');
+    await this.root(false, project);
+    // Unlike create(), this never initializes the task-worktree controls.
+    const root = await realpath(this.profile);
+    if (await existingPath(join(root, disabledOptions))) await regularFile(join(root, disabledOptions), 0);
+    const localGit = gitIn(root, limit, 10_000);
+    const git: Git = (cwd, ...args) => localGit(cwd, '--no-replace-objects', ...args);
+    await assertLocalConfig(git, root, common);
+    await assertLocalGitData(project, common);
+    await this.verifyCheckoutPath(git, project, common, common);
+    const registrations = join(common, 'worktrees');
+    const registrationIdentity = await existingPath(registrations) ? await directoryIdentity(registrations) : undefined;
+    const verifyProject = async () => {
+      if (await directoryIdentity(project) !== projectIdentity || await directoryIdentity(common) !== commonIdentity
+        || await existingPath(join(common, 'commondir'))
+        || registrationIdentity !== undefined && await directoryIdentity(registrations) !== registrationIdentity)
+        throw new Error('Project repository changed');
+    };
+    return { root, git, common, registrations, registrationIdentity, projectIdentity, commonIdentity, verifyProject };
+  }
+
+  private async verifyCheckoutPath(git: Git, path: string, directory: string, common: string) {
+    // POSIX paths can contain newlines, so use separate Git outputs in that case.
+    const paths = [path, directory, common].some(value => value.includes('\n'))
+      ? await Promise.all([
+        git(path, 'rev-parse', '--show-toplevel').then(outputPath),
+        git(path, 'rev-parse', '--absolute-git-dir').then(outputPath),
+        git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').then(outputPath),
+      ])
+      : outputPath(await git(path, 'rev-parse', '--path-format=absolute', '--show-toplevel',
+        '--absolute-git-dir', '--git-common-dir')).split(process.platform === 'win32' ? /\r?\n/u : /\n/u);
+    const [top, actualGit, actualCommon] = paths;
+    if (paths.length !== 3 || !top || !actualGit || !actualCommon
+      || !same(await realpath(top), path) || !same(await realpath(actualGit), directory)
+      || !same(await realpath(actualCommon), common)) throw new Error('Select the root of a local Git repository');
+  }
+
+  private async choiceRegistration(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceRepository']>>,
+    directory: string, expectedPath?: string) {
+    const { common, registrations } = repo;
+    if (!repo.registrationIdentity || !same(dirname(directory), registrations)) throw new Error('Invalid worktree registration');
+    await repo.verifyProject();
+    const gitIdentity = await directoryIdentity(directory);
+    const backlink = outputPath(await regularFile(join(directory, 'gitdir'), 32_768));
+    const marker = resolve(directory, backlink);
+    const path = dirname(marker);
+    if (!backlink || !same(marker, join(path, '.git')) || expectedPath !== undefined && !same(path, expectedPath)
+      || contains(path, project) || contains(common, path) || this.ownsPath(path))
+      throw new Error('Invalid worktree path');
+    const pathIdentity = await directoryIdentity(path);
+    const linkedCommon = outputPath(await regularFile(join(directory, 'commondir'), 32_768));
+    if (!same(await linkedGitDirectory(path), directory) || !same(resolve(directory, linkedCommon), common))
+      throw new Error('Worktree registration changed');
+    const identity = JSON.stringify([key(project), repo.projectIdentity, repo.commonIdentity, repo.registrationIdentity,
+      key(path), pathIdentity, key(directory), gitIdentity]);
+    return { path, identity };
+  }
+
+  private async inspectChoice(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceRepository']>>,
+    directory: string, expectedPath?: string, allowDetached = false): Promise<Omit<TaskWorkspaceChoice, 'branch'> & { branch?: string }> {
+    const { common, git, root } = repo;
+    const registration = () => this.choiceRegistration(project, repo, directory, expectedPath);
+    const result = await registration();
+    await assertLocalConfig(git, root, common, directory);
+    await this.verifyCheckoutPath(git, result.path, directory, common);
+    const readBranch = () => git(result.path, 'symbolic-ref', '--quiet', 'HEAD').then(outputPath).catch(error => {
+      if (allowDetached && error instanceof GitFailure && error.code === 1) return undefined;
+      throw error;
+    });
+    const ref = await readBranch();
+    let branch: string | undefined;
+    if (ref !== undefined) {
+      if (!ref.startsWith('refs/heads/')) throw new Error('The worktree is not on a local branch');
+      branch = ref.slice('refs/heads/'.length);
+      await checkedBranchCommit(git, project, branch);
+    } else if (!commitId.test((await git(result.path, 'rev-parse', '--verify', 'HEAD^{commit}')).trim())) {
+      throw new Error('The detached worktree has no Git commit');
+    }
+    if (await readBranch() !== ref || !isDeepStrictEqual(await registration(), result)) throw new Error('Worktree checkout changed');
+    return { ...result, branch };
+  }
+
+  async choices(project: string): Promise<TaskWorkspaceChoices> {
+    const repo = await this.choiceRepository(project);
+    const heads = await repo.git(project, 'for-each-ref', '--sort=refname',
+      '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)', 'refs/heads');
+    const branches: TaskWorkspaceBaseBranch[] = [];
+    const branchRefs = new Map<string, string>();
+    for (const line of heads.split(/\r?\n/u)) {
+      const [ref, sha, type, symref] = line.split('\0');
+      if (ref.startsWith('refs/heads/') && type === 'commit' && commitId.test(sha)) {
+        const name = ref.slice('refs/heads/'.length);
+        branches.push({ name, sha });
+        branchRefs.set(ref, symref || ref);
+      }
+    }
+    const worktrees: TaskWorkspaceChoice[] = [];
+    if (repo.registrationIdentity) {
+      const entries = await readdir(repo.registrations, { withFileTypes: true });
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(inventoryWorkers, entries.length) }, async () => {
+        while (next < entries.length) {
+          const entry = entries[next++];
+          if (!entry.isDirectory()) continue;
+          try {
+            const directory = join(repo.registrations, entry.name);
+            const result = await this.choiceRegistration(project, repo, directory);
+            const config = join(directory, 'config.worktree');
+            // Reuse the repository's commit-backed refs without launching Git in each ordinary checkout.
+            const readHead = () => regularFile(join(directory, 'HEAD'), 32_768)
+              .then(outputPath).then(head => /^ref:[\t ]*(refs\/heads\/[\s\S]+)$/u.exec(head)?.[1]);
+            const head = await readHead();
+            const ref = head === undefined ? undefined : branchRefs.get(head);
+            if (!ref || !ref.startsWith('refs/heads/') || branchRefs.get(ref) !== ref) continue;
+            // Check checkout-local configuration before discovery can load it.
+            const configured = await assertLocalConfigFile(repo.git, repo.root, config, true);
+            if (configured) await this.verifyCheckoutPath(repo.git, result.path, directory, repo.common);
+            if (isDeepStrictEqual(await this.choiceRegistration(project, repo, directory, result.path), result)
+              && await readHead() === head && configured === Boolean(await existingPath(config)))
+              worktrees.push({ ...result, branch: ref.slice('refs/heads/'.length) });
+          }
+          catch { /* An unavailable or redirected registration is not selectable. */ }
+        }
+      }));
+    }
+    await repo.verifyProject();
+    worktrees.sort((a, b) => a.path.localeCompare(b.path));
+    return { branches, worktrees };
+  }
+
+  async verifyChoice(project: string, choice: Pick<TaskWorkspaceChoice, 'path' | 'identity'> & { branch?: string }): Promise<void> {
+    try {
+      if (!local(choice.path) || this.ownsPath(choice.path)) throw new Error('Invalid worktree path');
+      await directoryIdentity(choice.path);
+      const repo = await this.choiceRepository(project);
+      const directory = await linkedGitDirectory(choice.path);
+      const actual = await this.inspectChoice(project, repo, directory, choice.path, choice.branch === undefined);
+      if (actual.identity !== choice.identity || choice.branch !== undefined && actual.branch !== choice.branch)
+        throw new Error('Worktree checkout changed');
+    } catch {
+      throw new Error('The selected worktree changed or is no longer available');
+    }
+  }
+
   async initializeWorkerProject(project: string, authorize: () => Promise<void>) {
     const git = await this.controls((await this.root(true, project))!);
     await authorize();
@@ -251,23 +425,36 @@ export class TaskWorkspaces {
     return JSON.stringify([identity, branch, base]);
   }
 
-  async create(project: string, intent?: { id: string; authorize(): Promise<void>; record(base: string): Promise<void> }): Promise<TaskWorkspace> {
+  async create(project: string, selection?: CreationSelection): Promise<TaskWorkspace> {
+    const repository = key(project);
+    const previous = creating.get(repository);
+    const current = (previous ?? Promise.resolve()).catch(() => {}).then(() => this.createVerified(project, selection));
+    creating.set(repository, current);
+    try { return await current; }
+    finally { if (creating.get(repository) === current) creating.delete(repository); }
+  }
+
+  private async createVerified(project: string, selection?: CreationSelection): Promise<TaskWorkspace> {
+    const intent = selection && 'id' in selection ? selection : undefined;
+    const baseBranch = selection && !('id' in selection) ? selection : undefined;
+    if (baseBranch && (typeof baseBranch.name !== 'string' || !baseBranch.name || !commitId.test(baseBranch.sha)))
+      throw new Error('Invalid task workspace base branch');
     await directoryIdentity(project);
     const common = join(project, '.git');
     const projectGitIdentity = await directoryIdentity(common);
     if (await existingPath(join(common, 'commondir'))) throw new Error('Select a repository with its own local .git directory');
     await assertCanonicalGitWriteDirectories(common);
     const root = (await this.root(true, project))!;
-    const git = await this.controls(root);
+    const localGit = await this.controls(root);
+    const git: Git = baseBranch ? (cwd, ...args) => localGit(cwd, '--no-replace-objects', ...args) : localGit;
     await assertLocalConfig(git, root, common);
     await assertLocalGitData(project, common);
-    const workingRoot = outputPath(await git(project, 'rev-parse', '--show-toplevel'));
-    const gitDirectory = outputPath(await git(project, 'rev-parse', '--absolute-git-dir'));
-    const commonDirectory = outputPath(await git(project, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-    if (!same(await realpath(workingRoot), project) || !same(await realpath(gitDirectory), common)
-      || !same(await realpath(commonDirectory), common)) throw new Error('Select the root of a local Git repository');
-    const base = (await git(project, 'rev-parse', '--verify', 'HEAD^{commit}')).trim();
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(base)) throw new Error('Task workspaces require a Git commit');
+    await this.verifyCheckoutPath(git, project, common, common);
+    const base = baseBranch
+      ? await checkedBranchCommit(git, project, baseBranch.name).catch(() => '')
+      : (await git(project, 'rev-parse', '--verify', 'HEAD^{commit}')).trim();
+    if (baseBranch && base !== baseBranch.sha) throw new Error('The selected local branch changed or is no longer available');
+    if (!commitId.test(base)) throw new Error('Task workspaces require a Git commit');
     if (await directoryIdentity(common) !== projectGitIdentity) throw new Error('Project repository changed');
 
     const id = intent?.id ?? randomUUID();
@@ -395,6 +582,58 @@ export class TaskWorkspaces {
     if (!root) return new Map();
     await this.writing.catch(() => {});
     return new Map((await this.read(root)).map(binding => [binding.sessionId, Object.freeze(binding.workspace)]));
+  }
+
+  async inventory(project: string): Promise<TaskWorkspaceInventoryEntry[]> {
+    const root = await this.root();
+    if (!root) return [];
+    await this.writing.catch(() => {});
+    const bindings = (await this.read(root)).filter(({ workspace }) => same(project, workspace.project));
+    if (!bindings.length) return [];
+
+    const entries: TaskWorkspaceInventoryEntry[] = bindings.map(binding => ({ ...binding, git: { state: 'unavailable' } }));
+    const git = gitIn(root, limit, 10_000);
+    const source = bindings[0].workspace.project;
+    const common = join(source, '.git');
+    let base: string;
+    let projectGitIdentity: string;
+    try {
+      await regularFile(join(root, disabledOptions), 0);
+      await directoryIdentity(source);
+      projectGitIdentity = await directoryIdentity(common);
+      if (!bindings.some(({ workspace }) => workspace.projectGitIdentity === projectGitIdentity)
+        || await existingPath(join(common, 'commondir'))) return entries;
+      await assertLocalConfig(git, root, common);
+      await assertLocalGitData(source, common);
+      base = (await git(source, `--git-dir=${common}`, `--work-tree=${source}`, 'rev-parse', '--verify', 'HEAD^{commit}')).trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(base) || await directoryIdentity(common) !== projectGitIdentity) return entries;
+    } catch { return entries; }
+
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(inventoryWorkers, entries.length) }, async () => {
+      while (next < bindings.length) {
+        const index = next++;
+        const binding = bindings[index];
+        if (binding.workspace.projectGitIdentity !== projectGitIdentity) continue;
+        try {
+          await this.verifyAt(root, binding.workspace, git);
+          const { path } = binding.workspace;
+          // Skip submodule worktrees; the cached diff still checks staged parent gitlinks.
+          const status = await git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=normal',
+            '--ignore-submodules=all', '--no-renames', '--no-show-stash');
+          const dirty = status.length > 0 || await git(path, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv',
+            '--no-renames', '--ignore-submodules=dirty', 'HEAD', '--').then(() => false, error => {
+            if (error instanceof GitFailure && error.code === 1) return true;
+            throw error;
+          });
+          const count = (await git(path, 'rev-list', '--count', `${base}..HEAD`, '--')).trim();
+          const uniqueCommits = Number(count);
+          if (/^\d+$/u.test(count) && Number.isSafeInteger(uniqueCommits))
+            entries[index] = { ...binding, git: { state: 'ready', dirty, uniqueCommits } };
+        } catch { /* Keep the recorded association visible when its repository cannot be queried. */ }
+      }
+    }));
+    return entries;
   }
 
   // Negative proof only. Never run worktree prune, modify refs or forget the binding.

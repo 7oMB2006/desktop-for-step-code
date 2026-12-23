@@ -1,11 +1,13 @@
 export const windowsGroups = ['interface', 'sessions', 'runtime'];
 
 // Preserve the serial CI inventory from main 45ff68e; each script runs in one group.
-export const acceptanceGroups = {
+const sharedAcceptanceGroups = {
   interface: [
     'verify-startup.mjs',
     'verify-background-desktop.mjs',
     'verify-first-run.mjs',
+    'verify-git-workbench.mjs',
+    'verify-github-workspace.mjs',
     'verify-app-updates.mjs',
     'verify-update-installer.mjs',
     'verify-native-update-download.mjs',
@@ -97,6 +99,7 @@ export const acceptanceGroups = {
     'verify-hidden-messages.mjs',
     'verify-session-concurrency.mjs',
     'verify-task-workspaces.mjs',
+    'verify-draft-worktrees.mjs',
     'verify-session-navigation.mjs',
     'verify-cold-submission-electron.mjs',
     'verify-resident-session-isolation.mjs',
@@ -171,6 +174,16 @@ export const acceptanceGroups = {
     'verify-steppage-registration.mjs',
     'verify-workers-electron.mjs',
   ],
+};
+
+// Windows runtime also owns the full protocol suite; sessions has room for
+// these two long, independent upgrade checks. Keep the macOS order unchanged.
+const windowsSessionMoves = new Set(['verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs']);
+export const acceptanceGroups = {
+  ...sharedAcceptanceGroups,
+  sessions: [...sharedAcceptanceGroups.sessions,
+    ...sharedAcceptanceGroups.runtime.filter(script => windowsSessionMoves.has(script))],
+  runtime: sharedAcceptanceGroups.runtime.filter(script => !windowsSessionMoves.has(script)),
 };
 
 // Local-only checks are explicitly registered rather than silently skipped.
@@ -418,7 +431,7 @@ const macosMoves = {
     'verify-capabilities.mjs', 'verify-capability-diagnostics.mjs', 'verify-workflow-catalog.mjs'],
 };
 const movedInterfaceScripts = new Set(Object.values(macosMoves).flat());
-export const macosAcceptanceGroups = Object.fromEntries(Object.entries(acceptanceGroups)
+export const macosAcceptanceGroups = Object.fromEntries(Object.entries(sharedAcceptanceGroups)
   .map(([group, scripts]) => [group, scripts.filter(script => !(script in macosExclusions)
     && !(group === 'interface' && movedInterfaceScripts.has(script)))]));
 macosAcceptanceGroups.interface.push('verify-macos-updater.mjs');

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Clock3, Folder } from 'lucide-react';
+import { Clock3, Folder, GitBranch } from 'lucide-react';
+import type { RepositoryWorkbenchStatus } from './contracts';
 
 type ActiveTooltip = { anchor: HTMLElement; text: string };
 
@@ -40,7 +41,23 @@ export function AppTooltip() {
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const tooltip = useRef<HTMLDivElement>(null);
   const session = active?.anchor.dataset.sessionModified !== undefined;
+  const project = active?.anchor.dataset.tooltipProject;
+  const [git, setGit] = useState<{ owner: ActiveTooltip; status: RepositoryWorkbenchStatus }>();
+  const status = active && git?.owner === active ? git.status : undefined;
+  const zh = active?.anchor.dataset.projectLanguage === 'zh';
   const [revision, refresh] = useState(0);
+
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!active || !project || !desktop?.repositoryStatus) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const result = await desktop.repositoryStatus({ kind: 'project', path: project })
+        .catch(() => ({ state: 'failed' as const }));
+      if (!cancelled) setGit({ owner: active, status: result });
+    }, 220);
+    return () => { cancelled = true; clearTimeout(timer); setGit(undefined); };
+  }, [active, project]);
 
   useEffect(() => {
     if (!active || !session) return;
@@ -136,7 +153,7 @@ export function AppTooltip() {
     if (!active || !tooltip.current?.matches(':popover-open') || !active.anchor.isConnected) return;
     const anchor = active.anchor.getBoundingClientRect();
     const element = tooltip.current;
-    if (session) {
+    if (session || project) {
       const sidebar = active.anchor.closest('.sidebar')?.getBoundingClientRect();
       const left = (sidebar?.right ?? anchor.right) + 6;
       const viewport = document.querySelector('.right-webcontent-track.is-open:not(.is-replaced) .right-webcontent-viewport')?.getBoundingClientRect();
@@ -170,10 +187,22 @@ export function AppTooltip() {
     const above = anchor.top - box.height - 9;
     const top = above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9);
     setPosition({ left, top });
-  }, [active, session, revision]);
+  }, [active, session, project, status, revision]);
 
-  return createPortal(active && <div ref={tooltip} popover="manual" className={`app-tooltip${session ? ' session-tip' : ''}`}
+  return createPortal(active && <div ref={tooltip} popover="manual" className={`app-tooltip${session || project ? ' session-tip' : ''}`}
     role="tooltip" style={position ?? { left: -9999, top: -9999 }}>
-    {session ? <SessionTooltip {...active}/> : active.text}
+    {session ? <SessionTooltip {...active}/> : project ? <>
+      <div className="session-tip-heading"><strong>{active.text}</strong></div>
+      <div className="session-tip-details project-tip-path"><Folder size={14} aria-hidden="true"/><span>{project}</span></div>
+      {status && <div className="session-tip-details project-tip-git">
+        {status.state === 'ready' ? <>
+          <div><GitBranch size={14} aria-hidden="true"/><span><bdi>{status.branch ?? (zh ? '游离 HEAD' : 'Detached HEAD')}</bdi></span></div>
+          <span>{status.grouped ? zh ? `${status.changedCount} 项改动` : `${status.changedCount} changes`
+            : status.changedCount ? zh ? `${status.changedCount} 个文件有改动`
+            : `${status.changedCount} ${status.changedCount === 1 ? 'file' : 'files'} changed` : zh ? '无改动' : 'No changes'}</span>
+        </> : status.state === 'not-git' ? zh ? '非 Git 仓库' : 'Not a Git repository'
+          : zh ? 'Git 状态不可用' : 'Git status unavailable'}
+      </div>}
+    </> : active.text}
   </div>, document.body);
 }

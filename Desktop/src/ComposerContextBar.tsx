@@ -1,6 +1,10 @@
 import { Component, createRef, useEffect, useLayoutEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 
+export function ComposerReferenceChip({ children, className = '' }: { children: ReactNode; className?: string }) {
+  return <div className={`composer-reference-chip ${className}`.trim()}>{children}</div>;
+}
+
 export function useComposerChipPresence(visible: boolean) {
   const [present, setPresent] = useState(visible);
   if (visible && !present) setPresent(true);

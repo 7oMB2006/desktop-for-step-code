@@ -593,7 +593,8 @@ try {
   assert.equal(independentState.preferences.workspaces.length, 2);
   await prepareSessionFixture(page);
   await page.screenshot({ path: 'test-results/desktop-light.png' });
-  await page.getByRole('button', { name: '账户设置', exact: true }).click();
+  assert.equal(await page.locator('.new-session').getByRole('button', { name: '账户设置', exact: true }).count(), 0);
+  await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: '账户', exact: true }).click();
   await page.getByText('未登录', { exact: true }).waitFor();
   await page.getByRole('button', { name: '通用', exact: true }).click();
@@ -634,7 +635,7 @@ try {
   await page.getByRole('dialog', { name: 'Preview locale.png', exact: true }).waitFor({ state: 'hidden' });
   await page.locator('.attachment-card').hover();
   await page.getByRole('button', { name: 'Remove attachment', exact: true }).click();
-  await page.getByRole('button', { name: 'Account settings', exact: true }).click();
+  await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: 'General', exact: true }).click();
   await page.getByRole('dialog').getByLabel(/^(语言|Language)$/).selectOption('zh');
   await page.getByRole('button', { name: '模型与思考强度' }).waitFor();
@@ -901,7 +902,7 @@ try {
   await page.waitForTimeout(350);
   const rail = page.locator('.right-tool-rail');
   const railButtons = rail.locator('.right-tool-rail-list > .icon-button');
-  const railLabels = ['摘要', '上下文', '旁问', '变更', '终端', '浏览器', '文件预览', '子代理', '会话导航'];
+  const railLabels = ['摘要', '上下文', '旁问', '变更', 'Git 工作台', '代码协作', '终端', '浏览器', '文件预览', '子代理', '会话导航'];
   assert.deepEqual(await railButtons.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))), railLabels);
   await rail.getByRole('button', { name: '配置右栏', exact: true }).waitFor();
   assert.equal(await railButtons.filter({ has: page.locator('.lucide-message-circle-question-mark') }).count(), 1);
@@ -909,7 +910,8 @@ try {
   for (const label of railLabels) {
     const button = page.locator('.right-tool-rail').getByRole('button', { name: label, exact: true });
     await button.hover();
-    await tooltip.getByText(label, { exact: true }).waitFor();
+    const tooltipText = label === '代码协作' ? '代码协作 · GitHub / GitLab' : label;
+    await tooltip.getByText(tooltipText, { exact: true }).waitFor();
     await page.waitForFunction(() => {
       const anchor = document.querySelector('.right-tool-rail .icon-button:hover');
       const bubble = document.querySelector('.app-tooltip');

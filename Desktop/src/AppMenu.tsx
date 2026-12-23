@@ -5,11 +5,12 @@ import { ScrollThumb } from './ConversationScrollThumb';
 import './app-menu.css';
 
 export interface AppMenuItem { id: string; label: string; icon?: ReactNode; disabled?: boolean }
-export function AppMenu({ anchor, open, label, items, selected, onSelect, onClose, maxVisibleItems, field, id: menuId, insideDialog, commands }: {
+export function AppMenu({ anchor, open, label, items, selected, onSelect, onClose, maxVisibleItems, field, id: menuId, insideDialog, commands, placement }: {
   anchor: RefObject<HTMLButtonElement | null>; open: boolean; label: string;
   items: AppMenuItem[]; selected?: string; onSelect: (id: string) => void; onClose: () => void;
   maxVisibleItems?: number; id?: string; insideDialog?: boolean;
   commands?: boolean;
+  placement?: 'top-start';
   field?: { language: 'zh' | 'en'; scrollLabel: string };
 }) {
   const defaultId = useId();
@@ -33,10 +34,12 @@ export function AppMenu({ anchor, open, label, items, selected, onSelect, onClos
       const top = bounds ? bounds.top + 10 : 54;
       const bottom = (bounds?.bottom ?? innerHeight) - 10;
       const below = bottom - trigger.bottom;
-      const upwards = below < box.height && trigger.top - top > below;
-      setPosition({ left: Math.max((bounds?.left ?? 0) + 10, Math.min(trigger.right - box.width, (bounds?.right ?? innerWidth) - box.width - 10)),
+      const topStart = placement === 'top-start';
+      const upwards = (topStart && trigger.top - top >= box.height + 5) || (below < box.height && trigger.top - top > below);
+      const left = topStart ? trigger.left : trigger.right - box.width;
+      setPosition({ left: Math.max((bounds?.left ?? 0) + 10, Math.min(left, (bounds?.right ?? innerWidth) - box.width - 10)),
         top: Math.max(top, upwards ? trigger.top - box.height - 5 : Math.min(trigger.bottom + 5, bottom - box.height)),
-        origin: upwards ? 'bottom right' : 'top right', width });
+        origin: `${upwards ? 'bottom' : 'top'} ${topStart ? 'left' : 'right'}`, width });
     };
     place();
     const observer = new ResizeObserver(place);
@@ -50,7 +53,7 @@ export function AppMenu({ anchor, open, label, items, selected, onSelect, onClos
         ?? element.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
     });
     return () => { cancelAnimationFrame(focus); observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
-  }, [open, anchor, onClose, matchField, insideDialog]);
+  }, [open, anchor, onClose, matchField, insideDialog, placement]);
   const entries = items.map(item => <button type="button" key={item.id} role={commands ? 'menuitem' : 'menuitemradio'}
     aria-checked={commands ? undefined : selected === item.id}
     disabled={item.disabled} onClick={() => { onClose(); anchor.current?.focus(); onSelect(item.id); }}>

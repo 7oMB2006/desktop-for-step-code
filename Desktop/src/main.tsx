@@ -2057,6 +2057,11 @@ function App() {
         setBusy(false);
         // A manual stop refreshes after abort and clear_queue have both settled.
         if (!stoppingRef.current) void run(refresh);
+      } else if (event.type === 'agent_settled' && !event.desktopReviewPending
+        && !reviewActive(latestData.current.launch?.review) && !stoppingRef.current) {
+        // agent_end can precede persistence, or its read can be invalidated by
+        // settlement itself. Refresh the saved entries without replaying completion.
+        void run(refresh);
       }
       if (event.type === 'desktop_completion_review' && reviewActive(event.review)) setBusy(true);
       if (event.type === 'desktop_exit') { setBusy(false); stoppingRef.current = false; setStopping(false); setRunMetrics(null); setNotice(null); setData(d => ({ ...d, status: 'disconnected', stats: undefined, permissionPreset: undefined })); setRequests([]); }

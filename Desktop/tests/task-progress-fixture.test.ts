@@ -25,7 +25,7 @@ const last = body.findIndex((statement, index) => index > first
   && statement.getText(source) === 'assert.deepEqual(errors, []);');
 assert.ok(first >= 0 && last > first, 'Execute the real next-turn submission, reload and request assertions');
 const tail = body.slice(first, last + 1).map(statement => statement.getText(source)).join('\n');
-const create = new Function('assert', 'page', 'board', 'progress', 'errors', 'waitForSessionFixtureSnapshot', `
+const create = new Function('assert', 'page', 'board', 'progress', 'errors', 'waitForSessionFixtureSnapshot', 'screenshot', `
   let taskUpdateRequests = 0, taskSummaryRequests = 0, nextTurnRequests = 0, finishTaskAnswer, finishNextTurn;
   const confirmationPrompt = ${confirmationPrompt.getText(source)};
   const chunk = ${chunk.getText(source)};
@@ -161,7 +161,6 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
       await persisted.promise;
       return saved;
     },
-    screenshot: async () => {},
     reload: async () => { state.reloads++; expanded = false; },
   };
   const waitForIdle = (owner: typeof page, predicate: (snapshot: typeof live | typeof saved) => boolean, label: string) => {
@@ -175,7 +174,7 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
     return streaming ? waitForSessionFixtureSnapshot(owner, predicate, label, 0)
       : waitForSessionFixtureSnapshot(owner, predicate, label);
   };
-  native = create(assert, page, board, { count: async () => 0 }, [], waitForIdle) as NativeFixture;
+  native = create(assert, page, board, { count: async () => 0 }, [], waitForIdle, async () => {}) as NativeFixture;
   await dispatch(taskPrompt).completed;
   await dispatch(taskPrompt, true).completed;
   native.finishInitial();

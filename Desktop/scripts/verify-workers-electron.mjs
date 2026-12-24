@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -34,6 +34,7 @@ const pageCases = JSON.stringify([true, false].map(ready => ({
 let calls = 0, nativeCalls = 0, sideCalls = 0, app, page, passed = false;
 let previewUrl;
 const held = new Map();
+const streamReady = new EventEmitter();
 const model = createServer(async (req, res) => {
   try {
     if (req.url === '/favicon.ico') { res.writeHead(404); res.end(); return; }
@@ -95,6 +96,7 @@ const model = createServer(async (req, res) => {
       else {
         held.set('native', finish);
         res.once('close', () => held.delete('native'));
+        streamReady.emit('native');
       }
       return;
     }
@@ -1536,8 +1538,12 @@ async function nativeAcceptance(isolated) {
       attemptId: row.attemptId, generation: row.generation });
     return state.value.queue[0]?.message === 'native-private-queued';
   }, undefined, { timeout: 10000 });
+  // The queue can be recorded before the first native request reaches the provider.
+  if (!held.has('native')) await once(streamReady, 'native', { signal: AbortSignal.timeout(10000) });
   assert.equal(nativeCalls, 1);
-  held.get('native')();
+  const reply = held.get('native');
+  assert.ok(reply, 'The first native provider response stays open while the next message is queued');
+  reply();
   await transcript.getByText('native-private-reply', { exact: true }).waitFor();
   await transcript.getByText('native-private-delivered', { exact: true }).waitFor();
   await assertWorkerTitlebar(page);

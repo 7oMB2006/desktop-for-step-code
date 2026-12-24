@@ -68,7 +68,7 @@
   },
   "pluginBridge": {
     "patchFile": "desktop-plugin-bridge.patch",
-    "patchSha256": "e13afad296df0e86ded3c9f31f42df9acd8d16552bf4f989d20db4ade566bc34",
-    "patchedTree": "c286a972809cdcd71628025b9171f2cf8e46e36e"
+    "patchSha256": "9454c71e93d75dcf6ae563d1a6c866f7e422663a82fad5f3bac3cfa871c01939",
+    "patchedTree": "2f631cea4e9afd78576ec96d22c98ff6b3a77a54"
   }
 }

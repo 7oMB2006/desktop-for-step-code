@@ -16,9 +16,14 @@ import { usePanelServices } from './CodingPanelServices';
 
 type Source = 'turn' | 'branch';
 type ReviewFile = { file: TurnFile; repository?: RepositoryFile };
-function DiffFile({ file, repository, source, runtimeId, base, revision, language, onError, layout }: ReviewFile & {
+interface RemoteReviewSource {
+  platform: 'darwin' | 'linux';
+  diff(base?: string): Promise<RepositoryDiff>;
+  fileDiff(base: string, path: string): Promise<RepositoryFileDiff>;
+}
+function DiffFile({ file, repository, source, runtimeId, base, revision, language, onError, layout, remote }: ReviewFile & {
   source: Source; runtimeId?: string; base?: string; revision: string; language: 'zh' | 'en'; onError: (error: string) => void;
-  layout: DiffLayout;
+  layout: DiffLayout; remote?: RemoteReviewSource;
 }) {
   const [open, setOpen] = useState(false);
   const service = usePanelServices();
@@ -33,16 +38,17 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
     return () => clearTimeout(timer);
   }, [open, present]);
   useEffect(() => {
-    if (!open || source !== 'branch' || !runtimeId || !base || !service) return;
+    if (!open || source !== 'branch' || !runtimeId || !base || (!remote && !service)) return;
     let live = true;
     setFailed(false);
     setPatch(undefined);
-    void service.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
+    void (remote ? remote.fileDiff(base, file.path) : service!.repositoryFileDiff(runtimeId, base, file.path))
+      .then(value => { if (live) setPatch(value); })
       .catch(() => { if (live) { setPatch(undefined); setFailed(true); } });
     return () => { live = false; };
-  }, [open, source, runtimeId, base, file.path, revision, service]);
+  }, [open, source, runtimeId, base, file.path, revision, service, remote]);
   const zh = language === 'zh';
-  const normalized = file.path.replace(/\\/g, '/');
+  const normalized = remote ? file.path : file.path.replace(/\\/g, '/');
   const slash = normalized.lastIndexOf('/');
   const sensitive = sensitiveDiffPath(file.path) || file.edits.some(edit =>
     edit.rows.some(row => /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(row.text)));
@@ -81,7 +87,7 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
   </div>;
 }
 
-function ReviewContent({ runtimeId, messages, busy, active, language, expanded, onToggleExpanded, onClose, onError, repositoryRequest, onRepositoryRequestHandled, layout = 'unified', onLayoutChange, width = 'standard', onWidthChange }: {
+function ReviewContent({ runtimeId, messages, busy, active, language, expanded, onToggleExpanded, onClose, onError, repositoryRequest, onRepositoryRequestHandled, layout = 'unified', onLayoutChange, width = 'standard', onWidthChange, remote }: {
   runtimeId?: string; messages: Message[]; busy: boolean; active: boolean; language: 'zh' | 'en';
   onClose: () => void; onError: (error: string) => void;
   expanded: boolean; onToggleExpanded: () => void;
@@ -89,9 +95,10 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   repositoryRequest?: number;
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
+  remote?: RemoteReviewSource;
 }) {
   const service = usePanelServices();
-  const [source, setSource] = useState<Source>(repositoryRequest ? 'branch' : 'turn');
+  const [source, setSource] = useState<Source>(repositoryRequest || remote ? 'branch' : 'turn');
   useEffect(() => {
     if (!active || repositoryRequest === undefined) return;
     setSource('branch');
@@ -120,22 +127,23 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
     if (!active || !showBase) closeBaseMenu();
     return () => { baseRequest.current = undefined; };
   }, [active, showBase, closeSourceMenu, closeBaseMenu]);
-  const read = useMemo(() => createTurnChangesReader(window.desktop?.platform ?? 'win32'), []);
+  const platform = remote?.platform ?? window.desktop?.platform ?? 'win32';
+  const read = useMemo(() => createTurnChangesReader(platform), [platform]);
   const last = useMemo(() => lastCompletedResponse(messages, busy), [messages, busy]);
   const changes = read(last?.items ?? []);
   const toolResults = messages.filter(message => message.role === 'toolResult').length;
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   useEffect(() => {
-    if (!active || !runtimeId || !service) return;
+    if (!active || !runtimeId || (!remote && !service)) return;
     let live = true;
     setLoading(true); setFailed(false);
-    void service.repositoryDiff(runtimeId, base || undefined).then(value => {
+    void (remote ? remote.diff(base || undefined) : service!.repositoryDiff(runtimeId, base || undefined)).then(value => {
       if (!live) return;
       setRepository(value);
     }).catch(() => { if (live) { setRepository(undefined); setFailed(true); } }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [active, runtimeId, base, revision, busy, toolResults, service]);
+  }, [active, runtimeId, base, revision, busy, toolResults, service, remote]);
   const files: ReviewFile[] = source === 'turn' ? changes.files.map(file => ({ file })) : (repository?.files ?? []).map(repo => ({
     repository: repo, file: { path: repo.path, added: repo.added, removed: repo.removed, edits: [] },
   }));
@@ -146,12 +154,12 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const selectedBase = base || repository?.base;
   const openBaseMenu = async () => {
     if (baseOptions || baseRequest.current) { closeBaseMenu(); return; }
-    if (!service || !runtimeId || !selectedBase) return;
+    if ((!remote && !service) || !runtimeId || !selectedBase) return;
     const request = Symbol();
     baseRequest.current = request;
     try {
       // Refresh ref names on every opening, including branches added outside Desktop.
-      const result = await service.repositoryDiff(runtimeId, selectedBase);
+      const result = await (remote ? remote.diff(selectedBase) : service!.repositoryDiff(runtimeId, selectedBase));
       if (baseRequest.current !== request) return;
       if (result.state !== 'ready' || !result.bases.includes(selectedBase)) throw new Error('Comparison base unavailable');
       closeSourceMenu();
@@ -236,7 +244,7 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
     <div className="review-scroll" aria-busy={source === 'branch' && loading}>
       {files.map(item => <DiffFile key={`${source}:${source === 'branch' ? base || repository?.base : ''}:${item.file.path}`} {...item} source={source}
         base={base || repository?.base} runtimeId={runtimeId} revision={`${revision}:${toolResults}:${busy}`}
-        language={language} onError={onError} layout={layout}/>)}
+        language={language} onError={onError} layout={layout} remote={remote}/>)}
       {!files.length && <div className="review-empty"><FileCode2 size={22}/>
         <p>{empty}</p>
       </div>}
@@ -254,6 +262,7 @@ export function ReviewPanel({ open, replaced, overlay, ...props }: {
   repositoryRequest?: number;
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
+  remote?: RemoteReviewSource;
 }) {
   const [present, setPresent] = useState(open);
   if (open && !present) setPresent(true);
@@ -267,7 +276,7 @@ export function ReviewPanel({ open, replaced, overlay, ...props }: {
   }, [open, present]);
   if (!present) return null;
   return <div className={`review-track${open ? ' is-open' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}${props.width === 'wide' ? ' is-wide' : ''}`}>
-    <aside className={`review-panel right-inspector-surface${props.expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`} id="review-panel"
+    <aside className={`review-panel right-inspector-surface${props.expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`} id={props.remote ? 'ssh-review-panel' : 'review-panel'}
       aria-label={props.language === 'zh' ? '变更' : 'Changes'} aria-hidden={!open} inert={!open}>
       <ReviewContent key={props.runtimeId ?? 'empty'} {...props} active={open}/>
     </aside>

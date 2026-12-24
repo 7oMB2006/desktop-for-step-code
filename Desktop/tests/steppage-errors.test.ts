@@ -44,6 +44,7 @@ test('StepPage setup supports both platforms and startup carries failed Desktop 
   assert.match(main, /const stepPage = new StepPagePreparer/);
   const isolation = main.match(/const isolatedPreview = ([^;]+);/)?.[1] ?? '';
   assert.match(isolation, /^residentPreview \|\|/);
+  assert.match(isolation, /\|\| sshPreview/);
   assert.match(isolation, /\|\| releaseBound && requestedProfile !== undefined/);
   assert.match(main, /isolatedPreview \|\| desktopBundle \|\| rejectedBundlePath \|\| process\.platform !== 'win32'\s*\? stepPage\.bundlePath : join\(homedir\(\), '\.steppage-mcp'/);
   assert.match(main, /steppageBundle === stepPage\.bundlePath \? \{ homePath: stepPage\.homePath \}/);

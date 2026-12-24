@@ -6,6 +6,11 @@ const options = [
   'Cancel \u2014 go back without enabling full access',
 ] as const;
 
+export function isSessionFullAccessRisk(request: UIRequest) {
+  return request.method === 'select' && request.title?.startsWith('Enable full access?\n\n')
+    && request.options?.length === 2 && request.options[0] === options[0] && request.options[1] === options[2];
+}
+
 export function isFullAccessRisk(request: { method?: unknown; title?: unknown; options?: unknown }): boolean {
   const choices = request.options;
   return request.method === 'select' && typeof request.title === 'string' && request.title.startsWith('Enable full access?\n\n')

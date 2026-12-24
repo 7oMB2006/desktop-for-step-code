@@ -26,7 +26,7 @@ to check the inventory without starting a runtime or touching a profile.
 | 9 | `desktop-usage.patch` | `b7817b40` | Managed usage ledger, import exclusion, child origins, summary attribution and recent-file-first scanning |
 | 10 | `desktop-models.patch` | `4ecb2a37` | Opt-in Ultra effort, Gemini OpenAI-compatible tool signatures and finish reasons |
 | 11 | `desktop-web.patch` | `a0d03fd6` | Broker-only search, progressive discovery and exact-turn Web interruption |
-| 12 | `desktop-plugin-bridge.patch` | `c286a972` | Read-only discovery, reviewed built-ins, plugin management and removal safety, dedicated host grants and explicit MCP reload |
+| 12 | `desktop-plugin-bridge.patch` | `2f631cea` | Read-only discovery, reviewed built-ins, plugin management and removal safety, dedicated host grants, explicit MCP reload and personal subagent catalog exports |
 
 The table identifies the current replay. The full tree IDs in the individual
 layer reports below identify the original runs before packaged regression

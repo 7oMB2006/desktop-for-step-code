@@ -233,7 +233,7 @@
     "packages/coding-agent/src/features/workflow/agent-runner.ts": "daf8549b49a9bf24a12ae179df9b229553e4492d",
     "packages/coding-agent/src/features/workflow/runtime.ts": "a98688bafafdb8b09a29cad240ffd7f5d3373e53",
     "packages/coding-agent/src/features/workflow/types.ts": "845e6306d5bd0302b8c7f5bed647da24410336d4",
-    "packages/coding-agent/src/index.ts": "13114961991fa56b19188024a420aaefe0c8ba3b",
+    "packages/coding-agent/src/index.ts": "25814d764a8f235fc1b7e626492306d38d3f5fc7",
     "packages/coding-agent/src/main.ts": "10b4819c5b07f44ff3cca6773094571c4a1fdba0",
     "packages/coding-agent/src/migrations.ts": "316efe851fc5a7a185036539ed17e01736b2315a",
     "packages/coding-agent/src/modes/rpc/desktop-btw.ts": "c0aa179a55591b2f8979c5d9d554b75dd7e99dca",

@@ -57,7 +57,7 @@ export async function checkWindowsRuntime(runtime, baseline, { releaseRehearsal 
     ...(releaseRehearsal ? { rehearsal: true } : {}) };
 }
 
-const previewFields = ['dfscResidentPreview', 'dfscResidentCandidate', 'dfscTaskPreview', 'dfscRuntimeEvaluation', 'dfscRuntimeCandidate'];
+const previewFields = ['dfscResidentPreview', 'dfscResidentCandidate', 'dfscSshPreview', 'dfscTaskPreview', 'dfscRuntimeEvaluation', 'dfscRuntimeCandidate'];
 export async function checkInstallerRuntime(runtime, metadata) {
   assert.equal(process.env.DESKTOP_RUNTIME_BASELINE ?? defaultRuntimeBaseline, defaultRuntimeBaseline);
   for (const key of [...previewFields, 'dfscRuntimeRelease'])

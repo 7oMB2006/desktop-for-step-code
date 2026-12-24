@@ -14,7 +14,7 @@ const parseDomain = (value: string) => value.trim().toLowerCase();
 
 function ProfileSites({ profile, sites, title, t, busy, onOpen, onClear }: {
   profile: BrowserProfile; sites: BrowserProfileSnapshot['sites'][BrowserProfile]; title: string; t: Localize; busy: boolean;
-  onOpen: (target: BrowserProfileTarget) => void; onClear: (domain: string, host?: string) => void;
+  onOpen?: (target: BrowserProfileTarget) => void; onClear: (domain: string, host?: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const { details, body } = useAnimatedDisclosure(expanded);
@@ -32,26 +32,26 @@ function ProfileSites({ profile, sites, title, t, busy, onOpen, onClear }: {
       {sites.length ? <ul aria-label={t('站点', 'Sites')}>{sites.map(({ openOrigin, ...site }) => <li key={site.domain} className="bs-site-row">
         <SiteIcon source={site.favicon} size={15}/><span className="bs-copy"><strong>{site.host ?? site.domain}</strong>
           {!site.host && <small>{t('仅有站点数据', 'Site data only')}</small>}</span>
-        {openOrigin && <button type="button" className="icon-button" disabled={busy} aria-label={`${t('打开', 'Open')} ${site.host}`}
+        {openOrigin && onOpen && <button type="button" className="icon-button" disabled={busy} aria-label={`${t('打开', 'Open')} ${site.host}`}
           data-tooltip={t('在此资料中打开', 'Open in this profile')} onClick={() => onOpen({ origin: openOrigin })}><ArrowUpRight size={16}/></button>}
         <button type="button" className="icon-button bs-clear-site" disabled={busy}
           aria-label={`${t('清除站点数据', 'Clear site data for')} ${site.host ?? site.domain}`}
           data-tooltip={t('清除站点数据', 'Clear site data')} onClick={() => onClear(site.domain, site.host)}><Trash2 size={15}/></button>
       </li>)}</ul> : <p className="bs-empty">{t('此资料还没有站点。', 'No sites in this profile yet.')}</p>}
-      <form className="bs-open-form" onSubmit={event => {
+      {onOpen ? <form className="bs-open-form" onSubmit={event => {
         event.preventDefault();
         onOpen(parseDomain(String(new FormData(event.currentTarget).get('domain'))));
       }}>
         <input name="domain" required maxLength={253} pattern="[A-Za-z0-9.\\-]+" spellCheck={false} placeholder="example.com"
           aria-label={t('要打开的域名', 'Domain to open')}/>
         <button type="submit" disabled={busy}><ArrowUpRight size={15}/>{t('打开站点', 'Open site')}</button>
-      </form>
+      </form> : <p className="bs-section-note">{t('请返回本机会话打开站点。', 'Return to a local conversation to open a site.')}</p>}
     </div>
   </details>;
 }
 
 export function BrowserSettings({ bridge, language, onOpen }: {
-  bridge: DesktopBridge; language: 'zh' | 'en'; onOpen: (profile: BrowserProfile, target: BrowserProfileTarget) => Promise<void>;
+  bridge: DesktopBridge; language: 'zh' | 'en'; onOpen?: (profile: BrowserProfile, target: BrowserProfileTarget) => Promise<void>;
 }) {
   const t: Localize = (zh, en) => language === 'zh' ? zh : en;
   const [data, setData] = useState<BrowserProfileSnapshot>();
@@ -107,7 +107,7 @@ export function BrowserSettings({ bridge, language, onOpen }: {
         <p className="bs-section-note">{t('按资料管理站点数据。列表不代表当前登录状态。', 'Manage site data by profile. A listed site may not be signed in.')}</p>
         <div className="bs-list">{(['personal', 'agent'] as const).map(profile => <ProfileSites
           key={profile} profile={profile} title={name(profile)} sites={data.sites[profile]} t={t} busy={busy}
-          onOpen={target => void run(() => onOpen(profile, target), t('无法打开站点，请检查域名或切回当前会话。', 'Could not open the site. Check the domain or return to the current conversation.'))}
+          onOpen={onOpen && (target => void run(() => onOpen(profile, target), t('无法打开站点，请检查域名或切回当前会话。', 'Could not open the site. Check the domain or return to the current conversation.')))}
           onClear={(domain, host) => setRemoval({ domain, profile, host })}/>)}</div>
         </>}
       </section>

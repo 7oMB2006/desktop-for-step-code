@@ -1,5 +1,5 @@
 import { useContext, useEffect, useId, useRef, useState, type ReactNode, type KeyboardEvent, type ComponentType } from 'react';
-import { Paperclip, Cpu, Shield, MessageSquare, Star, type LucideProps } from 'lucide-react';
+import { FileText, Paperclip, Cpu, Shield, MessageSquare, Star, type LucideProps } from 'lucide-react';
 import type { Message, SessionStats } from './contracts';
 import { messageText } from './conversation-presentation';
 import './composer-menu.css';
@@ -11,6 +11,8 @@ import { CommandContextUsage } from './ContextCommandIcon';
 import type { ProjectInstructionsStatus } from './project-instructions';
 
 import { discoveryToken, insertSkill, skillMatches, type ComposerCommand } from './composer-commands';
+import { attachmentPresentation } from './attachment-references';
+import { quotePresentation } from './chat-quotes';
 export type { ComposerCommand } from './composer-commands';
 const terminalOnly = new Set(['exit', 'quit', 'theme', 'llama', 'clear', 'new']);
 
@@ -30,9 +32,10 @@ interface Props {
   favorites?: { has: (keyword: string) => boolean; toggle: (keyword: string, title: string) => void };
   children: ReactNode; draft: string; setDraft: (draft: string) => void; commands: ComposerCommand[];
   language: 'zh' | 'en'; scope: string; disabled: boolean; referencesOpen: boolean; setReferencesOpen: (open: boolean) => void;
-  messages: Message[]; onFiles: () => Promise<boolean>; onQuote: (index: number) => boolean;
+  messages: Message[]; onFiles: () => Promise<boolean>; onQuote: (index: number, text: string) => boolean;
   canAddFiles: boolean; permissionsSupported: boolean;
   inspectProjectInstructions?: () => Promise<ProjectInstructionsStatus>;
+  remote?: { search: (query: string) => Promise<string[]>; attach: (path: string) => boolean; model: boolean };
   onAction: (action: 'model' | 'permissions' | 'mcp') => void;
 }
 export function ComposerMenu(props: Props) {
@@ -55,13 +58,27 @@ export function ComposerMenu(props: Props) {
     if (!textarea) return;
     if (document.activeElement !== textarea) { setToken(null); return; }
     const end = textarea.selectionStart;
-    setToken(discoveryToken(textarea.value, end));
+    const path = props.remote && /(^|\s)@([^\s@]*)$/u.exec(textarea.value.slice(0, end));
+    setToken(path ? { mode: '@', start: end - path[2].length - 1, end, query: path[2] }
+      : discoveryToken(textarea.value, end));
   };
   useEffect(() => { readToken(); setDismissed(false); setSelected(0); }, [draft]);
   useEffect(() => { setToken(null); setDismissed(true); setReferencesOpen(false); }, [props.scope, props.disabled]);
   useEffect(() => { if (referencesOpen) { setDismissed(false); setSelected(0); } }, [referencesOpen]);
   const mode = referencesOpen ? '@' : token?.mode;
   const query = referencesOpen ? '' : token?.query.toLowerCase() ?? '';
+  const [results, setResults] = useState<string[]>([]);
+  const search = useRef(props.remote?.search);
+  search.current = props.remote?.search;
+  useEffect(() => {
+    setResults([]);
+    if (mode !== '@' || !search.current || dismissed || props.disabled) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void search.current?.(query).then(paths => { if (active) setResults(paths); }).catch(() => {});
+    }, 120);
+    return () => { active = false; clearTimeout(timer); };
+  }, [mode, query, dismissed, props.disabled, props.scope]);
   const open = !props.disabled && !dismissed && Boolean(mode);
   const skillKey = JSON.stringify([props.scope, props.capabilityRevision]);
   const load = useRef(props.draftSkills);
@@ -88,7 +105,7 @@ export function ComposerMenu(props: Props) {
   const actions: Row[] = [
     { id: 'model', title: zh ? '模型' : 'Model', detail: zh ? '选择模型与思考档位' : 'Model and reasoning effort', Icon: Cpu, group: zh ? '操作' : 'Actions', activate: () => { consumeToken(); props.onAction('model'); } },
     { id: 'permissions', title: zh ? '访问权限' : 'Permissions', detail: zh ? '调整此会话的权限' : 'Session permissions', Icon: Shield, group: zh ? '操作' : 'Actions', activate: () => { consumeToken(); props.onAction('permissions'); } },
-    { id: 'mcp', title: 'MCP', detail: zh ? '查看与管理服务器' : 'Manage servers', Icon: McpIcon, group: zh ? '操作' : 'Actions', activate: () => { consumeToken(); props.onAction('mcp'); } },
+    { id: 'mcp', title: 'MCP', detail: props.remote ? (zh ? '查看服务状态与工具数量' : 'View servers and tool counts') : (zh ? '查看与管理服务器' : 'Manage servers'), Icon: McpIcon, group: zh ? '操作' : 'Actions', activate: () => { consumeToken(); props.onAction('mcp'); } },
   ];
   const rows: Row[] = mode === '$' && token ? commandRows(catalog.filter(c => skillMatches(c, query)), zh).map(c => ({
     ...c, title: c.command.slice(6), activate: () => {
@@ -101,17 +118,36 @@ export function ComposerMenu(props: Props) {
       });
     },
   })) : mode === '/' ? [
-    ...actions.filter(row => row.id !== 'permissions' || props.permissionsSupported),
-    ...commandRows(catalog, zh, contextUsage, instructions).filter(c => !['mcp', 'model', 'permissions'].includes(c.command)).map(c => ({ ...c, activate: () => consumeToken(`/${c.command} `) })),
+    ...actions.filter(row => (row.id !== 'permissions' || props.permissionsSupported)
+      && !(props.remote && (row.id === 'mcp' && !commands.some(c => c.name === 'mcp') || row.id === 'model' && !props.remote.model))),
+    ...commandRows(catalog, zh, contextUsage, instructions).filter(c => !['mcp', 'model', 'permissions'].includes(c.command)).map(c => ({
+      ...c, detail: props.remote && c.command === 'skills' ? (zh ? '筛选当前会话可用的技能' : 'Find skills in this session')
+        : props.remote && c.command === 'status' ? (zh ? '查看模型、权限与上下文' : 'View model, permissions and context')
+        : props.remote && c.command === 'usage' ? (zh ? '查看本会话的累计用量' : 'View session token usage')
+        : props.remote && c.command === 'subagents' ? (zh ? '查看当前会话的代理记录' : 'View agent records')
+        : c.detail,
+      activate: () => consumeToken(props.remote && c.command === 'skills' ? '/skill:' : `/${c.command} `),
+    })),
   ] : [
     { id: 'files', title: zh ? '文件和图片' : 'Files and images', detail: props.canAddFiles ? (zh ? '添加本地附件' : 'Add local attachments') : (zh ? '附件已达上限' : 'Attachment limit reached'), disabled: !props.canAddFiles, Icon: Paperclip, group: zh ? '添加' : 'Add', activate: () => {
       if (!props.canAddFiles) return;
       close(); const current = draft;
       void props.onFiles().then(added => { if (added && input()?.value === current) consumeToken(); });
     } },
-    ...props.messages.map((message, index) => ({ message, index })).filter(({ message }) => message.display !== false && ['user', 'assistant'].includes(message.role) && messageText(message).trim()).slice(-12).reverse().map(({ message, index }) => ({
-      id: `quote:${index}`, title: messageText(message).replace(/\s+/g, ' ').slice(0, 100), detail: message.role === 'user' ? (zh ? '你的消息' : 'Your message') : (zh ? '助手回复' : 'Assistant reply'),
-      Icon: MessageSquare, group: zh ? '当前对话' : 'This conversation', activate: () => { if (props.onQuote(index)) consumeToken(); },
+    ...results.map(path => ({ id: `remote:${path}`, title: path.split('/').at(-1)!, detail: path,
+      Icon: FileText, group: zh ? '远端项目' : 'Remote project', disabled: !props.canAddFiles,
+      activate: () => { if (props.remote?.attach(path)) consumeToken(); } })),
+    ...(mode === '@' && !dismissed ? props.messages : []).flatMap((message, index) => {
+      if (message.display === false || !['user', 'assistant'].includes(message.role)) return [];
+      const raw = messageText(message);
+      const body = props.remote && message.role === 'user' ? attachmentPresentation(raw)?.draft ?? raw : raw;
+      const text = props.remote && message.role === 'user' ? quotePresentation(body)?.draft ?? body : body;
+      return text.trim() ? [{ message, index, text }] : [];
+    }).slice(-12).reverse().map(({ message, index, text }) => ({
+      id: `quote:${index}`, title: text.replace(/\s+/g, ' ').slice(0, 100), detail: message.role === 'user' ? (zh ? '你的消息' : 'Your message') : (zh ? '助手回复' : 'Assistant reply'),
+      Icon: MessageSquare, group: zh ? '当前对话' : 'This conversation', activate: () => {
+        if (props.onQuote(index, text)) consumeToken();
+      },
     })),
   ];
   const filtered = mode === '$' ? rows : rows.filter(row => !query || `${row.title} ${row.keyword ?? row.id} ${row.detail}`.toLowerCase().includes(query));
@@ -120,7 +156,7 @@ export function ComposerMenu(props: Props) {
     : mode === '$' && draftSkills?.failed ? (zh ? '无法读取技能' : 'Could not load skills')
     : zh ? '没有匹配的内容' : 'No matches';
   useEffect(() => {
-    if (!open || mode !== '/' || !commands.some(command => command.name === 'init')) return;
+    if (!open || mode !== '/' || !commands.some(command => command.name === 'init') && !props.remote) return;
     let cancelled = false, revision = 0;
     const read = async () => {
       const request = ++revision;

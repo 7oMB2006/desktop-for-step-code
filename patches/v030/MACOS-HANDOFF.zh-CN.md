@@ -7,7 +7,7 @@
 
 - 对齐 [.github/actions/setup-macos](../../.github/actions/setup-macos/action.yml) 的 Node 24.16.0，
   固定公开提交 `ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`，不是官方 CLI 二进制等价声明。
-  `c286a972809cdcd71628025b9171f2cf8e46e36e` 是 Windows 12 层重放结果，不是 Mac 的预期树。
+  `2f631cea4e9afd78576ec96d22c98ff6b3a77a54` 是 Windows 12 层重放结果，不是 Mac 的预期树。
   单独记录 Darwin 补丁、重放后树、源码摘要、暂存清单、CLI 和应用摘要。不要绕开 Windows x64 限制、
   引入 Windows Job 辅助程序或直接切全局默认。核对获取、补丁、构建、暂存和包内身份一致。
 - 现有 Mac 工作流的 51 条测试路径中，Windows 新树缺两条。恢复

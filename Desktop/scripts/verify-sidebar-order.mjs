@@ -239,7 +239,10 @@ try {
   // Reopening a remembered project cannot promote it above its saved siblings.
   await app.evaluate(({ dialog }, path) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); }, projects[0]);
   await page.locator('.workspace-tree > .section-label').hover();
-  await page.getByRole('button', { name: '添加工作区', exact: true }).click();
+  const addWorkspace = page.getByRole('button', { name: '添加工作区', exact: true });
+  await addWorkspace.click();
+  if (await addWorkspace.getAttribute('aria-haspopup') === 'menu')
+    await page.getByRole('menuitem', { name: '添加本机项目', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.new-chat')?.disabled);
   assert.deepEqual((await page.evaluate(() => window.desktop.snapshot())).preferences.workspaces.map(key), [key(projects[2]), key(projects[0]), key(projects[1])]);
   await openProjectMenu(page, project(page, 0));
@@ -337,7 +340,12 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.collapsedWorkspaces.includes(key(projects[2])), false);
   assert.equal(await page.locator('.right-tool-rail').evaluate(element => element.getBoundingClientRect().top), railTop,
     'a main-view warning never displaces the fixed right rail');
-  assert.equal(await banner.evaluate(element => element.parentElement.tagName), 'MAIN');
+  assert.equal(await banner.evaluate(element => {
+    const parent = element.parentElement;
+    return parent?.matches('.conversation-environment:not([hidden])')
+      && getComputedStyle(parent).display === 'contents'
+      && parent.parentElement?.matches('main[data-coding][data-environment="local"]');
+  }), true, 'the warning belongs to the local conversation in the coding main');
   assert.match(await banner.innerText(), /项目目录不可用/);
   assert.doesNotMatch(await banner.innerText(), /Error invoking remote method|ENOENT/);
   await page.locator('.right-tool-rail').getByRole('button', { name: '摘要', exact: true }).click();

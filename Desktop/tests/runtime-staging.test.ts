@@ -316,7 +316,7 @@ test('public evaluation is opt-in and binds the complete chain rather than the f
   const { manifest, patchFile } = await readRuntimeBaseline(name, { allowEvaluation: true });
   assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
   assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
-  assert.equal(manifest.tree, 'c286a972809cdcd71628025b9171f2cf8e46e36e');
+  assert.equal(manifest.tree, '2f631cea4e9afd78576ec96d22c98ff6b3a77a54');
   assert.equal(Object.keys(manifest.patches).length, 12);
   assert.equal(new Set([...Object.keys(manifest.sources), ...Object.keys(manifest.patchedSources)]).size, 203);
   assert.equal(manifest.patchIds?.length, new Set(manifest.patchIds).size);
@@ -371,7 +371,7 @@ test('Windows release pin requires rehearsal until selected as the default', asy
   const { manifest, patchFile } = await rehearsal;
   assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
   assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
-  assert.equal(manifest.tree, 'c286a972809cdcd71628025b9171f2cf8e46e36e');
+  assert.equal(manifest.tree, '2f631cea4e9afd78576ec96d22c98ff6b3a77a54');
   assert.equal(Object.keys(manifest.patches).length, 12);
   assert.equal(manifest.patchIds?.length, 27);
   assert.ok(!manifest.patchIds?.includes('desktop-resident-executor-v1'));

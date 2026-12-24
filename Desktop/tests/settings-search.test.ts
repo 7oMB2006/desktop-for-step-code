@@ -19,6 +19,14 @@ test('worker storage search follows availability and only indexes the ledger lab
   assert.equal(searchSettings('dispatch ledger', categories, 'en', options)[0]?.category, 'device-storage');
 });
 
+test('remote device aliases only lead to SSH in windows with the SSH bridge', () => {
+  const desktop: SettingsCategory[] = [...categories, ['ssh', 'SSH 连接', 'SSH connections']];
+  for (const query of ['管理设备', '远端模型服务', 'remote host', 'ssh project']) {
+    assert.equal(searchSettings(query, desktop, 'zh')[0]?.category, 'ssh');
+    assert.equal(searchSettings(query, categories, 'en').some(result => result.category === 'ssh'), false);
+  }
+});
+
 test('finds settings across languages and ranks exact labels ahead of aliases', () => {
   assert.equal(searchSettings('声音', categories, 'zh')[0]?.anchor, 'completionSound');
   assert.equal(searchSettings('ＧＥＮＥＲＡＬ  SOUND', categories, 'zh')[0]?.label, '完成提示音');

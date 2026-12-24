@@ -43,7 +43,7 @@ function startupLaunches() {
     'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync', 'isDedicatedRuntimeCandidate',
     'isWindowsRuntimeRelease', 'DFSC_WINDOWS_RELEASE_BASELINE', 'DFSC_WINDOWS_SOURCE_PROOF',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, taskPreview = false, evaluation, dedicated, release, buildPin = 'v018', candidate, staged, requested, resident, invalidAsset, platform = 'win32',
+  return ({ preview = false, taskPreview = false, sshPreview = false, evaluation, dedicated, release, buildPin = 'v018', candidate, staged, requested, resident, invalidAsset, platform = 'win32',
     packaged = true, sourceProof, acceptance = {} }: {
     packaged?: boolean;
     sourceProof?: { baseline: string; manifestSha256: string; entrySha256: string; rehearsal?: boolean; devUrl?: string };
@@ -52,6 +52,7 @@ function startupLaunches() {
     buildPin?: string;
     evaluation?: string;
     dedicated?: { manifestSha256: string; entrySha256: string };
+    sshPreview?: boolean;
     taskPreview?: boolean;
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
     resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
@@ -79,7 +80,7 @@ function startupLaunches() {
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path === 'runtime' ? 'resources/runtime' : path, (path: string) => {
       if (path.endsWith('package.json'))
-        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate,
+        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscSshPreview: sshPreview, dfscResidentCandidate: candidate,
           dfscRuntimeEvaluation: evaluation, dfscRuntimeCandidate: dedicated, dfscRuntimeRelease: release });
       setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
@@ -262,6 +263,21 @@ test('only a marked task preview with its verified overlay can provision a separ
     assert.throws(launch({ ...options, ...change }).result, /exit 1/);
 });
 
+test('SSH preview isolates interactive and automated profiles before logging or locking', () => {
+  const launch = startupLaunches();
+  const options = { sshPreview: true, staged: '{"patches":[]}' };
+  const interactive = launch(options);
+  interactive.result();
+  assert.deepEqual(interactive.events, ['mkdir:daily/DFSC SSH Preview Data', 'profile:daily/DFSC SSH Preview Data',
+    'shell:community.stepcode.desktop.ssh-preview', 'install crash log']);
+  const automated = launch({ ...options, requested: 'fixture' });
+  automated.result();
+  assert.equal(automated.events[0], 'profile:fixture');
+  assert.ok(automated.setup.includes('install background guards'));
+  for (const change of [{ requested: 'daily' }, { requested: '' }, { staged: stagedResident }, { resident: '1' }])
+    assert.throws(launch({ ...options, ...change }).result, /exit 1/);
+});
+
 test('daily candidate validates its overlay and launch mode before setting up any profile', () => {
   const launch = startupLaunches();
   const valid = { candidate: candidateProof, staged: stagedResident };
@@ -317,11 +333,12 @@ test('only stock and hosted source acceptance can probe native toasts outside ba
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
     'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance', 'dedicatedCandidate', 'releaseRehearsal', 'sourceRelease',
-    'releaseBound', 'requestedProfile', 'acceptanceMode',
+    'releaseBound', 'requestedProfile', 'acceptanceMode', 'sshPreview',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, background, source, release, mode, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, source, release, mode, sshPreview, expected } of [
+    { platform: 'win32', preview: false, request: false, sshPreview: true, expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', mode: 'isolated-ci', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, expected: ['probe', options] },
@@ -344,7 +361,7 @@ test('only stock and hosted source acceptance can probe native toasts outside ba
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
       { isPackaged: !source }, (...parts: string[]) => parts.join('/'), (path: string) => path, background, false, false, source,
-      release || source, testProfile, mode ?? 'gui')(options);
+      release || source, testProfile, mode ?? 'gui', sshPreview)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }
@@ -703,7 +720,7 @@ function rendererHandoffFixture() {
   const coldRequests = { current: new Map([['session-b', new AbortController()], ['session-a', new AbortController()]]) };
   const state = { snapshot: {} as object, target: { sessionId: 'session-b', failed: true } as object | null,
     installed: [] as object[], cancelled: [] as number[], cancelledCold: [] as string[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0,
-    sitesOpen: true };
+    sitesOpen: true, sshOpen: true };
   const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'coldRequests', 'state', javascript(`
     const isMini = false, pendingPresentationRestores = { current: 0 }, viewId = { current: 'runtime-a' };
     const bridge = { snapshot: async () => state.snapshot,
@@ -716,6 +733,7 @@ function rendererHandoffFixture() {
     const cancelFirstSend = () => { state.sendsCancelled++; };
     const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUtilityView = () => {}, setScheduledOpen = () => {};
     const setSitesOpen = value => { state.sitesOpen = value; };
+    const setSshOpen = value => { state.sshOpen = value; };
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = () => { state.remembered++; };
     const installSnapshot = value => { state.installed.push(value); return true; };
@@ -751,6 +769,7 @@ for (const draft of [false, true]) {
     assert.equal(f.state.aborted, 1);
     assert.deepEqual(f.state.installed, [snapshot]);
     assert.equal(f.state.sendsCancelled, 1);
+    assert.equal(f.state.sshOpen, false, 'A local view handoff returns to the local conversation');
     assert.equal(f.state.restored, 1);
     assert.equal(f.state.remembered, 0, 'The B reading viewport must not overwrite the previous A view memory');
     assert.equal(f.saved.current.get('session-b')?.draft, 'Unsent B');
@@ -764,6 +783,7 @@ test('an ordinary refresh cannot abandon a failed reading or release its pending
   assert.notEqual(f.pending.current, null);
   assert.notEqual(f.state.target, null);
   assert.equal(f.state.installed.length, 0);
+  assert.equal(f.state.sshOpen, true);
   assert.equal(f.state.cancelled.length, 0);
   assert.equal(f.state.cancelledCold.length, 0);
   assert.equal(f.coldRequests.current.get('session-b')?.signal.aborted, false);

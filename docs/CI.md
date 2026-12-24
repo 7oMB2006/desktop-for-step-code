@@ -234,8 +234,12 @@ additional probes, a hosted workflow result or an installer qualification.
 stops on the first failure and prints named log groups. The default deadline is
 five minutes. `verify-workers-electron.mjs` has twelve minutes for its full
 pairing, restart, collaboration and native handoff sequence in one isolated profile.
-The Windows job limit is 60 minutes for `runtime` and `interface`, and
-45 minutes for `sessions`. The `runtime` job also runs the shared checks.
+The Windows job limit is 75 minutes for `runtime`, 60 minutes for `interface`,
+and 45 minutes for `sessions`. The `runtime` job also runs the shared checks.
+Runs `51547105992` (attempt 1) and `51569386387` passed the full protocol
+inventory in over 31 minutes, then hit the previous 60-minute job limit during
+Electron acceptance. Only the runtime job budget changed; individual protocol
+and acceptance deadlines and the completion requirements are unchanged.
 In run `51489248228`, `interface` ran continuously and hit its prior
 45-minute limit during its final Electron script, before the Cron browser step.
 The longer job limit preserves the existing inventory and per-script deadlines.

@@ -199,6 +199,10 @@ export function permissionApprovalPresentation(
   )) {
     category = 'ordinary';
     reason = t('当前权限设置要求先批准这次工具操作。', 'The current permission settings require approval for this tool call.');
+  } else if (title[1] === 'Approve' && toolName === 'clarify_user' && !scoped
+    && sourceReason === 'Desktop question requires permission to ask') {
+    category = 'ordinary';
+    reason = t('当前权限设置要求先允许这次提问。', 'The current permission settings require permission to ask this question.');
   } else return;
 
   const commandTool = ['run_command', 'bash', 'powershell'].includes(toolName);

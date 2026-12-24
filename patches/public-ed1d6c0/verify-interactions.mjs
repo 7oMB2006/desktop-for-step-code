@@ -15,6 +15,7 @@ export async function verifyInteractions(context) {
   const dedicated = { name: 'dedicated', cwd: join(profile, 'dedicated'), events: [] };
   await verifyResident(context, {
     dedicated,
+    manualConfirmTool: 'clarify_user',
     async reply(lane, body) {
       const turn = lane.turn;
       assert.ok(turn, `Unexpected request for ${lane.name}`);
@@ -103,10 +104,12 @@ async function dialogs(lane, peer, wait) {
     const dialog = () => current().find(e => e.type === 'extension_ui_request' && parse(e));
     await prompt(`Submit ${name} now`);
     const deadline = Date.now() + 12000;
-    if (name === 'exit_plan_mode' && !rpc.isResident) {
+    if (name === 'clarify_user' || (name === 'exit_plan_mode' && !rpc.isResident)) {
       const confirmation = () => current().find(e => e.type === 'extension_ui_request' && e.method === 'confirm');
       await wait(() => confirmation() || settled() || dialog());
-      assert.match(confirmation()?.title ?? '', /^Approve exit_plan_mode \[/);
+      assert.ok(confirmation()?.title?.startsWith(`Approve ${name} [`),
+        `${lane.name}: permission must precede ${name}; ${JSON.stringify(current().slice(-12).map(e =>
+          [e.type, e.method, e.title?.slice(0, 96), e.toolName, e.result?.content?.[0]?.text?.slice(0, 120)]))}`);
       assert.ok(!dialog());
       rpc.respond({ id: confirmation().id, confirmed: true });
     }

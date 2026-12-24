@@ -130,7 +130,8 @@ enabled = false
               : event.phase === 'commit' ? { kind: 'continue' } : { kind: 'continue', ticket: randomUUID() };
           rpc.hookDecision(event.id, decision);
         }
-        if (event.type === 'extension_ui_request' && event.method === 'confirm' && !event.desktopHook?.lane) {
+        if (event.type === 'extension_ui_request' && event.method === 'confirm' && !event.desktopHook?.lane
+          && !(interactions?.manualConfirmTool && event.title?.startsWith(`Approve ${interactions.manualConfirmTool} [`))) {
           rpc.respond({ id: event.id, confirmed: event.desktopHook?.source === 'local' });
         }
       });

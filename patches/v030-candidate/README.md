@@ -11,7 +11,7 @@ The [manual workflow](../../.github/workflows/runtime-v030-candidate.yml)
 uses two fresh detached checkouts. The v018 control stays at
 `5309624e5deff3d8fee031f0853fe7e07bc68801`. The candidate replays
 `ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239` to
-`2f631cea4e9afd78576ec96d22c98ff6b3a77a54`. It does not replace required
+`ed51cf5d0a025f3d7866813519598bd7644e9b5e`. It does not replace required
 PR CI or the older cross-platform public-image experiment.
 
 From the repository root, with Desktop built and both runtimes freshly

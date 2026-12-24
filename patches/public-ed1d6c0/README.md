@@ -21,12 +21,12 @@ to check the inventory without starting a runtime or touching a profile.
 | 4 | `desktop-resident.patch` | `16f6a36b` | Windows resident RPC, immutable session binding, per-session MCP and native Job ownership |
 | 5 | `desktop-delegation.patch` | `c657dffc` | Subagent and Workflow, child approvals, role models, isolated history, background replies and cancellation |
 | 6 | `desktop-tasks.patch` | `f0e4ae88` | Background command control and sampling, fork isolation, Cron ownership and recovery |
-| 7 | `desktop-interactions.patch` | `4e83eafa` | Plan review, structured clarification, temporary side questions, template provenance and one-shot completion review |
-| 8 | `desktop-storage.patch` | `b09d74b9` | Scoped session images, snapshot branches, portable export and reviewed offline imports |
-| 9 | `desktop-usage.patch` | `b7817b40` | Managed usage ledger, import exclusion, child origins, summary attribution and recent-file-first scanning |
-| 10 | `desktop-models.patch` | `4ecb2a37` | Opt-in Ultra effort, Gemini OpenAI-compatible tool signatures and finish reasons |
-| 11 | `desktop-web.patch` | `a0d03fd6` | Broker-only search, progressive discovery and exact-turn Web interruption |
-| 12 | `desktop-plugin-bridge.patch` | `2f631cea` | Read-only discovery, reviewed built-ins, plugin management and removal safety, dedicated host grants, explicit MCP reload and personal subagent catalog exports |
+| 7 | `desktop-interactions.patch` | `abf3edb5` | Plan review, structured clarification with Desktop permission to ask, temporary side questions, template provenance and one-shot completion review |
+| 8 | `desktop-storage.patch` | `cf0027c9` | Scoped session images, snapshot branches, portable export and reviewed offline imports |
+| 9 | `desktop-usage.patch` | `438f9316` | Managed usage ledger, import exclusion, child origins, summary attribution and recent-file-first scanning |
+| 10 | `desktop-models.patch` | `becd2908` | Opt-in Ultra effort, Gemini OpenAI-compatible tool signatures and finish reasons |
+| 11 | `desktop-web.patch` | `b24ed001` | Broker-only search, progressive discovery and exact-turn Web interruption |
+| 12 | `desktop-plugin-bridge.patch` | `ed51cf5d` | Read-only discovery, reviewed built-ins, plugin management and removal safety, dedicated host grants, explicit MCP reload and personal subagent catalog exports |
 
 The table identifies the current replay. The full tree IDs in the individual
 layer reports below identify the original runs before packaged regression

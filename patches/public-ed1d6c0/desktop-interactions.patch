@@ -329,7 +329,7 @@ index 6a5e16a8b519cc489cf1aa113367cc967a9136f1..360622c87a4602149e6d940a9763c6a6
  		});
  
 diff --git a/packages/coding-agent/src/features/step-questionnaire.ts b/packages/coding-agent/src/features/step-questionnaire.ts
-index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..87912ed5863f38ae8319e4818d695b92e2379004 100644
+index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..26453db4375921cade1e79d8edd4b5b77c3db496 100644
 --- a/packages/coding-agent/src/features/step-questionnaire.ts
 +++ b/packages/coding-agent/src/features/step-questionnaire.ts
 @@ -550,13 +550,15 @@ export async function askStepClarification(
@@ -386,7 +386,7 @@ index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..87912ed5863f38ae8319e4818d695b92
  		return response(details, "Error: clarify_user requires an interactive UI");
  	}
  	if (details.questions.length === 0 || details.questions.some((item) => !item.question)) {
-@@ -613,7 +618,55 @@ async function executeQuestionnaire(
+@@ -613,7 +618,69 @@ async function executeQuestionnaire(
  		: response(details, answerText(details.questions, details.answers));
  }
  
@@ -433,16 +433,30 @@ index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..87912ed5863f38ae8319e4818d695b92
 +	return { questions, answers, cancelled: false };
 +}
 +
++// The flag is local to this extension, but the permission hook is not.
++const desktopClarificationSessions = new WeakSet<ExtensionContext["sessionManager"]>();
++
++export function usesDesktopClarification(ctx: ExtensionContext): boolean {
++	return ctx.mode === "rpc" && desktopClarificationSessions.has(ctx.sessionManager);
++}
++
  export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: StepTelemetryReporter): void {
 +	pi.registerFlag("desktop-clarification", {
 +		description: "Beta structured clarification transport for Desktop main RPC workers",
 +		type: "boolean",
 +		default: false,
 +	});
++	pi.on("session_start", (_event, ctx) => {
++		if (ctx.mode === "rpc" && pi.getFlag("desktop-clarification") === true) {
++			desktopClarificationSessions.add(ctx.sessionManager);
++		} else {
++			desktopClarificationSessions.delete(ctx.sessionManager);
++		}
++	});
  	pi.registerTool<typeof ClarifyUserSchema, StepQuestionnaireDetails>({
  		name: "clarify_user",
  		label: "Clarify user",
-@@ -623,8 +676,14 @@ export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: S
+@@ -623,8 +690,14 @@ export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: S
  		parameters: ClarifyUserSchema,
  		prepareArguments: prepareClarifyArguments,
  		executionMode: "sequential",
@@ -459,6 +473,26 @@ index 8ec44f4fa616169b6c4ab1915a089541a6dedb15..87912ed5863f38ae8319e4818d695b92
  		renderCall: (params, theme) => {
  			const count = params.questions?.length ?? (params.question ? 1 : 0);
  			return new Text(
+diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
+index e877757be8a2ef264f0ddc84a39b29c5e12b9377..149541b514ae186e5eddba3823c3c6b57060507a 100644
+--- a/packages/coding-agent/src/features/step.ts
++++ b/packages/coding-agent/src/features/step.ts
+@@ -66,6 +66,7 @@ import {
+ 	stepModelsDetailBaseUrl,
+ 	stepThinkingLevelMap,
+ } from "./step-provider/index.ts";
++import { usesDesktopClarification } from "./step-questionnaire.ts";
+ import { getStepGoalStatus } from "./step-schedule.ts";
+ import { registerStepStreamRecovery } from "./step-stream-recovery.ts";
+ import { isPluginRoleWorker } from "./subagent/plugin-role-worker.ts";
+@@ -679,6 +680,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 						if (decision.action === "confirm" && ctx.hasUI && !constraint?.unattended) approvalRisk = risk;
+ 					},
+ 					constraint,
++					usesDesktopClarification(ctx),
+ 				);
+ 				if (approvalRisk) {
+ 					lifecycle?.recordPermissionApproval({
 diff --git a/packages/coding-agent/src/modes/rpc/desktop-btw.ts b/packages/coding-agent/src/modes/rpc/desktop-btw.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..c0aa179a55591b2f8979c5d9d554b75dd7e99dca
@@ -1216,6 +1250,48 @@ index 17f43457bd5cef324664ea9e8521ca41b135509b..db77f21eb38b24994dc3f99642eb6ce6
  	| { id?: string; type: "response"; command: "prompt"; success: true }
  	| { id?: string; type: "response"; command: "steer"; success: true }
  	| { id?: string; type: "response"; command: "follow_up"; success: true }
+diff --git a/packages/coding-agent/src/step/permissions.ts b/packages/coding-agent/src/step/permissions.ts
+index 60c134563600850ce5a90a77dd2de5fdf4dc9b87..7793ce9026ea8ac8833e050fbcbb608952fbf971 100644
+--- a/packages/coding-agent/src/step/permissions.ts
++++ b/packages/coding-agent/src/step/permissions.ts
+@@ -462,6 +462,7 @@ export function decideStepToolCall(
+ 	overrides: Readonly<Record<string, StepToolPermissionMode>> | undefined = state.toolOverrides,
+ 	shellContext?: ShellExecutionContext,
+ 	workspace: StepWorkspaceBoundaryContext = { cwd: process.cwd() },
++	desktopClarification = false,
+ ): StepToolDecision {
+ 	const thenRun = getThenRunCommand(toolName, input);
+ 	if (thenRun !== undefined) {
+@@ -577,6 +578,13 @@ export function decideStepToolCall(
+ 			reason: "Automatic approval mode is enabled",
+ 		};
+ 	}
++	if (desktopClarification && normalizedName === "clarify_user") {
++		return {
++			action: "confirm",
++			hazardous: false,
++			reason: "Desktop question requires permission to ask",
++		};
++	}
+ 	if (!mutating) {
+ 		return {
+ 			action: "allow",
+@@ -748,6 +756,7 @@ export class StepPermissionController {
+ 			localGoalNativeApproval: boolean;
+ 			confirm: (title: string, message: string) => Promise<boolean>;
+ 		},
++		desktopClarification = false,
+ 	): Promise<ToolCallEventResult | undefined> {
+ 		const input = event.input;
+ 		const hasUI = context.hasUI && !constraint?.unattended;
+@@ -762,6 +771,7 @@ export class StepPermissionController {
+ 			this.toolOverrides,
+ 			this.shellContext(),
+ 			this.workspace(cwd),
++			desktopClarification,
+ 		);
+ 		try {
+ 			onDecision?.(decision);
 diff --git a/packages/coding-agent/test/completion-check.test.ts b/packages/coding-agent/test/completion-check.test.ts
 index 477693e3e86c22f0c1fe3e96b273062db07d6129..ad654bb0dc61ef66ab79413ef780d90067bc0fbf 100644
 --- a/packages/coding-agent/test/completion-check.test.ts

@@ -43,32 +43,32 @@
   },
   "interactions": {
     "patchFile": "desktop-interactions.patch",
-    "patchSha256": "dd0e26fadb1a7b9260629fa93a39c62364e655b9ff34cbbbaf26b68b7432937d",
-    "patchedTree": "4e83eafaca0908de535c2a9e4668b18d8b1959e6"
+    "patchSha256": "6264c7f58535b80717213894e120f664c4d369bcf6c2272aafeabeb5dc418e60",
+    "patchedTree": "abf3edb5994e99029921da5caecd91f47c4e51b2"
   },
   "storage": {
     "patchFile": "desktop-storage.patch",
     "patchSha256": "76109bbe701eb7de977751463be80e4cc63668f07b3135f9f0e72e352ef70e69",
-    "patchedTree": "b09d74b9b6406a997e612b8fa76680093dd793e5"
+    "patchedTree": "cf0027c92d01a0b420ed25e038ec463f88c1e31b"
   },
   "usage": {
     "patchFile": "desktop-usage.patch",
     "patchSha256": "0dd32631c653946ec30fdf4a8742e4abb50c3fe9a11c2b2ec607a5644b53ff04",
-    "patchedTree": "b7817b40c471ccd0027f264073bc6ab9cf701725"
+    "patchedTree": "438f9316b9e80d7c21658ee72d7d932f205408ea"
   },
   "models": {
     "patchFile": "desktop-models.patch",
     "patchSha256": "65de54188c151b4959de0ada33fd54e9e657f14698b63ba2c1ba4315c9675e6e",
-    "patchedTree": "4ecb2a379c3925c78e6d07f29afa0f9f477b6211"
+    "patchedTree": "becd2908eccb05476820d40cd38fbf44ff3b639c"
   },
   "web": {
     "patchFile": "desktop-web.patch",
     "patchSha256": "f5b229dd0ef54d71aae301d6cc86251dc4281560056a81b23097d022149a5cd7",
-    "patchedTree": "a0d03fd651429f9d1231412aed67bd817d6d4181"
+    "patchedTree": "b24ed001013f10424a46dbe7845e510ad21a0189"
   },
   "pluginBridge": {
     "patchFile": "desktop-plugin-bridge.patch",
     "patchSha256": "9454c71e93d75dcf6ae563d1a6c866f7e422663a82fad5f3bac3cfa871c01939",
-    "patchedTree": "2f631cea4e9afd78576ec96d22c98ff6b3a77a54"
+    "patchedTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e"
   }
 }

@@ -1,6 +1,6 @@
 import { _electron as electron } from 'playwright';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
-import { prepareSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { prepareSessionFixture, submitSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { createServer } from 'node:http';
 import { mkdir, writeFile, readFile, symlink } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -97,6 +97,7 @@ try {
     assert.equal(reused.runtimes.length, initialEmpty.runtimes.length);
     assert.equal(reused.sessions.length, initialEmpty.sessions.length);
   }
+  await waitForSessionFixtureTools(page, initialEmpty.runtimeId);
   assert.equal(await input.evaluate(element => element.value), '');
   await input.fill('RUN-A');
   await input.press('Enter');
@@ -110,7 +111,7 @@ try {
   await input.fill('Draft A');
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await input.fill('RUN-B');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await submitSessionFixture(page, () => page.getByRole('button', { name: '发送', exact: true }).click());
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-B output'));
   const b = await page.evaluate(() => window.desktop.snapshot());
   assert.notEqual(a.runtimeId, b.runtimeId);
@@ -253,6 +254,7 @@ try {
   assert.equal(decodedSound.playing, true);
 
   // Shared-directory concurrency must send directly, with collaboration rules in system context.
+  await waitForSessionFixtureTools(page, a.runtimeId);
   await input.fill('RUN-C');
   await input.press('Enter');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-C output'));
@@ -272,6 +274,7 @@ try {
       return globalThis.originalMessageBox(_window, options);
     };
   });
+  await waitForSessionFixtureTools(page, resident.runtimeId);
   await input.fill('RUN-D');
   await input.press('Enter');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-D output'));

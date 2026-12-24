@@ -12,4 +12,5 @@ patches/public-ed1d6c0/desktop-models.patch whitespace=-blank-at-eol,-space-befo
 patches/public-ed1d6c0/desktop-storage.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 patches/public-ed1d6c0/desktop-tasks.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 patches/public-ed1d6c0/*.json text eol=lf
+patches/v030/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 examples/plugins/sdk-host-starter/plugins/dfsc-host-example/dist/* text eol=lf

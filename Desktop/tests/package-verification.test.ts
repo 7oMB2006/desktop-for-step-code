@@ -307,7 +307,7 @@ test('a simulated future Windows default admits only the independently pinned re
     const patches = join(dirname(value.desktop), 'patches');
     const pin = JSON.parse(await readFile(new URL('../../patches/public-ed1d6c0/manifest.json', import.meta.url), 'utf8'));
     const layers = [pin, ...Object.values(pin).filter((item: any) => item?.patchFile)];
-    for (const path of ['v030/manifest.json', 'public-ed1d6c0/manifest.json', 'public-ed1d6c0/sources.json',
+    for (const path of ['v030/manifest.json', 'v030/desktop-personal-policy.patch', 'public-ed1d6c0/manifest.json', 'public-ed1d6c0/sources.json',
       ...layers.map(layer => `public-ed1d6c0/${layer.patchFile}`)]) {
       await mkdir(dirname(join(patches, path)), { recursive: true });
       await writeFile(join(patches, path), await readFile(new URL(`../../patches/${path}`, import.meta.url)));

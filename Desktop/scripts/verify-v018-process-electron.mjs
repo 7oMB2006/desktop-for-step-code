@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { readAcceptanceRuntime } from './acceptance-runtime-pin.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -32,7 +33,15 @@ const appPath = requested ? join(resources, 'app.asar') : desktop;
 const node = await realpath(join(resources, 'runtime', 'node', 'node.exe'));
 const residentHelper = verifyResident ? await realpath(join(resources, 'runtime', 'windows-resident-job.exe')) : undefined;
 const manifest = JSON.parse(await readFile(join(resources, 'runtime', 'manifest.json'), 'utf8'));
-const dedicatedPackage = manifest.runtimeCandidate === 'v030-candidate' || Boolean(requested && manifest.runtimeRelease === 'v030');
+const releasePackage = Boolean(requested && manifest.runtimeRelease === 'v030');
+const packagedResident = releasePackage && verifyResident;
+const dedicatedPackage = manifest.runtimeCandidate === 'v030-candidate' || releasePackage && !verifyResident;
+if (packagedResident) {
+  await readAcceptanceRuntime(join(resources, 'runtime'), executablePath);
+  for (const capability of ['desktop-resident-executor-v1', 'desktop-personal-policy'])
+    assert.ok(manifest.patches?.includes(capability), `Missing packaged ${capability}`);
+  assert.equal(process.env.DESKTOP_ACCEPTANCE_MODE ?? 'background', 'background');
+}
 if (dedicatedPackage) {
   assert.ok(verifyLegacy && !verifyResident, 'The dedicated runtime package requires --legacy');
   assert.equal(process.env.DESKTOP_ACCEPTANCE_MODE ?? 'background', 'background');
@@ -52,7 +61,8 @@ const temporary = join(profile, 'temp');
 for (const path of [join(root, 'sessions'), workspace, appData, localAppData, temporary]) {
   await mkdir(path, { recursive: true });
 }
-if (verifyResident && manifest.evaluationOnly) {
+if (packagedResident) await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
+if (verifyResident && (manifest.evaluationOnly || packagedResident)) {
   // Initial plugin provisioning requires a dedicated CLI. Exercise an already provisioned offline profile.
   await mkdir(join(root, 'plugins'));
   await writeFile(join(root, 'plugins/.stepcode-preinstalled'), '["steppage"]');
@@ -171,7 +181,7 @@ Object.assign(env, {
   HOME: home, APPDATA: appData, LOCALAPPDATA: localAppData,
   TEMP: temporary, TMP: temporary, TMPDIR: temporary,
 });
-if (verifyResident) env.DFSC_RESIDENT_EXECUTOR = '1';
+if (verifyResident && !packagedResident) env.DFSC_RESIDENT_EXECUTOR = '1';
 if (verifyResident || dedicatedPackage) {
   // Use the real Windows protected path for the preview profile boundary test.
   delete env.APPDATA;
@@ -375,9 +385,10 @@ try {
   await page.waitForFunction(() => Boolean(window.desktop), undefined, { timeout: 60000 });
   const initial = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(initial.preferences.autoCheckUpdates, false);
+  if (packagedResident) assert.equal(initial.runtimeExecution?.active, 'resident');
   for (const tree of trees) assert.equal(initial.sessions.find(session => session.id === tree.id)?.cwd, workspace);
 
-  if (dedicatedPackage && !verifyRestart) {
+  if ((dedicatedPackage || packagedResident) && !verifyRestart) {
     // Exercise session removal without putting fixture data in the user's Recycle Bin.
     await app.evaluate(({ shell }, expected) => {
       shell.trashItem = async file => {
@@ -632,7 +643,7 @@ try {
     assert.equal(await page.evaluate(id => window.desktop.deleteSession(id), a.id), true);
     assert.equal(await app.evaluate(() => globalThis.v018FixtureDeleteCount), 1);
     await assert.rejects(stat(savedPath(a)), { code: 'ENOENT' });
-    if (dedicatedPackage) await stat(`${savedPath(a)}.fixture-trash`);
+    if (dedicatedPackage || packagedResident) await stat(`${savedPath(a)}.fixture-trash`);
     await stat(savedPath(b));
     const afterDelete = await page.evaluate(() => window.desktop.snapshot());
     assert.equal(afterDelete.state.sessionId, b.id);
@@ -664,6 +675,7 @@ try {
   assert.equal(alive(identity.pid), false, 'Electron main process must be gone');
   await assertDead(b);
   if (dedicatedPackage) await waitFor('retirement of the B CLI', () => !alive(routes[1].pid));
+  if (packagedResident) await waitFor('retirement of the shared Resident host', () => !alive(routes[0].pid));
   await bounded('Playwright shutdown', contextClosed);
   if (verifyRestart) {
     await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Normal quit must retire the BVR bridge descriptor');

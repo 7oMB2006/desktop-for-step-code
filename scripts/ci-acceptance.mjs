@@ -422,7 +422,7 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
   'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
-  'verify-resident-session-isolation.mjs': 'Requires the Windows x64 v018 resident-runtime package and process/Job checks.',
+  'verify-resident-session-isolation.mjs': 'Requires the ordinary Windows x64 package with Resident and selected-tool policy.',
   'verify-worker-package.mjs': 'Requires the Windows x64 unpacked Desktop, DPAPI and bundled worker launcher.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',

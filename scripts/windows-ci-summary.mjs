@@ -24,7 +24,7 @@ export const stages = Object.freeze({
   protocol: 'Protocol tests',
   shared: 'Shared check completion receipt',
   desktop_build: 'Desktop build',
-  cold_submission_package: 'Prepare Windows resident cold-submission package',
+  cold_submission_package: 'Prepare ordinary Windows package and check Resident Jobs',
   motion_browser: 'Browser motion regressions',
   acceptance: 'Serial Electron acceptance',
   cron_browser: 'Cron manager browser regressions',

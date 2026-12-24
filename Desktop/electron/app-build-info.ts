@@ -11,7 +11,7 @@ const baselines = new Map([
   [v020, 'v0.2.0'],
 ]);
 
-function matchesDedicatedPin(manifest: unknown, pin: typeof release): boolean {
+function matchesRuntimePin(manifest: unknown, pin: Pick<typeof release, 'commit' | 'tree' | 'patchIds'>): boolean {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
   const value = manifest as Record<string, unknown>;
   const patches = value.patches;
@@ -22,13 +22,13 @@ function matchesDedicatedPin(manifest: unknown, pin: typeof release): boolean {
 
 export function isDedicatedRuntimeCandidate(manifest: unknown): boolean {
   const value = manifest as Record<string, unknown>;
-  return matchesDedicatedPin(value, candidate) && value.runtimeCandidate === 'v030-candidate'
+  return matchesRuntimePin(value, candidate) && value.runtimeCandidate === 'v030-candidate'
     && value.runtimeRelease === undefined && value.releaseRehearsal === undefined;
 }
 
 export function isWindowsRuntimeRelease(manifest: unknown): boolean {
   const value = manifest as Record<string, unknown>;
-  return matchesDedicatedPin(value, release) && value.runtimeRelease === 'v030' && value.runtimeCandidate === undefined
+  return matchesRuntimePin(value, release) && value.runtimeRelease === 'v030' && value.runtimeCandidate === undefined
     && value.platform === 'win32' && value.arch === 'x64' && value.node === 'v24.16.0'
     && (value.releaseRehearsal === undefined || value.releaseRehearsal === true);
 }

@@ -323,7 +323,7 @@ if (releaseBound || dedicatedCandidate || runtimeSetup.manifest?.runtimeCandidat
           && typeof DFSC_WINDOWS_RELEASE_BASELINE !== 'undefined' && DFSC_WINDOWS_RELEASE_BASELINE === staged.runtimeRelease)
     : backgroundAcceptance && isDedicatedRuntimeCandidate(staged);
   if (!admitted || process.platform !== 'win32' || process.arch !== 'x64'
-      || packagedResidentPreview || taskPreview || residentPatch || process.env.DFSC_RESIDENT_EXECUTOR === '1'
+      || packagedResidentPreview || taskPreview || (residentPatch && !releaseBound) || process.env.DFSC_RESIDENT_EXECUTOR === '1'
       || evaluationHash !== undefined || packageMetadata.dfscResidentCandidate !== undefined
       || staged.platform !== 'win32' || staged.arch !== 'x64'
       || !runtimeProof || runtimeProof.manifestSha256 !== runtimeSetup.sha256 || staged.entry !== 'step/dist/bundle/step.js'
@@ -331,7 +331,7 @@ if (releaseBound || dedicatedCandidate || runtimeSetup.manifest?.runtimeCandidat
       || !matchesResidentAsset(join(runtimeRoot, 'node/node.exe'), staged.nodeSha256)
       || !matchesResidentAsset(join(runtimeRoot, 'windows-resident-job.exe'), staged.windowsResidentJobSha256)
       || !matchesResidentAsset(join(runtimeRoot, 'windows-task-resources.exe'), staged.taskResourceHelperSha256))
-    refuseResidentPackage(releaseBound ? 'Runtime release requires its matching dedicated Windows package'
+    refuseResidentPackage(releaseBound ? 'Runtime release requires its matching Windows package'
       : 'Runtime candidate requires its matching dedicated Windows background package');
 }
 if (evaluationHash !== undefined && (!backgroundAcceptance || !packagedResidentPreview || taskPreview
@@ -363,7 +363,9 @@ const residentDaily = (() => {
     return Boolean(proof);
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
-const residentPreview = !residentDaily && (packagedResidentPreview || residentPatch);
+const shippingResident = releaseBound && !releaseRehearsal && residentPatch;
+const residentConfigurable = residentDaily || shippingResident;
+const residentPreview = !residentConfigurable && !releaseBound && (packagedResidentPreview || residentPatch);
 const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
 if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
@@ -659,6 +661,11 @@ const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const predictedTurns = new ReplyPredictions(new ReplyCache(join(app.getPath('userData'), 'reply-predictions.enc'), safeStorage));
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
+const windowsJobVerifier = releaseBound || dedicatedCandidate ? () => {
+  const path = join(runtimeRoot, 'windows-hook-job.exe');
+  if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('capability:release-unconfirmed');
+  return path;
+} : undefined;
 const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
   'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
 if (residentRequested && (!residentPreview || !matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256)))
@@ -1424,13 +1431,9 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // Deliver the authoritative message before publishing the newer queue revision.
   if (consumed) pendingMessages.publish(queueWorker!);
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
-}, residentDaily || residentRequested ? receive => residentRuntime?.create(receive)
-  ?? new RpcProcess(receive, 256 * 1024 * 1024, true) : undefined, {
-  windowsJobVerifier: releaseBound || dedicatedCandidate ? () => {
-    const path = join(runtimeRoot, 'windows-hook-job.exe');
-    if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('capability:release-unconfirmed');
-    return path;
-  } : undefined,
+}, residentConfigurable || residentRequested ? receive => residentRuntime?.create(receive)
+  ?? new RpcProcess(receive, 256 * 1024 * 1024, true, windowsJobVerifier) : undefined, {
+  windowsJobVerifier,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
@@ -7777,11 +7780,14 @@ else app.whenReady().then(async () => {
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
   // Detect older profiles before startup creates runtime configuration or preferences.
   startupCheckpoint('profile');
-  if (residentDaily) {
+  if (residentConfigurable) {
+    if (shippingResident && !matchesResidentAsset(residentJobVerifier, DFSC_NATIVE_JOB_HASH))
+      refuseResidentPackage('Missing verified Windows runtime Job verifier');
     runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
       matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
     if (runtimeExecution.snapshot().active === 'resident')
-      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp);
+      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp,
+        windowsJobVerifier, shippingResident);
   }
   await firstRun.initialize();
   startupCheckpoint('storage');
@@ -7890,6 +7896,11 @@ else app.whenReady().then(async () => {
       ...(steppageBundle === stepPage.bundlePath ? { homePath: stepPage.homePath } : {}) });
   } catch {
     // Registration failure must not prevent launching the rest of Desktop.
+  }
+  if (shippingResident && runtimeExecution?.snapshot().active === 'resident'
+    && !existsSync(join(dataRoot, 'plugins/.stepcode-preinstalled'))) {
+    // Provision embedded plugins outside the Resident host before it owns a lane.
+    await admin.request('prepare_resident_plugins', {}, 15000).catch(error => crashLog.record('resident-plugin-preparation', error));
   }
   startupCheckpoint('workspace-shell');
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>

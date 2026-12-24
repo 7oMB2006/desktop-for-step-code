@@ -159,14 +159,16 @@ the final gate. Installation and native-module preparation remain per runner.
 The three callers all depend only on classification, not on one another.
 No matrix fail-fast can hide another group's diagnosis.
 
-Windows `sessions` additionally builds and verifies an unsigned unpacked resident
-candidate for `verify-cold-submission-electron.mjs`. A clean checkout at the
-explicit `v018-resident` pin and an isolated staged runtime leave the default source acceptance
-unchanged. The cold-submission, resident-session-isolation and worker-package
-checks share this executable, each with its own disposable profile. The worker
+Windows `sessions` packages the already staged Windows default using the
+ordinary `package-verification.mjs --dir` entry. The packaged native Job,
+cold-submission, resident-session-isolation and worker-package checks share
+this executable, each with a disposable profile. Native command trees must
+be in distinct Jobs under one Resident host. Session isolation also requires
+selected-tool policy, the original parent and live MCP instance, wrong-workspace
+and stale-approval rejection, reconnect and an empty child tool list. The worker
 probe also compares the packaged launcher and key helper with the current build,
 without pairing an account or starting a model. These checks run in the ordinary
-sessions gate and are excluded from macOS, where this Windows candidate is unavailable.
+sessions gate and are excluded from macOS, where this Windows package is unavailable.
 
 Windows `sessions` also owns the plugin-update and Cron v018 upgrade Electron
 checks. In run `49785197354`, `runtime` spent 19m06s on protocol tests and hit

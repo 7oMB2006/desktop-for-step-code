@@ -15,6 +15,7 @@ export const evaluationRuntimeBaseline = 'public-ed1d6c0';
 export const candidateRuntimeBaseline = 'v030-candidate';
 export const windowsReleaseBaseline = 'v030';
 export const evaluationPatchFile = `patches/${evaluationRuntimeBaseline}/manifest.json`;
+export const windowsReleasePatchFile = `patches/${windowsReleaseBaseline}/manifest.json`;
 export const residentRuntimeBaseline = 'v018-resident';
 export const residentRuntimePatchId = 'desktop-resident-executor-v1';
 export const residentRuntimePatchFile = 'patches/v018/step-code-desktop-resident.patch';
@@ -33,17 +34,24 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
     const pin = JSON.parse(pinBytes.toString('utf8'));
     const { sources, patchedSources } = JSON.parse(sourceBytes.toString('utf8'));
     let patchIds = pin.evaluationPatchIds;
+    let overlay;
+    let tree = pin.pluginBridge.patchedTree;
     if (candidate || release) {
       const reviewed = JSON.parse(await readFile(new URL(`../../patches/${name}/manifest.json`, import.meta.url), 'utf8'));
-      if (reviewed.commit !== pin.upstreamCommit || reviewed.tree !== pin.pluginBridge.patchedTree
+      if (reviewed.commit !== pin.upstreamCommit || (release ? reviewed.baseTree : reviewed.tree) !== pin.pluginBridge.patchedTree
         || createHash('sha256').update(pinBytes).digest('hex') !== reviewed.sourceManifestSha256
         || createHash('sha256').update(sourceBytes).digest('hex') !== reviewed.sourcesSha256)
         throw new Error(`Public source inputs differ from the reviewed runtime ${release ? 'release' : 'candidate'}`);
       patchIds = reviewed.patchIds;
       if (!Array.isArray(patchIds) || new Set(patchIds).size !== patchIds.length
-        || patchIds.includes(residentRuntimePatchId) || patchIds.some(id => !pin.evaluationPatchIds.includes(id))
+        || patchIds.includes(residentRuntimePatchId) !== release || patchIds.includes('desktop-personal-policy') !== release
+        || patchIds.some(id => id !== 'desktop-personal-policy' && !pin.evaluationPatchIds.includes(id))
         || !['desktop-background-task-rpc-v1', 'desktop-task-resources-v1', 'desktop-cli-task-jobs-v1'].every(id => patchIds.includes(id)))
-        throw new Error(`Invalid dedicated runtime ${release ? 'release' : 'candidate'} capabilities`);
+        throw new Error(`Invalid ${release ? 'runtime release' : 'dedicated runtime candidate'} capabilities`);
+      if (release) {
+        overlay = reviewed.personalPolicy;
+        tree = reviewed.tree;
+      }
     }
     const patches = {};
     for (const layer of [pin, ...Object.values(pin).filter(value => value?.patchFile)]) {
@@ -52,9 +60,15 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
         throw new Error(`Unexpected bytes: ${layer.patchFile}`);
       patches[layer.patchFile] = layer.patchSha256;
     }
-    return { name, patchFile: evaluationPatchFile, manifest: {
-      commit: pin.upstreamCommit, tree: pin.pluginBridge.patchedTree, lockfileSha256: pin.lockfileSha256,
-      patches, patchIds, sources, patchedSources,
+    if (release) {
+      const bytes = await readFile(new URL(`../../patches/${name}/${overlay.patchFile}`, import.meta.url));
+      if (createHash('sha256').update(bytes).digest('hex') !== overlay.patchSha256)
+        throw new Error(`Unexpected bytes: ${overlay.patchFile}`);
+      patches[overlay.patchFile] = overlay.patchSha256;
+    }
+    return { name, patchFile: release ? windowsReleasePatchFile : evaluationPatchFile, manifest: {
+      commit: pin.upstreamCommit, tree, lockfileSha256: pin.lockfileSha256,
+      patches, patchIds, sources, patchedSources: { ...patchedSources, ...overlay?.patchedSources },
     } };
   }
   const resident = name === residentRuntimeBaseline;

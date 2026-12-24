@@ -73,6 +73,12 @@ async function dispatch(message) {
     case 'subagent_definitions': return subagentDefinitions.list();
     case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models, message.context);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
+    case 'prepare_resident_plugins': {
+      if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || !upstream.ensureBuiltinPluginsInstalled)
+        throw new Error('Resident plugin preparation requires the bound Windows runtime');
+      await upstream.ensureBuiltinPluginsInstalled();
+      return null;
+    }
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);

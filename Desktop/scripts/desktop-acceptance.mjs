@@ -24,14 +24,19 @@ async function verifyTarget(executablePath, args, cwd) {
     let main;
     if (executable !== electronBinary) {
       const taskPreview = process.platform === 'win32' && basename(executable) === 'DFSC Runtime Tasks Preview.exe';
-      if ((!taskPreview && basename(executable) !== appName) || args.some(arg => !acceptedSwitch.test(arg))) throw new Error(unsupported);
+      const publicEvaluation = process.platform === 'win32' && basename(executable) === 'DFSC Public Image Evaluation.exe';
+      if ((!taskPreview && !publicEvaluation && basename(executable) !== appName)
+          || args.some(arg => !acceptedSwitch.test(arg))) throw new Error(unsupported);
       const archive = join(dirname(executable), process.platform === 'darwin' ? '../Resources/app.asar' : 'resources/app.asar');
       const { extractFile } = require('@electron/asar');
       const metadata = JSON.parse(extractFile(archive, 'package.json'));
-      if (metadata.name !== (taskPreview ? 'dfsc-runtime-tasks-preview' : 'desktop-for-step-code')
-          || metadata.main !== 'dist/main.cjs') throw new Error(unsupported);
+      const expectedName = taskPreview ? 'dfsc-runtime-tasks-preview'
+        : publicEvaluation ? 'desktop-for-step-code-public-image-evaluation' : 'desktop-for-step-code';
+      if (metadata.name !== expectedName || metadata.main !== 'dist/main.cjs') throw new Error(unsupported);
       main = extractFile(archive, metadata.main);
-      if (taskPreview && (metadata.dfscTaskPreview !== true || metadata.dfscResidentPreview !== true
+      if ((taskPreview || publicEvaluation) && (metadata.dfscResidentPreview !== true
+          || taskPreview && metadata.dfscTaskPreview !== true
+          || publicEvaluation && metadata.dfscTaskPreview !== undefined
           || !main.equals(await readFile(new URL('../dist/main.cjs', import.meta.url))))) throw new Error(unsupported);
     } else {
       const [entry, ...switches] = args;

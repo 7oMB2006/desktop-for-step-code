@@ -1,10 +1,11 @@
 {
   "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
-  "tree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
+  "baseTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
+  "tree": "d9dbe5eff5aa6b705c920a1a0feee9d114ea7415",
   "sourceManifestSha256": "7a12a9c47025c508ef85de384c878ed3528e5e62436c691e156b4cdbfd573c15",
   "sourcesSha256": "c384ce5f4d1fbb6a4bdfc7842e6310dc9df33404bab3bead8dcde0c5c9e616fc",
   "patchIds": [
-    "desktop-async-startup", "desktop-hooks-bridge",
+    "desktop-async-startup", "desktop-hooks-bridge", "desktop-resident-executor-v1",
     "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",
     "desktop-custom-subagents", "desktop-subagent-display-names", "desktop-plugin-subagent-authority",
     "desktop-background-reply", "desktop-background-command-state", "desktop-background-task-rpc-v1",
@@ -12,6 +13,28 @@
     "desktop-cron-session-ownership-v1", "desktop-cron-management-beta", "desktop-cron-recovery",
     "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
     "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
-    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload"
-  ]
+    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload",
+    "desktop-personal-policy"
+  ],
+  "personalPolicy": {
+    "patchFile": "desktop-personal-policy.patch",
+    "patchSha256": "f34933f0e1eb22e516ebc39983f4a7f8b10ff536c4778068fdebbe8677419c3c",
+    "patchedSources": {
+      "apps/cli/src/main.ts": "58f013b468c15b2f0aa4f952d53b5283673f5d4d",
+      "packages/coding-agent/src/core/agent-session.ts": "f7e11731663d6dfc15eacd366797922a963af25e",
+      "packages/coding-agent/src/core/delegated-tool-host.ts": "1ae5208064c4702c298011dbcfc6119daa8e1ff0",
+      "packages/coding-agent/src/core/resident-subagent-scope.ts": "e7a04a45d15fb15f054131f1a4393dc5bbd165e9",
+      "packages/coding-agent/src/features/step-subagent-agents.ts": "7638e5588785f2dc05f72c7203c1f2c8d2c8f707",
+      "packages/coding-agent/src/features/subagent/desktop-role-names.ts": "449adebe37543d0baa326f9b97d4ec72dbaf4f6f",
+      "packages/coding-agent/src/features/subagent/execute.ts": "674824d27e87f0fe63ca6643e3592a27d2ec4d07",
+      "packages/coding-agent/src/features/subagent/plugin-role-authority.ts": "a402f2b52e64a19ea5b321930fef6735fc8f9eab",
+      "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "2d12dcfba732fb69d9ef41afe91e35190bd05d08",
+      "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "53f75039a0d731b1758bee9143d69d2cb972b211",
+      "packages/coding-agent/src/index.ts": "8f9f941ef06be3a9f9922f953b9f0a3bc61a3e5f",
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "3e0c213966037c098f693480bc8a551dc98cc85e",
+      "packages/coding-agent/src/server/desktop-resident.ts": "10fb2a64ccfcf936fa16fa560bf513a42017822f",
+      "packages/coding-agent/src/server/resident-subagents.ts": "0ec8315480eb6285c113098bb96c7b5a4a86c8ee",
+      "packages/coding-agent/src/step/mcp.ts": "7f1b22a23bb829958bf1a9255bd20e807b061d17"
+    }
+  }
 }

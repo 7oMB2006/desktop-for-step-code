@@ -106,3 +106,29 @@ test('old packages and unknown entrypoints are rejected before any Electron laun
   }
   assert.equal(calls, 0);
 });
+
+test('a renamed or stale public evaluation package is rejected before launch', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dfsc-contract-public-evaluation-'));
+  const require = createRequire(import.meta.url);
+  const profile = join(root, 'profile');
+  const app = join(root, 'app');
+  await mkdir(profile);
+  await mkdir(join(app, 'dist'), { recursive: true });
+  await writeFile(join(app, 'dist', 'main.cjs'), `const contract = "${acceptanceContract}"; // Stale main`);
+  const variants = [
+    { name: 'desktop-for-step-code', dfscResidentPreview: true },
+    { name: 'desktop-for-step-code-public-image-evaluation' },
+    { name: 'desktop-for-step-code-public-image-evaluation', dfscResidentPreview: true },
+  ];
+  const electron = { launch() { assert.fail('Unverified evaluation package must not launch'); } };
+  for (const [index, metadata] of variants.entries()) {
+    const pkg = join(root, `package-${index}`);
+    await mkdir(join(pkg, 'resources'), { recursive: true });
+    const executablePath = join(pkg, 'DFSC Public Image Evaluation.exe');
+    await writeFile(executablePath, '');
+    await writeFile(join(app, 'package.json'), JSON.stringify({ ...metadata, main: 'dist/main.cjs' }));
+    await require('@electron/asar').createPackage(app, join(pkg, 'resources', 'app.asar'));
+    await assert.rejects(launchDesktopAcceptance(electron, { executablePath, env: { DESKTOP_TEST_USER_DATA: profile } },
+      { controller: {} }), /launch contract/);
+  }
+});

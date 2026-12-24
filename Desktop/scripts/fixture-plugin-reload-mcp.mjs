@@ -3,7 +3,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [role, events, release, fail] = process.argv.slice(2);
-const record = event => appendFile(events, JSON.stringify({ event, role, pid: process.pid, parent: process.ppid }) + '\n');
+const record = event => appendFile(events,
+  JSON.stringify({ event, role, pid: process.pid, parent: process.ppid, cwd: process.cwd() }) + '\n');
 const exists = file => access(file).then(() => true, () => false);
 const input = createInterface({ input: process.stdin });
 input.on('line', line => void (async () => {

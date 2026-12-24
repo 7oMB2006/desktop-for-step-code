@@ -3,6 +3,7 @@ export const defaultRuntimeBaseline: typeof rollbackRuntimeBaseline | typeof win
 export const rollbackRuntimeBaseline: 'v018';
 
 export const evaluationRuntimeBaseline: 'public-ed1d6c0';
+export const windowsReleasePatchFile: string;
 export const candidateRuntimeBaseline: 'v030-candidate';
 export const windowsReleaseBaseline: 'v030';
 export const evaluationPatchFile: string;

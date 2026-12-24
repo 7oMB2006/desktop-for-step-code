@@ -207,35 +207,20 @@ jobs:
           node --test scripts/motion-helpers.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Browser motion regressions failed' }
 
-      - name: Prepare Windows resident cold-submission package
+      - name: Prepare ordinary Windows acceptance package
         id: cold_submission_package
         if: inputs.group == 'sessions'
-        env:
-          npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-canvas-prebuilds
-          DESKTOP_RUNTIME_BASELINE: v018-resident
+        working-directory: Desktop
         run: |
-          $scratch = (Resolve-Path $env:RUNNER_TEMP).Path
-          $upstream = Join-Path $scratch 'dfsc-cold-resident-upstream'
-          $env:DESKTOP_VERIFY_RUNTIME = Join-Path $scratch 'dfsc-cold-resident-runtime'
-          $package = Join-Path $scratch 'dfsc-cold-resident-package'
-          node scripts/ci-step-code.mjs all v018-resident $upstream
-          if ($LASTEXITCODE -ne 0) { throw 'Pinned resident checkout or overlay failed' }
-          Push-Location $upstream
-          try {
-            corepack pnpm install --frozen-lockfile
-            if ($LASTEXITCODE -ne 0) { throw 'Resident upstream install failed' }
-            corepack pnpm build:offline
-            if ($LASTEXITCODE -ne 0) { throw 'Resident upstream build failed' }
-          } finally { Pop-Location }
-          Push-Location Desktop
-          try {
-            node scripts/stage-runtime.mjs $upstream $env:DESKTOP_VERIFY_RUNTIME
-            if ($LASTEXITCODE -ne 0) { throw 'Resident runtime staging failed' }
-            node scripts/package-verification.mjs $package --dir --resident-candidate
-            if ($LASTEXITCODE -ne 0) { throw 'Resident package preparation failed' }
-          } finally { Pop-Location }
+          $package = Join-Path $env:RUNNER_TEMP 'dfsc-default-windows-package'
+          node scripts/package-verification.mjs $package --dir
+          if ($LASTEXITCODE -ne 0) { throw 'Ordinary Windows package preparation failed' }
           $exe = Join-Path $package 'package/win-unpacked/Desktop for Step Code.exe'
-          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Resident executable missing' }
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Ordinary Windows executable missing' }
+          $env:DESKTOP_VERIFY_EXE = $exe
+          $env:DESKTOP_ACCEPTANCE_MODE = 'background'
+          node scripts/verify-v018-process-electron.mjs --resident
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Resident PID and native Job checks failed' }
           "exe=$exe" >> $env:GITHUB_OUTPUT
 
       - name: Serial Electron acceptance

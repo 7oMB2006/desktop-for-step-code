@@ -11,7 +11,7 @@ It fetches a fresh detached checkout and applies exactly one of these entries:
 | Windows pin | Source commit | Patch entry |
 | --- | --- | --- |
 | `v018` | `5309624e5deff3d8fee031f0853fe7e07bc68801` | `patches/v018/step-code-desktop.patch` |
-| `v030` | `ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239` | `patches/public-ed1d6c0/manifest.json` |
+| `v030` | `ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239` | `patches/v030/manifest.json` |
 
 The [Windows v030 policy](v030/README.md) binds the full layered replay.
 Do not stack it on v018 or substitute the candidate package.

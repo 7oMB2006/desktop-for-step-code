@@ -18,7 +18,7 @@ export function validateDocumentation(load = read) {
   const pins = {};
   for (const [name, entry] of Object.entries({
     v018: 'patches/v018/step-code-desktop.patch',
-    v030: 'patches/public-ed1d6c0/manifest.json',
+    v030: 'patches/v030/manifest.json',
   })) {
     const { commit } = JSON.parse(load(`patches/${name}/manifest.json`));
     assert.match(commit ?? '', /^[0-9a-f]{40}$/, 'Invalid documented runtime pin');
@@ -52,7 +52,10 @@ export function validateDocumentation(load = read) {
   assert.match(windows, /^ +corepack pnpm stage:runtime --ci-default\r?$[\s\S]*?^ +node \.\.\/scripts\/ci-runtime-tasks\.mjs --ci\r?$[\s\S]*?^ +corepack pnpm build --ci-source\r?$/m,
     'Windows CI must stage the default before task checks and the source build');
   for (const operation of ['fetch', 'patch']) assert.ok(windows.includes(`node scripts/ci-step-code.mjs ${operation}`));
-  assert.ok(windows.includes('node scripts/ci-step-code.mjs all v018-resident $upstream'));
+  assert.match(windows, /^ +corepack pnpm build --ci-source\r?$[\s\S]*?^ +node scripts\/package-verification\.mjs \$package --dir\r?$[\s\S]*?^ +node scripts\/verify-v018-process-electron\.mjs --resident\r?$[\s\S]*?CI_COLD_SUBMISSION_EXE: \$\{\{ steps\.cold_submission_package\.outputs\.exe \}\}/m,
+    'Windows sessions must check the ordinary package and its Resident Jobs before Electron acceptance');
+  assert.doesNotMatch(windows, /all v018-resident|--resident-candidate|DESKTOP_VERIFY_RUNTIME\s*=/,
+    'Windows sessions must not substitute a preview runtime');
   const legacy = load('.github/workflows/public-step-code-candidate.yml');
   assert.match(legacy, /ci-step-code\.mjs all v018-resident\s+else\s+node scripts\/ci-step-code\.mjs all v018\s+fi/);
   const rehearsal = load('.github/workflows/runtime-v030-candidate.yml').replaceAll('\r\n', '\n');

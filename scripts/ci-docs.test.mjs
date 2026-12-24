@@ -39,13 +39,15 @@ test('Windows default and documentation must move together without changing hist
       assert.throws(() => validateDocumentation(name => name === 'README.md'
         ? selected(name).replace(text, `${text} v018`) : selected(name)), /selected Windows baseline/);
     assert.throws(() => validateDocumentation(name => name === 'patches/README.md'
-      ? selected(name).replace('public-ed1d6c0/manifest.json', 'v030/step-code-desktop.patch') : selected(name)), /patch entry/);
+      ? selected(name).replace('patches/v030/manifest.json', 'patches/public-ed1d6c0/manifest.json') : selected(name)), /patch entry/);
   }
 });
 
 test('rehearsal and legacy builds cannot silently follow another pin or bypass installer checks', () => {
   for (const [path, text] of [
-    ['.github/workflows/windows-integration.yml', 'all v018-resident $upstream'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/package-verification.mjs $package --dir'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-v018-process-electron.mjs --resident'],
+    ['.github/workflows/windows-integration.yml', 'steps.cold_submission_package.outputs.exe'],
     ['.github/workflows/public-step-code-candidate.yml', 'all v018-resident'],
     ['.github/workflows/runtime-v030-candidate.yml', 'all v030-candidate'],
     ['.github/workflows/runtime-v030-candidate.yml', '--rollback-v018'],

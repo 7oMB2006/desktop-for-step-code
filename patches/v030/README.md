@@ -1,15 +1,20 @@
 # Windows v030 integration policy
 
 The [release pin](manifest.json) is the Windows x64 development default.
-macOS and the rollback control stay on `v018`. The release pin and [candidate](../v030-candidate/manifest.json) currently
-review the same public source and dedicated capabilities independently.
+macOS and the rollback control stay on `v018`. The release pin extends the
+12-layer public replay with a release-only selected personal role policy.
+The [dedicated candidate](../v030-candidate/manifest.json) stays unchanged.
 Neither identifies an official CLI binary. The public source manifest and
-source inventory hashes bind the 12-layer replay, not just the upstream commit.
+source inventory hashes bind the base replay; the release pin additionally
+binds the policy patch, its resulting source blobs, and final tree.
 
 ## Rehearse without switching
 
-Start at the repository root on Windows x64 with Node 24.16.0 and a built, patched public
-checkout prepared using the [replay instructions](../public-ed1d6c0/README.md#reproduce-on-windows-x64).
+Start at the repository root on Windows x64 with Node 24.16.0. In a fresh,
+isolated Step Code checkout, detach at the release pin's `commit` and run
+`node scripts/apply-step-code-desktop-patch.mjs $source patches/v030/manifest.json`
+from the Desktop repository. In `$source`, install the frozen upstream
+dependencies and build with `corepack pnpm build:offline`.
 Use a new shell and absolute paths. `$source` is that checkout. `$runtime`
 is a new directory named `runtime` under an existing external parent;
 `$output` is a separate new directory in the approved build area.
@@ -113,9 +118,10 @@ package requires a matching compiled default and no rehearsal markers.
 The packager generates the ASAR proof from the validated manifest and CLI;
 it never takes a proof from the source package metadata.
 
-The Job and task-resource helpers are required for dedicated CLI tasks.
-Desktop refuses the shared Resident executor; this does not mean the
-upstream implementation was removed. Neither a candidate receipt nor a
-rehearsal proves shipping startup, macOS behavior, or installation safety.
+The ordinary Windows package keeps independent execution as the default
+and honors the stored Resident selection. The Windows sessions gate uses
+that exact package for native Resident Job and selected-tool checks. The
+release rehearsal still exercises independent execution. Neither a candidate
+receipt nor a rehearsal proves shipping startup, macOS behavior, or installation safety.
 See the [remaining gates](../public-ed1d6c0/CUTOVER.zh-CN.md) and
 [macOS handoff](MACOS-HANDOFF.zh-CN.md).

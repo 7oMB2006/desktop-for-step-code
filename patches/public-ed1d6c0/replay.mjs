@@ -7,12 +7,13 @@ import { fileURLToPath } from 'node:url';
 
 const [source, mode, ...extra] = process.argv.slice(2);
 const writeSources = mode === '--check' && extra[0] === '--write-sources';
+const windowsRelease = extra[0] === '--windows-release';
 const prefix = { '--foundation-only': 1, '--through-hooks': 2, '--through-startup': 3, '--through-resident': 4,
   '--through-delegation': 5, '--through-tasks': 6, '--through-interactions': 7, '--through-storage': 8, '--through-usage': 9,
   '--through-models': 10, '--through-web': 11 };
 if (!source || !['--check', '--apply', '--verify'].includes(mode) ||
-    (extra.length && (extra.length !== 1 || !writeSources && !Object.hasOwn(prefix, extra[0])))) {
-  throw new Error(`Usage: node replay.mjs <isolated checkout root> --check|--apply|--verify [${Object.keys(prefix).join('|')}]`);
+    (extra.length && (extra.length !== 1 || !writeSources && !windowsRelease && !Object.hasOwn(prefix, extra[0])))) {
+  throw new Error(`Usage: node replay.mjs <isolated checkout root> --check|--apply|--verify [${Object.keys(prefix).join('|')}|--windows-release]`);
 }
 const manifest = JSON.parse(readFileSync(new URL('manifest.json', import.meta.url), 'utf8'));
 const layers = [manifest, manifest.sessionHooks, manifest.asyncStartup, manifest.resident, manifest.delegation,
@@ -41,11 +42,13 @@ const temp = mkdtempSync(join(tmpdir(), 'dfsc-index-'));
 try {
   env.GIT_INDEX_FILE = join(temp, 'index');
   git('read-tree', 'HEAD');
+  const trees = [manifest.upstreamCommit];
   for (const layer of layers) {
     const patch = fileURLToPath(new URL(layer.patchFile, import.meta.url));
     if (sha256(patch) !== layer.patchSha256) throw new Error(`Unexpected bytes: ${layer.patchFile}`);
     git('apply', '--cached', '--whitespace=error', patch);
     if (git('write-tree') !== layer.patchedTree) throw new Error(`Unexpected tree: ${layer.patchFile}`);
+    trees.push(layer.patchedTree);
   }
   if (layers.at(-1) === manifest.pluginBridge) {
     // Record added/deleted files by absence on the corresponding side of the diff.
@@ -64,6 +67,27 @@ try {
     else if (readFileSync(output, 'utf8').replaceAll('\r\n', '\n') !== expected)
       throw new Error('Source inventory does not match the replayed trees');
   }
+  if (windowsRelease) {
+    const release = JSON.parse(readFileSync(new URL('../v030/manifest.json', import.meta.url), 'utf8'));
+    const overlay = release.personalPolicy;
+    const patch = fileURLToPath(new URL(`../v030/${overlay.patchFile}`, import.meta.url));
+    if (release.commit !== manifest.upstreamCommit || release.baseTree !== manifest.pluginBridge.patchedTree ||
+        sha256(patch) !== overlay.patchSha256)
+      throw new Error('Unexpected Windows release overlay inputs');
+    git('apply', '--cached', '--whitespace=error', patch);
+    if (git('write-tree') !== release.tree) throw new Error('Unexpected Windows release tree');
+    trees.push(release.tree);
+    const changes = git('diff-tree', '-r', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames', '-z',
+      release.baseTree, release.tree).split('\0');
+    const overlaySources = {};
+    for (let i = 0; i < changes.length - 1; i += 2) {
+      const [, , , hash, status] = changes[i].split(' ');
+      if (status === 'D') throw new Error('Unexpected source deletion in the Windows release overlay');
+      overlaySources[changes[i + 1]] = hash;
+    }
+    if (JSON.stringify(overlaySources) !== JSON.stringify(overlay.patchedSources))
+      throw new Error('Windows release source inventory does not match the replayed tree');
+  }
   if (mode !== '--verify') {
     const opts = { cwd, env, windowsHide: true, maxBuffer: 32 * 1024 * 1024 };
     const input = execFileSync('git', ['diff', '--cached', '--no-ext-diff', '--no-textconv',
@@ -75,7 +99,7 @@ try {
     if (git('ls-files', '--others', '--exclude-standard')) throw new Error('Unexpected untracked files.');
     git('diff', '--quiet', '--no-ext-diff');
   }
-  console.log(`${mode}: ${manifest.upstreamCommit} -> ${layers.map(layer => layer.patchedTree).join(' -> ')}`);
+  console.log(`${mode}: ${trees.join(' -> ')}`);
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

@@ -369,12 +369,13 @@ test('Windows release pin requires rehearsal until selected as the default', asy
     return;
   }
   const { manifest, patchFile } = await rehearsal;
-  assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
+  assert.equal(patchFile, 'patches/v030/manifest.json');
   assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
-  assert.equal(manifest.tree, 'ed51cf5d0a025f3d7866813519598bd7644e9b5e');
-  assert.equal(Object.keys(manifest.patches).length, 12);
-  assert.equal(manifest.patchIds?.length, 27);
-  assert.ok(!manifest.patchIds?.includes('desktop-resident-executor-v1'));
+  assert.equal(manifest.tree, 'd9dbe5eff5aa6b705c920a1a0feee9d114ea7415');
+  assert.equal(Object.keys(manifest.patches).length, 13);
+  assert.equal(manifest.patchIds?.length, 29);
+  for (const id of ['desktop-resident-executor-v1', 'desktop-personal-policy'])
+    assert.ok(manifest.patchIds?.includes(id));
 });
 
 test('protocol fixtures separate shipping, rehearsal, candidate and frozen control identities', async () => {

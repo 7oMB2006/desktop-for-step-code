@@ -24,7 +24,7 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
   assert.ok(acceptanceGroups.sessions.includes('verify-resident-session-isolation.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-worker-package.mjs'));
   assert.match(macosExclusions['verify-worker-package.mjs'], /Windows x64 unpacked Desktop/);
-  assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /Windows x64 v018 resident-runtime package/);
+  assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /ordinary Windows x64 package/);
   assert.match(macosExclusions['verify-plugin-update-electron.mjs'], /Windows Job Object/);
   assert.match(macosExclusions['verify-task-workspaces.mjs'], /packaged macOS app/);
   const scripts = macosGroupScripts('all');

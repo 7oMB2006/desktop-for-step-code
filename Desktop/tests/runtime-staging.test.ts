@@ -226,22 +226,63 @@ test('staging rejects the wrong upstream before touching runtime through every s
     execFileSync('git', ['init', '--quiet', upstream]);
     execFileSync('git', ['-C', upstream, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
       '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'Fixture']);
-    for (const selector of ['default', 'environment', 'argument']) {
+    for (const selector of ['default', 'environment', 'argument', 'ci']) {
       const env = { ...process.env };
-    delete env.DESKTOP_STEP_CODE_SOURCE;
-    delete env.DESKTOP_RUNTIME_BASELINE;
+      delete env.DESKTOP_STEP_CODE_SOURCE;
+      delete env.DESKTOP_RUNTIME_BASELINE;
       if (selector === 'environment') env.DESKTOP_STEP_CODE_SOURCE = upstream;
-      if (selector === 'argument') env.DESKTOP_STEP_CODE_SOURCE = join(root, 'missing-source');
-      const result = spawnSync(process.execPath, [resolve('scripts/stage-runtime.mjs'), ...(selector === 'argument' ? [upstream] : [])],
+      if (selector === 'argument' || selector === 'ci') env.DESKTOP_STEP_CODE_SOURCE = join(root, 'missing-source');
+      if (selector === 'ci') env.DESKTOP_RUNTIME_BASELINE = 'v030-candidate';
+      const args = selector === 'ci' ? ['--ci-default'] : selector === 'argument' ? [upstream] : [];
+      const result = spawnSync(process.execPath, [resolve('scripts/stage-runtime.mjs'), ...args],
         { cwd: desktop, env, encoding: 'utf8' });
       assert.equal(result.status, 1, selector);
       assert.match(result.stderr, /does not match the pinned Desktop baseline/, selector);
+      if (selector === 'ci') {
+        const { defaultRuntimeBaseline, readRuntimeBaseline } = await import('../scripts/runtime-baseline.mjs');
+        assert.ok(result.stderr.includes(`pinned is ${(await readRuntimeBaseline(defaultRuntimeBaseline)).manifest.commit}`));
+      }
       assert.equal(await readFile(manifest, 'utf8'), 'existing-runtime', selector);
     }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('v018 rollback never stages into a checkout or replaces an existing runtime',
+  { skip: process.platform !== 'win32' || process.arch !== 'x64' }, async () => {
+    const { mkdtemp, removeTestProfile } = await import('../scripts/test-profile.mjs');
+    const { rollbackRuntimeBaseline, readRuntimeBaseline } = await import('../scripts/runtime-baseline.mjs');
+    assert.equal((await readRuntimeBaseline(rollbackRuntimeBaseline)).manifest.commit, '5309624e5deff3d8fee031f0853fe7e07bc68801');
+    const root = await mkdtemp(join(tmpdir(), 'dfsc-rollback-'));
+    try {
+      const source = join(root, 'source'), existing = join(root, 'runtime');
+      await mkdir(source);
+      await mkdir(existing);
+      await writeFile(join(existing, 'manifest.json'), 'preserve');
+      for (const [args, message] of [
+        [['--ci-default', source], /takes no source/],
+        [['--rollback-v018'], /absolute v018 checkout/],
+        [['--rollback-v018', source, 'runtime'], /absolute v018 checkout/],
+        [['--rollback-v018', source, resolve('runtime')], /explicit runtime output directory/],
+        [['--rollback-v018', source, resolve('../runtime')], /outside both checkouts/],
+        [['--rollback-v018', source, join(source, 'runtime')], /outside both checkouts/],
+        [['--rollback-v018', source, existing], /cannot replace an existing/],
+        [['--rehearse-v030', source, 'runtime'], /absolute v030 checkout/],
+        [['--rehearse-v030', source, resolve('runtime')], /explicit runtime output directory/],
+        [['--rehearse-v030', source, join(source, 'runtime')], /outside both checkouts/],
+        [['--rehearse-v030', source, existing], /cannot replace an existing/],
+      ] as const) {
+        const result = spawnSync(process.execPath, [resolve('scripts/stage-runtime.mjs'), ...args], {
+          encoding: 'utf8', windowsHide: true, env: { ...process.env, DESKTOP_RUNTIME_BASELINE: 'v030-candidate' },
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, message);
+      }
+      assert.equal(await readFile(join(existing, 'manifest.json'), 'utf8'), 'preserve');
+    } finally { await removeTestProfile(root); }
+  });
 
 // A pin bump moves four things together: the guard, the patch, the apply script and the
 // instructions. The first three are coupled by the guard itself; this couples the fourth so a
@@ -259,9 +300,179 @@ test('staging and both package verifiers share the runtime baseline selector', a
   }
   const { defaultRuntimeBaseline, readRuntimeBaseline } = await import('../scripts/runtime-baseline.mjs');
   const stable = await readRuntimeBaseline(defaultRuntimeBaseline);
-  assert.equal(stable.manifest.commit, '5309624e5deff3d8fee031f0853fe7e07bc68801');
+  assert.equal(stable.manifest.commit, defaultRuntimeBaseline === 'v030'
+    ? 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239' : '5309624e5deff3d8fee031f0853fe7e07bc68801');
   assert.equal((await readRuntimeBaseline('v017')).manifest.commit, '29eb460780489801ce8afc8bffc1a2efae7cbded');
   await assert.rejects(() => readRuntimeBaseline('../v018'), /Unknown Desktop runtime baseline/);
+});
+
+test('public evaluation is opt-in and binds the complete chain rather than the foundation alone', async () => {
+  const { readRuntimeBaseline, evaluationRuntimeBaseline: name } = await import('../scripts/runtime-baseline.mjs');
+  await assert.rejects(readRuntimeBaseline(name), /explicit Windows x64 evaluation/);
+  if (process.platform !== 'win32' || process.arch !== 'x64') {
+    await assert.rejects(readRuntimeBaseline(name, { allowEvaluation: true }), /Windows x64/);
+    return;
+  }
+  const { manifest, patchFile } = await readRuntimeBaseline(name, { allowEvaluation: true });
+  assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
+  assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
+  assert.equal(manifest.tree, 'ed51cf5d0a025f3d7866813519598bd7644e9b5e');
+  assert.equal(Object.keys(manifest.patches).length, 12);
+  assert.equal(new Set([...Object.keys(manifest.sources), ...Object.keys(manifest.patchedSources)]).size, 203);
+  assert.equal(manifest.patchIds?.length, new Set(manifest.patchIds).size);
+  for (const id of ['desktop-resident-executor-v1', 'desktop-cli-task-jobs-v1', 'desktop-plugin-mcp-reload'])
+    assert.ok(manifest.patchIds?.includes(id));
+  for (const output of [[], ['runtime'], ['runtime/evaluation']]) {
+    const result = spawnSync(process.execPath, [resolve('scripts/stage-runtime.mjs'), 'unused-source', ...output], {
+      env: { ...process.env, DESKTOP_RUNTIME_BASELINE: name }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /explicit runtime output directory/);
+  }
+});
+
+test('dedicated candidate is independently pinned, external and never inherits the Resident executor', async () => {
+  const { readRuntimeBaseline, candidateRuntimeBaseline: name, evaluationRuntimeBaseline, defaultRuntimeBaseline } =
+    await import('../scripts/runtime-baseline.mjs');
+  assert.notEqual(defaultRuntimeBaseline, name);
+  await assert.rejects(readRuntimeBaseline(name, { allowEvaluation: true }), /explicit Windows x64 candidate/);
+  await assert.rejects(readRuntimeBaseline(evaluationRuntimeBaseline, { allowCandidate: true }), /explicit Windows x64 evaluation/);
+  if (process.platform !== 'win32' || process.arch !== 'x64') {
+    await assert.rejects(readRuntimeBaseline(name, { allowCandidate: true }), /Windows x64/);
+    return;
+  }
+  const { manifest, patchFile } = await readRuntimeBaseline(name, { allowCandidate: true });
+  const { manifest: evaluation } = await readRuntimeBaseline(evaluationRuntimeBaseline, { allowEvaluation: true });
+  assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
+  assert.deepEqual(manifest, { ...evaluation, patchIds: evaluation.patchIds?.filter(id => id !== 'desktop-resident-executor-v1') });
+  for (const output of [[], ['runtime'], ['runtime/candidate'], ['../candidate-must-not-exist']]) {
+    const result = spawnSync(process.execPath, [resolve('scripts/stage-runtime.mjs'), '..', ...output], {
+      env: { ...process.env, DESKTOP_RUNTIME_BASELINE: name }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /explicit runtime output directory|outside both checkouts/);
+  }
+});
+
+test('Windows release pin requires rehearsal until selected as the default', async () => {
+  const { defaultRuntimeBaseline, windowsReleaseBaseline, readRuntimeBaseline } = await import('../scripts/runtime-baseline.mjs');
+  assert.ok(['v018', 'v030'].includes(defaultRuntimeBaseline));
+  assert.equal(windowsReleaseBaseline, 'v030');
+  if (defaultRuntimeBaseline !== windowsReleaseBaseline)
+    await assert.rejects(readRuntimeBaseline(windowsReleaseBaseline, { allowEvaluation: true, allowCandidate: true }),
+      /explicit Windows x64 release rehearsal/);
+  else assert.deepEqual(await readRuntimeBaseline(windowsReleaseBaseline),
+    await readRuntimeBaseline(windowsReleaseBaseline, { releaseRehearsal: true }));
+  const rehearsal = readRuntimeBaseline(windowsReleaseBaseline, { releaseRehearsal: true });
+  if (process.platform !== 'win32' || process.arch !== 'x64') {
+    await assert.rejects(rehearsal, /Windows x64/);
+    return;
+  }
+  const { manifest, patchFile } = await rehearsal;
+  assert.equal(patchFile, 'patches/public-ed1d6c0/manifest.json');
+  assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
+  assert.equal(manifest.tree, 'ed51cf5d0a025f3d7866813519598bd7644e9b5e');
+  assert.equal(Object.keys(manifest.patches).length, 12);
+  assert.equal(manifest.patchIds?.length, 27);
+  assert.ok(!manifest.patchIds?.includes('desktop-resident-executor-v1'));
+});
+
+test('protocol fixtures separate shipping, rehearsal, candidate and frozen control identities', async () => {
+  const { usesPublicProtocol } = await import('./fixtures/public-evaluation');
+  const { mkdtemp, removeTestProfile } = await import('../scripts/test-profile.mjs');
+  const rehearsal = { DFSC_TEST_RELEASE_REHEARSAL: '1' };
+  const candidate = { DFSC_TEST_RUNTIME_CANDIDATE: '1' };
+  const control = { DFSC_TEST_ROLLBACK_V018: '1' };
+  for (const mode of [candidate, control, { DFSC_TEST_PUBLIC_EVALUATION: '1' }])
+    await assert.rejects(usesPublicProtocol('missing', { ...mode, ...rehearsal }), /Conflicting/);
+  if (process.platform !== 'win32' || process.arch !== 'x64') return;
+  const { readRuntimeBaseline } = await import('../scripts/runtime-baseline.mjs');
+  const { manifest: pin } = await readRuntimeBaseline('v030', { releaseRehearsal: true });
+  const root = await mkdtemp(join(tmpdir(), 'dfsc-protocol-pin-'));
+  try {
+    const staged = { platform: 'win32', arch: 'x64', runtimeRelease: 'v030', releaseRehearsal: true, commit: pin.commit,
+      tree: pin.tree, patchedSourceHashes: pin.patchedSources, patches: pin.patchIds, patchSha256: pin.patches,
+      lockfileSha256: pin.lockfileSha256 };
+    const save = (value: object) => writeFile(join(root, 'manifest.json'), JSON.stringify(value));
+    await save(staged);
+    assert.equal(await usesPublicProtocol(root, rehearsal), true);
+    await assert.rejects(usesPublicProtocol(root, candidate));
+    await assert.rejects(usesPublicProtocol(root, control));
+    for (const extra of [{ releaseRehearsal: undefined }, { runtimeCandidate: 'v030-candidate' }, { tree: 'other' },
+      { evaluationOnly: true }, { patchSha256: {} }, { patchedSourceHashes: {} }, { patches: [] }]) {
+      await save({ ...staged, ...extra });
+      await assert.rejects(usesPublicProtocol(root, rehearsal));
+    }
+    await save({ commit: (await readRuntimeBaseline('v018')).manifest.commit });
+    assert.equal(await usesPublicProtocol(root, control), false);
+  } finally { await removeTestProfile(root); }
+});
+
+test('native acceptance fixtures use the running build identity, not a checkout default', () => {
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { usesPublicRuntime, usesPublicReviewProtocol } from './scripts/acceptance-runtime-pin.mjs';
+    import release from '../patches/v030/manifest.json' with { type: 'json' };
+    import control from '../patches/v018/manifest.json' with { type: 'json' };
+    assert.equal(usesPublicReviewProtocol, usesPublicRuntime);
+    const check = (baseline, commit = release.commit) =>
+      usesPublicRuntime({ evaluate: async () => ({ runtime: { baseline, commit } }) });
+    assert.equal(await check('v0.1.8', control.commit), false);
+    for (const label of ['v0.3.0', 'v0.3.0-candidate', 'v0.3.0-rehearsal']) {
+      assert.equal(await check(label), true);
+      await assert.rejects(check(label, control.commit), /Unexpected public runtime commit/);
+    }
+    await assert.rejects(check(undefined), /Unidentified public runtime/);
+    process.env.DFSC_TEST_PUBLIC_EVALUATION = '1';
+    assert.equal(await check(undefined), true);
+    await assert.rejects(check('v0.1.8', control.commit), /Unexpected public runtime commit/);
+  `], { encoding: 'utf8', windowsHide: true, env: { ...process.env, DFSC_TEST_PUBLIC_EVALUATION: undefined } });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
+
+test('Hooks and Cron reject same-commit previews and require explicit background admission for candidates', async () => {
+  const { mkdtemp, removeTestProfile } = await import('../scripts/test-profile.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'runtime-probe-pin-'));
+  try {
+    const { candidateRuntimeBaseline, residentRuntimePatchId, defaultRuntimeBaseline, readRuntimeBaseline } =
+      await import('../scripts/runtime-baseline.mjs');
+    const { manifest: control } = await readRuntimeBaseline(defaultRuntimeBaseline);
+    const shipping = defaultRuntimeBaseline === 'v030';
+    const rejected = new RegExp(`Use the ordinary staged ${defaultRuntimeBaseline}`);
+    const platform = control.platforms?.[process.platform];
+    assert.ok(control.patchIds && control.patchIds.length);
+    const ordinary = { commit: control.commit, runtimeRelease: shipping ? 'v030' : undefined,
+      patches: [...control.patchIds, ...(platform?.patchIds ?? [])],
+      patchedSourceHashes: { ...control.patchedSources, ...platform?.patchedSources } };
+    const name = join(root, 'manifest.json');
+    const code = `import { readAcceptanceRuntime } from './scripts/acceptance-runtime-pin.mjs';
+      await readAcceptanceRuntime(process.argv[1], process.env.DESKTOP_VERIFY_EXE);`;
+    const probe = (extra: string[] = [], overrides: NodeJS.ProcessEnv = {}) =>
+      spawnSync(process.execPath, ['--input-type=module', '-e', code, root, ...extra], {
+        encoding: 'utf8', windowsHide: true, env: { ...process.env, DESKTOP_VERIFY_RUNTIME: undefined,
+          DESKTOP_VERIFY_EXE: undefined, DESKTOP_ACCEPTANCE_MODE: 'background', ...overrides },
+      });
+    await writeFile(name, JSON.stringify(ordinary));
+    const minimal = probe([], { DESKTOP_RUNTIME_BASELINE: candidateRuntimeBaseline });
+    if (shipping) assert.match(minimal.stderr, rejected, 'A release needs more than commit and capability claims');
+    else assert.equal(minimal.status, 0, minimal.stderr);
+    for (const overlay of [{ patches: [...ordinary.patches, residentRuntimePatchId] }, { patchedSourceHashes: {} },
+      { evaluationOnly: true }, { dailyCandidate: true }, { runtimeCandidate: candidateRuntimeBaseline }, { patchedTree: 'preview' },
+      { releaseRehearsal: true }, { runtimeRelease: shipping ? undefined : 'v030' }]) {
+      await writeFile(name, JSON.stringify({ ...ordinary, ...overlay }));
+      assert.match(probe().stderr, rejected);
+    }
+    const candidate = JSON.parse(await readFile(resolve('../patches/v030-candidate/manifest.json'), 'utf8'));
+    await writeFile(name, JSON.stringify({ commit: candidate.commit, runtimeCandidate: candidateRuntimeBaseline }));
+    assert.match(probe().stderr, rejected);
+    const flag = ['--runtime-candidate'];
+    const exe = { DESKTOP_VERIFY_EXE: join(root, 'fixture.exe') };
+    for (const env of [{}, { ...exe, DESKTOP_ACCEPTANCE_MODE: 'foreground' }, { ...exe, DESKTOP_VERIFY_RUNTIME: root }])
+      assert.match(probe(flag, env).stderr, /packaged background runtime candidate/);
+    if (process.platform === 'win32' && process.arch === 'x64')
+      assert.match(probe(flag, exe).stderr, new RegExp(candidate.tree), 'A commit without the reviewed patched tree is insufficient');
+  } finally { await removeTestProfile(root); }
 });
 
 test('standalone worker helpers for the default runtime use the stable integration manifest', async () => {

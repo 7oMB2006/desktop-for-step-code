@@ -1,0 +1,84 @@
+name: Windows v030 runtime rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      HUSKY: '0'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          architecture: x64
+      - name: Fetch independent pins and replay both patch chains
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          corepack enable
+          node scripts/ci-step-code.mjs all v018 "$env:RUNNER_TEMP/control"
+          node scripts/ci-step-code.mjs all v030-candidate "$env:RUNNER_TEMP/candidate"
+          corepack pnpm --dir "$env:RUNNER_TEMP/control" install --frozen-lockfile --ignore-scripts
+          corepack pnpm --dir "$env:RUNNER_TEMP/control" build:offline
+          corepack pnpm --dir "$env:RUNNER_TEMP/candidate" install --frozen-lockfile --ignore-scripts
+      - name: Build Desktop and check packaging boundaries
+        working-directory: Desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/dfsc-electron-cache
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          corepack pnpm install --frozen-lockfile
+          node ../scripts/ci-electron-prebuild.mjs "$env:electron_config_cache"
+          node node_modules/electron/install.js
+          corepack pnpm typecheck
+          node --import tsx --test tests/runtime-staging.test.ts tests/package-verification.test.ts tests/app-build-info.test.ts tests/startup-main-boundaries.test.ts
+          node scripts/build.mjs
+      - name: Stage the ordinary v018 rollback control
+        working-directory: Desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/rollback"
+          node scripts/stage-runtime.mjs --rollback-v018 "$env:RUNNER_TEMP/control" "$env:RUNNER_TEMP/rollback/runtime"
+      - name: Rebuild and verify the dedicated candidate
+        working-directory: Desktop
+        env:
+          DESKTOP_RUNTIME_BASELINE: v030-candidate
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/stage-runtime.mjs "$env:RUNNER_TEMP/candidate" "$env:RUNNER_TEMP/staged-candidate"
+          corepack pnpm --dir "$env:RUNNER_TEMP/candidate" exec tsgo --noEmit
+      - name: Check all Windows upstream groups and the split Ultra tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test scripts/ci-runtime-upstream.test.mjs scripts/ci-runtime-tasks.test.mjs
+          node scripts/ci-runtime-upstream.mjs "$env:RUNNER_TEMP/candidate" "$env:RUNNER_TEMP/dfsc-upstream"
+      - name: Package, exercise frozen rollback, compare and audit
+        run: |
+          node scripts/ci-runtime-candidate.mjs "$env:RUNNER_TEMP/rollback/runtime" "$env:RUNNER_TEMP/staged-candidate" "$env:RUNNER_TEMP/dfsc-rehearsal"
+      - name: Exercise packaged Hooks and Cron against the same candidate
+        run: node scripts/ci-runtime-probes.mjs "$env:RUNNER_TEMP/dfsc-rehearsal"
+      - name: Exercise dedicated Windows tasks in the packaged candidate
+        env:
+          DESKTOP_ACCEPTANCE_MODE: background
+        run: node scripts/ci-runtime-tasks.mjs --runtime-candidate "$env:RUNNER_TEMP/dfsc-rehearsal/package/win-unpacked" "$env:RUNNER_TEMP/dfsc-tasks"
+      - name: Preserve only the audited summaries and package identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-v030-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/dfsc-upstream/upstream.json
+            ${{ runner.temp }}/dfsc-tasks/tasks.json
+            ${{ runner.temp }}/dfsc-rehearsal/cutover.json
+            ${{ runner.temp }}/dfsc-rehearsal/probes.json
+            ${{ runner.temp }}/dfsc-rehearsal/package-integrity.json

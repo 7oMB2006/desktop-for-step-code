@@ -15,7 +15,7 @@
     "test": "tsx --test tests/*.test.ts",
     "stage:runtime": "node scripts/stage-runtime.mjs",
     "stage:ssh-host": "node scripts/stage-runtime.mjs --ssh-host",
-    "package": "pnpm build && pnpm stage:runtime && electron-builder --win nsis --x64",
+    "package": "pnpm build && pnpm stage:runtime && node scripts/release-runtime.mjs",
     "start": "electron .",
     "package:mac": "pnpm build && pnpm stage:runtime && node scripts/package-macos.mjs"
   },

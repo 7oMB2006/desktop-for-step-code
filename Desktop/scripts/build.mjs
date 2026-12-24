@@ -10,6 +10,7 @@ import './icons.mjs';
 import { buildWorkerAssets } from './build-worker-assets.mjs';
 import './build-playwright-preview.mjs';
 import { buildWebRemote } from './build-web-remote.mjs';
+import { defaultRuntimeBaseline, windowsReleaseBaseline } from './runtime-baseline.mjs';
 const usagePreview = process.env.DESKTOP_USAGE_OVERVIEW_PREVIEW === '1';
 const bundles = {};
 const bundleDir = process.env.DFSC_SSH_BUNDLES;
@@ -31,6 +32,11 @@ if (bundleDir) {
   if (!Object.keys(bundles).length) throw new Error('No SSH host bundles in DFSC_SSH_BUNDLES');
 }
 const define = { DESKTOP_USAGE_OVERVIEW_PREVIEW: JSON.stringify(usagePreview), ...await buildWorkerAssets(), DFSC_SSH_DIGESTS: JSON.stringify(bundles) };
+// The installer builds before staging. Only the Windows CI source build consumes a staged proof.
+if (process.argv.includes('--ci-source') && defaultRuntimeBaseline === windowsReleaseBaseline) {
+  const { checkWindowsRuntime } = await import('./release-runtime.mjs');
+  define.DFSC_WINDOWS_SOURCE_PROOF = JSON.stringify(await checkWindowsRuntime('runtime', defaultRuntimeBaseline));
+}
 await build({ entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tray-preload.ts', 'electron/startup-preload.ts', 'electron/plugin-frontend-preload.ts', 'electron/keyless-fetch.ts', 'electron/macos-update-helper.ts', 'electron/hook-runner-worker.ts', 'electron/hook-local-worker.ts'], outdir: 'dist', outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], sourcemap: true, define });
 await viteBuild({ base: './', define, build: { outDir: 'dist/renderer', emptyOutDir: true, rolldownOptions: { input: ['index.html', 'tray-menu.html', 'startup-logo.html', ...(usagePreview ? ['tests/fixtures/usage-overview.html'] : [])] } } });
 await buildWebRemote();

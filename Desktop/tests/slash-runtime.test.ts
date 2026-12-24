@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
 import { readRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 
 test('pinned slash handlers support read-only commands, cancellable dialogs and normal init delivery', { timeout: 60000 }, async () => {
   const requests: { url?: string; body: any }[] = [];
@@ -43,9 +44,9 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
       ['--include-live-events']);
     const { commands } = await rpc.request('get_commands');
     const manifest = JSON.parse(await readFile(resolve('runtime/manifest.json'), 'utf8'));
-    const { manifest: baseline } = await readRuntimeBaseline();
     const { manifest: v018 } = await readRuntimeBaseline('v018');
     const taskEvaluation = process.env.DFSC_TEST_TASK_OVERLAY === '1';
+    const currentPublic = !taskEvaluation && await usesPublicProtocol();
     if (taskEvaluation) {
       const overlay = JSON.parse(await readFile(resolve('../patches/public-e1f1f19/desktop-tasks.json'), 'utf8'));
       assert.equal(manifest.evaluationOnly, true);
@@ -53,7 +54,7 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
       assert.equal(manifest.patchedTree, overlay.patchedTree);
       assert.equal(manifest.taskOverlaySha256, overlay.patchSha256);
       assert.ok(manifest.patches.includes(overlay.feature));
-    } else assert.equal(manifest.commit, baseline.commit);
+    } else if (!currentPublic) assert.equal(manifest.commit, v018.commit);
     assert.equal(commands.some((command: { name: string }) => command.name === 'usage'), true,
       'Native Usage registration matches the staged baseline; Desktop provides its own Usage mapping');
     for (const name of ['todos', 'workflows', 'cron', 'feedback', 'plugin', 'plan', 'goal', 'ultracode', 'init']) {
@@ -67,7 +68,7 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
     const notifications = (events: any[]) => events.filter(event => event.method === 'notify').map(event => event.message).join('\n');
     assert.match(notifications(await prompt('/todos')), /No tasks tracked/);
     assert.match(notifications(await prompt('/workflows')), /Saved workflows: none/);
-    assert.match(notifications(await prompt('/clm')), taskEvaluation || baseline.commit === v018.commit ? /CLM is off/ : /CLM revision/);
+    assert.match(notifications(await prompt('/clm')), taskEvaluation || currentPublic || manifest.commit === v018.commit ? /CLM is off/ : /CLM revision/);
     assert.match(notifications(await prompt('/cron list')), /No cron jobs/);
     assert.match(notifications(await prompt('/goal status')), /No goal is currently set/);
     assert.match(notifications(await prompt('/ultracode status')), /Ultracode|Ultraloop|Ultra/);

@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, cp, rm, chmod } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 
 test('pinned MCP discovery retains disable through migration, plugin discovery, restart and relocation', {
   timeout: 90000,
@@ -118,8 +119,11 @@ test('first preparation stays usable without a bundle and retries after a valid 
     const state = await worker.request('get_state', {}, 60000);
     assert.equal(state.messageCount, 0, 'Missing StepPage must not block the rest of the runtime');
     const first = await worker.request('get_desktop_summary');
-    assert.deepEqual(first.mcp.filter((s: { name: string }) => s.name.includes('steppage')),
-      [{ name: 'steppage__steppage', status: 'failed', toolCount: 0 }]);
+    const failed = first.mcp.filter((s: { name: string }) => s.name.includes('steppage'));
+    const diagnostic = await usesPublicProtocol();
+    if (diagnostic) assert.match(failed[0]?.error, /StepPage is not ready: .*retry on the next launch/u);
+    assert.deepEqual(failed, [{ name: 'steppage__steppage', status: 'failed', toolCount: 0,
+      ...(diagnostic ? { error: failed[0].error } : {}) }]);
     await worker.stop();
     await cp(new URL('./fixtures/steppage-mcp-server.mjs', import.meta.url), bundle);
     await admin.request('reconcile_steppage', { bundlePath: bundle });

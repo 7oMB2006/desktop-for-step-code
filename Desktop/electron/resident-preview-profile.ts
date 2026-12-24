@@ -15,20 +15,24 @@ function physicalLocation(path: string): string {
   }
 }
 
-export function residentPreviewProfile(requested: string | undefined, protectedRoots: readonly string[]) {
+export function residentPreviewProfile(requested: string | undefined, protectedRoots: readonly string[],
+  { allowParentAlias = false } = {}) {
   if (!requested || !isAbsolute(requested))
     throw new Error('Pass an absolute, separate test profile for the resident execution preview');
+  let check = 'profile root';
   try {
     const path = resolve(requested);
     const root = realpathSync.native(path);
     const info = lstatSync(path);
-    if (!info.isDirectory() || info.isSymbolicLink() || relative(path, root)) throw new Error();
+    if (!info.isDirectory() || info.isSymbolicLink() || !allowParentAlias && relative(path, root)) throw new Error();
+    check = 'protected roots';
     for (const protectedRoot of protectedRoots) {
       const canonical = physicalLocation(protectedRoot);
       if (contains(canonical, root) || contains(root, canonical)) throw new Error();
     }
     // Check every existing entry before starting Electron services or deriving Step paths.
     // Dirent and native resolution also catch junctions that lstat alone can miss.
+    check = 'profile contents';
     const pending = [root];
     for (let directory = pending.pop(); directory; directory = pending.pop()) {
       for (const child of readdirSync(directory, { withFileTypes: true })) {
@@ -41,6 +45,6 @@ export function residentPreviewProfile(requested: string | undefined, protectedR
     }
     return root;
   } catch {
-    throw new Error('Resident execution preview requires an existing, separate test profile directory without links');
+    throw new Error(`Resident execution preview requires an existing, separate test profile directory without links (${check})`);
   }
 }

@@ -20,6 +20,8 @@ export function marketplaceEnvironments(environment, scratch, platform, loginHom
   Object.assign(isolated, { HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch });
   const git = { ...isolated, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(scratch, 'gitconfig'), GIT_ATTR_NOSYSTEM: '1',
     GIT_ALLOW_PROTOCOL: 'https', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', NETRC: join(scratch, '.netrc') };
+  if (platform === 'win32') return { git, verifier: { ...isolated,
+    APPDATA: join(scratch, 'AppData', 'Roaming'), LOCALAPPDATA: join(scratch, 'AppData', 'Local') } };
   if (platform !== 'darwin') return { git, verifier: isolated };
   // Electron's login Keychain can block startup before the first window if its
   // outer HOME is synthetic. The pinned fixture still isolates userData and its
@@ -57,6 +59,10 @@ async function run() {
   try {
     const checkout = join(scratch, 'market');
     const { git: gitEnvironment, verifier: verifierEnvironment } = marketplaceEnvironments(process.env, scratch, platform);
+    if (platform === 'win32') {
+      await Promise.all([verifierEnvironment.APPDATA, verifierEnvironment.LOCALAPPDATA]
+        .map(directory => mkdir(directory, { recursive: true })));
+    }
     const git = (cwd, ...args) => execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
       cwd: scratch, env: gitEnvironment, encoding: 'utf8', timeout: 120000,
     }).trim();

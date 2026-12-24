@@ -6,6 +6,9 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { prepareSessionFixture, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { usesPublicRuntime } from './acceptance-runtime-pin.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 assert.equal(process.platform, 'win32', 'This acceptance requires real Windows');
 const scratch = await mkdtemp(join(tmpdir(), 'desktop-windows-commands-'));
@@ -126,7 +129,7 @@ for (const mode of ['default', 'path-install', 'explicit', 'missing-explicit', '
   const progress = label => { phase = label; console.log(`[windows-commands] ${mode}: ${label}`); };
   try {
     progress('Electron launch');
-    app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
+    app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE
       ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
     app.process().once('exit', (code, signal) =>
       console.log(`[windows-commands] ${mode}: Electron exited code=${code} signal=${signal} phase=${phase}`));
@@ -142,11 +145,14 @@ for (const mode of ['default', 'path-install', 'explicit', 'missing-explicit', '
     }
     const page = await app.firstWindow();
     await app.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows()[0]; win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive();
+      if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+        const win = BrowserWindow.getAllWindows()[0]; win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive();
+      }
     });
     progress('session readiness');
     await prepareSessionFixture(page);
     await waitForSessionFixtureTools(page);
+    const managedBackgroundCommands = await usesPublicRuntime(page);
     progress('prompt submission');
     const snap = await page.evaluate(() => window.desktop.snapshot());
     await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'WINDOWS_COMMAND_PROBE' }, runtimeId), snap.runtimeId);
@@ -192,7 +198,13 @@ for (const mode of ['default', 'path-install', 'explicit', 'missing-explicit', '
       assert.ok(details.pid > 0 && isAbsolute(details.logPath));
       const location = relative(await realpath(profile), await realpath(details.logPath));
       assert.ok(location && !location.startsWith('..') && !isAbsolute(location), 'Background log belongs to the isolated profile');
-      assert.match(text(results[2].content), /MSYS_NO_PATHCONV=1 taskkill \/F \/T \/PID/);
+      const backgroundReply = text(results[2].content);
+      if (managedBackgroundCommands) {
+        assert.match(backgroundReply, /You are notified when it exits/);
+        assert.doesNotMatch(backgroundReply, /\btaskkill\b/i, 'Owned Windows jobs must not advertise raw PID termination');
+      } else {
+        assert.ok(backgroundReply.includes(`MSYS_NO_PATHCONV=1 taskkill /F /T /PID ${details.pid}`));
+      }
       for (const marker of ['BACKGROUND_STARTED', 'BACKGROUND_STDERR', 'BACKGROUND_DONE'])
         assert.ok(text(results[3].content).includes(marker), `read_file and actor receive ${marker}`);
       assert.ok(received.at(-1).at(-1).includes('BACKGROUND_DONE'), 'Background log reaches the model through real RPC');
@@ -206,7 +218,7 @@ for (const mode of ['default', 'path-install', 'explicit', 'missing-explicit', '
     if (app) {
       progress('Electron cleanup');
       await app.evaluate(({ BrowserWindow }) => { for (const win of BrowserWindow.getAllWindows()) win.destroy(); }).catch(() => {});
-      await app.close();
+      await closeDesktopFixtureAndWait(app);
     }
     server.closeAllConnections();
     await new Promise(done => server.close(done));

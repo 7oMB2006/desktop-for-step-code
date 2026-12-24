@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright';
 import { mkdtemp } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { settleLayout } from './settle-layout.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -81,13 +82,16 @@ const until = async predicate => {
 };
 const mark = value => { phase = value; console.log(`Optional MCP loop: ${value}`); };
 try {
-  app = await electron.launch({ ...(executablePath ? { executablePath, args: [] }
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath, args: [] }
     : { args: [process.env.DESKTOP_VERIFY_ENTRY ?? executionRoot] }), cwd: executionRoot, env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1440, 960);
   });
   await page.waitForFunction(() => Boolean(window.desktop?.snapshot));
   const ipc = (method, input) => page.evaluate(({ method, input }) =>

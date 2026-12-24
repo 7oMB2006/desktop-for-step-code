@@ -16,10 +16,12 @@ const sse = (events, named = false) => new Response(events.map(event =>
 { headers: { 'content-type': 'text/event-stream' } });
 
 test('OpenAI Responses runtime uses the public API host and a Bearer key', async () => {
-  const { stream } = await load('openai-responses');
+  const { streamSimple } = await load('openai-responses');
   const sent = [];
-  const message = await stream(model('openai-responses', 'https://api.openai.com/v1'), { messages: [user] }, {
-    ...options, fetch: async (url, request) => {
+  const target = { ...model('openai-responses', 'https://api.openai.com/v1'), reasoning: true,
+    thinkingLevelMap: { ultra: 'fixture-effort' } };
+  const message = await streamSimple(target, { messages: [user] }, {
+    ...options, reasoning: 'ultra', fetch: async (url, request) => {
       sent.push([String(url), new Headers(request.headers).get('authorization'), JSON.parse(request.body)]);
       return sse([
         { type: 'response.created', response: { id: 'resp_fixture' } },
@@ -33,6 +35,7 @@ test('OpenAI Responses runtime uses the public API host and a Bearer key', async
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0].slice(0, 2), ['https://api.openai.com/v1/responses', 'Bearer fixture-key']);
   assert.equal(sent[0][2].store, false);
+  assert.equal(sent[0][2].reasoning.effort, 'fixture-effort');
   assert.equal(message.stopReason, 'stop', message.errorMessage);
   assert.equal(message.content[0].text, 'OK');
 });
@@ -62,7 +65,7 @@ test('Anthropic Messages runtime appends v1 once and uses x-api-key', async () =
 test('Gemini preserves the parallel tool batch and the opaque signature across tool steps', async () => {
   const { stream } = await load('openai-completions');
   const origin = 'https://generativelanguage.googleapis.com/v1beta/openai';
-  const gemini = model('openai-completions', origin);
+  const gemini = { ...model('openai-completions', origin), reasoning: true };
   const signature = 'YV9maXh0dXJlLXNpZ25hdHVyZQ==';
   const extra_content = { google: { thought_signature: signature } };
   const tools = ['get_first', 'get_second'].map(name => ({
@@ -80,7 +83,7 @@ test('Gemini preserves the parallel tool batch and the opaque signature across t
   const toolStream = [chunk({ tool_calls: calls }), chunk({}, 'stop')];
   const replyStream = [chunk({ content: 'OK' }), chunk({}, 'stop')];
   const run = async (target, history, events) => await stream(target, history, {
-    ...options, fetch: async (url, request) => {
+    ...options, sessionId: 'fixture-session', cacheRetention: 'long', fetch: async (url, request) => {
       sent.push({ url: String(url), auth: new Headers(request.headers).get('authorization'), body: JSON.parse(request.body) });
       return sse(events);
     },
@@ -100,6 +103,7 @@ test('Gemini preserves the parallel tool batch and the opaque signature across t
   const request = sent[1].body;
   assert.equal(request.max_tokens, 512);
   assert.ok(!('store' in request));
+  assert.ok(!('prompt_cache_key' in request) && !('prompt_cache_retention' in request));
   assert.equal(request.messages[0].role, 'system');
   assert.ok(request.tools.every(tool => !('strict' in tool.function)));
   const assistant = request.messages.find(message => message.role === 'assistant');
@@ -109,9 +113,11 @@ test('Gemini preserves the parallel tool batch and the opaque signature across t
   assert.equal(assistant.tool_calls[1].extra_content, undefined);
   assert.deepEqual(toolMessages.map(message => message.tool_call_id), ['call_one', 'call_two']);
 
-  // Neither a different model nor a lookalike host inherits Gemini's signatures.
+  // Model, connection and endpoint must all match before replaying a signature.
   const otherModel = await run({ ...gemini, id: 'fixture-other-model' }, history, replyStream);
   assert.equal(otherModel.stopReason, 'stop', otherModel.errorMessage);
+  const otherProvider = await run({ ...gemini, provider: 'fixture-other-provider' }, history, replyStream);
+  assert.equal(otherProvider.stopReason, 'stop', otherProvider.errorMessage);
   const lookalike = { ...gemini, baseUrl: 'https://generativelanguage.googleapis.com.example.test/v1beta/openai' };
   const otherHost = await run(lookalike, history, toolStream);
   assert.equal(otherHost.stopReason, 'stop', otherHost.errorMessage);

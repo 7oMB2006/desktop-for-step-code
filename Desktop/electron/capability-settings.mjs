@@ -363,7 +363,7 @@ export function createCapabilitySettings(upstream, options) {
   }
   async function installed() {
     await plainPath(pluginsDir);
-    const list = await upstream.listInstalledStepPlugins({ userDir: pluginsDir });
+    const list = await upstream.listInstalledStepPlugins({ userDir: pluginsDir, config: await readConfig(join(root, 'config.toml')) });
     for (const plugin of list.plugins) {
       await plainPath(plugin.rootPath, pluginsDir);
       await plainPath(join(plugin.rootPath, 'step.plugin.json'), pluginsDir);
@@ -629,7 +629,9 @@ export function createCapabilitySettings(upstream, options) {
     return skills;
   }
   async function pluginSkillEntries(plugins = [], verify = false) {
-    const discovered = await upstream.discoverStepPluginResourcePaths({ userDir: pluginsDir });
+    const discovered = await upstream.discoverStepPluginResourcePaths({
+      userDir: pluginsDir, config: await readConfig(join(root, 'config.toml')),
+    });
     const skills = [];
     for (const path of discovered.skillPaths) {
       try {

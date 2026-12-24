@@ -3,7 +3,7 @@ import { WorkspaceDirectoryError } from '../src/workspace-directory-error';
 import { statusAccount } from './status-account';
 import { statusBuild } from './session-status';
 import { defaultFeedbackPath, feedbackDirectory, FeedbackPreview, feedbackReport, feedbackTurnKeys, listFeedbackTurns, prepareFeedbackDirectory } from './feedback-export';
-import { bundledStepCode } from './app-build-info';
+import { bundledStepCode, isDedicatedRuntimeCandidate, isWindowsRuntimeRelease } from './app-build-info';
 import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification, safeStorage } from 'electron';
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -292,6 +292,53 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+const evaluationHash = packageMetadata.dfscRuntimeEvaluation;
+declare const DFSC_WINDOWS_RELEASE_BASELINE: string;
+declare const DFSC_WINDOWS_SOURCE_PROOF: { baseline: string; manifestSha256: string; entrySha256: string; devUrl?: string };
+const dedicatedCandidate = packageMetadata.dfscRuntimeCandidate !== undefined;
+const sourceRelease = !app.isPackaged && typeof DFSC_WINDOWS_SOURCE_PROOF !== 'undefined';
+const releaseBound = sourceRelease || packageMetadata.dfscRuntimeRelease !== undefined;
+const runtimeProof = sourceRelease ? DFSC_WINDOWS_SOURCE_PROOF
+  : releaseBound ? packageMetadata.dfscRuntimeRelease : packageMetadata.dfscRuntimeCandidate;
+const releaseRehearsal = releaseBound && runtimeProof?.rehearsal === true;
+const developmentSource = sourceRelease && DFSC_WINDOWS_SOURCE_PROOF.devUrl !== undefined;
+if (sourceRelease && (releaseRehearsal || (developmentSource
+  ? acceptanceMode !== 'gui' || process.env.DESKTOP_TEST_USER_DATA !== undefined
+    || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(DFSC_WINDOWS_SOURCE_PROOF.devUrl!)
+    || process.env.DESKTOP_DEV_URL !== DFSC_WINDOWS_SOURCE_PROOF.devUrl
+  : process.env.DESKTOP_DEV_URL !== undefined || !backgroundAcceptance && acceptanceMode !== 'isolated-ci')))
+  refuseResidentPackage('Source runtime release requires the matching development server or isolated Windows acceptance');
+// The older public-image carrier uses patchedTree and its own preview metadata.
+if (evaluationHash === undefined && !dedicatedCandidate && !releaseBound && (runtimeSetup.manifest?.tree !== undefined
+    || runtimeSetup.manifest?.evaluationOnly === true && !runtimeSetup.manifest.patchedTree && !taskPreview))
+  refuseResidentPackage('Runtime evaluation is missing its package binding');
+if (releaseBound || dedicatedCandidate || runtimeSetup.manifest?.runtimeCandidate !== undefined
+    || runtimeSetup.manifest?.runtimeRelease !== undefined || runtimeSetup.manifest?.releaseRehearsal !== undefined) {
+  const staged = runtimeSetup.manifest;
+  // Packaging a rehearsal cannot promote it: the installed route also requires a matching build-time default.
+  const admitted = releaseBound
+    ? !dedicatedCandidate && isWindowsRuntimeRelease(staged) && runtimeProof?.baseline === staged.runtimeRelease
+      && (releaseRehearsal ? backgroundAcceptance && staged.releaseRehearsal === true
+        : runtimeProof.rehearsal === undefined && staged.releaseRehearsal === undefined
+          && typeof DFSC_WINDOWS_RELEASE_BASELINE !== 'undefined' && DFSC_WINDOWS_RELEASE_BASELINE === staged.runtimeRelease)
+    : backgroundAcceptance && isDedicatedRuntimeCandidate(staged);
+  if (!admitted || process.platform !== 'win32' || process.arch !== 'x64'
+      || packagedResidentPreview || taskPreview || residentPatch || process.env.DFSC_RESIDENT_EXECUTOR === '1'
+      || evaluationHash !== undefined || packageMetadata.dfscResidentCandidate !== undefined
+      || staged.platform !== 'win32' || staged.arch !== 'x64'
+      || !runtimeProof || runtimeProof.manifestSha256 !== runtimeSetup.sha256 || staged.entry !== 'step/dist/bundle/step.js'
+      || !matchesResidentAsset(join(runtimeRoot, staged.entry), runtimeProof.entrySha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'node/node.exe'), staged.nodeSha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'windows-resident-job.exe'), staged.windowsResidentJobSha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'windows-task-resources.exe'), staged.taskResourceHelperSha256))
+    refuseResidentPackage(releaseBound ? 'Runtime release requires its matching dedicated Windows package'
+      : 'Runtime candidate requires its matching dedicated Windows background package');
+}
+if (evaluationHash !== undefined && (!backgroundAcceptance || !packagedResidentPreview || taskPreview
+    || process.platform !== 'win32' || process.arch !== 'x64' || !residentPatch
+    || packageMetadata.dfscResidentCandidate !== undefined || runtimeSetup.manifest?.evaluationOnly !== true
+    || evaluationHash !== runtimeSetup.sha256))
+  refuseResidentPackage('Runtime evaluation requires its matching isolated Windows background package');
 let moveRecoveryBlocked = false;
 if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
     || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
@@ -322,8 +369,9 @@ if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
 if (sshPreview && (process.platform !== 'win32' || residentDaily || residentPreview || residentRequested))
   refuseResidentPackage('The SSH preview requires a non-resident Windows runtime');
-const isolatedPreview = residentPreview || residentRequested || sshPreview;
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
+const isolatedPreview = residentPreview || residentRequested || sshPreview || dedicatedCandidate || releaseRehearsal || sourceRelease
+  || releaseBound && requestedProfile !== undefined;
 const workerEndpoint = process.platform === 'win32' ? process.env.DFSC_WORKER_BACKGROUND : undefined;
 delete process.env.DFSC_WORKER_BACKGROUND;
 let workerOnly = workerEndpoint !== undefined;
@@ -334,12 +382,13 @@ const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    const automatic = (taskPreview || sshPreview) && requestedProfile === undefined;
-    const profile = automatic ? join(app.getPath('appData'), sshPreview ? 'DFSC SSH Preview Data' : 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+    const automatic = (taskPreview || developmentSource || sshPreview) && requestedProfile === undefined;
+    const profile = automatic ? join(app.getPath('appData'),
+      sshPreview ? 'DFSC SSH Preview Data' : developmentSource ? 'DFSC Windows Development Data' : 'DFSC Runtime Tasks Preview Data') : requestedProfile;
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
     return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
-    ]);
+    ], { allowParentAlias: releaseBound && !releaseRehearsal && !developmentSource });
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
@@ -425,7 +474,7 @@ const deviceStorage = new DeviceStorage({
   runtimeRoot,
   browserCache: profile => session.fromPartition(partitions[profile]),
 });
-const installer = new UpdateInstaller(updateVersion, !sshPreview && !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
+const installer = new UpdateInstaller(updateVersion, !isolatedPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
   () => process.platform === 'darwin' ? new MacUpdateDriver(updateRoot, { resources: process.resourcesPath, target: macAppTarget(),
@@ -1377,6 +1426,11 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
 }, residentDaily || residentRequested ? receive => residentRuntime?.create(receive)
   ?? new RpcProcess(receive, 256 * 1024 * 1024, true) : undefined, {
+  windowsJobVerifier: releaseBound || dedicatedCandidate ? () => {
+    const path = join(runtimeRoot, 'windows-hook-job.exe');
+    if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('capability:release-unconfirmed');
+    return path;
+  } : undefined,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
@@ -1506,8 +1560,11 @@ const notifications = new DesktopNotifications({
   workers: () => runtimes.workers,
   foreground: isForegroundSession,
   create: options => {
-    // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
-    if (backgroundAcceptance || isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
+    // Probing Windows toasts registers shell state. Only hosted source CI exercises
+    // it from an isolated profile, using the isolated shell identity above.
+    const hostedSourceAcceptance = sourceRelease && acceptanceMode === 'isolated-ci';
+    if (backgroundAcceptance || (isolatedWindowsShell && !hostedSourceAcceptance) || residentDaily
+      || !Notification.isSupported()) return undefined;
     return new Notification(process.platform === 'win32' ? options : {
       ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
     });
@@ -2364,6 +2421,7 @@ const webRemote = new WebRemoteServer({
       const current = () => webAvailable() && webWorker(id, cwd) === worker && worker.rpc === rpc
         && !worker.mobileProposal && !worker.remoteAttached && !externallyOwned(worker);
       const canStop = () => current() && worker.runActive && worker.webTurn && !worker.stopping
+        && !hasBackgroundWork(worker) && ![...worker.pendingUI.values()].some(request => request.method === 'editor')
         && !worker.queued && !worker.mutating && !worker.state?.isCompacting && !worker.state?.pendingMessageCount
         && worker.launch?.goal?.status !== 'active' && !worker.launch?.ultracode && !worker.launch?.ultracodeTurn
         && !['pending', 'reviewing'].includes(worker.launch?.review?.status ?? '');
@@ -7826,7 +7884,7 @@ else app.whenReady().then(async () => {
     const desktopBundle = (await stepPage.snapshot()).installed;
     const rejectedBundlePath = !desktopBundle && existsSync(stepPage.bundlePath) ? stepPage.bundlePath : undefined;
     const steppageBundle = process.env.DESKTOP_STEPPAGE_BUNDLE?.trim()
-      || (residentPreview || sshPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
+      || (isolatedPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
         ? stepPage.bundlePath : join(homedir(), '.steppage-mcp', 'bin', 'steppage-mcp.mjs'));
     await admin.request('reconcile_steppage', { bundlePath: steppageBundle, rejectedBundlePath,
       ...(steppageBundle === stepPage.bundlePath ? { homePath: stepPage.homePath } : {}) });
@@ -8584,7 +8642,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !sshPreview && !residentPreview && !residentDaily) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !isolatedPreview && !residentDaily) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();

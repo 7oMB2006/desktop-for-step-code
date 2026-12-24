@@ -24,7 +24,7 @@ jobs:
   acceptance:
     name: Build and acceptance
     runs-on: windows-2025
-    timeout-minutes: ${{ inputs.group == 'runtime' && 60 || 45 }}
+    timeout-minutes: ${{ inputs.group == 'runtime' && 75 || inputs.group == 'sessions' && 45 || 60 }}
     outputs:
       group: ${{ steps.acceptance.outputs.group }}
       complete: ${{ steps.acceptance.outputs.complete }}
@@ -43,12 +43,15 @@ jobs:
           # Includes the Windows TCP-connect crash fix (nodejs/node#63620).
           node-version: 24.16.0
 
+      - name: Enable pnpm for nested upstream build scripts
+        run: corepack enable pnpm
+
       - name: Validate acceptance group
         id: validate
         env:
           CI_WINDOWS_GROUP: ${{ inputs.group }}
         run: |
-          node --test scripts/ci-windows.test.mjs scripts/windows-ci-summary.test.mjs scripts/ci-protocol.test.mjs
+          node --test scripts/ci-windows.test.mjs scripts/windows-ci-summary.test.mjs scripts/ci-protocol.test.mjs scripts/ci-runtime-upstream.test.mjs scripts/ci-runtime-tasks.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Windows acceptance runner tests failed' }
           node scripts/ci-windows.mjs --list
           if ($LASTEXITCODE -ne 0) { throw 'Invalid Windows acceptance group' }
@@ -101,10 +104,7 @@ jobs:
       - name: Upstream Plan integration tests
         id: upstream_plan
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/step-plan-extension.test.ts test/plan-mode-extension.test.ts test/plan-mode-utils.test.ts test/plan-review-dialog.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream Plan integration tests failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_plan
 
       - name: Install startup preview browser
         id: preview_browser
@@ -118,62 +118,42 @@ jobs:
       - name: Upstream Windows shell and Ultracode tests
         id: upstream_shell
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/shell-discovery.test.ts test/resolve-config-value.test.ts test/workflow-ultraloop-opt-in.test.ts test/suite/ultracode-discovery.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream Windows shell and Ultracode tests failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_shell
 
       - name: Upstream command and usage compatibility tests
         id: upstream_compatibility
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/step-then-run-command-parity.test.ts test/step-permissions.test.ts test/step-extension.test.ts test/suite/agent-session-prompt.test.ts test/shell-process-tree.test.ts test/step-subagent-events.test.ts test/desktop-background-replies.test.ts test/subagent-exit-drain.test.ts test/step-usage-lifecycle.test.ts test/step-cron.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream command and usage compatibility tests failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_compatibility
 
       - name: Upstream automatic CLM tests
         id: upstream_clm
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/auto-clm-runtime.test.ts test/context-projection.test.ts test/suite/agent-session-auto-clm.test.ts test/suite/agent-session-clm-completion.test.ts test/agent-session-stats.test.ts test/session-import.test.ts test/session-manager/build-context.test.ts test/compaction-serialization.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream automatic CLM tests failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_clm
 
       - name: Native desktop runtime regressions
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/desktop-plugin-host.test.ts src/step/mcp.test.ts test/desktop-ultra.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Native desktop runtime regressions failed' }
+        id: native
+        run: node scripts/ci-runtime-upstream.mjs --ci native
 
       - name: Upstream Workflow stability tests
         id: upstream_workflow
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/workflow-runtime.test.ts test/workflow-extension.test.ts test/workflow-agent-runner.test.ts test/workflow-vm.test.ts test/workflow-registration.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream Workflow stability tests failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_workflow
 
       - name: Upstream v0.1.6 boundary regressions
         id: upstream_v016
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/subagent-lane-notifications.test.ts test/subagent-background-tui.test.ts test/step-search-web.test.ts test/suite/regressions/plan-mode-prompt-cache-prefix.test.ts test/suite/regressions/6647-compaction-retries-transient-stream-drop.test.ts test/suite/regressions/subagent-lane-progress-backlog.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream v0.1.6 boundary regressions failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_v016
 
       - name: Upstream v0.1.7 safety and context regressions
         id: upstream_v017
         if: inputs.group == 'runtime'
-        working-directory: Step-Code/packages/coding-agent
-        run: |
-          corepack pnpm exec vitest run test/suite/plan-approval-gate.test.ts test/suite/plan-barrier.test.ts test/suite/plan-storage.test.ts test/plan-handoff.test.ts test/extension-plan-review-surface.test.ts test/step-plan-mode-prompt.test.ts test/compaction-trigger-policy.test.ts test/suite/agent-session-compaction-trigger.test.ts test/suite/incomplete-turn-recovery.test.ts test/command-outcome.test.ts test/compaction-summary-reasoning.test.ts test/compaction.test.ts test/branch-summary-extensions.test.ts test/suite/regressions/find-removed-host-cwd.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream v0.1.7 safety and context regressions failed' }
+        run: node scripts/ci-runtime-upstream.mjs --ci upstream_v017
 
       - name: Runtime staging
         id: runtime_stage
         working-directory: Desktop
         run: |
-          corepack pnpm stage:runtime
+          corepack pnpm stage:runtime --ci-default
           if ($LASTEXITCODE -ne 0) { throw 'Runtime staging failed' }
 
       - name: Typecheck
@@ -191,6 +171,8 @@ jobs:
         run: |
           node ../scripts/ci-protocol.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Protocol tests failed' }
+          node ../scripts/ci-runtime-tasks.mjs --ci
+          if ($LASTEXITCODE -ne 0) { throw 'Windows runtime task gate failed' }
 
       - name: Seal shared check outcomes
         id: shared
@@ -214,7 +196,7 @@ jobs:
         id: desktop_build
         working-directory: Desktop
         run: |
-          corepack pnpm build
+          corepack pnpm build --ci-source
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
 
       - name: Browser motion regressions
@@ -236,10 +218,8 @@ jobs:
           $upstream = Join-Path $scratch 'dfsc-cold-resident-upstream'
           $env:DESKTOP_VERIFY_RUNTIME = Join-Path $scratch 'dfsc-cold-resident-runtime'
           $package = Join-Path $scratch 'dfsc-cold-resident-package'
-          git -C Step-Code worktree add --detach $upstream HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Resident checkout failed' }
-          node scripts/apply-step-code-desktop-patch.mjs $upstream patches/v018/step-code-desktop-resident.patch
-          if ($LASTEXITCODE -ne 0) { throw 'Resident overlay failed' }
+          node scripts/ci-step-code.mjs all v018-resident $upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned resident checkout or overlay failed' }
           Push-Location $upstream
           try {
             corepack pnpm install --frozen-lockfile
@@ -286,6 +266,7 @@ jobs:
               "upstream_patch": "${{ steps.upstream_patch.outcome }}",
               "native_prebuild": "${{ steps.native_prebuild.outcome }}",
               "upstream_build": "${{ steps.upstream_build.outcome }}",
+              "native": "${{ steps.native.outcome }}",
               "desktop_install": "${{ steps.desktop_install.outcome }}",
               "upstream_plan": "${{ steps.upstream_plan.outcome }}",
               "preview_browser": "${{ steps.preview_browser.outcome }}",
@@ -315,6 +296,9 @@ jobs:
           path: |
             Desktop/test-results/ci-${{ inputs.group }}.json
             Desktop/test-results/ci-windows-${{ inputs.group }}-summary.md
+            Desktop/test-results/upstream/*/upstream.json
+            Desktop/test-results/runtime-tasks/tasks.json
+            Desktop/test-results/runtime-tasks/*.tap
             Desktop/test-results/cold-submission/results.json
             Desktop/test-results/resident-session-isolation/result.json
           if-no-files-found: ignore

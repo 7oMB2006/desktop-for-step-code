@@ -1,0 +1,2404 @@
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index b7a6fd9b8e04637de3d8c8fbc174896c46a38908..b9595d2d6b4a5fbd1faca5a1ff7e3e566e3ef55a 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -58,6 +58,7 @@ Features connect through existing extension and session-event interfaces. Reuse
+ ## Boundaries and invariants
+ 
+ - The Desktop candidate's Resident endpoint owns one session, never process stdin, signals or exit. Preserve its immutable binding, per-session MCP and approval routing, and require native Job retirement before releasing a writer claim.
++- Desktop task actions require live session, endpoint generation and registration identity; never stop by a caller-supplied PID. Desktop durable Cron additionally requires trust, a matching session file and revision checks under the store lock. Leave unowned rows untouched.
+ - A resident child owns a different manager, history and Job. Keep Workflow mounts on that manager, and require the parent's active Desktop ticket for interactive approvals. Never fall back to a generic confirmation when a Desktop binding is missing or expired.
+ 
+ - Do not turn app hooks into reverse dependencies on the CLI.
+diff --git a/packages/coding-agent/docs/rpc.md b/packages/coding-agent/docs/rpc.md
+index f5912a4c7910de98e6febefe531d3cb2f50a768a..f94b627aad57a589cb41a0912e80cdb9b9265155 100644
+--- a/packages/coding-agent/docs/rpc.md
++++ b/packages/coding-agent/docs/rpc.md
+@@ -39,6 +39,18 @@ also stop current resident children. `desktop_subagents` is scoped by
+ and `reply` additionally requires `prompt` and a unique `requestId`.
+ Do not retry an uncertain delivery with a new identity.
+ 
++Desktop `get_state.desktopBackgroundCommands` reports a versioned count.
++`get_desktop_tasks` requires `sessionId` and returns `hostId` and opaque task IDs.
++`desktop_task_action` takes all three identities (`sessionId`, `hostId`, `taskId`)
++and `action`: `logs` returns lifecycle events only; `stop` requires a verified
++Windows Job. Optional memory, CPU and ports describe live samples, not totals.
++
++With `DESKTOP_CRON_STATE=1`, `desktop_cron` requires `sessionId` and an action
++(`list`, `create`, `update`, `delete`). Use `jobId` and the last returned
++`revision` as `expected` for updates and deletes. `desktop_cron_resume` accepts
++`sessionId`, the reviewed `revisions` and an optional `before` deadline.
++See [scheduled execution](scheduled-execution.md) for recovery boundaries.
++
+ - **Commands**: JSON objects sent to stdin, one per line
+ - **Responses**: JSON objects with `type: "response"` indicating command success/failure
+ - **Events**: Agent events streamed to stdout as JSON lines
+diff --git a/packages/coding-agent/docs/scheduled-execution.md b/packages/coding-agent/docs/scheduled-execution.md
+index 544f99c42a346a84f0b2b7f115a734da79c4ee30..c977afe8e649dba988c74010ab9d1132cf4f0524 100644
+--- a/packages/coding-agent/docs/scheduled-execution.md
++++ b/packages/coding-agent/docs/scheduled-execution.md
+@@ -1,5 +1,13 @@
+ # Scheduled-task execution
+ 
++In the Desktop candidate, durable jobs belong to a trusted project and an exact
++session ID and file. Creating the first durable job saves the session header.
++Legacy unbound jobs and rows with `desktopPausedAt` are not adopted on open.
++`DESKTOP_CRON_RECOVERY=1` on a Desktop Cron host keeps delivery blocked until
++the host verifies the current set of durable revisions and execution admission.
++Approval is for that recovery only. Untrusted projects can use temporary jobs
++without opening their durable store.
++
+ A fired scheduled task is one execution of an existing task, not a request to
+ schedule it again. `createStepCronExtension` delivers every job it fires this
+ way, and embedding hosts that admit saved tasks themselves use the same pieces:
+diff --git a/packages/coding-agent/src/features/step-cron.ts b/packages/coding-agent/src/features/step-cron.ts
+index 87b9306800de2fd3d84ad01ae4d4ec18daf0f428..c4aeed4ac982b65c30f22d1c738d587432fede33 100644
+--- a/packages/coding-agent/src/features/step-cron.ts
++++ b/packages/coding-agent/src/features/step-cron.ts
+@@ -16,12 +16,14 @@ import {
+ import path from "node:path";
+ import type { AgentMessage, AgentToolResult } from "@step-harness/agent-core";
+ import { type Static, Type } from "typebox";
++import { acquireExecutionAdmission } from "../core/execution-admission.ts";
+ import type {
+ 	ExtensionAPI,
+ 	ExtensionCommandContext,
+ 	ExtensionContext,
+ 	ExtensionFactory,
+ } from "../core/extensions/types.ts";
++import { SessionManager } from "../core/session-manager.ts";
+ import type { StepPermissionMode } from "../step/permissions.ts";
+ import type { StepTelemetryProperties, StepTelemetryReporter } from "../step/telemetry.ts";
+ import { CronExecutionScope, renderCronExecution } from "./cron-execution.ts";
+@@ -155,6 +157,8 @@ export interface CronCreateOptions {
+ 	workspace?: string;
+ 	sessionId?: string;
+ 	sessionFile?: string;
++	/** Establish a recoverable owner before committing a durable job. */
++	persistOwner?: () => void;
+ 	sessionCreated?: boolean;
+ 	title?: string;
+ 	status?: CronJobStatus;
+@@ -198,6 +202,83 @@ export interface CronCreateResult {
+ 	nextFireAt: number;
+ }
+ 
++interface DesktopCronCreate {
++	cron: string;
++	prompt: string;
++	recurring: boolean;
++	durable: boolean;
++	intervalHours?: number;
++	runAt?: number;
++}
++
++interface DesktopCronChanges {
++	cron?: string;
++	prompt?: string;
++	paused?: boolean;
++}
++
++interface DesktopCronHost {
++	list(): CronJob[];
++	create(input: DesktopCronCreate): CronJob;
++	update(id: string, expected: string, changes: DesktopCronChanges): CronJob;
++	delete(id: string, expected: string): boolean;
++	resume(before: number | undefined, revisions: readonly string[]): void;
++}
++
++const desktopCronHosts = new Map<string, DesktopCronHost>();
++
++function desktopCronHost(sessionId: string): DesktopCronHost {
++	const host = process.env.DESKTOP_CRON_STATE === "1" && desktopCronHosts.get(sessionId);
++	if (!host) throw new Error("Desktop Cron management is unavailable for this session");
++	return host;
++}
++
++/** An opaque compare-and-swap token for the exact job published by a management host. */
++export function desktopCronJobRevision(job: CronJob): string {
++	return createHash("sha256")
++		.update(
++			JSON.stringify(
++				Object.entries(job)
++					.filter(([, value]) => value !== undefined)
++					.sort(([a], [b]) => a.localeCompare(b)),
++			),
++		)
++		.digest("hex");
++}
++
++export function listDesktopCronJobs(sessionId: string): CronJob[] {
++	return desktopCronHost(sessionId).list();
++}
++
++export function createDesktopCronJob(input: DesktopCronCreate, sessionId: string): CronJob {
++	return desktopCronHost(sessionId).create(input);
++}
++
++export function updateDesktopCronJob(
++	id: string,
++	expected: string,
++	changes: DesktopCronChanges,
++	sessionId: string,
++): CronJob {
++	return desktopCronHost(sessionId).update(id, expected, changes);
++}
++
++export function deleteDesktopCronJob(id: string, expected: string, sessionId: string): boolean {
++	return desktopCronHost(sessionId).delete(id, expected);
++}
++
++export function resumeDesktopCronRecovery(
++	before: number | undefined,
++	sessionId: string,
++	revisions: readonly string[],
++): void {
++	desktopCronHost(sessionId).resume(before, revisions);
++}
++
++function isScheduled(job: CronJob): boolean {
++	return (job.status === undefined || job.status === "enabled") && job.enabled !== false && !job.statusReason;
++}
++
+ interface ParsedCronField {
+ 	values: Set<number>;
+ 	wildcard: boolean;
+@@ -336,9 +417,10 @@ export class CronFileStore {
+ 		const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+ 		try {
+ 			const { content, records } = this.readRecords();
+-			const next = new Map(
+-				mutate(records.flatMap(({ job }) => (job ? [{ ...job }] : []))).map((job) => [job.id, job]),
+-			);
++			const jobs = records.flatMap(({ job }) => (job ? [{ ...job }] : []));
++			if (new Set(jobs.map((job) => job.id)).size !== jobs.length)
++				throw new Error("Duplicate Cron job IDs in storage; refusing to rewrite the file");
++			const next = new Map(mutate(jobs).map((job) => [job.id, job]));
+ 			const rows: string[] = [];
+ 			for (const { raw, job } of records) {
+ 				if (!job) {
+@@ -483,6 +565,7 @@ function parsePersistedJob(value: unknown): CronJob | undefined {
+ 	)
+ 		return undefined;
+ 	if (candidate.sessionCreated !== undefined && typeof candidate.sessionCreated !== "boolean") return undefined;
++	if (candidate.enabled !== undefined && typeof candidate.enabled !== "boolean") return undefined;
+ 	if (candidate.statusReason !== undefined && candidate.statusReason !== "session_missing") return undefined;
+ 	if (
+ 		candidate.status !== undefined &&
+@@ -579,6 +662,14 @@ export interface StepCronRuntimeOptions {
+ 	 * (including deletion) or its expiry. Creation is not reported.
+ 	 */
+ 	onTaskChanged?: (change: CronTaskChange) => void;
++	/** Recovery hosts may read the shared store before being allowed to advance it. */
++	canSchedule?: () => boolean;
++	/** A host may finish initializing its model and tool catalog after session start. */
++	isExecutionReady?: () => boolean;
++	/** Host-only observer; publication failure never changes scheduling. */
++	onStateChange?: (jobs: readonly CronJob[], healthy: boolean) => void;
++	/** Live Desktop hosts do not own an offline or unbound inventory row. */
++	allowOrphanDeletion?: boolean;
+ 	/**
+ 	 * Which records this host delivers and may change.
+ 	 *
+@@ -620,7 +711,7 @@ export interface CronRuntimeLike {
+ 	 * `exists` answers whether a path is still there; it is given the record's
+ 	 * recorded session file, not an id.
+ 	 */
+-	pauseMissingSessions?(exists: (path: string) => boolean): void;
++	pauseMissingSessions?(exists: (path: string) => boolean, ownedOnly?: boolean): void;
+ 	onTurnEnd(): void;
+ 	stop(): void;
+ }
+@@ -660,6 +751,10 @@ export class StepCronRuntime {
+ 	private readonly warn: (message: string) => void;
+ 	private readonly onJobCount?: (count: number) => void;
+ 	private reportedJobCount = 0;
++	private readonly canSchedule: () => boolean;
++	private readonly isExecutionReady: () => boolean;
++	private readonly onStateChange?: StepCronRuntimeOptions["onStateChange"];
++	private readonly allowOrphanDeletion: boolean;
+ 	private readonly jobs = new Map<string, CronJob>();
+ 	private readonly deferred = new Set<string>();
+ 	private readonly pendingMissed = new Set<string>();
+@@ -669,6 +764,7 @@ export class StepCronRuntime {
+ 	private currentCwd: string | undefined;
+ 	private loaded = false;
+ 	private recoveryPending = false;
++	private offlineThrough: number | undefined;
+ 	private trusted = false;
+ 	private durableRefreshAt = Number.NEGATIVE_INFINITY;
+ 
+@@ -692,6 +788,10 @@ export class StepCronRuntime {
+ 		this.telemetry = options.telemetry;
+ 		this.warn = options.warn ?? ((message) => console.warn(`[step-cron] ${message}`));
+ 		this.onJobCount = options.onJobCount;
++		this.canSchedule = options.canSchedule ?? (() => true);
++		this.isExecutionReady = options.isExecutionReady ?? (() => true);
++		this.onStateChange = options.onStateChange;
++		this.allowOrphanDeletion = options.allowOrphanDeletion ?? true;
+ 	}
+ 
+ 	start(cwd: string, trusted: boolean): void {
+@@ -710,6 +810,7 @@ export class StepCronRuntime {
+ 		}
+ 		if (this.interval === undefined) this.interval = this.startInterval(() => this.tick(), TICK_INTERVAL_MS);
+ 		this.reportJobCount();
++		this.publishState();
+ 	}
+ 
+ 	setContext(cwd: string): void {
+@@ -804,7 +905,10 @@ export class StepCronRuntime {
+ 				...(!recurring && options.runAt !== undefined ? { runAt: options.runAt } : {}),
+ 				durable,
+ 				createdAt,
+-				nextFireAt: this.jitter(nominalNext, createdAt, id, recurring, expression, options.jitter !== false),
++				nextFireAt:
++					options.intervalHours !== undefined || options.runAt !== undefined
++						? nominalNext
++						: this.jitter(nominalNext, createdAt, id, recurring, expression, options.jitter !== false),
+ 				...(options.workspace ? { workspace: path.resolve(options.workspace) } : {}),
+ 				...(options.sessionId ? { sessionId: options.sessionId } : {}),
+ 				...(options.sessionFile ? { sessionFile: path.resolve(options.sessionFile) } : {}),
+@@ -825,17 +929,48 @@ export class StepCronRuntime {
+ 				...(options.jitter === false ? { jitter: false } : {}),
+ 				...(autoExpireAt !== undefined ? { autoExpireAt } : {}),
+ 			};
++			if (durable) options.persistOwner?.();
+ 			this.jobs.set(id, next);
+ 			return { ...next };
+ 		});
+ 		this.emit("cron_scheduled", { recurring });
+ 		this.reportJobCount();
++		this.publishState();
+ 		return { job, nextFireAt: job.nextFireAt };
+ 	}
+ 
+ 	update(id: string, patch: CronUpdatePatch): CronJob {
++		return this.applyUpdate(id, () => patch);
++	}
++
++	updateDesktop(id: string, expected: string, changes: DesktopCronChanges): CronJob {
++		this.refreshDurableNow();
++		return this.applyUpdate(id, (job, now) => {
++			if (expected !== desktopCronJobRevision(job)) throw new Error("Cron task changed; refresh before editing");
++			const expires = this.expirationOf(job);
++			if (job.status === "expired" || job.status === "completed" || (expires !== undefined && expires <= now))
++				throw new Error("Cron task has already ended");
++			if (changes.paused === false && job.statusReason === "session_missing")
++				throw new Error("Cron task is missing its bound session");
++			const cron = changes.cron?.trim();
++			if (cron !== undefined && cron !== job.cron && (job.intervalHours !== undefined || job.runAt !== undefined))
++				throw new Error("This Cron task uses an explicit interval or one-shot time, not a Cron expression");
++			return {
++				...(cron !== undefined && cron !== job.cron ? { cron } : {}),
++				...(changes.prompt !== undefined && changes.prompt.trim() !== job.prompt ? { prompt: changes.prompt } : {}),
++				...(changes.paused === undefined || changes.paused === !isScheduled(job)
++					? {}
++					: { status: changes.paused ? "paused" : "enabled" }),
++			};
++		});
++	}
++
++	private applyUpdate(id: string, review: (job: CronJob, now: number) => CronUpdatePatch): CronJob {
+ 		const job = this.withUserChange(() => {
+ 			const current = this.readableJob(id, "update");
++			const now = this.readNow();
++			const patch = review(current, now);
++			if (Object.keys(patch).length === 0) return { ...current };
+ 			const next: CronJob = { ...current };
+ 			if (patch.cron !== undefined) {
+ 				next.cron = patch.cron.trim();
+@@ -908,7 +1043,6 @@ export class StepCronRuntime {
+ 			)
+ 				throw new Error("Full access cron jobs require an explicit risk acknowledgment");
+ 			if (next.schemaVersion === 1) next.schemaVersion = 2;
+-			const now = this.readNow();
+ 			const expression = SimpleCronExpression.parse(next.cron);
+ 			if (next.intervalHours !== undefined) {
+ 				if (!Number.isInteger(next.intervalHours) || next.intervalHours < 1 || next.intervalHours > 168)
+@@ -939,11 +1073,13 @@ export class StepCronRuntime {
+ 				}
+ 			}
+ 
+-			// A one-shot task fires at its `runAt`. Re-enabling one whose time has
+-			// already passed would deliver on the next tick, which reads as an
+-			// immediate run; the user has to pick a new time instead.
++			// An absolute one-shot needs a new time once its old time passes. An
++			// expression-based one-shot can instead use the next matching minute.
+ 			if (!next.recurring && patch.status === "enabled" && patch.runAt === undefined) {
+-				if (next.runAt === undefined || next.runAt <= now)
++				if (
++					(next.runAt !== undefined && next.runAt <= now) ||
++					(current.status === "completed" && next.runAt === undefined)
++				)
+ 					throw new Error("A one-shot task needs a future time before it can run again");
+ 			}
+ 
+@@ -963,10 +1099,17 @@ export class StepCronRuntime {
+ 						next.intervalHours !== undefined
+ 							? now + next.intervalHours * 60 * 60 * 1000
+ 							: this.jitter(expression.next(now), now, id, true, expression, next.jitter !== false);
++				this.deferred.delete(id);
++				this.pendingMissed.delete(id);
++			}
++			if (!isScheduled(next)) {
++				this.deferred.delete(id);
++				this.pendingMissed.delete(id);
+ 			}
+ 			this.jobs.set(id, next);
+ 			return { ...next };
+ 		});
++		this.publishState();
+ 		return job;
+ 	}
+ 
+@@ -980,6 +1123,7 @@ export class StepCronRuntime {
+ 	}
+ 
+ 	runNow(id: string): CronJob {
++		if (!this.canSchedule() || !this.isExecutionReady()) throw new Error("Cron execution is not ready");
+ 		const job = this.withLatestJobs(() => {
+ 			const current = this.readableJob(id, "run");
+ 			this.fire(current, this.readNow(), true);
+@@ -988,18 +1132,36 @@ export class StepCronRuntime {
+ 		return job;
+ 	}
+ 
+-	list(): CronJob[] {
+-		this.refreshDurableNow();
++	list(temporaryOnly = false): CronJob[] {
++		if (!temporaryOnly) this.refreshDurableNow();
+ 		this.reportJobCount();
++		const jobs = this.ownedJobs();
++		return temporaryOnly ? jobs.filter((job) => !job.durable) : jobs;
++	}
++
++	assertDesktopMemoryOnly(id?: string): void {
++		// A worker opened with project trust can still hold a store after trust is revoked.
++		if (this.trusted || this.currentStore) throw new Error("Reopen this untrusted project before editing Cron tasks");
++		if (id !== undefined) {
++			const job = this.jobs.get(id);
++			if (!job || job.durable || !this.ownsJob(job))
++				throw new Error("Cron task changed or is not a temporary task in this session");
++		}
++	}
++
++	private ownedJobs(): CronJob[] {
+ 		return [...this.jobs.values()]
+ 			.filter((job) => this.ownsJob(job))
+ 			.sort((left, right) => left.nextFireAt - right.nextFireAt || left.id.localeCompare(right.id))
+ 			.map((job) => ({ ...job }));
+ 	}
+ 
+-	delete(id: string): boolean {
++	delete(id: string, expected?: string): boolean {
++		if (expected !== undefined) this.refreshDurableNow();
+ 		const found = this.withUserChange(() => {
+ 			const job = this.jobs.get(id);
++			if (expected !== undefined && (!job || !this.ownsJob(job) || expected !== desktopCronJobRevision(job)))
++				throw new Error("Cron task changed or belongs to another session; refresh before deleting");
+ 			if (!job) return false;
+ 			// This session's own task, or one nothing can ever run again. A record
+ 			// bound to a live session stays: deleting it would remove a task that
+@@ -1011,15 +1173,70 @@ export class StepCronRuntime {
+ 			// a host that keeps none (`--no-session`); its owner deletes it through
+ 			// `ownsJob`, and anyone else leaves it alone, because another host's
+ 			// records lack a file too.
+-			if (!this.ownsJob(job) && job.sessionId !== undefined && job.statusReason !== "session_missing") return false;
++			if (
++				!this.ownsJob(job) &&
++				(!this.allowOrphanDeletion || (job.sessionId !== undefined && job.statusReason !== "session_missing"))
++			)
++				return false;
+ 			this.removeJob(id);
+ 			return true;
+ 		});
+ 		this.emit("cron_deleted", { found });
+ 		this.reportJobCount();
++		this.publishState();
+ 		return found;
+ 	}
+ 
++	assertDesktopRecovery(sessionFile: string, revisions: readonly string[], before?: number): void {
++		if (
++			!this.trusted ||
++			!this.recoveryPending ||
++			this.canSchedule() ||
++			!Array.isArray(revisions) ||
++			revisions.length === 0 ||
++			revisions.length > this.maxJobs ||
++			revisions.some((revision) => typeof revision !== "string" || !/^[a-f0-9]{64}$/u.test(revision)) ||
++			new Set(revisions).size !== revisions.length ||
++			(before !== undefined && !Number.isFinite(before))
++		)
++			throw new Error("Invalid gated Desktop Cron recovery");
++		this.refreshDurableNow();
++		const approvedAt = this.withLatestJobs(() => {
++			const owned = [...this.jobs.values()].filter((job) => job.durable && this.ownsJob(job));
++			const approved = new Set(revisions);
++			if (
++				owned.length !== approved.size ||
++				owned.some(
++					(job) =>
++						!job.sessionFile ||
++						path.relative(sessionFile, job.sessionFile) !== "" ||
++						!approved.has(desktopCronJobRevision(job)),
++				) ||
++				!existsSync(sessionFile)
++			)
++				throw new Error("Cron tasks or their owner changed; review recovery again");
++			const active = owned.filter(isScheduled);
++			const now = this.readNow();
++			if (
++				before !== undefined &&
++				(now >= before ||
++					active.some(
++						(job) =>
++							job.nextFireAt <= now ||
++							(this.expirationOf(job) ?? Infinity) <= now ||
++							this.pendingMissed.has(job.id),
++					))
++			)
++				throw new Error("Automatic Cron recovery deadline expired; review recovery again");
++			if (!active.some((job) => (this.expirationOf(job) ?? Infinity) > now))
++				throw new Error("No active Cron tasks to recover");
++			return now;
++		});
++		// The gate opened now, not on the first scheduler tick. A task that becomes
++		// due after approval must still fire rather than being classified as missed.
++		this.offlineThrough = approvedAt;
++	}
++
+ 	/**
+ 	 * Pause records whose bound session file is gone, and let them be deleted.
+ 	 *
+@@ -1040,28 +1257,30 @@ export class StepCronRuntime {
+ 	 * host can identify either, which makes it permanently invisible and
+ 	 * undeletable; `delete` accepts it for that reason.
+ 	 */
+-	pauseMissingSessions(exists: (path: string) => boolean): void {
+-		const missing = [...this.jobs.values()].filter(
+-			(job) => job.durable && job.sessionFile !== undefined && !exists(job.sessionFile),
+-		);
++	pauseMissingSessions(exists: (path: string) => boolean, ownedOnly = false): void {
++		const isMissing = (job: CronJob) =>
++			job.durable && (!ownedOnly || this.ownsJob(job)) && job.sessionFile !== undefined && !exists(job.sessionFile);
++		const missing = [...this.jobs.values()].filter(isMissing);
+ 		if (missing.length === 0) return;
+ 		this.withLatestJobs(() => {
+ 			for (const job of missing) {
+ 				const current = this.jobs.get(job.id);
+ 				// A finished or expired record keeps its own outcome: it is not a lost
+ 				// session, and overwriting the status would hide why it stopped.
+-				if (!current || current.statusReason === "session_missing") continue;
++				if (!current || !isMissing(current) || current.statusReason === "session_missing") continue;
+ 				if (current.status === "expired" || current.status === "completed") continue;
+ 				current.status = "paused";
+ 				current.statusReason = "session_missing";
+ 			}
+ 		});
++		this.publishState();
+ 	}
+ 
+ 	tick(): void {
+ 		try {
++			if (!this.canSchedule() || !this.isExecutionReady()) return;
+ 			if (this.recoveryPending) {
+-				this.loadDurable(true);
++				this.loadDurable(this.trusted);
+ 				return;
+ 			}
+ 			const now = this.readNow();
+@@ -1077,6 +1296,7 @@ export class StepCronRuntime {
+ 			);
+ 		} finally {
+ 			this.reportJobCount();
++			this.publishState();
+ 		}
+ 	}
+ 
+@@ -1095,6 +1315,7 @@ export class StepCronRuntime {
+ 		this.currentCwd = undefined;
+ 		this.loaded = false;
+ 		this.recoveryPending = false;
++		this.offlineThrough = undefined;
+ 		this.trusted = false;
+ 		this.durableRefreshAt = Number.NEGATIVE_INFINITY;
+ 		this.reportJobCount();
+@@ -1102,14 +1323,20 @@ export class StepCronRuntime {
+ 
+ 	private loadDurable(trusted: boolean): void {
+ 		const filePath = trusted ? this.resolveStoragePath() : undefined;
++		const canSchedule = this.canSchedule();
++		const canAdvance = canSchedule && this.isExecutionReady();
++		// An occurrence reached while this session waits for startup is due, not missed.
++		if (canSchedule && !canAdvance) this.offlineThrough ??= this.readNow();
+ 		if (filePath && this.attachStore(filePath)) {
+ 			this.refreshDurable();
+ 			const now = this.readNow();
++			const offlineThrough = this.offlineThrough ?? now;
+ 			if (
++				canAdvance &&
+ 				[...this.jobs.values()].some((job) => {
+-					if (!job.durable || !this.ownsJob(job)) return false;
++					if (!job.durable || !this.ownsJob(job) || !isScheduled(job)) return false;
+ 					const expires = this.expirationOf(job);
+-					return job.nextFireAt <= now || (expires !== undefined && expires <= now);
++					return job.nextFireAt <= offlineThrough || (expires !== undefined && expires <= now);
+ 				})
+ 			) {
+ 				this.withLatestJobs(() => {
+@@ -1121,10 +1348,23 @@ export class StepCronRuntime {
+ 						// advance. Recovering it here would deliver it into this
+ 						// conversation, which is the cross-session defect itself.
+ 						if (!this.ownsJob(job)) continue;
+-						if (job.status !== undefined && job.status !== "enabled") continue;
++						if (!isScheduled(job)) continue;
+ 						const expires = this.expirationOf(job);
++						// Upgrading legacy Desktop jobs must not replay a missed
++						// occurrence or start a model turn to report one.
++						if (process.env.DESKTOP_CRON_STATE === "1" && job.origin === "legacy") {
++							if (expires !== undefined && expires <= now) {
++								job.status = "expired";
++								continue;
++							}
++							if (!job.recurring && job.nextFireAt <= offlineThrough) {
++								job.status = "completed";
++								job.lastStatus = "missed";
++								continue;
++							}
++						}
+ 						if (expires !== undefined && expires <= now) {
+-							if (job.nextFireAt <= now) {
++							if (!this.isExpiredBeforeDelivery(job, now)) {
+ 								if (this.deliveryAllowed(job)) this.fire(job, now);
+ 								else this.defer(job);
+ 							} else {
+@@ -1136,7 +1376,7 @@ export class StepCronRuntime {
+ 							}
+ 							continue;
+ 						}
+-						if (job.nextFireAt > now) continue;
++						if (job.nextFireAt > offlineThrough) continue;
+ 						if (!job.recurring) {
+ 							this.pendingMissed.add(job.id);
+ 						} else {
+@@ -1163,7 +1403,8 @@ export class StepCronRuntime {
+ 		}
+ 		this.durableRefreshAt = this.readNow();
+ 		this.loaded = true;
+-		this.recoveryPending = false;
++		this.recoveryPending = trusted && !canAdvance;
++		if (!this.recoveryPending) this.offlineThrough = undefined;
+ 		this.failures.delete("storage");
+ 	}
+ 
+@@ -1171,7 +1412,7 @@ export class StepCronRuntime {
+ 		this.deliverMissed();
+ 		for (const job of [...this.jobs.values()]) {
+ 			if (!this.ownsJob(job)) continue;
+-			if (job.status !== undefined && job.status !== "enabled") continue;
++			if (!isScheduled(job)) continue;
+ 			if (this.isExpiredBeforeDelivery(job, now)) {
+ 				if (job.status !== undefined) {
+ 					job.status = "expired";
+@@ -1201,11 +1442,13 @@ export class StepCronRuntime {
+ 	/** Reached its expiry before the next occurrence, so it leaves without a final delivery. */
+ 	private isExpiredBeforeDelivery(job: CronJob, now: number): boolean {
+ 		const expires = this.expirationOf(job);
+-		return expires !== undefined && now >= expires && job.nextFireAt > now;
++		return (
++			expires !== undefined && now >= expires && (process.env.DESKTOP_CRON_STATE === "1" || job.nextFireAt > now)
++		);
+ 	}
+ 
+ 	private deliveryAllowed(job: CronJob): boolean {
+-		if (job.status !== undefined && job.status !== "enabled") return false;
++		if (!isScheduled(job)) return false;
+ 		return this.canDeliver ? this.canDeliver(job) : this.isIdle();
+ 	}
+ 
+@@ -1222,12 +1465,12 @@ export class StepCronRuntime {
+ 		if (this.missedAllowed()) {
+ 			for (const id of this.pendingMissed) {
+ 				const job = this.jobs.get(id);
+-				if (job && this.ownsJob(job)) return true;
++				if (job && this.ownsJob(job) && isScheduled(job)) return true;
+ 			}
+ 		}
+ 		for (const job of this.jobs.values()) {
+ 			if (!this.ownsJob(job)) continue;
+-			if (job.status !== undefined && job.status !== "enabled") continue;
++			if (!isScheduled(job)) continue;
+ 			if (this.isExpiredBeforeDelivery(job, now)) return true;
+ 			if (this.deliveryAllowed(job) && this.isDue(job, now)) return true;
+ 		}
+@@ -1238,7 +1481,7 @@ export class StepCronRuntime {
+ 	private deferDue(now: number): void {
+ 		for (const job of this.jobs.values()) {
+ 			if (!this.ownsJob(job)) continue;
+-			if (job.status !== undefined && job.status !== "enabled") continue;
++			if (!isScheduled(job)) continue;
+ 			if (this.isDue(job, now)) this.defer(job);
+ 		}
+ 	}
+@@ -1250,7 +1493,7 @@ export class StepCronRuntime {
+ 		// again, and the lock is shared with every other session in the folder.
+ 		for (const id of [...this.pendingMissed]) {
+ 			const job = this.jobs.get(id);
+-			if (!job || !this.ownsJob(job)) this.pendingMissed.delete(id);
++			if (!job || !this.ownsJob(job) || !isScheduled(job)) this.pendingMissed.delete(id);
+ 		}
+ 		const jobs = [...this.pendingMissed].flatMap((id) => {
+ 			const job = this.jobs.get(id);
+@@ -1267,6 +1510,7 @@ export class StepCronRuntime {
+ 			return;
+ 		}
+ 		for (const job of jobs) {
++			this.pendingMissed.delete(job.id);
+ 			if (job.status !== undefined) {
+ 				const current = this.jobs.get(job.id);
+ 				if (current) {
+@@ -1589,6 +1833,15 @@ export class StepCronRuntime {
+ 		this.warn(message);
+ 	}
+ 
++	private publishState(): void {
++		if (!this.onStateChange) return;
++		try {
++			this.onStateChange(this.ownedJobs(), this.loaded && !this.failures.has("storage"));
++		} catch {
++			// The observer may have disconnected or its session may have changed.
++		}
++	}
++
+ 	private readNow(): number {
+ 		try {
+ 			const value = this.now();
+@@ -1729,6 +1982,41 @@ function withLiveContext<T>(context: ExtensionContext | undefined, read: (ctx: E
+ 	}
+ }
+ 
++function serializeDesktopCronState(jobs: readonly CronJob[], healthy: boolean): string {
++	const supported = jobs.length <= DEFAULT_MAX_JOBS && jobs.every((job) => /^[A-Za-z0-9_-]{1,64}$/u.test(job.id));
++	return JSON.stringify({
++		version: 1,
++		status: healthy && supported ? "ready" : "unavailable",
++		jobs: supported
++			? jobs.map(
++					({
++						id,
++						recurring,
++						durable,
++						nextFireAt,
++						autoExpireAt,
++						expiresAt,
++						status,
++						statusReason,
++						enabled,
++						lastStatus,
++					}) => ({
++						id,
++						recurring,
++						durable,
++						nextFireAt,
++						autoExpireAt,
++						expiresAt,
++						status,
++						statusReason,
++						enabled,
++						lastStatus,
++					}),
++				)
++			: [],
++	});
++}
++
+ /**
+  * What a fired job's `step-cron` message records. The stored content stays the
+  * readable `[cron] <prompt>` every view shows; the model-facing assignment is
+@@ -1737,6 +2025,7 @@ function withLiveContext<T>(context: ExtensionContext | undefined, read: (ctx: E
+ export interface CronFireDetails {
+ 	kind: "fire";
+ 	id: string;
++	createdAt?: number;
+ 	runId: string;
+ 	prompt: string;
+ 	cron: string;
+@@ -1749,7 +2038,7 @@ export interface CronFireDetails {
+ function readCronFireDetails(details: unknown): CronFireDetails | undefined {
+ 	if (!details || typeof details !== "object") return undefined;
+ 	const value = details as Record<string, unknown>;
+-	const { kind, id, runId, prompt, cron, recurring, durable, intervalHours, runAt } = value;
++	const { kind, id, createdAt, runId, prompt, cron, recurring, durable, intervalHours, runAt } = value;
+ 	if (
+ 		kind !== "fire" ||
+ 		typeof id !== "string" ||
+@@ -1757,6 +2046,7 @@ function readCronFireDetails(details: unknown): CronFireDetails | undefined {
+ 		typeof prompt !== "string" ||
+ 		typeof cron !== "string" ||
+ 		typeof recurring !== "boolean" ||
++		(createdAt !== undefined && (typeof createdAt !== "number" || !Number.isFinite(createdAt))) ||
+ 		(intervalHours !== undefined && typeof intervalHours !== "number") ||
+ 		(runAt !== undefined && typeof runAt !== "number")
+ 	)
+@@ -1764,6 +2054,7 @@ function readCronFireDetails(details: unknown): CronFireDetails | undefined {
+ 	return {
+ 		kind,
+ 		id,
++		...(createdAt !== undefined ? { createdAt } : {}),
+ 		runId,
+ 		prompt,
+ 		cron,
+@@ -1809,10 +2100,37 @@ async function requireCronApproval(
+ 	if (!approved) throw new Error(`Cron ${action} was not approved`);
+ }
+ 
++function cronSessionBinding(
++	ctx: ExtensionContext,
++	requireSavedOwner: boolean,
++): Pick<CronCreateOptions, "sessionFile" | "persistOwner"> {
++	const manager = ctx.sessionManager;
++	const sessionFile = manager.getSessionFile?.();
++	if (!requireSavedOwner) return sessionFile ? { sessionFile } : {};
++	if (!sessionFile) throw new Error("Durable Desktop Cron tasks require a saved conversation");
++	return {
++		sessionFile,
++		persistOwner() {
++			try {
++				const saved = manager instanceof SessionManager ? manager.persistNewSessionHeader() : sessionFile;
++				if (saved === sessionFile && statSync(saved).isFile()) return;
++			} catch (error) {
++				throw new Error("Unable to save the conversation for a durable Cron task", { cause: error });
++			}
++			throw new Error("Durable Desktop Cron tasks require a saved conversation");
++		},
++	};
++}
++
+ /** Register expression-based Cron tools; this extension has no Loop dependency. */
+ export function createStepCronExtension(options: StepCronExtensionOptions = {}): ExtensionFactory {
+ 	return (pi: ExtensionAPI): void => {
+ 		if (options.enabled === false || envFlagEnabled(process.env.STEP_DISABLE_CRON)) return;
++		const desktop = process.env.DESKTOP_CRON_STATE === "1";
++		const desktopRecoveryHost = desktop && process.env.DESKTOP_CRON_RECOVERY === "1";
++		let desktopRecoveryBlocked = desktopRecoveryHost;
++		let desktopState: string | undefined;
++		let registeredHost: { sessionId: string; host: DesktopCronHost } | undefined;
+ 		/**
+ 		 * The approval gate is a host capability. A host that asks has a dialog
+ 		 * surface; a host that does not must not lose the ability to schedule, and a
+@@ -1850,11 +2168,16 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 			action: "create" | "update" | "delete",
+ 			detail: () => string,
+ 		) => {
++			if (desktopRecoveryBlocked) throw new Error("Cron recovery is waiting for approval");
+ 			const sessionId = ctx.sessionManager.getSessionId();
+ 			executionScope.assertCanMutate(sessionId);
+ 			await approve(ctx, action, detail());
++			if (desktopRecoveryBlocked || ctx.sessionManager.getSessionId() !== sessionId)
++				throw new Error("The Cron task session changed; try again");
+ 			executionScope.assertCanMutate(sessionId);
+ 		};
++		const idle = (ctx: ExtensionContext) =>
++			ctx.isIdle() && !ctx.hasPendingMessages() && ctx.hasPendingUserDecision?.() !== true;
+ 		let currentContext: ExtensionContext | undefined;
+ 		const currentSessionId = () => withLiveContext(currentContext, (ctx) => ctx.sessionManager.getSessionId());
+ 		const runtime =
+@@ -1862,6 +2185,25 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 			new StepCronRuntime({
+ 				telemetry: options.telemetry,
+ 				onJobCount: (count) => pi.events?.emit(STEP_CRON_JOBS_CHANNEL, { jobs: count }),
++				...(desktop
++					? {
++							canSchedule: () => !desktopRecoveryBlocked,
++							isExecutionReady: () =>
++								withLiveContext(currentContext, (ctx) => {
++									acquireExecutionAdmission(ctx.sessionManager, false).verify();
++									return true;
++								}) === true,
++							allowOrphanDeletion: false,
++							onStateChange: (jobs: readonly CronJob[], healthy: boolean) => {
++								const state = serializeDesktopCronState(jobs, healthy);
++								if (state === desktopState) return;
++								withLiveContext(currentContext, (ctx) => {
++									ctx.ui.setStatus("desktop-cron", state);
++									desktopState = state;
++								});
++							},
++						}
++					: {}),
+ 				// A task belongs to the session that created it.
+ 				//
+ 				// Durable records live in the project folder, so every session opened
+@@ -1878,26 +2220,25 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 				// outcome that cannot deliver it to a conversation it does not belong
+ 				// to. Such a record stays deletable, so it is not stranded.
+ 				ownsJob: (job) => {
++					// Old Desktop pause markers do not imply native status. A
++					// partially converted row must not become runnable.
++					if (desktop && Object.hasOwn(job, "desktopPausedAt")) return false;
+ 					// No readable session id means this host cannot attribute a task at
+ 					// all, so it claims none. Never `true`: that would fall back to
+ 					// "everything is mine", the cross-session defect itself.
+-					const sessionId = withLiveContext(currentContext, (ctx) => ctx.sessionManager.getSessionId());
+-					if (!sessionId) return false;
+-					return job.sessionId !== undefined && job.sessionId === sessionId;
++					return (
++						withLiveContext(currentContext, (ctx) => {
++							const sessionId = ctx.sessionManager.getSessionId();
++							if (!sessionId || job.sessionId !== sessionId) return false;
++							if (!desktop || !job.durable) return true;
++							if (!ctx.isProjectTrusted()) return false;
++							const file = ctx.sessionManager.getSessionFile?.();
++							return Boolean(job.sessionFile && file && path.relative(file, job.sessionFile) === "");
++						}) === true
++					);
+ 				},
+-				isIdle: () =>
+-					Boolean(
+-						withLiveContext(
+-							currentContext,
+-							(ctx) =>
+-								ctx.isIdle() &&
+-								!ctx.hasPendingMessages() &&
+-								// A job whose delivery would start a turn stays due instead of
+-								// being fired into a queue, so an approval does not replay work
+-								// the user may reject.
+-								ctx.hasPendingUserDecision?.() !== true,
+-						),
+-					),
++				// Keep due tasks out of the input queue while a human decision is pending.
++				isIdle: () => !desktopRecoveryBlocked && withLiveContext(currentContext, idle) === true,
+ 				warn: (message) => {
+ 					withLiveContext(currentContext, (ctx) => ctx.ui.notify(message, "warning"));
+ 				},
+@@ -1946,6 +2287,7 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 						const details: CronFireDetails = {
+ 							kind: "fire",
+ 							id: job.id,
++							createdAt: job.createdAt,
+ 							runId,
+ 							prompt: job.prompt,
+ 							cron: job.cron,
+@@ -1969,13 +2311,89 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 				},
+ 			});
+ 
++		const detachDesktopHost = () => {
++			if (registeredHost && desktopCronHosts.get(registeredHost.sessionId) === registeredHost.host)
++				desktopCronHosts.delete(registeredHost.sessionId);
++			registeredHost = undefined;
++		};
++		const attachDesktopHost = (native: StepCronRuntime, sessionId: string) => {
++			const context = (action: "read" | "write" | "resume", jobId?: string) => {
++				const ctx = withLiveContext(currentContext, (ctx) =>
++					ctx.sessionManager.getSessionId() === sessionId ? ctx : undefined,
++				);
++				if (!ctx) throw new Error("No live Desktop Cron session");
++				if (action !== "read") {
++					if (!withLiveContext(ctx, idle)) throw new Error("Cron management requires an idle session");
++					if (!ctx.isProjectTrusted()) {
++						if (action === "resume") throw new Error("Cron recovery requires a trusted project");
++						native.assertDesktopMemoryOnly(jobId);
++					}
++					if (action === "write" && desktopRecoveryBlocked)
++						throw new Error("Cron recovery is waiting for approval");
++					executionScope.assertCanMutate(sessionId);
++				}
++				return ctx;
++			};
++			const host: DesktopCronHost = {
++				list() {
++					const ctx = context("read");
++					return native.list(!ctx.isProjectTrusted());
++				},
++				create(input) {
++					const ctx = context("write");
++					const trusted = ctx.isProjectTrusted();
++					if (input.durable && !trusted) throw new Error("Durable Cron tasks require a trusted project");
++					return native.create(input.cron, input.prompt, input.recurring, input.durable, trusted, {
++						sessionId,
++						...cronSessionBinding(ctx, input.durable),
++						intervalHours: input.intervalHours,
++						runAt: input.runAt,
++						origin: "desktop",
++					}).job;
++				},
++				update(id, expected, changes) {
++					context("write", id);
++					return native.updateDesktop(id, expected, changes);
++				},
++				delete(id, expected) {
++					context("write", id);
++					return native.delete(id, expected);
++				},
++				resume(before, revisions) {
++					if (!desktopRecoveryBlocked) throw new Error("No gated Desktop Cron recovery is pending");
++					const ctx = context("resume");
++					acquireExecutionAdmission(ctx.sessionManager, false).verify();
++					const sessionFile = ctx.sessionManager.getSessionFile?.();
++					if (!sessionFile) throw new Error("Cron recovery requires a saved conversation");
++					native.assertDesktopRecovery(sessionFile, revisions, before);
++					desktopRecoveryBlocked = false;
++				},
++			};
++			desktopCronHosts.set(sessionId, host);
++			registeredHost = { sessionId, host };
++		};
+ 		const setContext = (_event: unknown, ctx: ExtensionContext): void => {
+ 			currentContext = ctx;
+ 			runtime.setContext(ctx.cwd);
+ 		};
+ 		pi.on("session_start", (_event, ctx) => {
++			detachDesktopHost();
++			desktopRecoveryBlocked = desktopRecoveryHost;
++			desktopState = undefined;
++			// A transient fork reader is not a second scheduler for the source.
++			const source = process.env.STEPCODE_DESKTOP_BRANCH_SOURCE;
++			const file = source && ctx.sessionManager.getSessionFile?.();
++			if (source && file && path.relative(source, file) === "") {
++				desktopRecoveryBlocked = true;
++				return;
++			}
+ 			setContext(_event, ctx);
++			if (desktopRecoveryBlocked && options.runtime) return;
+ 			runtime.start(ctx.cwd, ctx.isProjectTrusted());
++			if (desktop && !options.readOnly && !options.runtime && runtime instanceof StepCronRuntime) {
++				const sessionId = ctx.sessionManager.getSessionId();
++				if (sessionId) attachDesktopHost(runtime, sessionId);
++			}
+ 			// A task whose bound session file is gone can never run again. Marking
+ 			// it lets it be deleted instead of sitting in the shared file forever.
+ 			// The record names its own file, so this needs no directory scan and
+@@ -1985,7 +2403,7 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 			// not fail because of a housekeeping pass, so it is skipped and retried on
+ 			// the next start.
+ 			try {
+-				runtime.pauseMissingSessions?.((file) => existsSync(file));
++				if (!desktopRecoveryBlocked) runtime.pauseMissingSessions?.((file) => existsSync(file), desktop);
+ 			} catch (error) {
+ 				currentContext?.ui.notify(
+ 					`Unable to check scheduled tasks: ${error instanceof Error ? error.message : String(error)}`,
+@@ -1995,17 +2413,18 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
+ 		});
+ 		pi.on("turn_end", (_event, ctx) => {
+ 			setContext(_event, ctx);
+-			runtime.onTurnEnd();
++			if (!desktopRecoveryBlocked) runtime.onTurnEnd();
+ 		});
+ 		pi.on("agent_settled", (_event, ctx) => {
+ 			// Release before onTurnEnd: it may fire the next due job, which enters again.
+ 			settleExecution();
+ 			setContext(_event, ctx);
+-			runtime.onTurnEnd();
++			if (!desktopRecoveryBlocked) runtime.onTurnEnd();
+ 		});
+ 		pi.on("session_shutdown", () => {
+ 			// The session that held the execution is gone; its successor starts unrestricted.
+ 			settleExecution();
++			detachDesktopHost();
+ 			runtime.stop();
+ 			currentContext = undefined;
+ 		});
+@@ -2043,18 +2462,14 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
+ 				// folder, which every session opened there shares; without this the job
+ 				// fired in whichever one happened to be active.
+ 				//
+-				// `origin: "agent"` records who created it. Nothing reads it today —
+-				// the desktop host keeps a separate store and never sees this file — so
+-				// it is a description, not a mechanism. A host that ever reads these
+-				// records can use it to tell them from its own.
++				// The origin describes who created it, not who may run it.
+ 				// The file is the record's proof of which conversation it belongs to; a
+ 				// later start checks it instead of guessing from an id. A host without
+ 				// one (`--no-session`) records only the id, and its tasks are simply
+ 				// not checked for a lost session.
+-				const sessionFile = ctx.sessionManager.getSessionFile?.();
+ 				const result = runtime.create(params.cron, params.prompt, recurring, durable, ctx.isProjectTrusted(), {
+ 					sessionId: ctx.sessionManager.getSessionId(),
+-					...(sessionFile ? { sessionFile } : {}),
++					...cronSessionBinding(ctx, desktop && durable),
+ 					origin: "agent",
+ 				});
+ 				return jsonResult({ ...result.job, nextFireAt: result.nextFireAt });
+@@ -2135,6 +2550,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
+ 							ctx.ui.notify("Usage: /cron delete <id>", "warning");
+ 							return;
+ 						}
++						if (desktopRecoveryBlocked) throw new Error("Cron recovery is waiting for approval");
++						if (desktop) executionScope.assertCanMutate(ctx.sessionManager.getSessionId());
+ 						ctx.ui.notify(runtime.delete(id) ? `Deleted cron job ${id}.` : `No cron job with id ${id}.`, "info");
+ 						return;
+ 					}
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index d4916fb362c55cd44e8e2d1b896db89c54ba362d..221845f3a74c2206d7e79ecbd2c6fb24233a447c 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -688,6 +688,7 @@ export {
+ 	type CronTaskChangedEvent,
+ 	type CronUpdatePatch,
+ 	createStepCronExtension,
++	desktopCronJobRevision,
+ 	SimpleCronExpression,
+ 	STEP_CRON_FIRED_CHANNEL,
+ 	STEP_CRON_JOBS_CHANNEL,
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca16fe5366a597751ef84dd3024c8764814f9ba3
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+@@ -0,0 +1,134 @@
++import { randomUUID } from "node:crypto";
++import {
++	listProcesses,
++	type ProcessRegistration,
++	releaseOwnerGracefully,
++	subscribeToProcessRegistry,
++} from "../../core/process-registry.ts";
++
++type Task = {
++	taskId: string;
++	entry: ProcessRegistration;
++	status: "running" | "stopped" | "exited";
++	stopping: boolean;
++	stopConfirmed?: boolean;
++	events: string[];
++};
++
++/** One endpoint generation owns its task identities and bounded status history. */
++export class DesktopTasks {
++	readonly hostId = randomUUID();
++	private readonly tasks = new Map<ProcessRegistration, Task>();
++	private readonly unsubscribe: () => void;
++
++	readonly ownerId: string;
++	private disposed = false;
++
++	constructor(ownerId: string) {
++		this.ownerId = ownerId;
++		this.unsubscribe = subscribeToProcessRegistry((entries) => this.observe(entries));
++		this.observe(listProcesses());
++	}
++
++	private observe(entries: readonly ProcessRegistration[]): void {
++		if (this.disposed) return;
++		const active = new Set(entries);
++		for (const entry of entries) {
++			if (entry.ownerId !== this.ownerId || entry.kind !== "bash" || this.tasks.has(entry)) continue;
++			this.tasks.set(entry, {
++				taskId: randomUUID(),
++				entry,
++				status: "running",
++				stopping: false,
++				events: [`${new Date(entry.startedAt).toISOString()} started`],
++			});
++		}
++		for (const [entry, task] of this.tasks) {
++			if (task.status !== "running" || active.has(task.entry)) continue;
++			if (!entry.exitObserved) {
++				this.tasks.delete(entry);
++				continue;
++			}
++			// Wrapper exit can precede the native Job receipt.
++			if (task.stopping) continue;
++			task.status = task.stopConfirmed ? "stopped" : "exited";
++			task.events.push(`${new Date().toISOString()} ${task.status}`);
++		}
++		for (const [entry, task] of this.tasks) {
++			if (this.tasks.size <= 256) break;
++			if (task.status !== "running") this.tasks.delete(entry);
++		}
++	}
++
++	async list(sessionId: string) {
++		const relevant = [...this.tasks.values()].filter((task) => task.entry.ownerId === sessionId);
++		const selected = relevant
++			.filter((task) => task.status === "running" && !task.stopping && task.entry.sampleResources)
++			.slice(0, 4);
++		const samples = new Map<Task, { memoryBytes: number; cpuPercent: number; ports: number[] }>();
++		await Promise.all(
++			selected.map(async (task) => {
++				try {
++					const sample = await task.entry.sampleResources!();
++					samples.set(task, sample);
++				} catch {
++					// An unstable or inaccessible Job is unknown, never zero.
++				}
++			}),
++		);
++		// A slower sibling sample can outlive a command and even its port binding.
++		const live = new Set(listProcesses(sessionId));
++		const actionable = (task: Task) =>
++			task.status === "running" && !task.stopping && !task.entry.releasing && live.has(task.entry);
++		return {
++			version: 1 as const,
++			hostId: this.hostId,
++			tasks: relevant
++				.filter((task) => this.tasks.has(task.entry))
++				.map((task) => ({
++					taskId: task.taskId,
++					// Command text and output can contain arbitrary secrets.
++					label: "Background command",
++					startedAt: task.entry.startedAt,
++					status: task.status,
++					...(actionable(task) ? samples.get(task) : undefined),
++					actions: actionable(task) && task.entry.trustedTaskStop ? ["logs", "stop"] : ["logs"],
++				})),
++		};
++	}
++
++	async action(sessionId: string, hostId: string, taskId: string, action: string): Promise<object> {
++		if (hostId !== this.hostId) throw new Error("Runtime generation changed");
++		const task = [...this.tasks.values()].find((item) => item.taskId === taskId && item.entry.ownerId === sessionId);
++		if (!task) throw new Error("Task not found");
++		if (action === "logs") return { logs: task.events.join("\n") };
++		if (action !== "stop") throw new Error("Task action is not supported");
++		if (process.platform !== "win32") throw new Error("Task stop cannot verify exit on this platform");
++		if (!task.entry.trustedTaskStop) throw new Error("Task stop has no verified Job");
++		if (
++			task.status !== "running" ||
++			task.stopping ||
++			task.entry.releasing ||
++			!listProcesses(sessionId).includes(task.entry)
++		) {
++			throw new Error("Task is no longer running");
++		}
++		task.stopping = true;
++		if (task.events.length === 1) task.events.push(`${new Date().toISOString()} stop requested`);
++		try {
++			const stopped = await releaseOwnerGracefully(sessionId, undefined, new Set([task.entry.pid]));
++			if (stopped !== 1) throw new Error("Task stop was not accepted");
++			task.stopConfirmed = true;
++			return {};
++		} finally {
++			task.stopping = false;
++			this.observe(listProcesses());
++		}
++	}
++
++	dispose(): void {
++		this.disposed = true;
++		this.unsubscribe();
++		this.tasks.clear();
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index f97027e6b9f4b9912c0bbf3e57bd823cc89cc8c2..fae41aa79e38d065e87428ba94a00c8923d75bdb 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -42,7 +42,17 @@ import {
+ 	waitForRawStdoutBackpressure,
+ 	writeRawStdout,
+ } from "../../core/output-guard.ts";
++import { listProcesses } from "../../core/process-registry.ts";
+ import { pendingHandoffText } from "../../features/plan-handoff.ts";
++import {
++	type CronJob,
++	createDesktopCronJob,
++	deleteDesktopCronJob,
++	desktopCronJobRevision,
++	listDesktopCronJobs,
++	resumeDesktopCronRecovery,
++	updateDesktopCronJob,
++} from "../../features/step-cron.ts";
+ import { getStepPlanMode, pendingProposalOf } from "../../features/step-plan.ts";
+ import {
+ 	type DesktopStartupIdentity,
+@@ -56,6 +66,7 @@ import { STEPCODE_VERSION } from "../../step/version.ts";
+ import { type Theme, theme } from "../../theme/theme.ts";
+ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+ import { toJsonEvent } from "../json-event.ts";
++import { DesktopTasks } from "./desktop-tasks.ts";
+ import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+ import type {
+ 	RpcCommand,
+@@ -122,6 +133,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	let unsubscribeBackpressure: (() => void) | undefined;
+ 	let unsubscribeStartup: (() => void) | undefined;
+ 	let unbindDesktopHooks: (() => void) | undefined;
++	let desktopTasks = new DesktopTasks(session.sessionId);
+ 	let closing = false;
+ 	let reloading = false;
+ 
+@@ -409,6 +421,10 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		unbindDesktopHooks?.();
+ 		cancelDialogs();
+ 		const nextSession = runtimeHost.session;
++		if (session !== nextSession || desktopTasks.ownerId !== nextSession.sessionId) {
++			desktopTasks.dispose();
++			desktopTasks = new DesktopTasks(nextSession.sessionId);
++		}
+ 		// Bind output listeners before extension session_start handlers run. This
+ 		// keeps events emitted during replacement observable to RPC clients.
+ 		unsubscribe?.();
+@@ -607,6 +623,22 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					reloading = false;
+ 				}
+ 			}
++			case "get_desktop_tasks": {
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				const owner = desktopTasks;
++				const snapshot = await desktopTasks.list(command.sessionId);
++				if (closing || desktopTasks !== owner || session.sessionId !== command.sessionId)
++					throw new Error("Session changed");
++				return success(id, command.type, snapshot);
++			}
++			case "desktop_task_action": {
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				return success(
++					id,
++					command.type,
++					await desktopTasks.action(command.sessionId, command.hostId, command.taskId, command.action),
++				);
++			}
+ 			case "desktop_restore_retry": {
+ 				if (
+ 					!options.immutableSessionBinding ||
+@@ -906,8 +938,99 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					skillCount: session.resourceLoader.getSkills().skills.length,
+ 				});
+ 			}
++			case "desktop_cron_resume": {
++				if (process.env.DESKTOP_CRON_STATE !== "1") throw new Error("Desktop Cron management is disabled");
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				if (
++					session.isStreaming ||
++					session.isCompacting ||
++					session.pendingMessageCount ||
++					!session.extensionRunner.createContext().isProjectTrusted()
++				) {
++					throw new Error("Cron recovery requires an idle trusted project");
++				}
++				if (
++					(command.before !== undefined && !Number.isFinite(command.before)) ||
++					!Array.isArray(command.revisions) ||
++					command.revisions.length < 1 ||
++					command.revisions.length > 50 ||
++					!command.revisions.every((revision) => typeof revision === "string" && /^[0-9a-f]{64}$/.test(revision))
++				) {
++					throw new Error("Invalid Cron recovery request");
++				}
++				resumeDesktopCronRecovery(command.before, session.sessionId, command.revisions);
++				return success(id, "desktop_cron_resume");
++			}
++			case "desktop_cron": {
++				if (process.env.DESKTOP_CRON_STATE !== "1") throw new Error("Desktop Cron management is disabled");
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				if (!["list", "create", "delete", "update"].includes(command.action))
++					throw new Error("Invalid Cron action");
++				const trusted = session.extensionRunner.createContext().isProjectTrusted();
++				if (
++					command.action !== "list" &&
++					(session.isStreaming || session.isCompacting || session.pendingMessageCount)
++				) {
++					throw new Error("Wait for this session to become idle");
++				}
++				const withRevision = (job: CronJob) => ({ ...job, revision: desktopCronJobRevision(job) });
++				const reply = (data: { jobs: ReturnType<typeof withRevision>[]; result?: unknown }) =>
++					success(id, "desktop_cron", { ...data, trusted });
++				if (command.action === "list") {
++					return reply({ jobs: listDesktopCronJobs(session.sessionId).map(withRevision) });
++				}
++				if (command.action === "create") {
++					const { cron, prompt, recurring, durable, intervalHours, runAt } = command;
++					if (
++						typeof cron !== "string" ||
++						!cron.trim() ||
++						cron.length > 100 ||
++						typeof prompt !== "string" ||
++						!prompt.trim() ||
++						prompt.length > 4000 ||
++						typeof recurring !== "boolean" ||
++						typeof durable !== "boolean" ||
++						(intervalHours !== undefined &&
++							(!Number.isInteger(intervalHours) || intervalHours < 1 || intervalHours > 168 || !recurring)) ||
++						(runAt !== undefined && (!Number.isSafeInteger(runAt) || runAt <= Date.now() || recurring)) ||
++						(intervalHours !== undefined && runAt !== undefined)
++					) {
++						throw new Error("Invalid Cron creation parameters");
++					}
++					if (durable && !trusted) throw new Error("Durable Cron tasks require a trusted project");
++					const job = createDesktopCronJob(
++						{ cron, prompt, recurring, durable, intervalHours, runAt },
++						session.sessionId,
++					);
++					return reply({ jobs: [], result: withRevision(job) });
++				}
++				const { jobId, expected } = command;
++				if (typeof jobId !== "string" || !/^[\w-]{1,64}$/.test(jobId)) throw new Error("Invalid Cron job id");
++				if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected))
++					throw new Error("Invalid Cron revision");
++				if (command.action === "delete") {
++					const found = deleteDesktopCronJob(jobId, expected, session.sessionId);
++					return reply({ jobs: [], result: { id: jobId, found } });
++				}
++				const { cron, prompt, paused } = command;
++				if (
++					(cron !== undefined && (typeof cron !== "string" || !cron.trim() || cron.length > 100)) ||
++					(prompt !== undefined && (typeof prompt !== "string" || !prompt.trim() || prompt.length > 4000)) ||
++					(paused !== undefined && typeof paused !== "boolean") ||
++					(cron === undefined && prompt === undefined && paused === undefined)
++				) {
++					throw new Error("Invalid Cron update");
++				}
++				// Do not turn a committed mutation into a failure because a later list read failed.
++				const job = updateDesktopCronJob(jobId, expected, { cron, prompt, paused }, session.sessionId);
++				return reply({ jobs: [], result: withRevision(job) });
++			}
+ 			case "get_state": {
+ 				const state: RpcSessionState = {
++					desktopBackgroundCommands: {
++						version: 1,
++						count: listProcesses(session.sessionId).filter((process) => process.kind === "bash").length,
++					},
+ 					desktopStartup: getDesktopStartup(session.sessionManager)?.snapshot(),
+ 					model: session.model,
+ 					thinkingLevel: session.thinkingLevel,
+@@ -1276,6 +1399,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		},
+ 		dispose(settle = false) {
+ 			if (disposePromise) return disposePromise;
++			desktopTasks.dispose();
+ 			quiesce();
+ 			desktopHooks?.clear();
+ 			unbindDesktopHooks?.();
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 290811cb455890a1bc0c6d48578e845c463d6481..17f43457bd5cef324664ea9e8521ca41b135509b 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -20,6 +20,24 @@ import type { DesktopStartupState } from "../../step/desktop-startup.ts";
+ // ============================================================================
+ 
+ export type RpcCommand =
++	| { id?: string; type: "get_desktop_tasks"; sessionId: string }
++	| { id?: string; type: "desktop_task_action"; sessionId: string; hostId: string; taskId: string; action: string }
++	| { id?: string; type: "desktop_cron_resume"; sessionId: string; before?: number; revisions: string[] }
++	| {
++			id?: string;
++			type: "desktop_cron";
++			sessionId: string;
++			action: "list" | "create" | "delete" | "update";
++			cron?: string;
++			prompt?: string;
++			recurring?: boolean;
++			durable?: boolean;
++			intervalHours?: number;
++			runAt?: number;
++			jobId?: string;
++			expected?: string;
++			paused?: boolean;
++	  }
+ 	| {
+ 			id?: string;
+ 			type: "desktop_startup";
+@@ -153,6 +171,7 @@ export interface RpcSessionState {
+ 	sessionName?: string;
+ 	autoCompactionEnabled: boolean;
+ 	messageCount: number;
++	desktopBackgroundCommands?: { version: 1; count: number };
+ 	pendingMessageCount: number;
+ }
+ 
+diff --git a/packages/coding-agent/src/step/usage/recording.ts b/packages/coding-agent/src/step/usage/recording.ts
+index 5c0de4e28c331c6145711ac38fb15bc0cfae3b26..14ad202ccdfde3f4f6c2c7209d0d75f0e5c110cc 100644
+--- a/packages/coding-agent/src/step/usage/recording.ts
++++ b/packages/coding-agent/src/step/usage/recording.ts
+@@ -1,5 +1,5 @@
+ import { realpathSync } from "node:fs";
+-import { resolve } from "node:path";
++import { relative, resolve } from "node:path";
+ import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+ import { getStepMcpToolOwner } from "../mcp.ts";
+ import { getStepPluginSkillOwner } from "../plugins.ts";
+@@ -36,6 +36,10 @@ export function registerUsageRecording(pi: ExtensionAPI, resources: (() => Usage
+ 	};
+ 	pi.on("session_start", (_event, ctx) => {
+ 		discovered.clear();
++		// The branch reader must leave the source leaf unchanged until fork/clone.
++		const source = process.env.STEPCODE_DESKTOP_BRANCH_SOURCE;
++		const file = source && ctx.sessionManager.getSessionFile();
++		if (source && file && relative(source, file) === "") return;
+ 		append("step.activity_capabilities", {
+ 			version: 1,
+ 			sessionId: ctx.sessionManager.getSessionId(),
+diff --git a/packages/coding-agent/test/background-command-lifecycle.test.ts b/packages/coding-agent/test/background-command-lifecycle.test.ts
+index 089146f037b1755efae797b33a82888a61b32882..c15485fce950c3c18dddaa4574b9b7b18cbc59cf 100644
+--- a/packages/coding-agent/test/background-command-lifecycle.test.ts
++++ b/packages/coding-agent/test/background-command-lifecycle.test.ts
+@@ -75,7 +75,7 @@ const logs = new Set<string>();
+ afterEach(async () => {
+ 	// Owner release is kind-agnostic on purpose, so this reaps every kind a test registered.
+ 	for (const owner of owners.splice(0)) await releaseOwnerGracefully(owner, 200).catch(() => undefined);
+-	for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true });
++	for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+ 	// A log file is a deliberate product artifact (it is how a stopped dev server stays inspectable),
+ 	// but this suite's own files are not the user's. Remove only the ones it created.
+ 	for (const log of logs) rmSync(log, { force: true });
+@@ -201,6 +201,56 @@ describe("run_in_background lifecycle", () => {
+ 		expect(alive(pidB)).toBe(true);
+ 	}, 30_000);
+ 
++	test.skipIf(process.platform !== "win32")(
++		"Git Bash stop reaps the owned nested process, not a peer",
++		async () => {
++			const cwd = workspace();
++			const sessionA = "windows-nested-a";
++			const sessionB = "windows-nested-b";
++			owners.push(sessionA, sessionB);
++			const node = `"${process.execPath.replaceAll("\\", "/")}"`;
++			const child = `${node} -e 'console.log(process.pid);setInterval(()=>{},1000)'`;
++			const a = await startBackground(cwd, sessionA, `${child} & wait`);
++			const b = await startBackground(cwd, sessionB, `${child} & wait`);
++			const nestedPid = async (logPath: string): Promise<number> => {
++				let pid = 0;
++				await expect
++					.poll(
++						() => {
++							pid = Number(readFileSync(logPath, "utf8").trim());
++							return pid;
++						},
++						{ timeout: 10000 },
++					)
++					.toBeGreaterThan(0);
++				return pid;
++			};
++			const pidA = await nestedPid(a.details!.logPath!);
++			const pidB = await nestedPid(b.details!.logPath!);
++			try {
++				expect(alive(pidA)).toBe(true);
++				expect(alive(pidB)).toBe(true);
++				await tool(createStepToolProfile(cwd), "bash_kill").execute(
++					"stop-a",
++					{ all: true },
++					undefined,
++					undefined,
++					contextFor(sessionA, cwd),
++				);
++				await expect.poll(() => alive(pidA)).toBe(false);
++				expect(alive(pidB)).toBe(true);
++				expect(listProcesses(sessionA)).toHaveLength(0);
++			} finally {
++				for (const pid of [pidA, pidB]) {
++					try {
++						process.kill(pid, "SIGKILL");
++					} catch {}
++				}
++			}
++		},
++		30_000,
++	);
++
+ 	test("a host-owned command (no session) is still registered and reclaimable", async () => {
+ 		const cwd = workspace();
+ 		const result = await startBackground(cwd, HOST_OWNER, "sleep 300");
+@@ -265,6 +315,6 @@ describe("run_in_background lifecycle", () => {
+ 			await new Promise((resolve) => setTimeout(resolve, 50));
+ 		}
+ 		expect(text).toContain("step-background-probe");
+-		forgetProcess(pid);
++		await expect.poll(() => alive(pid)).toBe(false);
+ 	}, 20_000);
+ });
+diff --git a/packages/coding-agent/test/desktop-background-replies.test.ts b/packages/coding-agent/test/desktop-background-replies.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e19671429ef31baac7b3fe67631804acab0b1c48
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-background-replies.test.ts
+@@ -0,0 +1,135 @@
++import { Type } from "typebox";
++import { expect, test, vi } from "vitest";
++import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
++import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
++import { createHarness } from "./suite/harness.ts";
++
++const io = vi.hoisted(() => ({
++	lines: [] as string[],
++	handler: undefined as ((line: string) => void) | undefined,
++}));
++vi.mock("../src/core/output-guard.ts", () => ({
++	flushRawStdout: vi.fn(async () => {}),
++	takeOverStdout: vi.fn(),
++	waitForRawStdoutBackpressure: vi.fn(async () => {}),
++	writeRawStdout: (line: string) => io.lines.push(line),
++}));
++vi.mock("../src/theme/theme.ts", () => ({ theme: {} }));
++vi.mock("../src/modes/rpc/jsonl.ts", () => ({
++	attachJsonlLineReader: vi.fn((_stream: unknown, handler: (line: string) => void) => {
++		io.handler = handler;
++		return () => {};
++	}),
++	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
++}));
++
++for (const outcome of ["not_sent", "missing", "throw"] as const) {
++	test(`background RPC retries only confirmed non-delivery: ${outcome}`, async () => {
++		io.lines = [];
++		io.handler = undefined;
++		type Listener = Parameters<typeof process.on>[1];
++		const signals: NodeJS.Signals[] = process.platform === "win32" ? ["SIGTERM"] : ["SIGTERM", "SIGHUP"];
++		const beforeSignals = new Map(signals.map((signal) => [signal, process.listeners(signal)]));
++		const beforeEnd = process.stdin.listeners("end");
++		let attempts = 0;
++		let release!: () => void;
++		const gate = new Promise<void>((resolve) => {
++			release = resolve;
++		});
++		const harness = await createHarness({
++			extensionFactories: [
++				(pi) => {
++					pi.registerTool({
++						name: "agent_send",
++						label: "Agent send",
++						description: "Isolated reply receipt fixture",
++						parameters: Type.Object({ action: Type.String() }),
++						async execute(_id, params) {
++							if (params.action === "status")
++								return {
++									content: [],
++									details: [{ agentId: "lane_12345678", mode: "single", status: "completed" }],
++								};
++							attempts++;
++							if (attempts === 1) {
++								if (outcome === "throw") throw new Error("Injected uncertain result");
++								return {
++									content: [],
++									details: undefined,
++									...(outcome === "not_sent" ? { delivery: "not_sent" } : {}),
++								};
++							}
++							await gate;
++							return { content: [], details: undefined, delivery: "started" };
++						},
++					});
++				},
++			],
++		});
++		try {
++			void runRpcMode({
++				session: harness.session,
++				setRebindSession() {},
++				async dispose() {},
++			} as unknown as AgentSessionRuntime);
++			await vi.waitFor(() => expect(io.handler).toBeDefined());
++			const command = {
++				type: "desktop_subagents",
++				sessionId: harness.session.sessionId,
++				action: "reply",
++				laneId: "lane_12345678",
++				requestId: "12345678-1234-1234-1234-123456789abc",
++				prompt: "Continue",
++			};
++			const send = (id: string, patch = {}) => io.handler!(JSON.stringify({ ...command, ...patch, id }));
++			const response = async (id: string) => {
++				let result: Record<string, any> | undefined;
++				await vi.waitFor(() => {
++					result = io.lines
++						.flatMap((line) => line.trim().split("\n"))
++						.map((line) => JSON.parse(line))
++						.find((entry) => entry.id === id && entry.type === "response");
++					expect(result).toBeDefined();
++				});
++				return result!;
++			};
++			send("initial");
++			expect(await response("initial")).toMatchObject({ success: false });
++			expect(attempts).toBe(1);
++			send("changed", { prompt: "Different" });
++			expect(await response("changed")).toMatchObject({
++				success: false,
++				error: "Background reply identity was reused",
++			});
++			expect(attempts).toBe(1);
++			send("retry-a");
++			send("retry-b");
++			if (outcome === "not_sent") {
++				await vi.waitFor(() => expect(attempts).toBe(2));
++				release();
++				for (const id of ["retry-a", "retry-b"])
++					expect(await response(id)).toMatchObject({
++						id,
++						success: true,
++						data: { delivery: "started" },
++					});
++				send("acknowledged");
++				expect(await response("acknowledged")).toMatchObject({ success: true, data: { delivery: "started" } });
++				expect(attempts).toBe(2);
++			} else {
++				for (const id of ["retry-a", "retry-b"]) expect(await response(id)).toMatchObject({ id, success: false });
++				expect(attempts).toBe(1);
++			}
++		} finally {
++			release();
++			harness.cleanup();
++			for (const listener of process.stdin.listeners("end")) {
++				if (!beforeEnd.includes(listener)) process.stdin.off("end", listener as Listener);
++			}
++			for (const [signal, before] of beforeSignals)
++				for (const listener of process.listeners(signal)) {
++					if (!before.includes(listener)) process.off(signal, listener as Listener);
++				}
++		}
++	});
++}
+diff --git a/packages/coding-agent/test/desktop-tasks.test.ts b/packages/coding-agent/test/desktop-tasks.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f21a8af76e7db1293e7aa46d18e347cf1111d906
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-tasks.test.ts
+@@ -0,0 +1,183 @@
++import { afterEach, describe, expect, it } from "vitest";
++import { forgetProcess, forgetProcessIf, registerProcess } from "../src/core/process-registry.ts";
++import { DesktopTasks } from "../src/modes/rpc/desktop-tasks.ts";
++
++const pid = 2147483000;
++afterEach(() => forgetProcess(pid));
++
++describe("desktop task endpoint", () => {
++	it("scopes identities to the session and host and only exposes safe status events", async () => {
++		const endpoint = new DesktopTasks("session-a");
++		try {
++			const entry = registerProcess({
++				pid,
++				kind: "bash",
++				ownerId: "session-a",
++				label: "SECRET",
++				logPath: "SECRET",
++				startedAt: 1,
++			});
++			const snapshot = await endpoint.list("session-a");
++			expect(snapshot.tasks).toHaveLength(1);
++			expect(JSON.stringify(snapshot)).not.toContain("SECRET");
++			expect((await endpoint.list("session-b")).tasks).toHaveLength(0);
++			const id = snapshot.tasks[0].taskId;
++			await expect(endpoint.action("session-a", "old-host", id, "stop")).rejects.toThrow();
++			await expect(endpoint.action("session-b", endpoint.hostId, id, "stop")).rejects.toThrow();
++			await expect(endpoint.action("session-a", endpoint.hostId, id, "restart")).rejects.toThrow();
++			expect(await endpoint.action("session-a", endpoint.hostId, id, "logs")).toEqual({
++				logs: "1970-01-01T00:00:00.001Z started",
++			});
++			entry!.exitObserved = true;
++			forgetProcess(pid);
++			expect((await endpoint.list("session-a")).tasks[0].status).toBe("exited");
++		} finally {
++			endpoint.dispose();
++		}
++	});
++
++	it("does not invent an exit when a registry entry is removed without an exit observation", async () => {
++		const endpoint = new DesktopTasks("a");
++		try {
++			registerProcess({ pid, kind: "bash", ownerId: "a", label: "test" });
++			forgetProcess(pid);
++			expect((await endpoint.list("a")).tasks).toEqual([]);
++		} finally {
++			endpoint.dispose();
++		}
++	});
++
++	it("does not let a late exit remove a replacement with the same pid", async () => {
++		const old = registerProcess({ pid, kind: "bash", ownerId: "a", label: "old" });
++		const current = registerProcess({ pid, kind: "bash", ownerId: "a", label: "new" });
++		forgetProcessIf(pid, (entry) => entry === old);
++		const endpoint = new DesktopTasks("a");
++		try {
++			expect((await endpoint.list("a")).tasks).toHaveLength(1);
++			expect(current).not.toBe(old);
++		} finally {
++			endpoint.dispose();
++		}
++	});
++
++	it("returns only live samples and omits failed or stale measurements", async () => {
++		const endpoint = new DesktopTasks("a");
++		let finish!: (value: { memoryBytes: number; cpuPercent: number; ports: number[] }) => void;
++		try {
++			registerProcess({
++				pid,
++				kind: "bash",
++				ownerId: "a",
++				label: "test",
++				sampleResources: () =>
++					new Promise((resolve) => {
++						finish = resolve;
++					}),
++			});
++			const pending = endpoint.list("a");
++			forgetProcess(pid);
++			finish({ memoryBytes: 100, cpuPercent: 1, ports: [1234] });
++			expect((await pending).tasks).toEqual([]);
++			registerProcess({
++				pid,
++				kind: "bash",
++				ownerId: "a",
++				label: "test",
++				sampleResources: async () => {
++					throw new Error("unknown");
++				},
++			});
++			expect((await endpoint.list("a")).tasks[0]).not.toHaveProperty("memoryBytes");
++		} finally {
++			endpoint.dispose();
++		}
++	});
++	it("drops an exited command's port while another sample is pending", async () => {
++		const endpoint = new DesktopTasks("a");
++		const sample = { memoryBytes: 100, cpuPercent: 1, ports: [1234] };
++		let release!: () => void;
++		try {
++			const first = registerProcess({
++				pid,
++				kind: "bash",
++				ownerId: "a",
++				label: "fast",
++				sampleResources: async () => sample,
++			});
++			registerProcess({
++				pid: pid + 1,
++				kind: "bash",
++				ownerId: "a",
++				label: "slow",
++				sampleResources: () =>
++					new Promise((resolve) => {
++						release = () => resolve(sample);
++					}),
++			});
++			const pending = endpoint.list("a");
++			await Promise.resolve();
++			first!.exitObserved = true;
++			forgetProcess(pid);
++			release();
++			const [ended, live] = (await pending).tasks;
++			expect(ended.status).toBe("exited");
++			expect(ended).not.toHaveProperty("ports");
++			expect(live.ports).toEqual([1234]);
++		} finally {
++			forgetProcess(pid + 1);
++			endpoint.dispose();
++		}
++	});
++	it.skipIf(process.platform !== "win32")("stops only the selected sibling and refuses a reused pid", async () => {
++		const endpoint = new DesktopTasks("a");
++		const stopped: string[] = [];
++		const add = (id: number, label: string) => {
++			const entry = registerProcess(
++				{ pid: id, kind: "bash", ownerId: "a", label, trustedTaskStop: true },
++				async () => {
++					stopped.push(label);
++					entry!.exitObserved = true;
++					forgetProcessIf(id, (live) => live === entry);
++				},
++			);
++		};
++		try {
++			add(pid, "selected");
++			add(pid + 1, "peer");
++			const {
++				hostId,
++				tasks: [selected, peer],
++			} = await endpoint.list("a");
++			await endpoint.action("a", hostId, selected.taskId, "stop");
++			add(pid, "replacement");
++			await expect(endpoint.action("a", hostId, selected.taskId, "stop")).rejects.toThrow();
++			await expect(endpoint.action("a", "previous", peer.taskId, "stop")).rejects.toThrow();
++			expect(stopped).toEqual(["selected"]);
++			const { tasks } = await endpoint.list("a");
++			expect(tasks.map((task) => task.status)).toEqual(["stopped", "running", "running"]);
++			expect(tasks[1].taskId).toBe(peer.taskId);
++			expect(tasks[2].taskId).not.toBe(selected.taskId);
++		} finally {
++			forgetProcess(pid + 1);
++			endpoint.dispose();
++		}
++	});
++	it.skipIf(process.platform !== "win32")("does not claim a verified stop when only the wrapper exited", async () => {
++		const endpoint = new DesktopTasks("a");
++		try {
++			const entry = registerProcess(
++				{ pid, kind: "bash", ownerId: "a", label: "test", trustedTaskStop: true },
++				async () => {
++					entry!.exitObserved = true;
++					forgetProcess(pid);
++					throw new Error("Job not confirmed");
++				},
++			);
++			const id = (await endpoint.list("a")).tasks[0].taskId;
++			await expect(endpoint.action("a", endpoint.hostId, id, "stop")).rejects.toThrow("Job not confirmed");
++			expect((await endpoint.list("a")).tasks[0].status).toBe("exited");
++		} finally {
++			endpoint.dispose();
++		}
++	});
++});
+diff --git a/packages/coding-agent/test/step-cron.test.ts b/packages/coding-agent/test/step-cron.test.ts
+index 2b97130cfd7ef89f1f8946257ef8e48937bd702e..22628a3b8c194224cd5cac51bb993abf9017fd9b 100644
+--- a/packages/coding-agent/test/step-cron.test.ts
++++ b/packages/coding-agent/test/step-cron.test.ts
+@@ -2,7 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
+ import { tmpdir } from "node:os";
+ import path from "node:path";
+ import { afterEach, describe, expect, test, vi } from "vitest";
++import { ExecutionNotReadyError, registerExecutionAdmission } from "../src/core/execution-admission.ts";
+ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
++import { SessionManager } from "../src/core/session-manager.ts";
++import { CronExecutionScope } from "../src/features/cron-execution.ts";
+ import {
+ 	CRON_MAX_PROMPT_LENGTH,
+ 	CRON_MAX_TITLE_LENGTH,
+@@ -10,10 +13,16 @@ import {
+ 	CronFileStore,
+ 	type CronJob,
+ 	type CronTaskChange,
++	createDesktopCronJob,
+ 	createStepCronExtension,
++	deleteDesktopCronJob,
++	desktopCronJobRevision,
++	listDesktopCronJobs,
++	resumeDesktopCronRecovery,
+ 	SimpleCronExpression,
+ 	STEP_CRON_JOBS_CHANNEL,
+ 	StepCronRuntime,
++	updateDesktopCronJob,
+ } from "../src/features/step-cron.ts";
+ 
+ const temporaryDirectories: string[] = [];
+@@ -76,6 +85,25 @@ describe("CronFileStore", () => {
+ 		expect(store.load()).toEqual([job]);
+ 		expect(warnings).toHaveLength(2);
+ 	});
++
++	test("a locked write cannot collapse duplicate records", () => {
++		const filePath = path.join(makeDirectory(), "tasks.json");
++		const store = new CronFileStore(filePath);
++		const row = {
++			schemaVersion: 1,
++			id: "same-id",
++			cron: "* * * * *",
++			prompt: "one",
++			recurring: true,
++			durable: true,
++			createdAt: 1,
++			nextFireAt: 2,
++		};
++		const before = `${JSON.stringify(row)}\n${JSON.stringify({ ...row, prompt: "two" })}\n`;
++		writeFileSync(filePath, before);
++		expect(() => store.update((jobs) => jobs.slice(0, 1))).toThrow(/duplicate Cron job IDs/i);
++		expect(readFileSync(filePath, "utf8")).toBe(before);
++	});
+ });
+ 
+ describe("StepCronRuntime", () => {
+@@ -193,7 +221,7 @@ function createHarness(): Harness {
+ 		hasPendingMessages: () => false,
+ 		hasPendingUserDecision: () => false,
+ 		isProjectTrusted: () => true,
+-		ui: { notify: vi.fn(), confirm: vi.fn().mockResolvedValue(true) },
++		ui: { notify: vi.fn(), confirm: vi.fn().mockResolvedValue(true), setStatus: vi.fn() },
+ 		sessionManager: {
+ 			getSessionId: () => session.id,
+ 			getSessionFile: () => session.file,
+@@ -586,6 +614,373 @@ async function emitCron(harness: Harness, type: string): Promise<void> {
+ 	for (const handler of harness.handlers.get(type) ?? []) await handler({ type } as never, harness.ctx);
+ }
+ 
++describe("Desktop native Cron adapter", () => {
++	function setup(recovery = false, executionScope?: CronExecutionScope) {
++		vi.useFakeTimers();
++		vi.setSystemTime(new Date(2026, 0, 1, 12, 0));
++		vi.stubEnv("DESKTOP_CRON_STATE", "1");
++		vi.stubEnv("DESKTOP_CRON_RECOVERY", recovery ? "1" : undefined);
++		const harness = createHarness();
++		harness.session.id = path.basename(harness.ctx.cwd);
++		writeFileSync(harness.session.file!, "{}\n");
++		createStepCronExtension({ enabled: true, executionScope })(harness.api);
++		const file = path.join(harness.ctx.cwd, ".stepcode", "cron", "tasks.json");
++		const store = new CronFileStore(file);
++		const job = (overrides: Partial<CronJob> = {}): CronJob => ({
++			schemaVersion: 2,
++			id: "reviewed",
++			cron: "* * * * *",
++			prompt: "private instruction",
++			recurring: true,
++			durable: true,
++			createdAt: Date.now() - 60_000,
++			nextFireAt: Date.now() + 5 * 60_000,
++			sessionId: harness.session.id,
++			sessionFile: harness.session.file,
++			status: "enabled",
++			...overrides,
++		});
++		return { harness, file, store, job, sessionId: harness.session.id };
++	}
++
++	test("the explicit Desktop action creates exact native schedules and publishes only owner metadata", async () => {
++		const { harness, sessionId, job, store } = setup();
++		const foreign = job({ id: "elsewhere", sessionId: "another-session" });
++		store.save([foreign]);
++		await emitCron(harness, "session_start");
++		const start = Date.now();
++		const interval = createDesktopCronJob(
++			{
++				cron: "* * * * *",
++				prompt: "private interval",
++				recurring: true,
++				durable: true,
++				intervalHours: 2,
++			},
++			sessionId,
++		);
++		const once = createDesktopCronJob(
++			{
++				cron: "* * * * *",
++				prompt: "private one-off",
++				recurring: false,
++				durable: false,
++				runAt: start + 30 * 60_000,
++			},
++			sessionId,
++		);
++		expect(interval).toMatchObject({
++			origin: "desktop",
++			sessionId,
++			sessionFile: harness.session.file,
++			intervalHours: 2,
++			nextFireAt: start + 2 * 60 * 60_000,
++		});
++		expect(once.nextFireAt).toBe(once.runAt);
++		expect(listDesktopCronJobs(sessionId).map(({ id }) => id)).toEqual([once.id, interval.id]);
++		const last = vi.mocked(harness.ctx.ui.setStatus).mock.lastCall!;
++		expect(last[0]).toBe("desktop-cron");
++		expect(JSON.parse(last[1]!)).toEqual({
++			version: 1,
++			status: "ready",
++			jobs: [
++				{ id: once.id, recurring: false, durable: false, nextFireAt: once.nextFireAt },
++				{
++					id: interval.id,
++					recurring: true,
++					durable: true,
++					nextFireAt: interval.nextFireAt,
++					autoExpireAt: interval.autoExpireAt,
++				},
++			],
++		});
++		expect(last[1]).not.toMatch(/private|sessionId|sessionFile|elsewhere/);
++		expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
++		await emitCron(harness, "session_shutdown");
++		expect(() => listDesktopCronJobs(sessionId)).toThrow(/unavailable/i);
++	});
++
++	test.each(["Desktop management", "model tool"])(
++		"%s persists a durable task owner even before the first assistant turn",
++		async (entry) => {
++			const { harness, sessionId, store } = setup();
++			const manager = SessionManager.create(harness.ctx.cwd, path.join(harness.ctx.cwd, "sessions"), {
++				id: sessionId,
++			});
++			const sessionFile = manager.getSessionFile()!;
++			Object.assign(harness.ctx, { sessionManager: manager });
++			await emitCron(harness, "session_start");
++			const create = async (durable: boolean) => {
++				const params = { cron: "* * * * *", prompt: "check in", recurring: true, durable };
++				if (entry === "Desktop management") return createDesktopCronJob(params, sessionId);
++				return harness.tools.get("cron_create")!.execute("create", params, undefined, undefined, harness.ctx);
++			};
++			try {
++				await create(false);
++				expect(existsSync(sessionFile)).toBe(false);
++				expect(store.load()).toEqual([]);
++
++				writeFileSync(sessionFile, "not owned by this session\n");
++				await expect(create(true)).rejects.toThrow(/unable to save the conversation/i);
++				expect(readFileSync(sessionFile, "utf8")).toBe("not owned by this session\n");
++				expect(store.load()).toEqual([]);
++				rmSync(sessionFile);
++
++				await create(true);
++				expect(SessionManager.open(sessionFile).getSessionId()).toBe(sessionId);
++				expect(store.load()).toEqual([expect.objectContaining({ sessionId, sessionFile, durable: true })]);
++			} finally {
++				await emitCron(harness, "session_shutdown");
++			}
++		},
++	);
++
++	test("does not schedule a Desktop durable record whose session file is missing from its binding", async () => {
++		const { harness, sessionId, store, job } = setup();
++		const unbound = job({ sessionFile: undefined, nextFireAt: Date.now() - 1, recurring: false });
++		store.save([unbound]);
++		await emitCron(harness, "session_start");
++		vi.advanceTimersByTime(2_000);
++		expect(harness.sent).toEqual([]);
++		expect(listDesktopCronJobs(sessionId)).toEqual([]);
++		expect(store.load()).toEqual([unbound]);
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("waits for execution admission without consuming missed notices or losing live occurrences", async () => {
++		const { harness, store, job } = setup();
++		let ready = false;
++		const admit = vi.fn((_consume: boolean) => {
++			if (!ready) throw new ExecutionNotReadyError();
++			return { verify() {} };
++		});
++		const unregister = registerExecutionAdmission(harness.ctx.sessionManager, admit);
++		const run = trackRuns(harness);
++		const now = Date.now();
++		const missed = job({ id: "offline", nextFireAt: now - 1, recurring: false });
++		const due = job({ id: "live", nextFireAt: now + 1_000, recurring: false });
++		const missedLoop = job({ id: "offline-loop", nextFireAt: now - 1, intervalHours: 1 });
++		const original = [missed, due, missedLoop];
++		store.save(original);
++		try {
++			await emitCron(harness, "session_start");
++			expect(harness.sent).toEqual([]);
++			vi.advanceTimersByTime(3_000);
++			expect(harness.sent).toEqual([]);
++			expect(store.load()).toEqual(original);
++
++			ready = true;
++			vi.advanceTimersByTime(1_000);
++			expect(harness.sent).toHaveLength(1);
++			expect(harness.sent[0]?.message.details).toMatchObject({ kind: "missed", jobs: [{ id: missed.id }] });
++			expect(store.load().find(({ id }) => id === due.id)).toEqual(due);
++			expect(store.load().find(({ id }) => id === missedLoop.id)?.nextFireAt).toBe(Date.now() + 3_600_000);
++			run.running = false;
++			await emitCron(harness, "agent_settled");
++			expect(harness.sent).toHaveLength(2);
++			expect(harness.sent[1]?.message.details).toMatchObject({ kind: "fire", id: due.id });
++			expect(store.load().find(({ id }) => id === due.id)).toMatchObject({ lastStatus: "delivered", runCount: 1 });
++			expect(admit).toHaveBeenCalled();
++			expect(admit.mock.calls.every(([consume]) => consume === false)).toBe(true);
++		} finally {
++			unregister();
++			await emitCron(harness, "session_shutdown");
++		}
++	});
++
++	test("updates and deletes compare the current owner revision without losing native fields", async () => {
++		const { harness, sessionId, file, job, store } = setup();
++		const mine = job({
++			intervalHours: 3,
++			expiresAt: Date.now() + 24 * 60 * 60_000,
++			lastFiredAt: Date.now() - 30_000,
++			lastStatus: "delivered",
++			runCount: 4,
++			lastRunId: "latest-run",
++		});
++		const foreign = job({ id: "another", sessionId: "another-session" });
++		const ownerless = job({ id: "ownerless", sessionId: undefined });
++		store.save([mine, foreign, ownerless]);
++		await emitCron(harness, "session_start");
++		const reviewed = desktopCronJobRevision(mine);
++		store.update((jobs) => jobs.map((row) => (row.id === mine.id ? { ...row, runCount: 5 } : row)));
++		const before = readFileSync(file, "utf8");
++		expect(() => updateDesktopCronJob(mine.id, reviewed, { prompt: "old review" }, sessionId)).toThrow(/changed/);
++		expect(() => deleteDesktopCronJob(mine.id, reviewed, sessionId)).toThrow(/changed/);
++		expect(() =>
++			updateDesktopCronJob(foreign.id, desktopCronJobRevision(foreign), { paused: true }, sessionId),
++		).toThrow(/another host/);
++		expect(() => deleteDesktopCronJob(foreign.id, desktopCronJobRevision(foreign), sessionId)).toThrow(
++			/another session/,
++		);
++		expect(() => deleteDesktopCronJob(ownerless.id, desktopCronJobRevision(ownerless), sessionId)).toThrow(
++			/another session/,
++		);
++		expect(readFileSync(file, "utf8")).toBe(before);
++		const [latest] = listDesktopCronJobs(sessionId);
++		expect(latest?.runCount).toBe(5);
++		const paused = updateDesktopCronJob(
++			mine.id,
++			desktopCronJobRevision(latest!),
++			{ paused: true, prompt: "updated" },
++			sessionId,
++		);
++		expect(paused).toMatchObject({
++			status: "paused",
++			enabled: false,
++			prompt: "updated",
++			intervalHours: 3,
++			expiresAt: mine.expiresAt,
++			runCount: 5,
++			lastFiredAt: mine.lastFiredAt,
++			lastRunId: mine.lastRunId,
++			nextFireAt: mine.nextFireAt,
++		});
++		expect(paused).not.toHaveProperty("desktopPausedAt");
++		vi.advanceTimersByTime(6 * 60_000);
++		expect(harness.sent).toEqual([]);
++		const enabled = updateDesktopCronJob(mine.id, desktopCronJobRevision(paused), { paused: false }, sessionId);
++		expect(enabled).toMatchObject({ status: "enabled", enabled: true, nextFireAt: Date.now() + 3 * 60 * 60_000 });
++		expect(() =>
++			updateDesktopCronJob(mine.id, desktopCronJobRevision(enabled), { cron: "0 9 * * *" }, sessionId),
++		).toThrow(/explicit interval/);
++		expect(deleteDesktopCronJob(mine.id, desktopCronJobRevision(enabled), sessionId)).toBe(true);
++		expect(store.load().map(({ id }) => id)).toEqual([foreign.id, ownerless.id]);
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("a Desktop branch reader is not a second scheduler for the source", async () => {
++		const { harness, sessionId, store, job } = setup(false);
++		const row = job({ nextFireAt: Date.now() - 1, recurring: false });
++		vi.stubEnv("STEPCODE_DESKTOP_BRANCH_SOURCE", row.sessionFile!);
++		store.save([row]);
++		await emitCron(harness, "session_start");
++		await vi.advanceTimersByTimeAsync(2_000);
++		expect(() => listDesktopCronJobs(sessionId)).toThrow(/unavailable/);
++		expect(harness.sent).toEqual([]);
++		expect(store.load()).toEqual([row]);
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("a live mutation cannot bypass the scheduled execution, trust, or session lifetime", async () => {
++		const scope = new CronExecutionScope();
++		const { harness, sessionId, store, job } = setup(false, scope);
++		const row = job();
++		const revision = desktopCronJobRevision(row);
++		store.save([row]);
++		await emitCron(harness, "session_start");
++		const release = scope.begin(sessionId, "current-run");
++		expect(() => updateDesktopCronJob(row.id, revision, { paused: true }, sessionId)).toThrow(/scheduled execution/i);
++		expect(() => deleteDesktopCronJob(row.id, revision, sessionId)).toThrow(/scheduled execution/i);
++		expect(() =>
++			createDesktopCronJob(
++				{
++					cron: "* * * * *",
++					prompt: "new",
++					recurring: true,
++					durable: true,
++				},
++				sessionId,
++			),
++		).toThrow(/scheduled execution/i);
++		release();
++		Object.assign(harness.ctx, { isProjectTrusted: () => false });
++		expect(listDesktopCronJobs(sessionId)).toEqual([]);
++		expect(() => updateDesktopCronJob(row.id, revision, { paused: true }, sessionId)).toThrow(/trusted/);
++		Object.assign(harness.ctx, {
++			sessionManager: {
++				getSessionId: () => {
++					throw new Error("stale");
++				},
++			},
++		});
++		expect(() => deleteDesktopCronJob(row.id, revision, sessionId)).toThrow(/no live/i);
++		expect(store.load()).toEqual([row]);
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("a closed recovery gate is read-only and rejects changed work and elapsed deadlines", async () => {
++		const { harness, sessionId, file, job, store } = setup(true);
++		const now = Date.now();
++		const active = job({ nextFireAt: now + 2_000 });
++		const paused = job({ id: "paused", status: "paused", nextFireAt: now - 1, enabled: false });
++		const foreign = job({ id: "foreign", sessionId: "different-session", nextFireAt: now - 1 });
++		store.save([active, paused, foreign]);
++		await emitCron(harness, "session_start");
++		const revisions = [active, paused].map(desktopCronJobRevision);
++		const before = readFileSync(file, "utf8");
++		expect(listDesktopCronJobs(sessionId).map(({ id }) => id)).toEqual(["paused", "reviewed"]);
++		expect(() => updateDesktopCronJob(active.id, revisions[0]!, { paused: true }, sessionId)).toThrow(
++			/waiting for approval/,
++		);
++		expect(() => resumeDesktopCronRecovery(undefined, "different-session", revisions)).toThrow(/unavailable/i);
++		expect(() => resumeDesktopCronRecovery(undefined, sessionId, revisions.slice(0, 1))).toThrow(/changed/);
++		vi.advanceTimersByTime(3_000);
++		expect(readFileSync(file, "utf8")).toBe(before);
++		expect(harness.sent).toEqual([]);
++		expect(() => resumeDesktopCronRecovery(now + 10_000, sessionId, revisions)).toThrow(/deadline expired/);
++		expect(() => resumeDesktopCronRecovery(now + 2_000, sessionId, revisions)).toThrow(/deadline expired/);
++		expect(readFileSync(file, "utf8")).toBe(before);
++		resumeDesktopCronRecovery(undefined, sessionId, revisions);
++		expect(() => resumeDesktopCronRecovery(undefined, sessionId, revisions)).toThrow(/no gated/i);
++		vi.advanceTimersByTime(1_000);
++		expect(store.load().find((row) => row.id === active.id)?.nextFireAt).toBeGreaterThan(Date.now());
++		expect(store.load().filter((row) => row.id !== active.id)).toEqual([paused, foreign]);
++		expect(harness.sent).toEqual([]);
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("a one-shot approved before its deadline still fires when the first tick is later", async () => {
++		const { harness, sessionId, job, store } = setup(true);
++		const due = Date.now() + 500;
++		const active = job({ recurring: false, status: "enabled", runAt: due, nextFireAt: due });
++		store.save([active]);
++		await emitCron(harness, "session_start");
++		resumeDesktopCronRecovery(due, sessionId, [desktopCronJobRevision(active)]);
++		vi.advanceTimersByTime(2_000);
++		expect(harness.sent).toHaveLength(1);
++		expect(harness.sent[0]?.message.details).toMatchObject({ kind: "fire", id: active.id });
++		expect(store.load()[0]).toMatchObject({ status: "completed", lastStatus: "delivered", runCount: 1 });
++		await emitCron(harness, "session_shutdown");
++	});
++
++	test("a verified recovery ignores non-runnable rows and does not activate without a live saved owner", async () => {
++		const { harness, sessionId, job, store } = setup(true);
++		const now = Date.now();
++		const active = job({ nextFireAt: now + 2_000 });
++		const expired = job({ id: "expired", status: "expired", nextFireAt: now - 1, expiresAt: now - 1 });
++		const missed = job({
++			id: "missed",
++			status: "completed",
++			lastStatus: "missed",
++			nextFireAt: now - 1,
++			recurring: false,
++		});
++		const parked = job({ id: "parked", enabled: false, status: undefined, nextFireAt: now - 1 });
++		store.save([active, expired, missed, parked]);
++		await emitCron(harness, "session_start");
++		const revisions = [active, expired, missed, parked].map(desktopCronJobRevision);
++		const savedPath = harness.session.file!;
++		harness.session.file = path.join(harness.ctx.cwd, "another.jsonl");
++		expect(() => resumeDesktopCronRecovery(now + 2_000, sessionId, revisions)).toThrow(/owner changed/);
++		harness.session.file = savedPath;
++		resumeDesktopCronRecovery(now + 2_000, sessionId, revisions);
++		vi.advanceTimersByTime(2_000);
++		expect(harness.sent).toHaveLength(1);
++		expect(harness.sent[0]?.message.details).toMatchObject({
++			kind: "fire",
++			id: active.id,
++			createdAt: active.createdAt,
++		});
++		expect(store.load().filter((row) => row.id !== active.id)).toEqual([
++			expired,
++			missed,
++			{ ...parked, status: undefined },
++		]);
++		await emitCron(harness, "session_shutdown");
++	});
++});
++
+ describe("cron reliability", () => {
+ 	test.each([
+ 		"*/2junk * * * *",
+@@ -1586,6 +1981,72 @@ describe("a task belongs to the session that created it", () => {
+ 		await emitCron(after, "session_shutdown");
+ 	});
+ 
++	test("Desktop never claims a partially converted pause, even for its owner", async () => {
++		vi.useFakeTimers();
++		vi.stubEnv("DESKTOP_CRON_STATE", "1");
++		const { first } = twoSessionsInOneFolder();
++		writeFileSync(first.session.file!, "{}\n");
++		const file = path.join(first.ctx.cwd, ".stepcode", "cron", "tasks.json");
++		const row = {
++			schemaVersion: 2 as const,
++			id: "legacy-pause",
++			cron: "* * * * *",
++			prompt: "Do not deliver",
++			recurring: false,
++			durable: true,
++			createdAt: Date.now() - 120_000,
++			nextFireAt: Date.now() - 60_000,
++			desktopPausedAt: Date.now() - 90_000,
++			sessionId: first.session.id,
++			sessionFile: first.session.file,
++		};
++		const store = new CronFileStore(file);
++		store.save([row]);
++		createStepCronExtension({ enabled: true })(first.api);
++		await emitCron(first, "session_start");
++		await vi.advanceTimersByTimeAsync(2_000);
++		const listed = (await first.tools
++			.get("cron_list")!
++			.execute("list", {} as never, undefined, undefined, first.ctx)) as { details: CronJob[] };
++		expect(listed.details).toEqual([]);
++		expect(first.sent).toEqual([]);
++		expect(store.load()).toEqual([row]);
++		await emitCron(first, "session_shutdown");
++	});
++
++	test("Desktop opening a migrated session after its due time does not deliver or send a missed notice", async () => {
++		vi.useFakeTimers();
++		vi.stubEnv("DESKTOP_CRON_STATE", "1");
++		const { first } = twoSessionsInOneFolder();
++		writeFileSync(first.session.file!, "{}\n");
++		const file = path.join(first.ctx.cwd, ".stepcode", "cron", "tasks.json");
++		const now = Date.now();
++		const once: CronJob = {
++			schemaVersion: 2,
++			id: "migrated-once",
++			cron: "* * * * *",
++			prompt: "Do not deliver",
++			recurring: false,
++			durable: true,
++			createdAt: now - 120_000,
++			nextFireAt: now - 60_000,
++			sessionId: first.session.id,
++			sessionFile: first.session.file,
++			status: "enabled",
++			origin: "legacy",
++		};
++		const store = new CronFileStore(file);
++		store.save([once, { ...once, id: "migrated-expired", recurring: true, autoExpireAt: now - 30_000 }]);
++		createStepCronExtension({ enabled: true })(first.api);
++		await emitCron(first, "session_start");
++		await vi.advanceTimersByTimeAsync(2_000);
++		expect(first.sent).toEqual([]);
++		const [missed, expired] = store.load();
++		expect(missed).toMatchObject({ id: once.id, status: "completed", lastStatus: "missed" });
++		expect(expired).toMatchObject({ id: "migrated-expired", status: "expired" });
++		await emitCron(first, "session_shutdown");
++	});
++
+ 	test("session_start does not deliver another session's due task", async () => {
+ 		// Startup recovery used to walk every durable record without consulting
+ 		// ownership, so a task belonging to a session that had exited was delivered
+diff --git a/packages/coding-agent/test/step-usage-lifecycle.test.ts b/packages/coding-agent/test/step-usage-lifecycle.test.ts
+index 873de2648b696496e4192646310d89aab6b45e1c..e9ab31a1b19896dee60f0de225c3a846f2b9f782 100644
+--- a/packages/coding-agent/test/step-usage-lifecycle.test.ts
++++ b/packages/coding-agent/test/step-usage-lifecycle.test.ts
+@@ -84,6 +84,25 @@ function fixture() {
+ }
+ 
+ describe("usage command lifecycle", () => {
++	it("leaves the Desktop branch source intact and records the new session", async () => {
++		const f = fixture();
++		let file = "source.jsonl";
++		Object.assign(f.ctx.sessionManager, { getSessionFile: () => file });
++		vi.stubEnv("STEPCODE_DESKTOP_BRANCH_SOURCE", file);
++		try {
++			await f.handlers.get("session_start")!({}, f.ctx);
++			expect(f.pi.appendEntry).not.toHaveBeenCalled();
++			file = "branch.jsonl";
++			f.changeSession();
++			await f.handlers.get("session_start")!({}, f.ctx);
++			expect(f.pi.appendEntry).toHaveBeenCalledWith(
++				"step.activity_capabilities",
++				expect.objectContaining({ sessionId: "second" }),
++			);
++		} finally {
++			vi.unstubAllEnvs();
++		}
++	});
+ 	it("captures actual local status without querying the account or scanning files", async () => {
+ 		const f = fixture(),
+ 			query = vi.spyOn(f.host.account, "query");
+diff --git a/packages/coding-agent/test/suite/cron-execution.test.ts b/packages/coding-agent/test/suite/cron-execution.test.ts
+index 81d344985d2c802dc187294bc6dc59905cd2803f..e3a7ca461a478067daeeedfac56b0398369664fd 100644
+--- a/packages/coding-agent/test/suite/cron-execution.test.ts
++++ b/packages/coding-agent/test/suite/cron-execution.test.ts
+@@ -1,5 +1,5 @@
+ import { writeFileSync } from "node:fs";
+-import { join } from "node:path";
++import { join, resolve } from "node:path";
+ import { fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
+ import { describe, expect, it, vi } from "vitest";
+ import { collectSkillInstructions, readSavedSkillInstructions } from "../../src/core/compaction/skill-instructions.ts";
+@@ -61,14 +61,14 @@ describe("scheduled execution", () => {
+ 			"user text",
+ 		].join("\n\n");
+ 		const retained = collectSkillInstructions([{ role: "user", content: text, timestamp: 1 }]);
+-		expect(retained).toEqual([{ location: "/skills/invoked.md", content: "Invoked body." }]);
++		expect(retained).toEqual([{ location: resolve("/skills/invoked.md"), content: "Invoked body." }]);
+ 		const mixed = [
+ 			'<skill name="first" location="/skills/first.md" encoding="xml">\nFirst.\n</skill>',
+ 			'<skill name="pasted" location="/skills/pasted.md">\nPasted body.\n</skill>',
+ 			"task",
+ 		].join("\n\n");
+ 		expect(collectSkillInstructions([{ role: "user", content: mixed, timestamp: 1 }])).toEqual([
+-			{ location: "/skills/first.md", content: "First." },
++			{ location: resolve("/skills/first.md"), content: "First." },
+ 		]);
+ 	});
+ 

@@ -9,7 +9,7 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { verifyTooltipLayer } from './tooltip-layer-probe.mjs';
-import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { isSessionFixtureReminder, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-mini-chat-')));
 const root = join(profile, 'step-runtime'), workspace = join(profile, 'project');
@@ -55,7 +55,7 @@ for (const [id, cwd] of [['one', workspace], ['two', workspace], ['three', works
       if (subagent) {
         const resultId = `${entry}-result`;
         lines.push({ type: 'message', id: resultId, parentId, timestamp, message: {
-          role: 'toolResult', toolName: 'subagent', toolCallId: 'mini-subagent', content: '',
+          role: 'toolResult', toolName: 'subagent', toolCallId: 'mini-subagent', content: [],
           details: { results: [subagentTask] }, isError: false, timestamp: Date.now() + index,
         } });
         parentId = resultId;
@@ -592,7 +592,8 @@ try {
   await main.getByRole('button', { name: 'MiniChat', exact: true }).click();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat').showInactive());
   await mini.getByRole('button', { name: '停止此轮', exact: true }).click();
-  await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  await waitForSessionFixtureSnapshot(mini, snapshot => snapshot.runtimeId === runningBeforeMinimize.runtimeId
+    && snapshot.state?.isStreaming === false, 'MiniChat streaming stops before approval');
   // A genuine write-file approval remains pending when the mini window is hidden.
   await editor.fill('MINI-APPROVAL'); await editor.press('Enter');
   await mini.locator('.permission-approval').waitFor();
@@ -602,7 +603,11 @@ try {
   await main.getByRole('button', { name: 'MiniChat', exact: true }).click();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat').showInactive());
   await mini.locator('.permission-approval').getByRole('button', { name: '批准本次操作', exact: true }).click();
-  await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  const isApprovalWrite = message => message.role === 'toolResult' && message.toolCallId === 'mini-write';
+  const approved = await waitForSessionFixtureSnapshot(mini, snapshot =>
+    snapshot.runtimeId === pending.runtimeId && snapshot.state?.isStreaming === false
+      && snapshot.messages.some(isApprovalWrite), 'MiniChat approved write settles');
+  assert.equal(approved.messages.find(isApprovalWrite).isError, false, 'The approved tool call must actually succeed');
   assert.equal(await readFile(join(workspace, 'mini-approved.txt'), 'utf8'), 'Explicit MiniChat approval');
   assert.equal((await main.evaluate(() => window.desktop.snapshot())).requests.length, 0);
   // Independent reading survives reload; Return explicitly transfers it to main.
@@ -879,7 +884,9 @@ try {
   await mini.getByText('Completed MINI-PROVIDER-REFRESH.', { exact: true }).waitFor();
   await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
   assert.equal(requests.length, beforeProviderRequests + 1, 'The refreshed draft submits exactly one request');
-  assert.equal(textOf(requests.at(-1).messages.findLast(message => message.role === 'user')?.content), providerPrompt,
+  const providerUserMessages = requests.at(-1).messages.filter(message => message.role === 'user'
+    && !isSessionFixtureReminder(textOf(message.content)));
+  assert.deepEqual(providerUserMessages.map(message => textOf(message.content)), [providerPrompt],
     'The submitted prompt contains no previous draft text');
   await main.evaluate(() => window.desktop.preferences({ theme: 'light', language: 'en' }));
   await mini.getByRole('button', { name: 'Switch MiniChat conversation', exact: true }).waitFor();

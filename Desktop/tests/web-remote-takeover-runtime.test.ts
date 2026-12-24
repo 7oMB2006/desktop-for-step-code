@@ -9,9 +9,11 @@ import { isolatedEnvironment, RpcProcess } from '../electron/runtime';
 import { ResidentRuntime } from '../electron/resident-runtime';
 import { mkdtemp, removeTestProfile, retainTestProfile } from '../scripts/test-profile.mjs';
 import { webRemoteDecision } from '../electron/web-remote-decisions';
+import { permissionFromStatus } from '../electron/permission-status';
 import type { SessionRuntime, WorkerTransport } from '../electron/session-runtimes';
 import type { RuntimeEvent, UIRequest } from '../src/contracts';
 import type { RuntimeStartup } from '../src/runtime-startup';
+import { runtimeContextReminder } from './runtime-fixture-input';
 
 test('native Web takeover answers a pending question and stops only the exact current turn', { timeout: 60000 }, async () => {
   const residentRoot = process.env.DESKTOP_WEB_TEST_RESIDENT;
@@ -33,7 +35,8 @@ test('native Web takeover answers a pending question and stops only the exact cu
     for await (const part of request) parts.push(part);
     const payload = JSON.parse(Buffer.concat(parts).toString());
     if (questionMode) {
-      const current = payload.messages.slice(payload.messages.findLastIndex((m: { role: string }) => m.role === 'user') + 1);
+      const current = payload.messages.slice(payload.messages.findLastIndex((m: { role: string }) =>
+        m.role === 'user' && !runtimeContextReminder(m)) + 1);
       const result = current.find((m: { role: string }) => m.role === 'tool');
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       if (result) {
@@ -58,6 +61,8 @@ test('native Web takeover answers a pending question and stops only the exact cu
   const count = (type: string) => events.filter(event => event.type === type).length;
   const requests = () => events.filter(event => event.type === 'extension_ui_request'
     && event.method === 'input' && event.title?.startsWith('Desktop clarification\n')) as UIRequest[];
+  const permissions = () => events.filter(event => event.type === 'extension_ui_request'
+    && event.method === 'confirm' && event.title?.startsWith('Approve clarify_user [')) as UIRequest[];
   const wait = async (condition: () => boolean | Promise<boolean>, label: string) => {
     const deadline = Date.now() + 12000;
     do {
@@ -72,7 +77,7 @@ test('native Web takeover answers a pending question and stops only the exact cu
     await mkdir(join(root, 'plugins'));
     await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
     await writeFile(join(root, 'config.toml'), [
-      'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "approve-for-me"',
+      'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "ask"',
       '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false', '',
     ].join('\n'));
     const origin = `http://127.0.0.1:${(provider.address() as { port: number }).port}`;
@@ -87,6 +92,9 @@ test('native Web takeover answers a pending question and stops only the exact cu
       TEMP: root, TMP: root, TMPDIR: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(root, 'empty-gitconfig'),
       STEPCODE_DISABLE_UPDATE_CHECK: '1',
     });
+    env.STEPCODE_DISABLE_TELEMETRY = '1';
+    env.STEPCODE_CONFIG_PATH = join(root, 'models.json');
+    if (process.env.DESKTOP_WEB_TEST_GUARD) env.NODE_OPTIONS = process.env.DESKTOP_WEB_TEST_GUARD;
     if (residentRoot) {
       assert.ok(rpc.openBound);
       assert.equal(await rpc.openBound({
@@ -116,6 +124,10 @@ test('native Web takeover answers a pending question and stops only the exact cu
       }, 'Resident startup admits the loopback fixture model');
     }
     await rpc.request('set_auto_retry', { enabled: false });
+    await rpc.request('prompt', { message: '/permissions ask' });
+    const permissionStatus = events.filter(event => permissionFromStatus(event)).at(-1);
+    assert.ok(permissionStatus);
+    assert.equal(permissionFromStatus(permissionStatus), 'ask');
     const interrupt = (turn: string, session = sessionId) => rpc.request('desktop_interrupt_turn', { turn, sessionId: session });
 
     await rpc.request('prompt', { message: 'First round' });
@@ -145,13 +157,27 @@ test('native Web takeover answers a pending question and stops only the exact cu
     assert.equal((await rpc.request('get_state')).isStreaming, false);
     assert.deepEqual(events.filter(event => event.type === 'desktop_web_stopping').map(event => event.desktopWebTurn), [second]);
 
+    const startQuestion = async (message: string, round: number) => {
+      await rpc.request('prompt', { message });
+      await wait(() => permissions().length === round, 'Native permission to ask reaches the desktop');
+      assert.equal(requests().length, round - 1, 'No questionnaire is emitted before permission');
+      const permission = { ...permissions()[round - 1], runtimeId: 'fixture' };
+      const worker = { id: 'fixture', messages: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'clarify_user',
+        id: `web-question-${calls}`, arguments: args }] }] } as SessionRuntime;
+      const approval = webRemoteDecision(permission, worker);
+      assert.equal(approval?.view.kind, 'question-permission');
+      assert.equal(approval?.view.form, undefined);
+      const allow = approval?.answer(0, undefined);
+      assert.deepEqual(allow, { id: permission.id, confirmed: true });
+      assert.ok(allow);
+      rpc.respond(allow);
+      await wait(() => requests().length === round, 'Native clarification follows permission');
+      const native = { ...requests()[round - 1], runtimeId: worker.id };
+      assert.notEqual(native.id, permission.id, 'Answering is a distinct request');
+      return webRemoteDecision(native, worker);
+    };
     questionMode = true;
-    await rpc.request('prompt', { message: 'Question round' });
-    await wait(() => requests().length === 1, 'Native clarification reaches the desktop');
-    const native = { ...requests()[0], runtimeId: 'fixture' };
-    const worker = { id: 'fixture', messages: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'clarify_user',
-      id: `web-question-${calls}`, arguments: args }] }] } as SessionRuntime;
-    const decision = webRemoteDecision(native, worker);
+    const decision = await startQuestion('Question round', 1);
     assert.equal(decision?.view.kind, 'question');
     const answer = decision?.answer(0, { q0: '1' });
     assert.ok(answer);
@@ -159,8 +185,7 @@ test('native Web takeover answers a pending question and stops only the exact cu
     await wait(() => count('agent_settled') >= 3, 'Structured answer resumes and settles the native run');
     assert.match(questionResult, /answer: both/);
 
-    await rpc.request('prompt', { message: 'Unanswered question round' });
-    await wait(() => requests().length === 2, 'Another question is awaiting input');
+    assert.equal((await startQuestion('Unanswered question round', 2))?.view.kind, 'question');
     const fourth = events.filter(event => event.type === 'agent_start').at(-1)?.desktopWebTurn;
     assert.ok(fourth);
     assert.deepEqual(await interrupt(fourth), { stopped: true });

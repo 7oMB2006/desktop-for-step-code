@@ -1,0 +1,959 @@
+diff --git a/apps/cli/AGENTS.md b/apps/cli/AGENTS.md
+index 8d4a6c93bcfdc6cda36799c5b6f7e80eedd3f04c..48d2f8eaa1a4addd582544bbdf1466596a312476 100644
+--- a/apps/cli/AGENTS.md
++++ b/apps/cli/AGENTS.md
+@@ -25,6 +25,8 @@ Inherits the [root rules](../../AGENTS.md). This package is `@step-harness/cli`;
+ 
+ ## Validation and documentation
+ 
++- Thinking selectors describe model-supported effort only; `ultra` does not switch execution mode.
++
+ - Run root `pnpm run check:layer-direction` and `pnpm run check:ui-layer`.
+ - Run `pnpm exec vitest --run test/package-command-paths.test.ts` here; select further regressions from `test/` for mode or startup changes.
+ - For manual TUI checks, run root `./step-test.sh --no-env` and explicitly supply isolated user-resource directories. The script removes listed environment credentials but does not isolate local login or configuration. Validate built artifacts with the actual built binary.
+diff --git a/apps/cli/src/ui/AGENTS.md b/apps/cli/src/ui/AGENTS.md
+index 7529e148f63a619311b23a0f143a8964375e7d2b..f44e13b6e83db0fb0554b03cf54c4e2fca78e636 100644
+--- a/apps/cli/src/ui/AGENTS.md
++++ b/apps/cli/src/ui/AGENTS.md
+@@ -21,6 +21,8 @@ Inherits the [CLI rules](../../AGENTS.md). This directory presents session event
+ 
+ ## Validation and documentation
+ 
++- Keep effort descriptions in both selectors aligned and leave supported levels to the session.
++
+ - Run root `pnpm run check:ui-layer`; run `pnpm exec vitest --run test/tui-acceptance-snapshot.test.ts` from `apps/cli`, then select relevant component tests.
+ - Validate layout or input changes in a controlled terminal, covering narrow screens, resize, paste, overlays, and regular / fullscreen modes. Explain visible behavior changes when updating snapshots.
+ - See the [rendering pipeline](../../../../docs/tui-rendering-pipeline.md) and [goal UI](../../../../docs/step-goal-ui.md).
+diff --git a/apps/cli/src/ui/view/dialogs/settings-selector.ts b/apps/cli/src/ui/view/dialogs/settings-selector.ts
+index b31adcd476b2a212ee8b0cc67c8bf5b120b2d037..277ca4203dfe663b4a159b54abad74ec49d3b29e 100644
+--- a/apps/cli/src/ui/view/dialogs/settings-selector.ts
++++ b/apps/cli/src/ui/view/dialogs/settings-selector.ts
+@@ -40,6 +40,7 @@ const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
+ 	high: "Deep reasoning",
+ 	xhigh: "Extra-high reasoning",
+ 	max: "Maximum reasoning",
++	ultra: "Ultra reasoning (provider-defined)",
+ };
+ 
+ const DEFAULT_PROJECT_TRUST_LABELS: Record<DefaultProjectTrust, string> = {
+diff --git a/apps/cli/src/ui/view/dialogs/thinking-selector.ts b/apps/cli/src/ui/view/dialogs/thinking-selector.ts
+index e44d8c53ae1080bf0368cfe0accd6156caf8f0c6..6b58ce5eb26559af7bf4880c69535f18d232dc35 100644
+--- a/apps/cli/src/ui/view/dialogs/thinking-selector.ts
++++ b/apps/cli/src/ui/view/dialogs/thinking-selector.ts
+@@ -26,6 +26,7 @@ const LEVEL_DESCRIPTIONS: Record<ThinkingLevel, string> = {
+ 	high: "Deep reasoning",
+ 	xhigh: "Extra-high reasoning",
+ 	max: "Maximum reasoning",
++	ultra: "Ultra reasoning (provider-defined)",
+ };
+ 
+ /**
+diff --git a/docs/step-configuration.md b/docs/step-configuration.md
+index 94b34d80f852473c19d13b65564fa8104b33ae98..af1217a626a28a2b94abdbc051e5f07975d19939 100644
+--- a/docs/step-configuration.md
++++ b/docs/step-configuration.md
+@@ -20,6 +20,10 @@ and `auth.json` keep their own formats — they hold model definitions and
+ credentials, not settings — and a stale Step endpoint recorded in `models.json`
+ by an older release is still repaired in place at startup.
+ 
++## Thinking effort
++
++`ultra` follows `max` only for models that explicitly map it. It does not enable UltraCode. See [model-specific thinking controls](../packages/coding-agent/docs/models.md). A compaction effort is a ceiling, not a request to increase the session effort.
++
+ ## Editor schema and configuration discovery
+ 
+ `config.toml` and `models.json` each have a JSON Schema generated from the same
+diff --git a/packages/agent-core/AGENTS.md b/packages/agent-core/AGENTS.md
+index 3947783d9306d0e1e7b4a059a5d2deebd64a3a89..bf4c13f4f34c089c5b0c31e5e631a820b00c1cad 100644
+--- a/packages/agent-core/AGENTS.md
++++ b/packages/agent-core/AGENTS.md
+@@ -21,6 +21,8 @@ Inherits the [root rules](../../AGENTS.md). This package is `@step-harness/agent
+ 
+ ## Validation and documentation
+ 
++- Keep logical effort (including `ultra`) separate from provider-specific transport and budgets.
++
+ - Select relevant cases from `test/` and run `pnpm exec vitest --run <test-path>` here.
+ - Run harness regressions with `pnpm exec vitest --run --config vitest.harness.config.ts <test-path>`; fixtures must not access real model services.
+ - Update the [harness documentation](docs/harness.md) for generic runtime or session-contract changes. Product lifecycle changes also update the relevant root `docs/` guidance.
+diff --git a/packages/agent-core/docs/harness.md b/packages/agent-core/docs/harness.md
+index 6b0589b3d44ee9fa8a5d9efa9e263208a65581ff..d77190bd57352d5bebb66389cdb11e0947e78d8d 100644
+--- a/packages/agent-core/docs/harness.md
++++ b/packages/agent-core/docs/harness.md
+@@ -2243,6 +2243,8 @@ Initial, replacement, and hook-patched stream options are normalized to detached
+ 
+ `systemPrompt`, `toolContext`, `toProviderMessages`, and `entryProjectors` are deterministic/idempotent computation callbacks and may repeat after a crash; effectful interception belongs in hooks. `before_run` receives one preview evaluation of `systemPrompt`. A hook override is fixed in `Operation`; without one, the callback is evaluated again per provider request.
+ 
++`ThinkingLevel` carries logical effort, including model-specific `ultra`. The provider owns supported levels and wire values; the session should not infer support from a saved value.
++
+ ## 5.3 SessionTree
+ 
+ ```ts
+diff --git a/packages/agent-core/src/types.ts b/packages/agent-core/src/types.ts
+index 6a213370b82cec0b5d0e09a3ec0df0df4c4de0d1..56a77c1f41e4034085f1aec0df516a813568223f 100644
+--- a/packages/agent-core/src/types.ts
++++ b/packages/agent-core/src/types.ts
+@@ -408,10 +408,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
+ 
+ /**
+  * Thinking/reasoning level for models that support it.
+- * Note: "xhigh" and "max" are only supported by selected model families. Use model
++ * Note: "minimal", "xhigh", "max" and "ultra" require explicit model support. Use model
+  * thinking-level metadata from @step-harness/providers to detect support for a concrete model.
+  */
+-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+ 
+ /**
+  * Extensible interface for custom app messages.
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index e8fcd4dabc0bbf9543319694e0e34153b4341896..71d87783349c091901083eac0b3d9a914ee24b28 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -98,6 +98,8 @@ Features connect through existing extension and session-event interfaces. Reuse
+ 
+ ## Validation and documentation
+ 
++- Keep CLI, model suffixes, schemas and compaction ceilings aligned with `THINKING_LEVEL_OPTIONS`; `ultra` is not UltraCode.
++
+ - Desktop usage: keep live increments separate from transcript replay and imported history. Validate bounded cold/warm scans, fork origins and the managed bundle ledger against [account usage](docs/account-usage.md).
+ 
+ - Run `pnpm exec vitest --run <test-path>` from this directory. For session regressions, prefer `test/suite/harness.ts` and faux providers; see the [test harness](test/suite/README.md).
+diff --git a/packages/coding-agent/docs/models.md b/packages/coding-agent/docs/models.md
+index accb70be285f211ff622ff2c8e96edb6778602b1..6396eeff0869e45c6e386086246f0b6b69686e2a 100644
+--- a/packages/coding-agent/docs/models.md
++++ b/packages/coding-agent/docs/models.md
+@@ -315,13 +315,13 @@ A constant thinking-token cap can go here too, but it will not follow `thinkingB
+ 
+ ### Thinking Level Map
+ 
+-Use `thinkingLevelMap` on a model to describe model-specific thinking controls. Keys are step thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Maps may contain holes; for example, a model can expose `high` and `max` without exposing `xhigh`.
++Use `thinkingLevelMap` on a model to describe model-specific thinking controls. Keys are step thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Maps may contain holes; for example, a model can expose `high` and `max` without exposing `xhigh`. `ultra` is an effort level, not the UltraCode execution mode.
+ 
+ Values are tristate:
+ 
+ | Value | Meaning |
+ |-------|---------|
+-| omitted | `off`, `low`, `medium`, and `high` use the provider's default mapping; `minimal`, `xhigh`, and `max` are opt-in and unsupported |
++| omitted | `off`, `low`, `medium`, and `high` use the provider's default mapping; `minimal`, `xhigh`, `max` and `ultra` are opt-in and unsupported |
+ | string | Level is supported and this value is sent to the provider |
+ | `null` | Level is unsupported and hidden/skipped/clamped away |
+ 
+diff --git a/packages/coding-agent/examples/extensions/preset.ts b/packages/coding-agent/examples/extensions/preset.ts
+index 39f55642cd7e9af6d759512c29ee4c209e6adf6f..7b3bf705d7910818a3b6a93cbd52698e42837303 100644
+--- a/packages/coding-agent/examples/extensions/preset.ts
++++ b/packages/coding-agent/examples/extensions/preset.ts
+@@ -52,7 +52,7 @@ interface Preset {
+ 	/** Model ID (e.g., "claude-sonnet-4-5") */
+ 	model?: string;
+ 	/** Thinking level */
+-	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+ 	/** Tools to enable (replaces default set) */
+ 	tools?: string[];
+ 	/** Instructions to append to system prompt */
+@@ -100,7 +100,7 @@ function loadPresets(cwd: string): PresetsConfig {
+ 
+ interface OriginalState {
+ 	model: Model<Api> | undefined;
+-	thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++	thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+ 	tools: string[];
+ }
+ 
+diff --git a/packages/coding-agent/schema/config.schema.json b/packages/coding-agent/schema/config.schema.json
+index 244ae654f077e519d962d1e523f1fde81a1b176b..872ac420d645cf9f6c1c517e658ecafe122bae87 100644
+--- a/packages/coding-agent/schema/config.schema.json
++++ b/packages/coding-agent/schema/config.schema.json
+@@ -67,6 +67,10 @@
+ 				{
+ 					"type": "string",
+ 					"const": "max"
++				},
++				{
++					"type": "string",
++					"const": "ultra"
+ 				}
+ 			],
+ 			"description": "Startup thinking level; saved by pressing Enter in `/effort`."
+@@ -103,6 +107,10 @@
+ 						{
+ 							"type": "string",
+ 							"const": "max"
++						},
++						{
++							"type": "string",
++							"const": "ultra"
+ 						}
+ 					]
+ 				}
+@@ -257,6 +265,10 @@
+ 						{
+ 							"type": "string",
+ 							"const": "max"
++						},
++						{
++							"type": "string",
++							"const": "ultra"
+ 						}
+ 					],
+ 					"description": "Thinking level ceiling for summarization requests (default `low`). The session level is an upper bound; `inherit` keeps it. Only supported levels at or below the ceiling are chosen (falling back to `off` when none fits)."
+diff --git a/packages/coding-agent/schema/models.schema.json b/packages/coding-agent/schema/models.schema.json
+index 3013ab04148650c5d85721986b9c40014a1ae30d..eb5b443d88425af1edfbbcbd53d3cd7ecc04ad7f 100644
+--- a/packages/coding-agent/schema/models.schema.json
++++ b/packages/coding-agent/schema/models.schema.json
+@@ -678,6 +678,16 @@
+ 														"type": "null"
+ 													}
+ 												]
++											},
++											"ultra": {
++												"anyOf": [
++													{
++														"type": "string"
++													},
++													{
++														"type": "null"
++													}
++												]
+ 											}
+ 										},
+ 										"description": "Maps a Step thinking level onto the value this model expects. Omitted levels use the provider default.",
+@@ -1414,6 +1424,16 @@
+ 															"type": "null"
+ 														}
+ 													]
++												},
++												"ultra": {
++													"anyOf": [
++														{
++															"type": "string"
++														},
++														{
++															"type": "null"
++														}
++													]
+ 												}
+ 											},
+ 											"description": "Maps a Step thinking level onto the value this model expects. Omitted levels use the provider default.",
+diff --git a/packages/coding-agent/src/cli/args.ts b/packages/coding-agent/src/cli/args.ts
+index 9f86d1ca17bba8c6d3860c099e88bca833e825be..7122739c07c342dae1a64c998a17572cf82d6bef 100644
+--- a/packages/coding-agent/src/cli/args.ts
++++ b/packages/coding-agent/src/cli/args.ts
+@@ -5,6 +5,7 @@
+ import type { ThinkingLevel } from "@step-harness/agent-core";
+ import chalk from "chalk";
+ import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR, IS_STEP_ENTRYPOINT } from "../config.ts";
++import { THINKING_LEVEL_OPTIONS as VALID_THINKING_LEVELS } from "../core/defaults.ts";
+ import type { ExtensionFlag } from "../core/extensions/types.ts";
+ import type { TuiMode } from "../core/settings-manager.ts";
+ import { getStepDefaultProvider } from "../step/defaults.ts";
+@@ -103,8 +104,6 @@ export interface Args {
+ 	diagnostics: Array<{ type: "warning" | "error"; message: string }>;
+ }
+ 
+-const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+-
+ export function isValidThinkingLevel(level: string): level is ThinkingLevel {
+ 	return VALID_THINKING_LEVELS.includes(level as ThinkingLevel);
+ }
+@@ -747,7 +746,7 @@ ${stepPermissionOptionsText}
+                                  Applies to built-in, extension, and custom tools
+   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
+                                  Applies to built-in, extension, and custom tools
+-  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
++  --thinking <level>             Set thinking level: ${VALID_THINKING_LEVELS.join(", ")}
+   --extension, -e <path>         Load an extension file (can be used multiple times)
+   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
+   --skill <path>                 Load a skill file or directory (can be used multiple times)
+diff --git a/packages/coding-agent/src/core/compaction/summary-policy.ts b/packages/coding-agent/src/core/compaction/summary-policy.ts
+index 927d949e7d94c6282f9ee995ca3fa48e888ac82b..0e31036a103cf0d3729f8d58a639dfc63b894108 100644
+--- a/packages/coding-agent/src/core/compaction/summary-policy.ts
++++ b/packages/coding-agent/src/core/compaction/summary-policy.ts
+@@ -12,6 +12,7 @@
+  */
+ 
+ import { getSupportedThinkingLevels, type Model, type ModelThinkingLevel } from "@step-harness/providers";
++import { THINKING_LEVEL_OPTIONS as THINKING_LEVEL_ORDER } from "../defaults.ts";
+ 
+ /** `"inherit"` keeps the session level; any other value is a ceiling on it. */
+ export type CompactionThinkingLevelSetting = ModelThinkingLevel | "inherit";
+@@ -32,9 +33,6 @@ const SUMMARY_TARGET_FRACTION = 0.5;
+ /** Upper prompt-guideline share of the model's output cap, also used as the HTTP summary cap. */
+ const SUMMARY_PROMPT_CEILING_FRACTION = 0.75;
+ 
+-/** Thinking levels ordered from cheapest to most expensive. */
+-const THINKING_LEVEL_ORDER: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+-
+ const COMPACTION_THINKING_LEVEL_SETTINGS: ReadonlySet<string> = new Set<CompactionThinkingLevelSetting>([
+ 	...THINKING_LEVEL_ORDER,
+ 	"inherit",
+diff --git a/packages/coding-agent/src/core/defaults.ts b/packages/coding-agent/src/core/defaults.ts
+index 37f56bc1659362742cfcbdd38726d103b63cdeb0..cdbb508cb0ba5947cf1b87684953e20b3b4cddcd 100644
+--- a/packages/coding-agent/src/core/defaults.ts
++++ b/packages/coding-agent/src/core/defaults.ts
+@@ -9,4 +9,5 @@ export const THINKING_LEVEL_OPTIONS: readonly ThinkingLevel[] = [
+ 	"high",
+ 	"xhigh",
+ 	"max",
++	"ultra",
+ ];
+diff --git a/packages/coding-agent/src/core/model-config.ts b/packages/coding-agent/src/core/model-config.ts
+index 23d77b0f3bb29058305ad2dfc6212d89c2dd1913..1f748adbf236b94727a460bb75e8ea527f487f96 100644
+--- a/packages/coding-agent/src/core/model-config.ts
++++ b/packages/coding-agent/src/core/model-config.ts
+@@ -62,6 +62,7 @@ const ThinkingLevelMapSchema = Type.Object(
+ 		high: Type.Optional(ThinkingLevelMapValueSchema),
+ 		xhigh: Type.Optional(ThinkingLevelMapValueSchema),
+ 		max: Type.Optional(ThinkingLevelMapValueSchema),
++		ultra: Type.Optional(ThinkingLevelMapValueSchema),
+ 	},
+ 	{
+ 		description:
+diff --git a/packages/coding-agent/src/core/settings-schema.ts b/packages/coding-agent/src/core/settings-schema.ts
+index 21d2ebb8edf629fd3f5c39a4a1a69bab59304cd5..8b924196eb1f8e0ab97d60c18b20270150dd3089 100644
+--- a/packages/coding-agent/src/core/settings-schema.ts
++++ b/packages/coding-agent/src/core/settings-schema.ts
+@@ -33,6 +33,7 @@ const ThinkingLevelSchema = Type.Union([
+ 	Type.Literal("high"),
+ 	Type.Literal("xhigh"),
+ 	Type.Literal("max"),
++	Type.Literal("ultra"),
+ ]);
+ 
+ /**
+@@ -178,6 +179,7 @@ const CompactionSettingsSchema = Type.Object(
+ 					Type.Literal("high"),
+ 					Type.Literal("xhigh"),
+ 					Type.Literal("max"),
++					Type.Literal("ultra"),
+ 				],
+ 				{
+ 					description:
+@@ -406,6 +408,7 @@ export const SettingsSchema = Type.Object(
+ 					Type.Literal("high"),
+ 					Type.Literal("xhigh"),
+ 					Type.Literal("max"),
++					Type.Literal("ultra"),
+ 				],
+ 				{ description: "Startup thinking level; saved by pressing Enter in `/effort`." },
+ 			),
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 47b23a33887279737e6ae143f1fb62c48960a063..10b4819c5b07f44ff3cca6773094571c4a1fdba0 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -305,7 +305,7 @@ function assertAllowedAuthProvider(
+ 	if (provider && !allowed.has(provider)) unsupported();
+ 	if (modelProvider && !allowed.has(modelProvider)) unsupported();
+ 	if (!provider && !modelProvider && modelReference) {
+-		const bareModel = modelReference.replace(/:(?:off|minimal|low|medium|high|xhigh|max)$/iu, "").toLowerCase();
++		const bareModel = modelReference.replace(/:(?:off|minimal|low|medium|high|xhigh|max|ultra)$/iu, "").toLowerCase();
+ 		const stepModels = new Set(["step-3.7-flash", "step-3.5-flash", "step-3.5-flash-2603", "step-router-v1"]);
+ 		if (!stepModels.has(bareModel)) unsupported();
+ 	}
+diff --git a/packages/coding-agent/src/step/defaults.ts b/packages/coding-agent/src/step/defaults.ts
+index 4f4fcd623e232df9c7a4949bde1ce0d11f7c4ffa..785c27a392bad5cd468840e7f3e3a468c5cfb00d 100644
+--- a/packages/coding-agent/src/step/defaults.ts
++++ b/packages/coding-agent/src/step/defaults.ts
+@@ -172,7 +172,7 @@ function isStepModelReference(value: string | undefined): boolean {
+ 	if (!value) return false;
+ 	const model = value.trim().toLowerCase();
+ 	if (!model) return false;
+-	const base = model.replace(/:(?:off|minimal|low|medium|high|xhigh|max)$/u, "");
++	const base = model.replace(/:(?:off|minimal|low|medium|high|xhigh|max|ultra)$/u, "");
+ 	return STEP_MODEL_IDS.has(base);
+ }
+ 
+diff --git a/packages/coding-agent/src/step/stepcode-config.ts b/packages/coding-agent/src/step/stepcode-config.ts
+index 23d3b011c7c5f31dde0b02ae21073c6f236d680f..7f27ca7c7aea9fb43a4ae25ca74691ec4f86d8da 100644
+--- a/packages/coding-agent/src/step/stepcode-config.ts
++++ b/packages/coding-agent/src/step/stepcode-config.ts
+@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
+ import { basename, resolve } from "node:path";
+ import { type AnthropicMessagesCompat, type Api, normalizeModelInput } from "@step-harness/providers";
+ import lockfile from "proper-lockfile";
++import { THINKING_LEVEL_OPTIONS } from "../core/defaults.ts";
+ import type { ExtensionAPI, InlineExtension, ProviderConfig, ProviderModelConfig } from "../core/extensions/types.ts";
+ import { normalizeProviderBaseUrl } from "../core/provider-base-url.ts";
+ import type { SettingsError } from "../core/settings-manager.ts";
+@@ -847,7 +848,7 @@ function readThinkingLevelMap(value: unknown): ProviderModelConfig["thinkingLeve
+ 	const map = asObject(value);
+ 	if (!map) return undefined;
+ 	const result: Record<string, string | null> = {};
+-	for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
++	for (const level of THINKING_LEVEL_OPTIONS) {
+ 		const entry = map[level];
+ 		if (typeof entry === "string" || entry === null) result[level] = entry;
+ 	}
+diff --git a/packages/coding-agent/src/theme/theme.ts b/packages/coding-agent/src/theme/theme.ts
+index 8caa80be150f85f39914350f4e4f489771b468c0..39c477820a09dbf714147b2ca76622bd40392af3 100644
+--- a/packages/coding-agent/src/theme/theme.ts
++++ b/packages/coding-agent/src/theme/theme.ts
+@@ -381,6 +381,7 @@ export class Theme {
+ 			case "xhigh":
+ 				return (str: string) => this.fg("thinkingXhigh", str);
+ 			case "max":
++			case "ultra":
+ 				return (str: string) => this.fg("thinkingMax", str);
+ 			default:
+ 				return (str: string) => this.fg("thinkingOff", str);
+diff --git a/packages/coding-agent/test/compaction-thinking-level.test.ts b/packages/coding-agent/test/compaction-thinking-level.test.ts
+index 2c2a4dd0d0111c25e8466a614ccc84dea2d55246..7aac683bbcdf7a5c0d7f5625c383115691201b1a 100644
+--- a/packages/coding-agent/test/compaction-thinking-level.test.ts
++++ b/packages/coding-agent/test/compaction-thinking-level.test.ts
+@@ -44,6 +44,13 @@ function createLimitedModel(): Model<"anthropic-messages"> {
+ describe("resolveCompactionThinkingLevel", () => {
+ 	const model = createOpusModel();
+ 
++	it("caps explicit ultra without raising a lower session effort", () => {
++		const extended = { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, ultra: "wire-ultra" } };
++		expect(resolveCompactionThinkingLevel(extended, "ultra", "max")).toBe("max");
++		expect(resolveCompactionThinkingLevel(extended, "ultra", "ultra")).toBe("ultra");
++		expect(resolveCompactionThinkingLevel(extended, "low", "ultra")).toBe("low");
++	});
++
+ 	it("caps the session level at the configured ceiling", () => {
+ 		expect(resolveCompactionThinkingLevel(model, "max", "low")).toBe("low");
+ 		expect(resolveCompactionThinkingLevel(model, "max", "medium")).toBe("medium");
+diff --git a/packages/coding-agent/test/max-thinking.test.ts b/packages/coding-agent/test/max-thinking.test.ts
+index 09689c29ac65ef272e91bf1b4ab258d4b3d52ce0..6182c8ab699eeea700dd45c19b8e64eaa69e54d5 100644
+--- a/packages/coding-agent/test/max-thinking.test.ts
++++ b/packages/coding-agent/test/max-thinking.test.ts
+@@ -16,6 +16,15 @@ afterEach(() => {
+ });
+ 
+ describe("max thinking level", () => {
++	it("accepts ultra effort separately from ultracode mode", async () => {
++		expect(isValidThinkingLevel("ultra")).toBe(true);
++		expect(isValidThinkingLevel("ultracode")).toBe(false);
++		const settings = SettingsManager.inMemory();
++		settings.setDefaultThinkingLevel("ultra");
++		await settings.flush();
++		expect(settings.getDefaultThinkingLevel()).toBe("ultra");
++	});
++
+ 	it("is accepted by CLI and settings", async () => {
+ 		expect(isValidThinkingLevel("max")).toBe(true);
+ 
+@@ -39,6 +48,9 @@ describe("max thinking level", () => {
+ 		writeFileSync(themePath, JSON.stringify(darkTheme));
+ 
+ 		const legacyTheme = loadThemeFromPath(themePath);
++		expect(legacyTheme.getThinkingBorderColor("ultra")("border")).toBe(
++			legacyTheme.getThinkingBorderColor("max")("border"),
++		);
+ 		expect(legacyTheme.getThinkingBorderColor("max")("border")).toBe(
+ 			legacyTheme.getThinkingBorderColor("xhigh")("border"),
+ 		);
+diff --git a/packages/coding-agent/test/model-resolver.test.ts b/packages/coding-agent/test/model-resolver.test.ts
+index 57a1cf3b6d31099f73bef22f828e17488968aad2..e8ce1128febd357d5f89a7d9ddcb794efe3724bf 100644
+--- a/packages/coding-agent/test/model-resolver.test.ts
++++ b/packages/coding-agent/test/model-resolver.test.ts
+@@ -119,7 +119,7 @@ describe("parseModelPattern", () => {
+ 		});
+ 
+ 		test("all valid thinking levels work", () => {
+-			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
++			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+ 				const result = parseModelPattern(`sonnet:${level}`, allModels);
+ 				expect(result.model?.id).toBe("claude-sonnet-4-5");
+ 				expect(result.thinkingLevel).toBe(level);
+@@ -639,7 +639,7 @@ describe("resolveCliModel", () => {
+ 				getModels: () => modelsWithNeuralwatt,
+ 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
+ 
+-			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
++			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+ 				const result = resolveCliModel({
+ 					cliModel: `neuralwatt/zai-org/GLM-5.1-FP8:${level}`,
+ 					modelRuntime: registry,
+diff --git a/packages/coding-agent/test/step-provider.test.ts b/packages/coding-agent/test/step-provider.test.ts
+index 59f481829d0a9a115555a2053feae9a2c1366a7b..93862925ddc050db17f55c198ab42520d12e17bd 100644
+--- a/packages/coding-agent/test/step-provider.test.ts
++++ b/packages/coding-agent/test/step-provider.test.ts
+@@ -432,6 +432,7 @@ describe("Step dynamic model discovery", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: null,
++			ultra: null,
+ 		});
+ 	});
+ 
+@@ -604,6 +605,7 @@ describe("Step dynamic model discovery", () => {
+ 	});
+ 
+ 	it("maps a reasoning_effort_support_list to a thinkingLevelMap", () => {
++		expect(stepThinkingLevelMap([" ULTRA ", "unknown"])).toMatchObject({ ultra: "ultra", max: null });
+ 		expect(stepThinkingLevelMap(["low", "medium", "high"])).toEqual({
+ 			off: null,
+ 			minimal: null,
+@@ -612,6 +614,7 @@ describe("Step dynamic model discovery", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: null,
++			ultra: null,
+ 		});
+ 	});
+ 
+diff --git a/packages/providers/AGENTS.md b/packages/providers/AGENTS.md
+index 1b43b2e129814c4e05d078bf73a42c2b8f133293..bda7851efd551e85f365d0d503d49bccdeca8135 100644
+--- a/packages/providers/AGENTS.md
++++ b/packages/providers/AGENTS.md
+@@ -23,6 +23,8 @@ Inherits the [root rules](../../AGENTS.md). This package is `@step-harness/provi
+ 
+ ## Validation and documentation
+ 
++- Keep extended effort opt-in. Test Gemini compatibility signatures against same-model replay, other models, and lookalike hosts without changing native Google behavior.
++
+ - Select regressions that do not access real services, such as `pnpm exec vitest --run test/dialect-provider-registry.test.ts test/faux-provider.test.ts`, from this directory. Protocol changes also run the relevant mock / conformance cases.
+ - Run root `pnpm run check:derived-compat-only`, `pnpm run check:no-provider-dispatch`, and `pnpm run check:metadata-not-in-dispatch`.
+ - Update the [package overview](README.md). Product configuration changes also update [models](../coding-agent/docs/models.md) or [custom providers](../coding-agent/docs/custom-provider.md).
+diff --git a/packages/providers/README.md b/packages/providers/README.md
+index 6e729369ad90d47c2f7123519409fab4abe8d107..047c2fd6d1f0f198d57c581889694f9521620dfe 100644
+--- a/packages/providers/README.md
++++ b/packages/providers/README.md
+@@ -737,7 +737,7 @@ if (model.reasoning) {
+ const response = await models.completeSimple(model, {
+   messages: [{ role: 'user', content: 'Solve: 2x + 5 = 13', timestamp: Date.now() }]
+ }, {
+-  reasoning: 'medium'  // 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
++  reasoning: 'medium'  // 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
+ });
+ 
+ // Access thinking and text blocks
+@@ -750,7 +750,9 @@ for (const block of response.content) {
+ }
+ ```
+ 
+-`xhigh` and `max` are model-specific, opt-in levels. Use `getSupportedThinkingLevels(model)` to determine whether a concrete model exposes either level; models such as GPT-5.6 can expose both.
++`minimal`, `xhigh`, `max` and `ultra` are model-specific, opt-in levels. Use `getSupportedThinkingLevels(model)` to check the model's actual set. Numeric budgets cap extended efforts at `high`.
++
++For `openai-completions` on `https://generativelanguage.googleapis.com/v1beta/openai`, tool calls retain opaque Google thought signatures for same-provider, same-model, same-API replay. A tool batch finished with `stop` is reported as `toolUse` with its raw reason intact. This does not select the native Google API or imply any supported effort levels.
+ 
+ ### Provider-Specific Options (stream/complete)
+ 
+@@ -1046,7 +1048,7 @@ Custom models can carry `headers` (e.g. proxies behind bot detection) and `compa
+ 
+ Some OpenAI-compatible servers do not understand the `developer` role used for reasoning-capable models. For those providers, set `compat.supportsDeveloperRole` to `false` so the system prompt is sent as a `system` message instead. If the server also does not support `reasoning_effort`, set `compat.supportsReasoningEffort` to `false` too. This commonly applies to Ollama, vLLM, SGLang, and similar OpenAI-compatible servers.
+ 
+-Use model-level `thinkingLevelMap` to describe model-specific thinking controls. Keys are agent thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Missing `off`, `low`, `medium`, and `high` entries use provider defaults; `minimal`, `xhigh`, and `max` are opt-in and require a non-null map entry. String values are sent to the provider, `null` marks a level unsupported, and maps may skip levels.
++Use model-level `thinkingLevelMap` to describe model-specific thinking controls. Keys are agent thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Missing `off`, `low`, `medium`, and `high` entries use provider defaults; `minimal`, `xhigh`, `max` and `ultra` are opt-in and require a non-null map entry. String values are sent to the provider, `null` marks a level unsupported, and maps may skip levels.
+ 
+ ```typescript
+ const ollamaReasoningModel: Model<'openai-completions'> = {
+diff --git a/packages/providers/scripts/models-dev-reasoning-options.ts b/packages/providers/scripts/models-dev-reasoning-options.ts
+index 9d07113956ccce62e1bc401e785f95ea87bbb307..39df20f292ed63abab985809f2b7f05e267623b7 100644
+--- a/packages/providers/scripts/models-dev-reasoning-options.ts
++++ b/packages/providers/scripts/models-dev-reasoning-options.ts
+@@ -4,11 +4,11 @@ export type ModelsDevReasoningOption =
+ 	| { type: "toggle" }
+ 	| {
+ 			type: "effort";
+-			values: Array<"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "default" | null>;
++			values: Array<"none" | ThinkingLevel | "default" | null>;
+ 	  }
+ 	| { type: "budget_tokens"; min?: number; max?: number };
+ 
+-const THINKING_LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
++const THINKING_LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+ 
+ /**
+  * Converts models.dev verified effort values into Pi's selectable thinking levels.
+diff --git a/packages/providers/src/api/google-shared.ts b/packages/providers/src/api/google-shared.ts
+index 7f303d6232908d276774210c723d135a0f96dbb5..e427adf7b342ee5cc2859714a34a008821275ed0 100644
+--- a/packages/providers/src/api/google-shared.ts
++++ b/packages/providers/src/api/google-shared.ts
+@@ -37,7 +37,7 @@ type GoogleApiType = "google-generative-ai";
+  * Mirrors Google's ThinkingLevel enum values.
+  */
+ export type GoogleApiThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+-export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "xhigh" | "max">;
++export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "xhigh" | "max" | "ultra">;
+ 
+ export interface ConvertGoogleMessagesOptions {
+ 	onRequestDiagnostics?: StreamOptions["onRequestDiagnostics"];
+diff --git a/packages/providers/src/api/openai-completions.ts b/packages/providers/src/api/openai-completions.ts
+index d08a3db58e1b2cf8e076c399f150dca49b989381..93a0c7d2989c8985a151b3ee088c5498f5175dbf 100644
+--- a/packages/providers/src/api/openai-completions.ts
++++ b/packages/providers/src/api/openai-completions.ts
+@@ -30,6 +30,7 @@ import type {
+ 	TextContent,
+ 	ThinkingBudgets,
+ 	ThinkingContent,
++	ThinkingLevel,
+ 	ThinkingTokenBudgetField,
+ 	Tool,
+ 	ToolCall,
+@@ -168,7 +169,7 @@ function isOpenAIReasoningDetail(detail: unknown): detail is OpenAIReasoningDeta
+ 
+ export interface OpenAICompletionsOptions extends StreamOptions {
+ 	toolChoice?: OpenAI.Chat.Completions.ChatCompletionToolChoiceOption;
+-	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++	reasoningEffort?: ThinkingLevel;
+ 	/** Token budgets per thinking level. Used when `compat.thinkingTokenBudgetField` or `compat.supportsThinkingTokenBudget` is set, or by `{ "$var": "thinking.budget" }`. */
+ 	thinkingBudgets?: ThinkingBudgets;
+ }
+@@ -281,6 +282,11 @@ function appendOpenAIReasoningDetail(details: OpenAIReasoningDetail[], detail: O
+ 
+ const OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning", "reasoning_content", "reasoning_text"] as const;
+ 
++const GEMINI_SIGNATURE = "gemini:";
++function isGeminiOpenAIEndpoint(baseUrl: string): boolean {
++	return /^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/openai\/?$/.test(baseUrl);
++}
++
+ type OpenAICompletionsReasoningField = (typeof OPENAI_COMPLETIONS_REASONING_FIELDS)[number];
+ 
+ function isOpenAICompletionsReasoningField(field: string): field is OpenAICompletionsReasoningField {
+@@ -338,6 +344,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
+ 		try {
+ 			const apiKey = getClientApiKey(model.provider, options?.apiKey, options?.headers);
+ 			const compat = getCompat(model);
++			const gemini = isGeminiOpenAIEndpoint(model.baseUrl);
+ 			const grammarToolInputProperties = createGrammarToolInputProperties(
+ 				context.tools,
+ 				compat.supportsOpenAIGrammarTools,
+@@ -397,6 +404,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
+ 				type?: string;
+ 				function?: { name?: string; arguments?: string };
+ 				custom?: { name?: string; input?: string };
++				extra_content?: { google?: { thought_signature?: unknown } };
+ 			};
+ 
+ 			let textBlock: TextContent | null = null;
+@@ -644,6 +652,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
+ 					if (choice?.delta?.tool_calls) {
+ 						for (const toolCall of choice.delta.tool_calls as StreamingToolCallDelta[]) {
+ 							const block = ensureToolCallBlock(toolCall);
++							const signature = gemini && toolCall.extra_content?.google?.thought_signature;
++							if (typeof signature === "string" && signature)
++								block.thoughtSignature = GEMINI_SIGNATURE + signature;
+ 							if (!block.id && toolCall.id) {
+ 								block.id = toolCall.id;
+ 								toolCallBlocksById.set(toolCall.id, block);
+@@ -699,6 +710,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
+ 			if (!hasFinishReason && !compat.supportsFinishReason) {
+ 				output.stopReason = output.content.some((block) => block.type === "toolCall") ? "toolUse" : "stop";
+ 			}
++			// The Gemini compatibility endpoint can finish a tool batch with a raw "stop".
++			if (gemini && output.rawStopReason === "stop" && output.content.some((block) => block.type === "toolCall")) {
++				output.stopReason = "toolUse";
++			}
+ 			if (output.stopReason === "error") {
+ 				throw new Error(output.errorMessage || "Provider returned an error stop reason");
+ 			}
+@@ -1207,6 +1222,7 @@ export function convertMessages(
+ 	options?: ConvertCompletionsMessagesOptions,
+ ): ChatCompletionMessageParam[] {
+ 	const params: ChatCompletionMessageParam[] = [];
++	const gemini = isGeminiOpenAIEndpoint(model.baseUrl);
+ 
+ 	const normalizeToolCallId = (id: string): string => {
+ 		// Handle pipe-separated IDs from OpenAI Responses API
+@@ -1370,6 +1386,10 @@ export function convertMessages(
+ 							},
+ 						};
+ 					}
++					const signature =
++						gemini && typeof tc.thoughtSignature === "string" && tc.thoughtSignature.startsWith(GEMINI_SIGNATURE)
++							? tc.thoughtSignature.slice(GEMINI_SIGNATURE.length)
++							: undefined;
+ 					return {
+ 						id: tc.id,
+ 						type: "function",
+@@ -1377,6 +1397,7 @@ export function convertMessages(
+ 							name: tc.name,
+ 							arguments: JSON.stringify(tc.arguments),
+ 						},
++						...(signature && { extra_content: { google: { thought_signature: signature } } }),
+ 					};
+ 				});
+ 			}
+@@ -1626,8 +1647,10 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
+ 	const isNvidia = provider === "nvidia" || baseUrl.includes("integrate.api.nvidia.com");
+ 	const isAntLing = provider === "ant-ling" || baseUrl.includes("api.ant-ling.com");
+ 	const isDeepSeek = provider === "deepseek" || baseUrl.toLowerCase().includes("deepseek.com");
++	const gemini = isGeminiOpenAIEndpoint(baseUrl);
+ 
+ 	const isNonStandard =
++		gemini ||
+ 		isNvidia ||
+ 		provider === "cerebras" ||
+ 		baseUrl.includes("cerebras.ai") ||
+@@ -1645,6 +1668,7 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
+ 		isAntLing;
+ 
+ 	const useMaxTokens =
++		gemini ||
+ 		baseUrl.includes("chutes.ai") ||
+ 		isDeepSeek ||
+ 		isMoonshot ||
+@@ -1689,13 +1713,14 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
+ 		zaiToolStream: false,
+ 		supportsThinkingTokenBudget: false,
+ 		thinkingTokenBudgetField: undefined,
+-		supportsStrictMode: !isMoonshot && !isTogether && !isCloudflareAiGateway && !isNvidia,
++		supportsStrictMode: !gemini && !isMoonshot && !isTogether && !isCloudflareAiGateway && !isNvidia,
+ 		supportsOpenAIGrammarTools: false,
+ 		cacheControlFormat,
+ 		sendSessionAffinityHeaders: false,
+ 		deferredToolsMode: undefined,
+ 		sessionAffinityFormat: isOpenRouter ? "openrouter" : "openai",
+ 		supportsLongCacheRetention: !(
++			gemini ||
+ 			isTogether ||
+ 			isCloudflareWorkersAI ||
+ 			isCloudflareAiGateway ||
+diff --git a/packages/providers/src/api/openai-responses.ts b/packages/providers/src/api/openai-responses.ts
+index 403b4e778aba1280927131e76ceb0a1e45d9c348..c9d1f0836065ea5aca0a2caf56fa3167087b5142 100644
+--- a/packages/providers/src/api/openai-responses.ts
++++ b/packages/providers/src/api/openai-responses.ts
+@@ -12,6 +12,7 @@ import type {
+ 	SimpleStreamOptions,
+ 	StreamFunction,
+ 	StreamOptions,
++	ThinkingLevel,
+ 	Usage,
+ } from "../types.ts";
+ import { splitDeferredTools } from "../utils/deferred-tools.ts";
+@@ -76,7 +77,7 @@ function formatOpenAIResponsesError(error: unknown): string {
+ 
+ // OpenAI Responses-specific options
+ export interface OpenAIResponsesOptions extends StreamOptions {
+-	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++	reasoningEffort?: ThinkingLevel;
+ 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+ 	serviceTier?: ResponseCreateParamsStreaming["service_tier"];
+ 	toolChoice?: ResponseCreateParamsStreaming["tool_choice"];
+diff --git a/packages/providers/src/api/simple-options.ts b/packages/providers/src/api/simple-options.ts
+index f6973f446e953435e0259c5f78662f31d05729a1..6f12618f3564f468eb09e1f28247af49eb96d3e2 100644
+--- a/packages/providers/src/api/simple-options.ts
++++ b/packages/providers/src/api/simple-options.ts
+@@ -106,8 +106,10 @@ export const DEFAULT_THINKING_BUDGETS: ThinkingBudgets = {
+ 	high: 16384,
+ };
+ 
+-export function clampReasoning(effort: ThinkingLevel | undefined): Exclude<ThinkingLevel, "xhigh" | "max"> | undefined {
+-	return effort === "xhigh" || effort === "max" ? "high" : effort;
++export function clampReasoning(
++	effort: ThinkingLevel | undefined,
++): Exclude<ThinkingLevel, "xhigh" | "max" | "ultra"> | undefined {
++	return effort === "xhigh" || effort === "max" || effort === "ultra" ? "high" : effort;
+ }
+ 
+ export function thinkingBudgetForLevel(reasoningLevel: ThinkingLevel, customBudgets?: ThinkingBudgets): number {
+diff --git a/packages/providers/src/models.ts b/packages/providers/src/models.ts
+index 9f2672de3ac070c95e02c2856035601fc5f70a17..5bee27f4c4f50b7112614b4e4570a00e57ff7b6c 100644
+--- a/packages/providers/src/models.ts
++++ b/packages/providers/src/models.ts
+@@ -912,7 +912,16 @@ export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage
+ 	return usage.cost;
+ }
+ 
+-const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
++const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = [
++	"off",
++	"minimal",
++	"low",
++	"medium",
++	"high",
++	"xhigh",
++	"max",
++	"ultra",
++];
+ 
+ /**
+  * Levels a reasoning model only offers when its `thinkingLevelMap` maps them.
+@@ -920,7 +929,7 @@ const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low",
+  * unmapped level is sent verbatim, so offering it by default lets a user pick a
+  * value the provider may reject.
+  */
+-const OPT_IN_THINKING_LEVELS: ReadonlySet<ModelThinkingLevel> = new Set(["minimal", "xhigh", "max"]);
++const OPT_IN_THINKING_LEVELS: ReadonlySet<ModelThinkingLevel> = new Set(["minimal", "xhigh", "max", "ultra"]);
+ 
+ export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
+ 	if (!model.reasoning) return ["off"];
+diff --git a/packages/providers/src/step-provider/index.ts b/packages/providers/src/step-provider/index.ts
+index 8cb9f7d0e5e248774a7a3fa8973c7f6efd64a7f9..9de10cfc77772e03e3851810b6775d938a3c8049 100644
+--- a/packages/providers/src/step-provider/index.ts
++++ b/packages/providers/src/step-provider/index.ts
+@@ -578,7 +578,7 @@ export async function fetchStepModels(
+ }
+ 
+ /** Reasoning-effort levels the Step endpoint may report, in ascending order. */
+-const STEP_EFFORT_LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
++const STEP_EFFORT_LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+ 
+ /** All selectable thinking levels, including the "off" (no reasoning) option. */
+ const STEP_THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", ...STEP_EFFORT_LEVELS];
+diff --git a/packages/providers/src/types.ts b/packages/providers/src/types.ts
+index e387c7c12337389e4eb8935ba6284a79b16ed283..45bb1f046498454d2431e8cc31df036418272442 100644
+--- a/packages/providers/src/types.ts
++++ b/packages/providers/src/types.ts
+@@ -58,7 +58,7 @@ export type KnownProvider =
+ export type ProviderId = KnownProvider | string;
+ 
+ export type ToolChoice = "auto" | "none";
+-export type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
++export type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+ export type ModelThinkingLevel = "off" | ThinkingLevel;
+ export type ThinkingLevelMap = Partial<Record<ModelThinkingLevel, string | null>>;
+ export type ChatTemplateKwargValue =
+diff --git a/packages/providers/test/max-thinking.test.ts b/packages/providers/test/max-thinking.test.ts
+index dbc4475ec4fe7f7e94cc7407dda7e8dd55623369..a04f0df6398d624d7dca4a99149e655b9ffd702e 100644
+--- a/packages/providers/test/max-thinking.test.ts
++++ b/packages/providers/test/max-thinking.test.ts
+@@ -1,4 +1,5 @@
+ import { describe, expect, it } from "vitest";
++import { clampReasoning } from "../src/api/simple-options.ts";
+ import { clampThinkingLevel, getSupportedThinkingLevels } from "../src/compat.ts";
+ import type { Model } from "../src/types.ts";
+ 
+@@ -19,6 +20,8 @@ describe("max thinking level", () => {
+ 
+ 		expect(getSupportedThinkingLevels(model)).toEqual(["off", "low", "medium", "high"]);
+ 		expect(clampThinkingLevel(model, "max")).toBe("high");
++		expect(clampThinkingLevel(model, "ultra")).toBe("high");
++		expect(clampReasoning("ultra")).toBe("high");
+ 		// An unmapped minimal is not offered; a saved minimal moves up to low.
+ 		expect(clampThinkingLevel(model, "minimal")).toBe("low");
+ 	});
+@@ -58,5 +61,10 @@ describe("max thinking level", () => {
+ 
+ 		expect(getSupportedThinkingLevels(model)).toEqual(["off", "low", "medium", "high", "max"]);
+ 		expect(clampThinkingLevel(model, "xhigh")).toBe("max");
++		expect(clampThinkingLevel(model, "ultra")).toBe("max");
++		const extended = { ...model, thinkingLevelMap: { max: "max", ultra: "wire-ultra" } };
++		expect(getSupportedThinkingLevels(extended)).toEqual(["off", "low", "medium", "high", "max", "ultra"]);
++		expect(clampThinkingLevel(extended, "ultra")).toBe("ultra");
++		expect(getSupportedThinkingLevels({ ...extended, reasoning: false })).toEqual(["off"]);
+ 	});
+ });
+diff --git a/packages/providers/test/openai-completions-raw-stop-reason.test.ts b/packages/providers/test/openai-completions-raw-stop-reason.test.ts
+index 5a51909f961dcff7e336f3956c1691cb57503a46..b04af6b3078b83a6efd2f2d1ecb935e8649f495e 100644
+--- a/packages/providers/test/openai-completions-raw-stop-reason.test.ts
++++ b/packages/providers/test/openai-completions-raw-stop-reason.test.ts
+@@ -53,6 +53,76 @@ const context: Context = {
+ };
+ 
+ describe("OpenAI completions raw stop reasons", () => {
++	const gemini = { ...model, baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/" };
++	const call = { index: 0, id: "first", type: "function", function: { name: "lookup", arguments: '{"n":' } };
++
++	it("joins a late Gemini signature and accounts for a usage-only tail once", async () => {
++		mockState.chunks = [
++			{ choices: [{ index: 0, delta: { tool_calls: [call] } }] },
++			{
++				choices: [
++					{
++						index: 0,
++						delta: {
++							tool_calls: [
++								{
++									index: 0,
++									function: { arguments: "1}" },
++									extra_content: { google: { thought_signature: "opaque" } },
++								},
++							],
++						},
++						finish_reason: "stop",
++					},
++				],
++			},
++			{
++				choices: [],
++				usage: {
++					prompt_tokens: 11,
++					completion_tokens: 8,
++					prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: 1 },
++					completion_tokens_details: { reasoning_tokens: 3 },
++				},
++			},
++		];
++		const stream = streamOpenAICompletions(gemini, context, { apiKey: "test" });
++		const events = [];
++		for await (const event of stream) events.push(event.type);
++		expect(events.filter((type) => ["toolcall_end", "done", "error"].includes(type))).toEqual([
++			"toolcall_end",
++			"done",
++		]);
++		const message = await stream.result();
++		expect(message).toMatchObject({
++			stopReason: "toolUse",
++			rawStopReason: "stop",
++			content: [{ type: "toolCall", id: "first", arguments: { n: 1 }, thoughtSignature: "gemini:opaque" }],
++			usage: { input: 8, output: 8, cacheRead: 2, cacheWrite: 1, reasoning: 3, totalTokens: 19 },
++		});
++	});
++
++	it.each([
++		["length", "length"],
++		["content_filter", "error"],
++		[undefined, "error"],
++	])("does not turn a Gemini tool call with finish_reason %s into toolUse", async (finish_reason, expected) => {
++		mockState.chunks = [
++			{
++				choices: [
++					{
++						index: 0,
++						delta: { tool_calls: [{ ...call, function: { name: "lookup", arguments: "{}" } }] },
++						finish_reason,
++					},
++				],
++			},
++		];
++		const message = await streamOpenAICompletions(gemini, context, { apiKey: "test" }).result();
++		expect(message.stopReason).toBe(expected);
++		expect(message.rawStopReason).toBe(finish_reason);
++	});
++
+ 	beforeEach(() => {
+ 		mockState.chunks = [];
+ 	});
+diff --git a/packages/providers/test/openrouter-reasoning-options.test.ts b/packages/providers/test/openrouter-reasoning-options.test.ts
+index 20eb8ba7aac394b34b30b37c90bb97266d3c4968..b2bd993058dcde5fe6ca9544f2910a9039e093b6 100644
+--- a/packages/providers/test/openrouter-reasoning-options.test.ts
++++ b/packages/providers/test/openrouter-reasoning-options.test.ts
+@@ -55,6 +55,7 @@ describe("getOpenRouterThinkingLevelMap", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: "max",
++			ultra: null,
+ 		});
+ 	});
+ 
+@@ -77,6 +78,7 @@ describe("getOpenRouterThinkingLevelMap", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: null,
++			ultra: null,
+ 		});
+ 	});
+ 
+diff --git a/packages/providers/test/reasoning-options.test.ts b/packages/providers/test/reasoning-options.test.ts
+index fafa9fa5ed1c1a54060b1d3aa8e3acfd780bd949..a7d479e21e79a564d31cddf66dffe201d6ad15e3 100644
+--- a/packages/providers/test/reasoning-options.test.ts
++++ b/packages/providers/test/reasoning-options.test.ts
+@@ -13,6 +13,7 @@ describe("getEffortThinkingLevelMap", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: "max",
++			ultra: null,
+ 		});
+ 	});
+ 
+@@ -25,6 +26,14 @@ describe("getEffortThinkingLevelMap", () => {
+ 			high: "high",
+ 			xhigh: null,
+ 			max: "max",
++			ultra: null,
++		});
++	});
++
++	it("offers ultra only when explicitly declared", () => {
++		expect(getEffortThinkingLevelMap([{ type: "effort", values: ["ultra"] }])).toMatchObject({
++			ultra: "ultra",
++			max: null,
+ 		});
+ 	});
+ 

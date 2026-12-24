@@ -11,6 +11,7 @@ import { assertPersistentTurnStatus } from './turn-status-assertions.mjs';
 import { observeGoalClear, launchFailureDiagnostics, restoreGoalClearObservation } from './launch-failure-diagnostics.mjs';
 import { waitForLaunchProviderRequest } from './launch-provider-fixture.mjs';
 import { submitColdSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { usesPublicReviewProtocol } from './acceptance-runtime-pin.mjs';
 
 const requests = [];
 const streams = new Set();
@@ -361,24 +362,37 @@ try {
   await page.locator('.launch-status-pulse').click();
   await page.getByRole('button', { name: '关闭计划', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.launch-status-trigger'));
+  const persistsPlanMarker = await usesPublicReviewProtocol(page);
   const firstDraft = await page.evaluate(workspace => window.desktop.beginSession(workspace), reuseWorkspace);
-  const firstEmpty = await page.evaluate(id => window.desktop.createDraftSession(id), firstDraft.draftId);
+  let empty = await page.evaluate(id => window.desktop.createDraftSession(id), firstDraft.draftId);
   for (const mode of ['plan', 'goal']) {
     await page.evaluate(async mode => {
       await window.desktop.command('set_launch_mode', { mode, enabled: true });
       await window.desktop.command('set_launch_mode', { mode: 'ultracode', enabled: true });
     }, mode);
+    const hasPlanHistory = persistsPlanMarker && mode === 'plan';
+    if (hasPlanHistory) {
+      const armed = await page.evaluate(() => window.desktop.snapshot());
+      assert.ok(armed.messages.some(message => message.role === 'custom'
+        && message.customType === 'step-plan-mode' && message.display === false));
+    }
     const freshDraft = await page.evaluate(workspace => window.desktop.beginSession(workspace), reuseWorkspace);
     assert.equal(freshDraft.launch.plan, false);
     assert.equal(freshDraft.launch.goalArmed, false);
     assert.equal(Boolean(freshDraft.launch.ultracodeArmed), false);
-    const reused = await page.evaluate(id => window.desktop.createDraftSession(id), freshDraft.draftId);
-    assert.equal(reused.runtimeId, firstEmpty.runtimeId, 'The same empty resident worker is reused');
-    assert.equal(reused.launch.plan, false);
-    assert.equal(Boolean(reused.launch.planArmed), false);
-    assert.equal(reused.launch.goalArmed, false);
-    assert.equal(reused.launch.ultracodeArmed, false);
-    assert.equal(reused.messages.length, 0);
+    const next = await page.evaluate(id => window.desktop.createDraftSession(id), freshDraft.draftId);
+    if (hasPlanHistory) {
+      assert.notEqual(next.runtimeId, empty.runtimeId, 'Do not recycle a worker with persisted Plan history');
+      assert.notEqual(next.state.sessionId, empty.state.sessionId);
+    } else {
+      assert.equal(next.runtimeId, empty.runtimeId, 'Reuse the same empty worker');
+    }
+    assert.equal(next.launch.plan, false);
+    assert.equal(Boolean(next.launch.planArmed), false);
+    assert.equal(next.launch.goalArmed, false);
+    assert.equal(hasPlanHistory ? Boolean(next.launch.ultracodeArmed) : next.launch.ultracodeArmed, false);
+    assert.equal(next.messages.length, 0);
+    empty = next;
   }
   await page.evaluate(() => window.desktop.preferences({ theme: 'light', language: 'en' }));
   await page.reload();

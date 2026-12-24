@@ -112,7 +112,7 @@ export function projectDesktopUsage(native, files, project) {
     const key = `${file.path}|${id}`;
     if (origins.has(key)) return origins.get(key);
     const m = meta.get(file), sessionId = String(file.header.id), cap = m.cap;
-    let origin = { sessionId, cwd: cap?.parentCwd ?? file.header.cwd, role: cap?.sessionRole === 'subagent'
+    let origin = { sessionId, cwd: cap?.parentCwd ?? file.header.cwd, role: file.header.origin === 'subagent' || cap?.sessionRole === 'subagent'
       || sessionId.startsWith('subagent-') || sessionId.startsWith('workflow-') ? 'subagent' : 'user' };
     if (resolving.has(key)) return scoped ? { ...origin, cwd: undefined } : origin;
     resolving.add(key);
@@ -129,10 +129,11 @@ export function projectDesktopUsage(native, files, project) {
   const dayChats = new Map(), samples = new Map();
   for (const file of files) {
     if (!validID(file.header?.id)) continue;
-    const provenance = new Map(file.entries.filter(e => e.customType === 'step.usage_provenance')
-      .map(e => [e.data?.usageEntryId, e.data]));
+    const provenance = new Map(file.entries.filter(e => !e.imported && e.customType === 'step.usage_provenance')
+      .map(e => [e.data?.usageEntryId ?? e.data?.summaryEntryId, e.data]));
     for (let i = 0; i < file.entries.length; i++) {
       const e = file.entries[i], id = typeof e.id === 'string' ? e.id : `legacy-${i}`, origin = originFor(file, id);
+      if (e.imported) continue;
       if (scoped) {
         if (typeof origin.cwd !== 'string' || !isAbsolute(origin.cwd)) {
           if (typeof file.header.cwd === 'string' && projectKey(file.header.cwd) === target) limited.add('unverified-origin');
@@ -156,9 +157,10 @@ export function projectDesktopUsage(native, files, project) {
       seen.add(unique);
       const p = provenance.get(id);
       const trusted = p?.originSessionId === origin.sessionId ? p : undefined;
-      const provider = e.message?.provider ?? e.data?.requestedProvider ?? trusted?.requestedProvider;
-      const model = e.message?.responseModel ?? e.message?.model ?? e.data?.requestedModel ?? trusted?.requestedModel;
-      const source = provider === 'step' ? 'official' : typeof provider === 'string' && provider ? 'custom' : 'unknown';
+      const clm = e.customType === 'step-auto-clm-usage' ? e.data : undefined;
+      const provider = e.message?.provider ?? clm?.provider ?? clm?.requestedProvider ?? trusted?.requestedProvider;
+      const model = e.message?.responseModel ?? e.message?.model ?? clm?.model ?? clm?.requestedModel ?? trusted?.requestedModel;
+      const source = ['step', 'step-api'].includes(provider) ? 'official' : typeof provider === 'string' && provider ? 'custom' : 'unknown';
       const label = typeof model === 'string' && model.trim() ? model.slice(0, 160) : '未记录模型';
       if (scoped && !Number.isSafeInteger(day.official + day.custom + day.unknown + usage.total)) {
         limited.add('token-overflow');

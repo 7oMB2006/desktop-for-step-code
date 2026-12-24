@@ -1,0 +1,1598 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 99b22a5ac5b6f4bf2e87ca3e0f5d0eeeacddc0fd..4438219ef56f267eb41e2454172890f4af99a582 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -134,6 +134,7 @@ import {
+ 	nativeHookRef,
+ 	record,
+ } from "./desktop-hooks.ts";
++import { acquireExecutionAdmission, type ExecutionAdmission, ExecutionNotReadyError } from "./execution-admission.ts";
+ import { SessionExecutionTrace } from "./execution-trace.ts";
+ import {
+ 	type ExportOptions,
+@@ -454,6 +455,7 @@ export interface ExtensionBindings {
+ 
+ /** Options for AgentSession.prompt() */
+ export interface PromptOptions {
++	customMessage?: Pick<CustomMessage, "customType" | "display" | "details">;
+ 	desktopHookOrigin?: DesktopHookOrigin;
+ 	desktopHookQueueReceipt?: string;
+ 	desktopGoalCommandApproval?: string;
+@@ -2286,6 +2288,8 @@ export class AgentSession {
+ 		if (!LIVE_CONTEXT_COMMAND_NAMES.has(name)) return false;
+ 		const ctx = this._extensionRunner.createCommandContext();
+ 		const action = name === "clm-compact" ? "compact" : args.trim() || "status";
++		if (["on", "off", "reset", "compact"].includes(action))
++			acquireExecutionAdmission(this.sessionManager, false).verify();
+ 		if ((action === "on" || action === "off" || action === "reset" || action === "compact") && !this.isIdle) {
+ 			ctx.ui.notify("Wait for the current run to settle before changing working context.", "warning");
+ 			return true;
+@@ -3471,7 +3475,9 @@ export class AgentSession {
+ 		onAccepted?: () => void,
+ 		desktopQueueReceipt?: string,
+ 		priorAssistant?: AssistantMessage,
++		admission = acquireExecutionAdmission(this.sessionManager),
+ 	): Promise<void> {
++		admission.verify();
+ 		const hookBridge = desktopHookBridge(this.sessionManager);
+ 		if (desktopHooksEnabled() && !hookBridge) throw new Error("Desktop Hooks are unavailable for this prompt");
+ 		if (hookBridge?.getScope(this.sessionId)) throw new Error("A Desktop Hook prompt is already active");
+@@ -3540,6 +3546,7 @@ export class AgentSession {
+ 				if (runAbortController.signal.aborted || desktopHookScopeOwner(scope) !== hookBridge)
+ 					throw new Error("Desktop Hook prompt was cancelled");
+ 			}
++			if (hookBridge) admission.verify();
+ 			onAccepted?.();
+ 			const userInputResumesStop =
+ 				this.isTaskStopped() &&
+@@ -4255,8 +4262,14 @@ export class AgentSession {
+ 		const originalInputText = text;
+ 		let messages: AgentMessage[] | undefined;
+ 		let priorAssistant: AssistantMessage | undefined;
++		let admission: ExecutionAdmission | undefined;
+ 
+ 		try {
++			if (
++				options?.customMessage &&
++				(options.source !== "extension" || this.isStreaming || this.hasPendingUserDecision)
++			)
++				throw new Error("System-origin prompts require an idle extension source.");
+ 			// Handle extension commands first (execute immediately, even during streaming)
+ 			// Extension commands manage their own LLM interaction via pi.sendMessage()
+ 			if (expandPromptTemplates && text.startsWith("/")) {
+@@ -4282,6 +4295,7 @@ export class AgentSession {
+ 				);
+ 			}
+ 
++			admission = acquireExecutionAdmission(this.sessionManager);
+ 			// Emit input event for extension interception (before skill/template expansion)
+ 			let currentText = text;
+ 			let currentImages = options?.images;
+@@ -4329,6 +4343,7 @@ export class AgentSession {
+ 						skills,
+ 						options?.desktopHookOrigin ?? forwardedBy?.origin,
+ 						options?.desktopHookQueueReceipt,
++						admission,
+ 					);
+ 				} else {
+ 					await this._queueSteer(
+@@ -4338,6 +4353,7 @@ export class AgentSession {
+ 						skills,
+ 						options?.desktopHookOrigin ?? forwardedBy?.origin,
+ 						options?.desktopHookQueueReceipt,
++						admission,
+ 					);
+ 				}
+ 				preflightResult?.(true);
+@@ -4354,6 +4370,8 @@ export class AgentSession {
+ 					options.source,
+ 					skills,
+ 					options.desktopHookOrigin ?? forwardedBy?.origin,
++					options.desktopHookQueueReceipt,
++					admission,
+ 				);
+ 				preflightResult?.(true);
+ 				return;
+@@ -4397,12 +4415,19 @@ export class AgentSession {
+ 			if (currentImages) {
+ 				userContent.push(...currentImages);
+ 			}
+-			const userMessage: AgentMessage = {
+-				role: "user",
+-				content: userContent,
+-				...(skills?.length ? { skills } : {}),
+-				timestamp: Date.now(),
+-			};
++			const userMessage: AgentMessage = options?.customMessage
++				? {
++						...options.customMessage,
++						role: "custom",
++						content: userContent,
++						timestamp: Date.now(),
++					}
++				: {
++						role: "user",
++						content: userContent,
++						...(skills?.length ? { skills } : {}),
++						timestamp: Date.now(),
++					};
+ 			// A prompt a person typed is theirs, whatever delivered it. Recorded by
+ 			// identity so the delivery rule and the delivery event can tell it from
+ 			// work an extension queued on their behalf.
+@@ -4474,6 +4499,7 @@ export class AgentSession {
+ 			},
+ 			options?.desktopHookQueueReceipt,
+ 			priorAssistant,
++			admission,
+ 		);
+ 	}
+ 
+@@ -4520,6 +4546,11 @@ export class AgentSession {
+ 
+ 		const command = this._extensionRunner.getCommand(commandName);
+ 		if (!command) return false;
++		const management =
++			typeof command.startupManagement === "function"
++				? command.startupManagement(args)
++				: command.startupManagement === true;
++		if (!management) acquireExecutionAdmission(this.sessionManager, false).verify();
+ 
+ 		// Get command context from extension runner (includes session control methods)
+ 		const ctx = this._extensionRunner.createCommandContext();
+@@ -4551,6 +4582,7 @@ export class AgentSession {
+ 			handlerFailed = true;
+ 			handlerError = err;
+ 			failHandler?.(err);
++			if (err instanceof ExecutionNotReadyError) throw err;
+ 			// Emit error via extension runner
+ 			this._extensionRunner.emitError({
+ 				extensionPath: `command:${commandName}`,
+@@ -4838,7 +4870,9 @@ export class AgentSession {
+ 		skills?: SkillInvocation[],
+ 		origin?: DesktopHookOrigin,
+ 		receipt?: string,
++		admission = acquireExecutionAdmission(this.sessionManager),
+ 	): Promise<void> {
++		admission.verify();
+ 		this._steeringMessages.push(text);
+ 		this._emitQueueUpdate();
+ 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
+@@ -4866,7 +4900,9 @@ export class AgentSession {
+ 		skills?: SkillInvocation[],
+ 		origin?: DesktopHookOrigin,
+ 		receipt?: string,
++		admission = acquireExecutionAdmission(this.sessionManager),
+ 	): Promise<void> {
++		admission.verify();
+ 		this._followUpMessages.push(text);
+ 		this._emitQueueUpdate();
+ 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
+@@ -4921,6 +4957,11 @@ export class AgentSession {
+ 			expandSkills?: readonly string[];
+ 		},
+ 	): Promise<void> {
++		const admission =
++			options?.triggerTurn || (this.isStreaming && options?.triggerTurn !== false)
++				? acquireExecutionAdmission(this.sessionManager)
++				: undefined;
++		admission?.verify();
+ 		const forwardedBy = this._commandSources.at(-1);
+ 		const appMessage = {
+ 			role: "custom" as const,
+@@ -4976,6 +5017,9 @@ export class AgentSession {
+ 					() => {
+ 						if (forwardedBy) this._rewritePending?.accept();
+ 					},
++					undefined,
++					undefined,
++					admission,
+ 				);
+ 			}
+ 		} else if (this.isStreaming) {
+@@ -5047,6 +5091,7 @@ export class AgentSession {
+ 			expandPromptTemplates?: boolean;
+ 			/** Origin used by input extension hooks; extension callers keep the default. */
+ 			source?: InputSource;
++			customMessage?: PromptOptions["customMessage"];
+ 		},
+ 	): Promise<void> {
+ 		// Normalize content to text string + optional images
+@@ -5081,6 +5126,7 @@ export class AgentSession {
+ 			// decision. Outside a command, the default keeps extension-generated
+ 			// text behind the gate.
+ 			source: options?.source ?? this._commandSources.at(-1)?.source ?? "extension",
++			customMessage: options?.customMessage,
+ 		});
+ 	}
+ 
+@@ -5493,6 +5539,8 @@ export class AgentSession {
+ 	 * @param customInstructions Optional instructions for the compaction summary
+ 	 */
+ 	async compact(customInstructions?: string): Promise<CompactionResult> {
++		const admission = acquireExecutionAdmission(this.sessionManager);
++		admission.verify();
+ 		await this.abort();
+ 		this._compactionAbortController = new AbortController();
+ 		this._emit({ type: "compaction_start", reason: "manual" });
+@@ -5565,6 +5613,7 @@ export class AgentSession {
+ 				details = extensionCompaction.details;
+ 			} else {
+ 				// Shared default summary generator, also used by automatic compaction.
++				admission.verify();
+ 				const result = await this._runDefaultCompaction(
+ 					preparation,
+ 					requestModel,
+@@ -5595,6 +5644,7 @@ export class AgentSession {
+ 			}
+ 			this._liveContext?.invalidate();
+ 			const toolSearchCompaction = this._buildCompactionToolSearchMetadata(firstKeptEntryId);
++			admission.verify();
+ 			const compactionEntryId = this.sessionManager.appendCompaction(
+ 				summary,
+ 				firstKeptEntryId,
+@@ -6843,6 +6893,7 @@ export class AgentSession {
+ 		onChunk?: (chunk: string) => void,
+ 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
+ 	): Promise<BashResult> {
++		acquireExecutionAdmission(this.sessionManager).verify();
+ 		const abortController = new AbortController();
+ 		this._bashAbortControllers.add(abortController);
+ 
+@@ -6987,6 +7038,7 @@ export class AgentSession {
+ 			onLeafCut?: () => void | Promise<void>;
+ 		} = {},
+ 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
++		if (options.summarize) acquireExecutionAdmission(this.sessionManager).verify();
+ 		if (this.isStreaming) {
+ 			throw new Error("Wait for the current response to finish before navigating the session tree.");
+ 		}
+diff --git a/packages/coding-agent/src/core/execution-admission.ts b/packages/coding-agent/src/core/execution-admission.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0e686132867f6195f7934cd3bc8e7418192659e
+--- /dev/null
++++ b/packages/coding-agent/src/core/execution-admission.ts
+@@ -0,0 +1,24 @@
++export interface ExecutionAdmission {
++	verify(): void;
++}
++
++const checks = new WeakMap<object, (consume: boolean) => ExecutionAdmission>();
++
++/** Product policies can gate execution without changing storage or the Agent loop. */
++export function registerExecutionAdmission(owner: object, check: (consume: boolean) => ExecutionAdmission) {
++	checks.set(owner, check);
++	return () => {
++		if (checks.get(owner) === check) checks.delete(owner);
++	};
++}
++
++export function acquireExecutionAdmission(owner: object, consume = true): ExecutionAdmission {
++	return checks.get(owner)?.(consume) ?? { verify() {} };
++}
++
++export class ExecutionNotReadyError extends Error {
++	constructor() {
++		super("STARTUP_NOT_READY: session, model and tools must be ready before accepting execution");
++		this.name = "ExecutionNotReadyError";
++	}
++}
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index e1d96e28512bd5436128e025e84587334d3b1718..58521d92317361b029509f6564c79fa794977e16 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -574,15 +574,7 @@ export interface ReplacedSessionContext extends ExtensionCommandContext {
+ 		},
+ 	): Promise<void>;
+ 
+-	sendUserMessage(
+-		content: string | (TextContent | ImageContent)[],
+-		options?: {
+-			deliverAs?: "steer" | "followUp";
+-			expandPromptTemplates?: boolean;
+-			/** Who authored the text. A host bridge forwarding a real user passes its own source. */
+-			source?: InputSource;
+-		},
+-	): Promise<void>;
++	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
+ }
+ 
+ // ============================================================================
+@@ -1501,6 +1493,8 @@ export type EntryRenderer<T = unknown> = (
+ // ============================================================================
+ 
+ export interface RegisteredCommand {
++	/** May restore settings before the catalog is ready. Nested turns still require admission. */
++	startupManagement?: true | ((args: string) => boolean);
+ 	name: string;
+ 	sourceInfo: SourceInfo;
+ 	description?: string;
+@@ -1678,15 +1672,7 @@ export interface ExtensionAPI {
+ 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
+ 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
+ 	 */
+-	sendUserMessage(
+-		content: string | (TextContent | ImageContent)[],
+-		options?: {
+-			deliverAs?: "steer" | "followUp";
+-			expandPromptTemplates?: boolean;
+-			/** Who authored the text. A host bridge forwarding a real user passes its own source. */
+-			source?: InputSource;
+-		},
+-	): void;
++	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): void;
+ 
+ 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
+ 	appendEntry<T = unknown>(customType: string, data?: T): void;
+@@ -1951,14 +1937,18 @@ export type SendMessageHandler = <T = unknown>(
+ 	},
+ ) => void;
+ 
++export interface SendUserMessageOptions {
++	deliverAs?: "steer" | "followUp";
++	expandPromptTemplates?: boolean;
++	/** Who authored the text. A host bridge forwarding a real user passes its own source. */
++	source?: InputSource;
++	/** Preserve the origin of idle extension prompts through persistence and replay. */
++	customMessage?: Pick<CustomMessage, "customType" | "display" | "details">;
++}
++
+ export type SendUserMessageHandler = (
+ 	content: string | (TextContent | ImageContent)[],
+-	options?: {
+-		deliverAs?: "steer" | "followUp";
+-		expandPromptTemplates?: boolean;
+-		/** Who authored the text. A host bridge forwarding a real user passes its own source. */
+-		source?: InputSource;
+-	},
++	options?: SendUserMessageOptions,
+ ) => void;
+ 
+ export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
+diff --git a/packages/coding-agent/src/features/step-plan.ts b/packages/coding-agent/src/features/step-plan.ts
+index 08b3d6205d47f0f9acf19b4262a75281ced08dff..6a5e16a8b519cc489cf1aa113367cc967a9136f1 100644
+--- a/packages/coding-agent/src/features/step-plan.ts
++++ b/packages/coding-agent/src/features/step-plan.ts
+@@ -874,6 +874,7 @@ export const createStepPlanExtension =
+ 			default: false,
+ 		});
+ 		pi.registerCommand("plan", {
++			startupManagement: (args) => /^(?:on|off)?$/i.test(args.trim()),
+ 			description:
+ 				"Toggle plan mode with `/plan`, or `/plan on` and `/plan off` to state it outright. `/plan <task>` plans a task, `/plan approve [hash]` accepts a submitted proposal",
+ 			handler: async (args, ctx) => {
+diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
+index be3af57d0399e3bff4f1c7fc440297362b4e75f1..d3ebaa786e0742275942285e3340614bf063212b 100644
+--- a/packages/coding-agent/src/features/step.ts
++++ b/packages/coding-agent/src/features/step.ts
+@@ -407,7 +407,15 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 			resume: async (prompt) => {
+ 				autoResumeAllowed = false;
+ 				try {
+-					await pi.sendUserMessage(prompt);
++					if (process.env.STEP_CLIENT === "desktop-for-step-code") {
++						await pi.sendUserMessage(prompt, {
++							customMessage: {
++								customType: "step-auto-resume",
++								display: true,
++								details: { version: 1, kind: "resume", source: "autopilot" },
++							},
++						});
++					} else await pi.sendUserMessage(prompt);
+ 				} catch (error: unknown) {
+ 					try {
+ 						notify?.(
+@@ -807,6 +815,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 		// Keep only the plural product command. The old singular alias was never a
+ 		// separate approval engine and is intentionally no longer exposed.
+ 		pi.registerCommand("permissions", {
++			startupManagement: true,
+ 			description: "Choose Step tool approval mode",
+ 			handler: async (args, ctx) => {
+ 				recordStepSlashCommand(options.telemetry, "/permissions", true);
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index fb5406714123ed9f489878b4fb61bab8d1d3917c..5b61a330089f8abf3feacd9291fa8a55c5a7c941 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -27,6 +27,7 @@ import {
+ 	readDesktopChildOrigin,
+ 	record,
+ } from "../../core/desktop-hooks.ts";
++import { acquireExecutionAdmission } from "../../core/execution-admission.ts";
+ import type {
+ 	ExtensionUIContext,
+ 	ExtensionUIDialogOptions,
+@@ -41,6 +42,12 @@ import {
+ } from "../../core/output-guard.ts";
+ import { pendingHandoffText } from "../../features/plan-handoff.ts";
+ import { getStepPlanMode, pendingProposalOf } from "../../features/step-plan.ts";
++import {
++	getDesktopStartup,
++	observeDesktopStartup,
++	prepareDesktopStartup,
++	withStartupSubmission,
++} from "../../step/desktop-startup.ts";
+ import { getStepMcpStatuses } from "../../step/mcp.ts";
+ import { STEPCODE_VERSION } from "../../step/version.ts";
+ import { type Theme, theme } from "../../theme/theme.ts";
+@@ -97,6 +104,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 	const hookChild = process.env.DFSC_HOOK_CHILD_V1 === "1";
+ 	let unbindDesktopHooks: (() => void) | undefined;
+ 	let unsubscribe: (() => void) | undefined;
++	let unsubscribeStartup: (() => void) | undefined;
+ 	let unsubscribeBackpressure: (() => void) | undefined;
+ 
+ 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+@@ -394,7 +402,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 		// keeps events emitted during replacement observable to RPC clients.
+ 		unsubscribe?.();
+ 		unsubscribeBackpressure?.();
++		unsubscribeStartup?.();
+ 		session = nextSession;
++		prepareDesktopStartup(session.sessionManager, "rpc");
++		unsubscribeStartup = observeDesktopStartup(session.sessionManager, (startup) => {
++			output({ type: "desktop_startup_changed", startup });
++		});
+ 		if (desktopHooks) unbindDesktopHooks = bindDesktopHookBridge(desktopHooks, session.sessionManager);
+ 		unsubscribe = session.subscribe((event) => {
+ 			// The projection owns the record policy (frames are opt-in); filtering
+@@ -563,6 +576,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// State
+ 			// =================================================================
+ 
++			case "desktop_startup": {
++				const startup = getDesktopStartup(session.sessionManager);
++				if (!startup) return error(id, command.type, "Desktop startup protocol unavailable");
++				if (command.action === "state") return success(id, command.type, startup.snapshot());
++				if (session.isStreaming || session.isCompacting)
++					return error(id, command.type, "Cannot change startup policy during execution");
++				if (command.action === "bind") return success(id, command.type, startup.bind(command));
++				if (command.action === "model") return success(id, command.type, startup.modelReady(command));
++				if (command.action === "authorize") return success(id, command.type, startup.authorize(command));
++				return error(id, command.type, "Unknown startup operation");
++			}
+ 			case "get_desktop_clm": {
+ 				const branch = session.sessionManager.getBranch();
+ 				const records = branch.flatMap((entry) => {
+@@ -674,6 +698,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			}
+ 			case "get_state": {
+ 				const state: RpcSessionState = {
++					desktopStartup: getDesktopStartup(session.sessionManager)?.snapshot(),
+ 					model: session.model,
+ 					thinkingLevel: session.thinkingLevel,
+ 					isStreaming: session.isStreaming,
+@@ -786,6 +811,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// =================================================================
+ 
+ 			case "bash": {
++				acquireExecutionAdmission(session.sessionManager, false).verify();
+ 				if (desktopHooks)
+ 					return error(id, command.type, "Direct Bash RPC is not supported by Desktop Hooks; use run_command");
+ 				const eventResult = await session.extensionRunner.emitUserBash({
+@@ -955,6 +981,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			process.exit(exitCode);
+ 		}
+ 		shuttingDown = true;
++		unsubscribeStartup?.();
+ 		desktopHooks?.clear();
+ 		unbindDesktopHooks?.();
+ 		cancelDialogs();
+@@ -1019,7 +1046,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 
+ 		const command = parsed as RpcCommand;
+ 		try {
+-			const response = await handleCommand(command);
++			const response = await withStartupSubmission(command, () => handleCommand(command));
+ 			if (response) {
+ 				output(response);
+ 				await waitForRawStdoutBackpressure();
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 2c2e52e0a9657fd4db45cde3325df07fac6e63a9..8b4de28d2136ebc7cc0fdec5afcae7c4b6b57955 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -13,16 +13,29 @@ import type { CompactionResult } from "../../core/compaction/index.ts";
+ import type { DesktopHookOrigin, DesktopHookSource } from "../../core/desktop-hooks.ts";
+ import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+ import type { SourceInfo } from "../../core/source-info.ts";
++import type { DesktopStartupState } from "../../step/desktop-startup.ts";
+ 
+ // ============================================================================
+ // RPC Commands (stdin)
+ // ============================================================================
+ 
+ export type RpcCommand =
++	| {
++			id?: string;
++			type: "desktop_startup";
++			action: "state" | "bind" | "model" | "authorize";
++			sessionId?: string;
++			startupEpoch?: string;
++			catalogRevision?: number;
++			submissionId?: string;
++			digest?: string;
++			missing?: string[];
++	  }
+ 	// Prompting
+ 	| {
+ 			id?: string;
+ 			type: "prompt";
++			startupApproval?: { submissionId: string; receipt: string };
+ 			message: string;
+ 			images?: ImageContent[];
+ 			streamingBehavior?: "steer" | "followUp";
+@@ -116,6 +129,7 @@ export interface RpcSlashCommand {
+ // ============================================================================
+ 
+ export interface RpcSessionState {
++	desktopStartup?: DesktopStartupState;
+ 	model?: Model<any>;
+ 	thinkingLevel: ThinkingLevel;
+ 	isStreaming: boolean;
+@@ -136,6 +150,13 @@ export interface RpcSessionState {
+ 
+ // Success responses with data
+ export type RpcResponse =
++	| {
++			id?: string;
++			type: "response";
++			command: "desktop_startup";
++			success: true;
++			data: DesktopStartupState | { submissionId: string; receipt: string };
++	  }
+ 	| { id?: string; type: "response"; command: "get_desktop_summary" | "get_desktop_clm"; success: true; data: object }
+ 	// Prompting (async - events follow)
+ 	| { id?: string; type: "response"; command: "prompt"; success: true }
+diff --git a/packages/coding-agent/src/step/desktop-startup.ts b/packages/coding-agent/src/step/desktop-startup.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4
+--- /dev/null
++++ b/packages/coding-agent/src/step/desktop-startup.ts
+@@ -0,0 +1,338 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import { createHash, randomUUID } from "node:crypto";
++import {
++	type ExecutionAdmission,
++	ExecutionNotReadyError,
++	registerExecutionAdmission,
++} from "../core/execution-admission.ts";
++
++export interface DesktopToolStartup {
++	name: string;
++	status: "connecting" | "pending" | "connected" | "failed" | "disabled";
++	toolCount: number;
++	hosted?: boolean;
++	cleanupConfirmed?: boolean;
++	startedAt: number;
++	settledAt?: number;
++}
++export interface DesktopStartupState {
++	protocol: 1;
++	runtimeId: string;
++	sessionId: string;
++	startupEpoch: string;
++	configurationRevision: string;
++	catalogRevision: number;
++	targetBound: boolean;
++	modelReady: boolean;
++	discovery: "waiting" | "discovering" | "ready" | "failed";
++	cleanupConfirmed: boolean;
++	tools: DesktopToolStartup[];
++	coreReadyAt: number;
++	sessionBoundAt?: number;
++	modelReadyAt?: number;
++	pluginHostsSettledAt?: number;
++	toolsSettledAt?: number;
++	firstPromptAcceptedAt?: number;
++}
++export interface DesktopStartupIdentity {
++	readonly runtimeId: string;
++	readonly configurationRevision: string;
++}
++type Submission = { digest: string; approval?: { submissionId: string; receipt: string }; consumed: boolean };
++const submissions = new AsyncLocalStorage<Submission>();
++const states = new WeakMap<object, DesktopStartup>();
++const observers = new WeakMap<object, (state: DesktopStartupState) => void>();
++const scopedIdentities = new WeakMap<object, DesktopStartupIdentity>();
++const unsafeScopedIdentities = new WeakSet<DesktopStartupIdentity>();
++const unsafeRuntimes = new Set<string>();
++
++export function hasScopedDesktopStartup(owner: object): boolean {
++	return scopedIdentities.has(owner);
++}
++
++export function desktopStartupEnabled(mode: string, owner?: object) {
++	return (
++		mode === "rpc" &&
++		((owner !== undefined && hasScopedDesktopStartup(owner)) ||
++			(process.env.DFSC_ASYNC_STARTUP_V1 === "1" &&
++				Boolean(process.env.DFSC_RUNTIME_ID && process.env.DFSC_CONFIGURATION_REVISION)))
++	);
++}
++export function startupSubmissionDigest(type: string, payload: object) {
++	const { startupApproval: _approval, id: _id, type: _type, ...rest } = payload as Record<string, unknown>;
++	return createHash("sha256")
++		.update(JSON.stringify([type, rest]))
++		.digest("hex");
++}
++export function withStartupSubmission<T>(
++	command: { type: string; startupApproval?: Submission["approval"] },
++	action: () => T,
++): T {
++	return submissions.run(
++		{ digest: startupSubmissionDigest(command.type, command), approval: command.startupApproval, consumed: false },
++		action,
++	);
++}
++export function observeDesktopStartup(owner: object, observer: (state: DesktopStartupState) => void) {
++	observers.set(owner, observer);
++	return () => {
++		if (observers.get(owner) === observer) observers.delete(owner);
++	};
++}
++export function getDesktopStartup(owner: object) {
++	return states.get(owner);
++}
++export function prepareDesktopStartup(owner: object, mode: string, identity?: DesktopStartupIdentity) {
++	if (mode !== "rpc") return;
++	// The host retains this identity object across session rebinds of the same generation.
++	if (identity) scopedIdentities.set(owner, identity);
++	if (!desktopStartupEnabled(mode, owner)) return;
++	registerExecutionAdmission(owner, () => {
++		throw new ExecutionNotReadyError();
++	});
++}
++
++export class DesktopStartup {
++	private state: DesktopStartupState;
++	private launch?: () => void;
++	private release: () => void;
++	private disposed = false;
++	private owner: object;
++	private scopedIdentity?: DesktopStartupIdentity;
++	private discoveryTimer?: ReturnType<typeof setTimeout>;
++	private cancel?: () => void;
++	private receipts = new Map<string, { submissionId: string; digest: string; revision: number; expires: number }>();
++	private submissionIds = new Map<string, { digest: string; receipt: string }>();
++	constructor(owner: object, sessionId: string, cancel?: () => void) {
++		this.owner = owner;
++		this.cancel = cancel;
++		this.scopedIdentity = scopedIdentities.get(owner);
++		const runtimeId = this.scopedIdentity?.runtimeId ?? process.env.DFSC_RUNTIME_ID;
++		const configurationRevision =
++			this.scopedIdentity?.configurationRevision ?? process.env.DFSC_CONFIGURATION_REVISION;
++		if (!runtimeId || !configurationRevision) throw new Error("Desktop startup identity is missing");
++		states.get(owner)?.dispose();
++		this.state = {
++			protocol: 1,
++			runtimeId,
++			sessionId,
++			startupEpoch: randomUUID(),
++			configurationRevision,
++			catalogRevision: 0,
++			targetBound: false,
++			modelReady: false,
++			discovery: "waiting",
++			cleanupConfirmed: this.scopedIdentity
++				? !unsafeScopedIdentities.has(this.scopedIdentity)
++				: !unsafeRuntimes.has(runtimeId),
++			tools: [],
++			coreReadyAt: Date.now(),
++		};
++		states.set(owner, this);
++		this.release = registerExecutionAdmission(owner, (consume) => this.admit(consume));
++		this.publish();
++	}
++	snapshot(): DesktopStartupState {
++		return {
++			...this.state,
++			cleanupConfirmed: this.state.cleanupConfirmed && !this.isUnsafe(),
++			tools: this.state.tools.map((tool) => ({ ...tool })),
++		};
++	}
++	private publish(catalog = false) {
++		if (this.disposed) return;
++		if (catalog) {
++			this.state.catalogRevision++;
++			this.receipts.clear();
++		}
++		const discovered = this.state.discovery === "ready";
++		const settled = (tool: DesktopToolStartup) => !["connecting", "pending"].includes(tool.status);
++		this.state.pluginHostsSettledAt =
++			discovered && this.state.tools.filter((tool) => tool.hosted).every(settled)
++				? (this.state.pluginHostsSettledAt ?? Date.now())
++				: undefined;
++		this.state.toolsSettledAt =
++			discovered && this.state.tools.every(settled) ? (this.state.toolsSettledAt ?? Date.now()) : undefined;
++		try {
++			observers.get(this.owner)?.(this.snapshot());
++		} catch {}
++	}
++	defer(launch: () => void) {
++		this.launch = launch;
++	}
++	bind(input: { sessionId?: string; startupEpoch?: string }) {
++		if (this.disposed || input.sessionId !== this.state.sessionId || input.startupEpoch !== this.state.startupEpoch)
++			throw new ExecutionNotReadyError();
++		if (!this.state.targetBound) {
++			this.state.targetBound = true;
++			this.state.sessionBoundAt = Date.now();
++			this.state.discovery = "discovering";
++			this.discoveryTimer = setTimeout(() => {
++				this.discoveryFailed();
++				this.cancel?.();
++			}, 60000).unref();
++			this.publish();
++			const launch = this.launch;
++			this.launch = undefined;
++			if (!launch) this.discoveryFailed();
++			else launch();
++		}
++		return this.snapshot();
++	}
++	modelReady(input: { sessionId?: string; startupEpoch?: string }) {
++		if (
++			input.sessionId !== this.state.sessionId ||
++			input.startupEpoch !== this.state.startupEpoch ||
++			!this.state.targetBound ||
++			this.disposed
++		)
++			throw new ExecutionNotReadyError();
++		this.state.modelReady = true;
++		this.state.modelReadyAt ??= Date.now();
++		this.publish();
++		return this.snapshot();
++	}
++	discovered(tools: DesktopToolStartup[]) {
++		if (tools.some((tool) => tool.cleanupConfirmed === false)) this.markUnsafe();
++		if (this.disposed || this.state.discovery === "failed") return;
++		clearTimeout(this.discoveryTimer);
++		if (tools.length > 512 || new Set(tools.map((tool) => tool.name)).size !== tools.length) {
++			this.discoveryFailed();
++			return;
++		}
++		this.state.discovery = "ready";
++		this.state.tools = tools.map((tool) => ({ ...tool }));
++		this.publish(true);
++	}
++	discoveryFailed() {
++		clearTimeout(this.discoveryTimer);
++		this.state.discovery = "failed";
++		this.publish(true);
++	}
++	update(name: string, value: Partial<DesktopToolStartup>, afterStartup = false) {
++		if (value.cleanupConfirmed === false) this.markUnsafe();
++		const tool = this.state.tools.find((item) => item.name === name);
++		if (!tool || this.disposed) return;
++		const cleanupUnconfirmed = tool.cleanupConfirmed === false || value.cleanupConfirmed === false;
++		Object.assign(tool, value);
++		if (cleanupUnconfirmed) tool.cleanupConfirmed = false;
++		if (cleanupUnconfirmed) this.markUnsafe();
++		if (!["connecting", "pending"].includes(tool.status)) tool.settledAt = Date.now();
++		// An optional, post-startup reconnection must not invalidate in-flight admissions.
++		this.publish(!afterStartup);
++	}
++	private markUnsafe() {
++		if (this.scopedIdentity) unsafeScopedIdentities.add(this.scopedIdentity);
++		else unsafeRuntimes.add(this.state.runtimeId);
++		this.state.cleanupConfirmed = false;
++	}
++	private isUnsafe() {
++		return this.scopedIdentity
++			? unsafeScopedIdentities.has(this.scopedIdentity)
++			: unsafeRuntimes.has(this.state.runtimeId);
++	}
++	private available() {
++		return (
++			!this.disposed &&
++			states.get(this.owner) === this &&
++			this.state.targetBound &&
++			this.state.modelReady &&
++			this.state.discovery === "ready" &&
++			this.state.cleanupConfirmed &&
++			!this.isUnsafe() &&
++			this.state.toolsSettledAt !== undefined &&
++			this.state.tools.every((tool) => tool.cleanupConfirmed !== false)
++		);
++	}
++	private missing() {
++		return this.state.tools
++			.filter((tool) => tool.status === "failed")
++			.map((tool) => tool.name)
++			.sort();
++	}
++	authorize(input: {
++		sessionId?: string;
++		startupEpoch?: string;
++		catalogRevision?: number;
++		submissionId?: string;
++		digest?: string;
++		missing?: string[];
++	}) {
++		if (
++			!this.available() ||
++			input.sessionId !== this.state.sessionId ||
++			input.startupEpoch !== this.state.startupEpoch ||
++			input.catalogRevision !== this.state.catalogRevision ||
++			!this.missing().length ||
++			JSON.stringify(input.missing) !== JSON.stringify(this.missing()) ||
++			!/^[a-f0-9-]{36}$/u.test(input.submissionId ?? "") ||
++			!/^[a-f0-9]{64}$/u.test(input.digest ?? "")
++		)
++			throw new ExecutionNotReadyError();
++		for (const [key, receipt] of this.receipts) if (receipt.expires <= Date.now()) this.receipts.delete(key);
++		const previous = this.submissionIds.get(input.submissionId!);
++		if (previous) {
++			const receipt = this.receipts.get(previous.receipt);
++			if (previous.digest !== input.digest || !receipt) throw new ExecutionNotReadyError();
++			return { submissionId: input.submissionId!, receipt: previous.receipt };
++		}
++		if (this.receipts.size >= 16) throw new ExecutionNotReadyError();
++		if (this.submissionIds.size >= 512) throw new ExecutionNotReadyError();
++		const receipt = randomUUID();
++		this.receipts.set(receipt, {
++			submissionId: input.submissionId!,
++			digest: input.digest!,
++			revision: this.state.catalogRevision,
++			expires: Date.now() + 120000,
++		});
++		this.submissionIds.set(input.submissionId!, { digest: input.digest!, receipt });
++		return { submissionId: input.submissionId!, receipt };
++	}
++	private admit(consume: boolean): ExecutionAdmission {
++		if (!this.available()) throw new ExecutionNotReadyError();
++		const revision = this.state.catalogRevision;
++		const request = submissions.getStore();
++		// Failed optional tools are absent from the catalog, not execution permissions.
++		// Continue to validate explicit legacy receipts if a client supplies one.
++		if (request?.approval) {
++			const receipt = request?.approval && this.receipts.get(request.approval.receipt);
++			if (
++				!request ||
++				request.consumed ||
++				!receipt ||
++				receipt.expires <= Date.now() ||
++				receipt.submissionId !== request.approval!.submissionId ||
++				receipt.digest !== request.digest ||
++				receipt.revision !== revision
++			)
++				throw new ExecutionNotReadyError();
++			if (consume) {
++				this.receipts.delete(request.approval!.receipt);
++				request.consumed = true;
++			}
++		}
++		return {
++			verify: () => {
++				if (!this.available() || revision !== this.state.catalogRevision) throw new ExecutionNotReadyError();
++				if (consume && this.state.firstPromptAcceptedAt === undefined) {
++					this.state.firstPromptAcceptedAt = Date.now();
++					this.publish();
++				}
++			},
++		};
++	}
++	dispose() {
++		if (this.disposed) return;
++		this.disposed = true;
++		clearTimeout(this.discoveryTimer);
++		this.receipts.clear();
++		this.submissionIds.clear();
++		this.launch = undefined;
++		// Retain a rejecting gate until a new session installs its own policy.
++		registerExecutionAdmission(this.owner, () => {
++			throw new ExecutionNotReadyError();
++		});
++		if (states.get(this.owner) === this) states.delete(this.owner);
++		this.release();
++	}
++}
+diff --git a/packages/coding-agent/src/step/mcp-startup.test.ts b/packages/coding-agent/src/step/mcp-startup.test.ts
+index f30f800abe7869e633d24e67a0c26f9c685862d5..6db76584bf9deb986e71034fd9e4e8d92dfd5582 100644
+--- a/packages/coding-agent/src/step/mcp-startup.test.ts
++++ b/packages/coding-agent/src/step/mcp-startup.test.ts
+@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
+ 
+ import { createServer } from "node:http";
+ import { tmpdir } from "node:os";
+-import { delimiter, join } from "node:path";
++import { delimiter, join, resolve } from "node:path";
+ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+ 
+ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+@@ -509,7 +509,8 @@ test("a broken project config leaves global discovery working", async () => {
+ });
+ 
+ test("a plugin stdio server runs from the plugin root unless it names an absolute cwd", async () => {
+-	const dir = "/mock-plugins/local";
++	const dir = resolve("/mock-plugins/local");
++	const absolute = resolve("/opt/elsewhere");
+ 	pluginMocks.dirs = [dir];
+ 	pluginMocks.manifests.set(dir, {
+ 		id: "local",
+@@ -518,7 +519,7 @@ test("a plugin stdio server runs from the plugin root unless it names an absolut
+ 			dot: { command: "node", cwd: "." },
+ 			nested: { command: "node", cwd: "server" },
+ 			escapes: { command: "node", cwd: ".." },
+-			absolute: { command: "node", cwd: "/opt/elsewhere" },
++			absolute: { command: "node", cwd: absolute },
+ 			remote: { url: "https://example.test/mcp" },
+ 		},
+ 	});
+@@ -528,7 +529,7 @@ test("a plugin stdio server runs from the plugin root unless it names an absolut
+ 	expect(cwdOf("dot")).toBe(dir);
+ 	expect(cwdOf("nested")).toBe(join(dir, "server"));
+ 	expect(cwdOf("escapes")).toBe(dir);
+-	expect(cwdOf("absolute")).toBe("/opt/elsewhere");
++	expect(cwdOf("absolute")).toBe(absolute);
+ 	// A remote server is never spawned, so it is given no working directory.
+ 	expect(cwdOf("remote")).toBeUndefined();
+ });
+diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
+index 0a9e53ae32bce25e0c6baf371898e6a63d5c73ea..99e1238dda045f3d4f901d65a9c76005638dafd5 100644
+--- a/packages/coding-agent/src/step/mcp.ts
++++ b/packages/coding-agent/src/step/mcp.ts
+@@ -20,6 +20,7 @@ import { type AgentToolResult, childEnvironment } from "@step-harness/agent-core
+ import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "../core/extensions/types.ts";
+ import { theme } from "../theme/theme.ts";
+ import { readGlobalStepConfig, readStepConfig, resolveStepConfigPath } from "./config-toml.ts";
++import { DesktopStartup, desktopStartupEnabled } from "./desktop-startup.ts";
+ import { createMcpToolCaller, listAllMcpTools } from "./mcp-client.ts";
+ import { resolveStepMcpEnvironment } from "./mcp-environment.ts";
+ import {
+@@ -516,6 +517,7 @@ function stableStringify(value: unknown): string {
+ 
+ /** One server a session uses: its lease on the pooled connection and what it published from it. */
+ interface SessionServer {
++	readonly startedAt: number;
+ 	readonly item: DiscoveredServer;
+ 	/**
+ 	 * The server's identity without the per-lease suffix a private server's pool
+@@ -541,6 +543,8 @@ interface SessionServer {
+ 
+ /** MCP state owned by one session, from `session_start` until its `session_shutdown`. */
+ interface SessionMcpState {
++	desktop?: DesktopStartup;
++	catalogListed?: boolean;
+ 	readonly controller: AbortController;
+ 	readonly servers: Map<string, SessionServer>;
+ 	/** Tools this session registered, per connection, so it removes exactly what it added. */
+@@ -609,6 +613,27 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				...[...state.servers.values()].map((server) => server.status),
+ 				...state.disabled.map((name): StepMcpStatus => ({ name, status: "disabled", toolCount: 0 })),
+ 			);
++			if (state.desktop && state.catalogListed && !state.controller.signal.aborted) {
++				const previous = new Map(state.desktop.snapshot().tools.map((tool) => [tool.name, tool]));
++				state.desktop.discovered(
++					state.statuses.map(({ name, status, toolCount }) => {
++						const old = previous.get(name);
++						const startedAt = state.servers.get(name)?.startedAt ?? old?.startedAt ?? Date.now();
++						return {
++							name,
++							status,
++							toolCount,
++							startedAt,
++							settledAt:
++								status === "connecting"
++									? undefined
++									: old?.status === status && old.startedAt === startedAt
++										? old.settledAt
++										: Date.now(),
++						};
++					}),
++				);
++			}
+ 		};
+ 
+ 		const unpublish = (state: SessionMcpState, connection: ConnectedServer): void => {
+@@ -621,7 +646,11 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 
+ 		const startServer = (state: SessionMcpState, ctx: ExtensionContext, item: DiscoveredServer): SessionServer => {
+ 			const controller = new AbortController();
++			const deadline = state.desktop
++				? AbortSignal.timeout(timeoutMs(item.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC))
++				: undefined;
+ 			const signal = AbortSignal.any([state.controller.signal, controller.signal]);
++			const starting = deadline ? AbortSignal.any([signal, deadline]) : signal;
+ 			const isCurrent = () => state.servers.get(item.name) === entry && !signal.aborted;
+ 			const setStatus = (status: StepMcpStatus) => {
+ 				// A replaced entry must not overwrite its successor's status.
+@@ -629,7 +658,9 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				entry.status = status;
+ 				publishStatuses(state);
+ 			};
+-			const lease = stepMcpPool.acquire(item, {
++			// A desktop session owns its descendants until the resident host can prove shared ownership.
++			const leasedItem = state.desktop ? { ...item, declaration: { ...item.declaration, shared: false } } : item;
++			const lease = stepMcpPool.acquire(leasedItem, {
+ 				onToolsChanged: (tools) => {
+ 					const connection = entry.server;
+ 					if (!connection || !isCurrent()) return;
+@@ -667,10 +698,11 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				},
+ 			});
+ 			const entry: SessionServer = {
++				startedAt: Date.now(),
+ 				item,
+ 				identity: serverIdentity(item),
+ 				lease,
+-				shared: item.declaration.shared !== false,
++				shared: leasedItem.declaration.shared !== false,
+ 				controller,
+ 				status: { name: item.name, status: "connecting", toolCount: 0 },
+ 				ready: Promise.resolve(),
+@@ -706,7 +738,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				try {
+ 					// A server the host already knows is down does not hold up this
+ 					// session: report it now and publish once a background attempt connects.
+-					const outcome = await lease.settled(signal);
++					const outcome = await lease.settled(starting);
+ 					if (outcome.status === "recovering") {
+ 						reported = true;
+ 						reportFailure(
+@@ -715,7 +747,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 						);
+ 						releaseGate();
+ 					}
+-					const server = await lease.ready(signal);
++					const server = await lease.ready(starting);
+ 					entry.server = server;
+ 					// Publishing a server's catalog refreshes the registry and the
+ 					// Step prompt once. Yield first so a server that finished while
+@@ -730,6 +762,10 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					state.published.set(server, tools);
+ 					setStatus({ name: item.name, status: "connected", toolCount: tools.length });
+ 				} catch (error) {
++					if (deadline?.aborted && item.declaration.command) {
++						// Closing the transport cannot certify termination of a timed-out process tree.
++						state.desktop?.update(item.name, { cleanupConfirmed: false });
++					}
+ 					if (signal.aborted) return;
+ 					await lease.release({ immediate: true });
+ 					// Recovery ended without a connection: keep the failure already reported.
+@@ -834,7 +870,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				currentMcpToolOwners.set(ctx.sessionManager, state.owners);
+ 			}
+ 			const signal = state.controller.signal;
+-			state.listed = (async () => {
++			const discover = async () => {
+ 				// Finish mounting the interactive session before doing discovery or
+ 				// spawning processes. Awaiting Promise.all in session_start kept the
+ 				// entire initialization path behind the slowest server.
+@@ -854,15 +890,28 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				if (signal.aborted) return;
+ 				state.disabled = disabledGlobalServerNames();
+ 				for (const item of discovered) startServer(state, ctx, item);
++				state.catalogListed = true;
+ 				publishStatuses(state);
+-			})().catch((error: unknown) => {
+-				if (!signal.aborted && ctx.mode !== "rpc")
+-					ctx.ui.notify(
+-						`MCP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+-						"warning",
+-					);
+-			});
+-			state.startup = state.listed.then(() => settleServers(state.servers.values()));
++			};
++			const launch = () => {
++				state.listed = discover().catch((error: unknown) => {
++					if (!signal.aborted) state.desktop?.discoveryFailed();
++					if (!signal.aborted && ctx.mode !== "rpc")
++						ctx.ui.notify(
++							`MCP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
++							"warning",
++						);
++				});
++				state.startup = state.listed.then(() => settleServers(state.servers.values()));
++			};
++			if (desktopStartupEnabled(ctx.mode, ctx.sessionManager)) {
++				state.desktop = new DesktopStartup(ctx.sessionManager, ctx.sessionManager.getSessionId(), () =>
++					state.controller.abort(),
++				);
++				state.desktop.defer(launch);
++				return;
++			}
++			launch();
+ 			// Print/RPC callers expect the initial tool catalog before submitting
+ 			// work. Only the interactive TUI detaches startup from session binding.
+ 			if (ctx.mode !== "tui") await state.startup;
+@@ -882,6 +931,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 		pi.on("session_shutdown", async (event) => {
+ 			const state = session;
+ 			if (!state) return;
++			state.desktop?.dispose();
+ 			state.controller.abort();
+ 			// Settle the exact promise `session_start` awaits first, then yield a
+ 			// macrotask, so a binding still waiting on startup resumes and the
+diff --git a/packages/coding-agent/test/desktop-startup.test.ts b/packages/coding-agent/test/desktop-startup.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3959b8ce44e768fc7d75abc377f86b508612ca48
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-startup.test.ts
+@@ -0,0 +1,373 @@
++import { randomUUID } from "node:crypto";
++import { join } from "node:path";
++import { fauxAssistantMessage } from "@step-harness/providers";
++import { afterEach, expect, test, vi } from "vitest";
++import { acquireExecutionAdmission } from "../src/core/execution-admission.ts";
++import { createStepExtension } from "../src/features/step.ts";
++import { createStepPlanExtension, getStepPlanState } from "../src/features/step-plan.ts";
++import {
++	DesktopStartup,
++	desktopStartupEnabled,
++	prepareDesktopStartup,
++	startupSubmissionDigest,
++	withStartupSubmission,
++} from "../src/step/desktop-startup.ts";
++import { createHarness, type Harness } from "./suite/harness.ts";
++
++const harnesses: Harness[] = [];
++afterEach(() => {
++	for (const harness of harnesses.splice(0)) harness.cleanup();
++	vi.unstubAllEnvs();
++});
++function fixture(owner = {}) {
++	vi.stubEnv("DFSC_RUNTIME_ID", randomUUID());
++	vi.stubEnv("DFSC_CONFIGURATION_REVISION", randomUUID());
++	const startup = new DesktopStartup(owner, "target");
++	let launches = 0;
++	startup.defer(() => {
++		launches++;
++	});
++	const identity = () => ({ sessionId: "target", startupEpoch: startup.snapshot().startupEpoch });
++	return { startup, owner, identity, launches: () => launches };
++}
++
++test("the opt-in is RPC-only and requires explicit runtime identity", () => {
++	vi.stubEnv("DFSC_ASYNC_STARTUP_V1", "1");
++	vi.stubEnv("DFSC_RUNTIME_ID", "");
++	expect(desktopStartupEnabled("rpc")).toBe(false);
++	fixture();
++	expect(desktopStartupEnabled("rpc")).toBe(true);
++	expect(desktopStartupEnabled("print")).toBe(false);
++	expect(desktopStartupEnabled("tui")).toBe(false);
++});
++test("target binding is explicit and starts discovery once; model readiness is independent", () => {
++	const f = fixture();
++	expect(f.launches()).toBe(0);
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	expect(() => f.startup.bind({ ...f.identity(), sessionId: "other" })).toThrow("STARTUP_NOT_READY");
++	f.startup.bind(f.identity());
++	f.startup.bind(f.identity());
++	expect(f.launches()).toBe(1);
++	f.startup.discovered([]);
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	f.startup.modelReady(f.identity());
++	expect(() => acquireExecutionAdmission(f.owner).verify()).not.toThrow();
++	expect(f.startup.snapshot().toolsSettledAt).toBeTypeOf("number");
++});
++test("connecting, unknown discovery and unconfirmed cleanup are never bypassable", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "slow", status: "connecting", toolCount: 0, startedAt: Date.now() }]);
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	f.startup.update("slow", { status: "failed", cleanupConfirmed: false });
++	expect(() => f.startup.authorize({ ...f.identity() })).toThrow("STARTUP_NOT_READY");
++	f.startup.update("slow", { status: "failed", cleanupConfirmed: true });
++	expect(f.startup.snapshot().tools[0].cleanupConfirmed).toBe(false);
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	f.startup.discoveryFailed();
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++});
++test("optional failures need no receipt; explicit legacy receipts remain payload-bound and non-replayable", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "missing", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++	expect(() => acquireExecutionAdmission(f.owner).verify()).not.toThrow();
++	const command = { type: "prompt", message: "one task" };
++	const receipt = f.startup.authorize({
++		...f.identity(),
++		catalogRevision: f.startup.snapshot().catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["missing"],
++	});
++	const differentCommand = { ...command, message: "different", startupApproval: receipt };
++	expect(() => withStartupSubmission(differentCommand, () => acquireExecutionAdmission(f.owner))).toThrow(
++		"STARTUP_NOT_READY",
++	);
++	withStartupSubmission({ ...command, startupApproval: receipt }, () => {
++		acquireExecutionAdmission(f.owner, false).verify();
++		const admission = acquireExecutionAdmission(f.owner);
++		admission.verify();
++		admission.verify();
++		expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	});
++	expect(() =>
++		withStartupSubmission({ ...command, startupApproval: receipt }, () => acquireExecutionAdmission(f.owner)),
++	).toThrow("STARTUP_NOT_READY");
++});
++test("optional failures allow repeated normal, steer and follow-up admissions without issuing receipts", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++	for (let i = 0; i < 600; i++) {
++		for (const streamingBehavior of [undefined, "steer", "followUp"]) {
++			withStartupSubmission({ type: "prompt", ...{ message: `task ${i}`, streamingBehavior } }, () =>
++				acquireExecutionAdmission(f.owner).verify(),
++			);
++		}
++	}
++	expect(f.startup.snapshot().firstPromptAcceptedAt).toBeTypeOf("number");
++	expect(f.startup.snapshot().tools[0].status).toBe("failed");
++	f.startup.dispose();
++});
++test("actual AgentSession keeps its loop, steering and follow-up usable after optional MCP failure", async () => {
++	const harness = await createHarness();
++	harnesses.push(harness);
++	const f = fixture(harness.sessionManager);
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++	let release!: () => void;
++	const pending = new Promise<void>((resolve) => {
++		release = resolve;
++	});
++	harness.setResponses([
++		async () => {
++			await pending;
++			return fauxAssistantMessage("first");
++		},
++		fauxAssistantMessage("steered"),
++		fauxAssistantMessage("follow-up"),
++	]);
++	const run = harness.session.prompt("normal");
++	try {
++		await vi.waitFor(() => expect(harness.session.isStreaming).toBe(true));
++		await expect(harness.session.steer("steering")).resolves.toBeUndefined();
++		await expect(harness.session.followUp("queued")).resolves.toBeUndefined();
++		expect(harness.session.pendingMessageCount).toBe(2);
++	} finally {
++		release();
++	}
++	await run;
++	expect(harness.session.messages.filter((message) => message.role === "user")).toHaveLength(3);
++	expect(harness.session.pendingMessageCount).toBe(0);
++	expect(f.startup.snapshot().tools[0].status).toBe("failed");
++	f.startup.dispose();
++});
++test("catalog changes invalidate an in-flight admission and old epochs cannot authorize the replacement", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([]);
++	const admission = acquireExecutionAdmission(f.owner);
++	f.startup.discovered([{ name: "late", status: "connecting", toolCount: 0, startedAt: Date.now() }]);
++	expect(() => admission.verify()).toThrow("STARTUP_NOT_READY");
++	const identity = f.identity();
++	f.startup.dispose();
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	const next = fixture(f.owner);
++	expect(() => next.startup.bind(identity)).toThrow("STARTUP_NOT_READY");
++});
++test("authorization is idempotent before consumption and a consumed submission cannot be reauthorized", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++	const command = { type: "prompt", message: "one task" };
++	const input = {
++		...f.identity(),
++		catalogRevision: f.startup.snapshot().catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["optional"],
++	};
++	const receipt = f.startup.authorize(input);
++	expect(f.startup.authorize(input)).toEqual(receipt);
++	withStartupSubmission({ ...command, startupApproval: receipt }, () => acquireExecutionAdmission(f.owner).verify());
++	expect(() => f.startup.authorize(input)).toThrow("STARTUP_NOT_READY");
++});
++test("unsafe cleanup survives rediscovery, a new owner/epoch, and late reports from a disposed epoch", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discovered([{ name: "old", status: "connected", toolCount: 1, startedAt: Date.now() }]);
++	f.startup.dispose();
++	const owner = {};
++	const next = new DesktopStartup(owner, "next");
++	next.defer(() => {});
++	const identity = { sessionId: "next", startupEpoch: next.snapshot().startupEpoch };
++	next.bind(identity);
++	next.modelReady(identity);
++	next.discovered([]);
++	expect(() => acquireExecutionAdmission(owner).verify()).not.toThrow();
++	f.startup.update("old", { status: "failed", cleanupConfirmed: false });
++	expect(next.snapshot().cleanupConfirmed).toBe(false);
++	next.discovered([]);
++	expect(() => acquireExecutionAdmission(owner)).toThrow("STARTUP_NOT_READY");
++	next.dispose();
++	const replacement = new DesktopStartup({}, "replacement");
++	expect(replacement.snapshot().cleanupConfirmed).toBe(false);
++	replacement.dispose();
++});
++test("explicit startup identities isolate stale generations, receipts and unconfirmed cleanup", () => {
++	vi.stubEnv("DFSC_ASYNC_STARTUP_V1", "0");
++	const firstBinding = { runtimeId: "runtime", configurationRevision: "configuration-a" };
++	const peerBinding = { runtimeId: "runtime", configurationRevision: "configuration-b" };
++	const start = (binding: typeof firstBinding) => {
++		const owner = {};
++		const sessionId = "session";
++		prepareDesktopStartup(owner, "rpc", binding);
++		expect(desktopStartupEnabled("rpc", owner)).toBe(true);
++		expect(() => acquireExecutionAdmission(owner)).toThrow("STARTUP_NOT_READY");
++		const startup = new DesktopStartup(owner, sessionId);
++		const snapshot = startup.snapshot();
++		expect(snapshot).toMatchObject(binding);
++		const identity = { sessionId, startupEpoch: snapshot.startupEpoch };
++		startup.defer(() => {});
++		startup.bind(identity);
++		startup.modelReady(identity);
++		startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++		const admission = () => acquireExecutionAdmission(owner).verify();
++		return { startup, identity, admission };
++	};
++	const first = start(firstBinding);
++	const peer = start(peerBinding);
++	expect(() => peer.startup.bind(first.identity)).toThrow("STARTUP_NOT_READY");
++	const command = { type: "prompt", message: "the same request" };
++	const receipt = first.startup.authorize({
++		...first.identity,
++		catalogRevision: first.startup.snapshot().catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["optional"],
++	});
++	const submission = { ...command, startupApproval: receipt };
++	expect(() => withStartupSubmission(submission, peer.admission)).toThrow("STARTUP_NOT_READY");
++	expect(() => withStartupSubmission(submission, first.admission)).not.toThrow();
++	first.startup.dispose();
++	const rebound = start(firstBinding);
++	first.startup.update("optional", { cleanupConfirmed: false });
++	expect(rebound.startup.snapshot().cleanupConfirmed).toBe(false);
++	expect(rebound.admission).toThrow("STARTUP_NOT_READY");
++	expect(peer.admission).not.toThrow();
++	const replacement = start({ ...firstBinding });
++	expect(replacement.admission).not.toThrow();
++	peer.startup.dispose();
++	rebound.startup.dispose();
++	replacement.startup.dispose();
++});
++test("late discovery cannot undo a failed discovery deadline", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	f.startup.discoveryFailed();
++	f.startup.discovered([]);
++	expect(f.startup.snapshot().discovery).toBe("failed");
++	expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++	f.startup.dispose();
++});
++test("the pre-bind gate blocks early extensions and nested Agent work without blocking real permissions restoration", async () => {
++	fixture().startup.dispose();
++	vi.stubEnv("DFSC_ASYNC_STARTUP_V1", "1");
++	const errors: string[] = [];
++	let unsafeCommandCalls = 0;
++	const harness = await createHarness({
++		extensionFactories: [
++			(pi) => {
++				pi.on("session_start", () => pi.sendUserMessage("early extension turn"));
++				pi.registerCommand("management", {
++					startupManagement: true,
++					handler: async () => pi.sendUserMessage("nested management turn"),
++				});
++				pi.registerCommand("not-management", {
++					handler: async () => {
++						unsafeCommandCalls++;
++					},
++				});
++			},
++			createStepExtension(),
++			createStepPlanExtension(),
++		],
++	});
++	harnesses.push(harness);
++	vi.stubEnv("STEP_CODING_AGENT_DIR", join(harness.tempDir, "agent"));
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", harness.tempDir);
++	prepareDesktopStartup(harness.sessionManager, "rpc");
++	await harness.session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error.error) });
++	await vi.waitFor(() => expect(errors.some((error) => error.includes("STARTUP_NOT_READY"))).toBe(true));
++	const before = harness.sessionManager.getEntries().length;
++	await expect(harness.session.prompt("/permissions approve-for-me")).resolves.toBeUndefined();
++	await expect(harness.session.prompt("/plan on")).resolves.toBeUndefined();
++	expect(getStepPlanState(harness.sessionManager.getEntries())?.enabled).toBe(true);
++	await expect(harness.session.prompt("/plan unsafe task")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.prompt("/plan approve")).rejects.toThrow("STARTUP_NOT_READY");
++	expect(getStepPlanState(harness.sessionManager.getEntries())?.enabled).toBe(true);
++	await expect(harness.session.prompt("/plan")).resolves.toBeUndefined();
++	expect(getStepPlanState(harness.sessionManager.getEntries())?.enabled).toBe(false);
++	await expect(harness.session.prompt("/management")).resolves.toBeUndefined();
++	await expect(harness.session.prompt("/not-management")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.prompt("/clm on")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.compact()).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.navigateTree("missing", { summarize: true })).rejects.toThrow("STARTUP_NOT_READY");
++	const execute = vi.fn();
++	await expect(harness.session.executeBash("unused", undefined, { operations: { exec: execute } })).rejects.toThrow(
++		"STARTUP_NOT_READY",
++	);
++	expect(execute).not.toHaveBeenCalled();
++	expect(unsafeCommandCalls).toBe(0);
++	expect(harness.session.messages.filter((message) => message.role === "user")).toEqual([]);
++	expect(harness.eventsOfType("agent_start")).toEqual([]);
++	expect(
++		harness.sessionManager
++			.getEntries()
++			.slice(before)
++			.some((entry) => entry.type === "message"),
++	).toBe(false);
++});
++test("actual AgentSession refuses first prompt, steer, follow-up and native custom turns without appending or queueing", async () => {
++	const harness = await createHarness();
++	harnesses.push(harness);
++	const f = fixture(harness.session.sessionManager);
++	const before = harness.session.sessionManager.getEntries().length;
++	await expect(harness.session.prompt("blocked")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.sendUserMessage("auto resume")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.steer("blocked")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.followUp("blocked")).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.compact()).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(harness.session.navigateTree("missing", { summarize: true })).rejects.toThrow("STARTUP_NOT_READY");
++	await expect(
++		harness.session.sendCustomMessage({ customType: "automatic", content: [], display: true }, { triggerTurn: true }),
++	).rejects.toThrow("STARTUP_NOT_READY");
++	expect(harness.session.pendingMessageCount).toBe(0);
++	expect(harness.session.messages).toEqual([]);
++	expect(harness.session.sessionManager.getEntries().length).toBe(before);
++	f.startup.dispose();
++});
++test.each(["compact", "summarize", "bash"] as const)(
++	"%s consumes its authorization at the real execution entrypoint",
++	async (operation) => {
++		const harness = await createHarness();
++		harnesses.push(harness);
++		const f = fixture(harness.sessionManager);
++		f.startup.bind(f.identity());
++		f.startup.modelReady(f.identity());
++		f.startup.discovered([{ name: "optional", status: "failed", toolCount: 0, startedAt: Date.now() }]);
++		const command = { type: operation };
++		const input = {
++			...f.identity(),
++			catalogRevision: f.startup.snapshot().catalogRevision,
++			submissionId: randomUUID(),
++			digest: startupSubmissionDigest(command.type, command),
++			missing: ["optional"],
++		};
++		const receipt = f.startup.authorize(input);
++		const execute = vi.fn(async () => ({ exitCode: 0 }));
++		await withStartupSubmission({ ...command, startupApproval: receipt }, async () => {
++			acquireExecutionAdmission(f.owner, false).verify();
++			const result =
++				operation === "compact"
++					? harness.session.compact()
++					: operation === "summarize"
++						? harness.session.navigateTree("missing", { summarize: true })
++						: harness.session.executeBash("fixture", undefined, { operations: { exec: execute } });
++			await result.catch((error: unknown) => expect(String(error)).not.toContain("STARTUP_NOT_READY"));
++			expect(() => acquireExecutionAdmission(f.owner)).toThrow("STARTUP_NOT_READY");
++		});
++		expect(execute).toHaveBeenCalledTimes(operation === "bash" ? 1 : 0);
++		expect(() => f.startup.authorize(input)).toThrow("STARTUP_NOT_READY");
++		f.startup.dispose();
++	},
++);
+diff --git a/packages/coding-agent/test/step-extension.test.ts b/packages/coding-agent/test/step-extension.test.ts
+index f7a53448a4d6601e99470bd0ae015bb2b84a06ab..c697274d37b1f12c84869ff0adc422753e49be0e 100644
+--- a/packages/coding-agent/test/step-extension.test.ts
++++ b/packages/coding-agent/test/step-extension.test.ts
+@@ -35,6 +35,7 @@ describe("Step extension", () => {
+ 	test.each(["ask", "approve-for-me", "full-access"] as const)(
+ 		"resumes model errors by default only in automatic tiers: %s",
+ 		async (initialPreset) => {
++			vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
+ 			vi.useFakeTimers();
+ 			try {
+ 				const on = vi.fn();
+@@ -64,9 +65,18 @@ describe("Step extension", () => {
+ 				handler("agent_settled")({}, ctx);
+ 				await vi.advanceTimersByTimeAsync(5000);
+ 				expect(sendUserMessage).toHaveBeenCalledTimes(initialPreset === "ask" ? 0 : 1);
++				if (initialPreset !== "ask")
++					expect(sendUserMessage).toHaveBeenCalledWith(expect.any(String), {
++						customMessage: {
++							customType: "step-auto-resume",
++							display: true,
++							details: { version: 1, kind: "resume", source: "autopilot" },
++						},
++					});
+ 				if (initialPreset !== "ask") expect(ctx.setAutoRetryEnabled).toHaveBeenCalledWith(true);
+ 				handler("session_shutdown")({}, ctx);
+ 			} finally {
++				vi.unstubAllEnvs();
+ 				vi.useRealTimers();
+ 			}
+ 		},
+diff --git a/packages/coding-agent/test/suite/agent-session-prompt.test.ts b/packages/coding-agent/test/suite/agent-session-prompt.test.ts
+index 4d6ecbc7a5af897cf42da20a435a4b8fea9567a6..7dfe2eb5701d14f699c3704d0059be832d409c86 100644
+--- a/packages/coding-agent/test/suite/agent-session-prompt.test.ts
++++ b/packages/coding-agent/test/suite/agent-session-prompt.test.ts
+@@ -7,7 +7,9 @@ import { Type } from "typebox";
+ import { afterEach, describe, expect, it } from "vitest";
+ import type { ExtensionAPI, InputEvent } from "../../src/core/extensions/index.ts";
+ import type { PromptTemplate } from "../../src/core/prompt-templates.ts";
++import { SessionManager } from "../../src/core/session-manager.ts";
+ import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
++import { AUTO_RESUME_PROMPT } from "../../src/step/permissions.ts";
+ import { createTestResourceLoader } from "../utilities.ts";
+ import { createHarness, getMessageText, type Harness } from "./harness.ts";
+ 
+@@ -322,6 +324,68 @@ describe("AgentSession prompt characterization", () => {
+ 		expect(getMessageText(harness.session.messages[0]!)).toBe("from extension");
+ 	});
+ 
++	it("retains automatic continuation provenance, prompt hooks and provider input on replay", async () => {
++		const inputEvents: InputEvent[] = [];
++		const starts: string[] = [];
++		const harness = await createHarness({
++			extensionFactories: [
++				(pi) => {
++					pi.on("input", (event) => {
++						inputEvents.push(event);
++					});
++					pi.on("before_agent_start", (event) => {
++						starts.push(event.prompt);
++						return { systemPrompt: "Preserved extension instructions." };
++					});
++				},
++			],
++		});
++		harnesses.push(harness);
++		harness.setResponses([
++			(context) => {
++				expect(getMessageText(context.messages.at(-1))).toBe(AUTO_RESUME_PROMPT);
++				expect(context.messages.at(-1)?.role).toBe("user");
++				expect(context.systemPrompt).toBe("Preserved extension instructions.");
++				return fauxAssistantMessage("continued");
++			},
++		]);
++		const customMessage = {
++			customType: "step-auto-resume",
++			display: true,
++			details: { version: 1, kind: "resume", source: "autopilot" },
++		};
++		await harness.session.sendUserMessage(AUTO_RESUME_PROMPT, { customMessage });
++		expect(inputEvents.map((event) => [event.source, event.text])).toEqual([["extension", AUTO_RESUME_PROMPT]]);
++		expect(starts).toEqual([AUTO_RESUME_PROMPT]);
++		expect(harness.eventsOfType("message_end")[0]?.message).toMatchObject({ role: "custom", ...customMessage });
++		const entry = harness.sessionManager.getBranch().find((entry) => entry.type === "custom_message");
++		expect(entry).toMatchObject({ type: "custom_message", ...customMessage });
++		const file = join(harness.tempDir, "recovery.jsonl");
++		writeFileSync(
++			file,
++			`${[harness.sessionManager.getHeader(), ...harness.sessionManager.getEntries()]
++				.map((entry) => JSON.stringify(entry))
++				.join("\n")}\n`,
++		);
++		const restored = SessionManager.open(file).buildSessionContext().messages;
++		expect(restored[0]).toMatchObject({ role: "custom", ...customMessage });
++		expect(getMessageText(restored[0])).toBe(AUTO_RESUME_PROMPT);
++		harness.setResponses([fauxAssistantMessage("ordinary user")]);
++		await harness.session.prompt(AUTO_RESUME_PROMPT);
++		expect(harness.session.messages.at(-2)?.role).toBe("user");
++	});
++
++	it("does not let interactive prompts claim extension provenance", async () => {
++		const harness = await createHarness();
++		harnesses.push(harness);
++		await expect(
++			harness.session.prompt("hello", {
++				customMessage: { customType: "step-auto-resume", display: true, details: {} },
++			}),
++		).rejects.toThrow("idle extension source");
++		expect(harness.session.messages).toEqual([]);
++	});
++
+ 	it("does not report streamingBehavior to input handlers while idle", async () => {
+ 		const inputEvents: InputEvent[] = [];
+ 		const harness = await createHarness({

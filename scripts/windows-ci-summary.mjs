@@ -15,6 +15,7 @@ export const stages = Object.freeze({
   upstream_shell: 'Upstream Windows shell tests',
   upstream_compatibility: 'Upstream command and usage tests',
   upstream_clm: 'Upstream automatic CLM tests',
+  native: 'Native desktop runtime regressions',
   upstream_workflow: 'Upstream Workflow tests',
   upstream_v016: 'Upstream v0.1.6 boundary tests',
   upstream_v017: 'Upstream v0.1.7 safety tests',

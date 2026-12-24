@@ -418,7 +418,10 @@ try {
       false, 'Exercise approvals while the preview is not in the foreground');
   }
 
+  const opened = new Set();
   const select = async tree => {
+    const started = performance.now();
+    const coldNavigation = verifyRestart && !opened.has(tree.id);
     if (verifyRestart) {
       const sidebar = page.locator('.window-sidebar-toggle');
       await page.locator('.app:not(.sidebar-compact)').waitFor();
@@ -429,8 +432,14 @@ try {
       await row.click();
       await row.and(page.locator('[aria-current="page"]')).waitFor();
     } else await page.evaluate(id => window.desktop.navigateSession(id), tree.id);
-    const selected = await waitForSessionFixtureSnapshot(page, state =>
-      state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`).catch(async error => {
+    const selected = await (async () => {
+      // The host separately allows 60s for process readiness and session restore.
+      // Avoid polling full host snapshots while a cold navigation is still preparing.
+      if (coldNavigation) await page.locator('.session-navigation-pending[aria-busy="true"]')
+        .waitFor({ state: 'hidden', timeout: 120000 });
+      return waitForSessionFixtureSnapshot(page, state =>
+        state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`);
+    })().catch(async error => {
       if (verifyRestart && !page.isClosed()) {
         const navigation = await page.evaluate(async targetId => {
           const status = document.querySelector('.session-reading-status')?.textContent ?? '';
@@ -457,12 +466,16 @@ try {
               : banner ? knownErrors.find(known => message.includes(known)) ?? 'other' : 'absent',
           };
         }, tree.id).catch(() => ({ status: 'page-unavailable' }));
-        console.error('[v018-process] navigation diagnostic:', JSON.stringify(navigation));
+        console.error('[v018-process] navigation diagnostic:', JSON.stringify({
+          elapsedMs: Math.round(performance.now() - started), coldNavigation, ...navigation,
+        }));
       }
       throw error;
     });
     assert.ok(selected.runtimeId);
     assert.equal(selected.runtimes.find(runtime => runtime.runtimeId === selected.runtimeId)?.cwd, workspace);
+    opened.add(tree.id);
+    if (coldNavigation) progress(`connected ${tree.id} in ${Math.round(performance.now() - started)}ms`);
     return selected.runtimeId;
   };
   const start = async (tree, runtimeId, otherRuntimeId) => {

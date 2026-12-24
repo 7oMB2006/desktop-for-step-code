@@ -48,10 +48,20 @@ index 5b09c28c52d35b5674e29191c386a95f406268c4..a06919b602eede5c6a01e0ff03779915
  `desktop_interrupt_turn` requires that token as `turn` and the current `sessionId`.
  The token expires at attempt end or rebinding. Mismatches, queued messages,
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index 39e53e7bf665ef3fbbf07db6434e8301cf393f72..13114961991fa56b19188024a420aaefe0c8ba3b 100644
+index 39e53e7bf665ef3fbbf07db6434e8301cf393f72..25814d764a8f235fc1b7e626492306d38d3f5fc7 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
-@@ -1047,6 +1047,7 @@ export {
+@@ -755,6 +755,9 @@ export {
+ } from "./features/step-schedule.ts";
+ export {
+ 	builtinStepAgents,
++	desktopSubagentModel,
++	desktopSubagentProfiles,
++	desktopSubagentSlug,
+ 	discoverStepAgents,
+ 	formatBuiltinAgentGuidance,
+ 	formatStepAgentCatalog,
+@@ -1047,6 +1050,7 @@ export {
  	type MarketplaceOperationResult,
  	type MarketplacePluginEntry,
  	type MarketplaceSource,

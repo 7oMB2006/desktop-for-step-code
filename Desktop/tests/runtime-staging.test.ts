@@ -408,23 +408,24 @@ test('protocol fixtures separate shipping, rehearsal, candidate and frozen contr
   } finally { await removeTestProfile(root); }
 });
 
-test('Plan and clarification fixtures use the running build identity, not a checkout default', () => {
+test('native acceptance fixtures use the running build identity, not a checkout default', () => {
   const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
-    import { usesPublicReviewProtocol } from './scripts/acceptance-runtime-pin.mjs';
+    import { usesPublicRuntime, usesPublicReviewProtocol } from './scripts/acceptance-runtime-pin.mjs';
     import release from '../patches/v030/manifest.json' with { type: 'json' };
     import control from '../patches/v018/manifest.json' with { type: 'json' };
+    assert.equal(usesPublicReviewProtocol, usesPublicRuntime);
     const check = (baseline, commit = release.commit) =>
-      usesPublicReviewProtocol({ evaluate: async () => ({ runtime: { baseline, commit } }) });
+      usesPublicRuntime({ evaluate: async () => ({ runtime: { baseline, commit } }) });
     assert.equal(await check('v0.1.8', control.commit), false);
     for (const label of ['v0.3.0', 'v0.3.0-candidate', 'v0.3.0-rehearsal']) {
       assert.equal(await check(label), true);
-      await assert.rejects(check(label, control.commit), /Unexpected review/);
+      await assert.rejects(check(label, control.commit), /Unexpected public runtime commit/);
     }
     await assert.rejects(check(undefined), /Unidentified public runtime/);
     process.env.DFSC_TEST_PUBLIC_EVALUATION = '1';
     assert.equal(await check(undefined), true);
-    await assert.rejects(check('v0.1.8', control.commit), /Unexpected review/);
+    await assert.rejects(check('v0.1.8', control.commit), /Unexpected public runtime commit/);
   `], { encoding: 'utf8', windowsHide: true, env: { ...process.env, DFSC_TEST_PUBLIC_EVALUATION: undefined } });
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);

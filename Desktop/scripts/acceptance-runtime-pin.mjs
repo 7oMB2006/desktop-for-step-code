@@ -7,16 +7,18 @@ import { sha256, sha256File, sha256Tree } from './verification-artifacts.mjs';
 import release from '../../patches/v030/manifest.json' with { type: 'json' };
 
 // Inspect the running app, including when the executable is outside this checkout.
-export async function usesPublicReviewProtocol(page) {
+export async function usesPublicRuntime(page) {
   const { runtime } = await page.evaluate(() => window.desktop.appBuildInfo());
   const evaluation = process.env.DFSC_TEST_PUBLIC_EVALUATION === '1';
   if (evaluation || ['v0.3.0', 'v0.3.0-rehearsal', 'v0.3.0-candidate'].includes(runtime?.baseline)) {
-    assert.equal(runtime?.commit, release.commit, 'Unexpected review protocol runtime');
+    assert.equal(runtime?.commit, release.commit, 'Unexpected public runtime commit');
     return true;
   }
   assert.notEqual(runtime?.commit, release.commit, 'Unidentified public runtime requires explicit evaluation');
   return false;
 }
+
+export const usesPublicReviewProtocol = usesPublicRuntime;
 
 // The ordinary pin and Resident overlay share a commit. Opt-in probes must exercise
 // the dedicated package, not a loose CLI with a matching upstream commit.

@@ -38,8 +38,8 @@ const server = createServer(async (req, res) => {
     const mode = planContext(payload.messages);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const tool = (name, args) => res.end(chunk({ tool_calls: [{ index: 0, id: `question-${payloads.length}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls') + 'data: [DONE]\n\n');
-    // The public runtime treats clarification as read-only. Exercise the preceding permission
-    // drawer with an actual, isolated write before requesting the single-choice answer.
+    // Keep the isolated write so the public runtime also covers a file approval
+    // followed by permission to ask and then the single-choice answer.
     if (prompt === 'LEGACY' && readOnlyClarification && !hasResult('write_file'))
       return tool('write_file', { path: join(workspace, 'permission-test.txt'), content: 'approved fixture' });
     if (!hasResult('clarify_user')) {
@@ -114,14 +114,21 @@ try {
     assert.equal(await dialog.getByRole('textbox', { name: '你的回答', exact: true }).inputValue(),
       'Retain this draft', 'Reopening retains the answer and question page');
   };
-  const send = async (prompt, approval = false) => {
+  const send = async (prompt, approvals = []) => {
     await page.waitForFunction(() => document.querySelector('.composer-action-button')?.getAttribute('data-action') === 'send');
     await page.getByRole('textbox', { name: '消息', exact: true }).fill(prompt);
     await submitSessionFixture(page, () => page.locator('.composer-action-button[data-action="send"]').click());
-    if (approval) {
-      const permission = page.locator('.permission-approval');
+    for (const tool of approvals) {
+      const question = tool === 'clarify_user';
+      const permission = page.locator('.permission-approval').filter({
+        has: page.getByText(question ? '允许提问' : '允许一次', { exact: true }),
+      });
       await permission.waitFor();
-      const { requests: [request] } = await page.evaluate(() => window.desktop.snapshot());
+      const { requests } = await page.evaluate(() => window.desktop.snapshot());
+      assert.equal(requests.length, 1, 'Only the expected tool is awaiting permission');
+      const [request] = requests;
+      assert.match(request.title, new RegExp(`^Approve ${tool} \\[`));
+      assert.equal(await dialog.isVisible(), false, 'The questionnaire does not open before permission');
       const outsideWorkspace = /^Outside the workspace: (.+)$/m.exec(request.message ?? '')?.[1];
       if (outsideWorkspace) {
         const scope = permission.locator('.permission-approval-target').filter({ hasText: '工作区外路径' });
@@ -357,7 +364,7 @@ try {
   await dialog.waitFor({ state: 'hidden' });
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).requests.length, 0, 'Abort clears the exact pending question');
   await page.evaluate(() => window.desktop.command('set_permission_preset', { preset: 'ask' }));
-  await send('LEGACY', true);
+  await send('LEGACY', readOnlyClarification ? ['write_file', 'clarify_user'] : ['clarify_user']);
   if (readOnlyClarification) assert.equal(await readFile(join(workspace, 'permission-test.txt'), 'utf8'), 'approved fixture');
   await page.waitForTimeout(200);
   assert.equal(await page.locator('.composer-underlay').evaluate(el => getComputedStyle(el).visibility), 'hidden',

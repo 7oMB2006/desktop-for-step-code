@@ -149,10 +149,10 @@ for (const mode of ['default', 'path-install', 'explicit', 'missing-explicit', '
         const win = BrowserWindow.getAllWindows()[0]; win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive();
       }
     });
-    const managedBackgroundCommands = await usesPublicRuntime(page);
     progress('session readiness');
     await prepareSessionFixture(page);
     await waitForSessionFixtureTools(page);
+    const managedBackgroundCommands = await usesPublicRuntime(page);
     progress('prompt submission');
     const snap = await page.evaluate(() => window.desktop.snapshot());
     await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'WINDOWS_COMMAND_PROBE' }, runtimeId), snap.runtimeId);

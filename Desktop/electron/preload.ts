@@ -171,6 +171,7 @@ const bridge: DesktopBridge = {
   githubRead: input => github('githubRead', input),
   githubChooseAsset: scope => github('githubChooseAsset', scope),
   githubPrepare: input => github('githubPrepare', input),
+  githubCreateRepository: input => github('githubCreateRepository', input),
   githubConfirm: input => github('githubConfirm', input),
   githubReceipts: scope => github('githubReceipts', scope),
   githubVerify: input => github('githubVerify', input),

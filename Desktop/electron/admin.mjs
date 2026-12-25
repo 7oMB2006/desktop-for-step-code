@@ -226,10 +226,13 @@ async function dispatch(message) {
         ?? (retired ? undefined : models[0])
         ?? { id, provider, name: id };
       const requested = settings.getDefaultThinkingLevel() ?? 'medium';
+      const defaultsToHigh = model.provider === official && model.id === 'deepseek-v4.1-flash'
+        && model.thinkingLevelMap?.off === 'none' && model.thinkingLevels?.includes('high');
       return {
         models,
         officialModel: model.provider === upstream.STEP_PROVIDER_ID,
-        model, thinkingLevel: model.thinkingLevels?.includes(requested) ? requested : model.thinkingLevels?.[0],
+        model, thinkingLevel: model.thinkingLevels?.includes(requested) ? requested
+          : defaultsToHigh ? 'high' : model.thinkingLevels?.[0],
         permissionPreset: settings.getStepPermissionPreset() ?? upstream.resolveInitialStepPermissionPreset({
           initialPreset: upstream.readGlobalStepConfig().permissionPreset,
         }),

@@ -16,6 +16,13 @@ export function modelThinkingLevels(model: Model): string[] {
     map?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || map?.[level] !== undefined));
 }
 
+export function defaultModelThinkingLevel(model?: Model, levels = model?.thinkingLevels): string | undefined {
+  if (!model || !levels) return;
+  if (model.provider === 'step' && model.id === 'deepseek-v4.1-flash' &&
+    model.thinkingLevelMap?.off === 'none' && levels.includes('high')) return 'high';
+  return levels[0];
+}
+
 // Client observations live in sidecars, not Step's transcript or model context.
 export class ModelSelections {
   private records = new Map<string, ChangeSet>();
@@ -49,7 +56,7 @@ export class ModelSelections {
   select(worker: SessionRuntime, model: Model, thinkingLevel?: string) {
     const levels = modelThinkingLevels(model);
     const level = thinkingLevel ?? worker.pendingModel?.thinkingLevel ?? worker.state?.thinkingLevel;
-    const selection: ModelSelection = { model, thinkingLevel: levels.includes(level!) ? level : levels[0] };
+    const selection: ModelSelection = { model, thinkingLevel: levels.includes(level!) ? level : defaultModelThinkingLevel(model, levels) };
     worker.pendingModel = sameModel(selection.model, worker.state?.model)
       && selection.thinkingLevel === worker.state?.thinkingLevel ? undefined : selection;
     this.changed(worker);

@@ -44,12 +44,12 @@ export function GitHubSettings({ bridge, status, language, onChanged }: {
   const accountDisabled = busy || !status.enabled || status.storageUnavailable;
   return <section className="github-settings" data-settings-anchor="github-accounts" aria-busy={busy}>
     <h3>{t('GitHub 账户', 'GitHub accounts')}</h3>
-    <label className="github-row">
-      <input type="checkbox" checked={status.enabled} disabled={busy} onChange={event => {
+    <label className="settings-switch-row">
+      <span>{t('启用 GitHub 工作区', 'Enable GitHub workspace')}</span>
+      <input type="checkbox" role="switch" checked={status.enabled} disabled={busy} onChange={event => {
         const enabled = event.currentTarget.checked;
         void act(() => bridge.githubSetEnabled(enabled));
       }}/>
-      {t('启用 GitHub 工作区', 'Enable GitHub workspace')}
     </label>
     <p className="github-muted">{t('此设备保存 GitHub API 连接。项目可设默认账户，会话可单独选择。',
       'GitHub API connections are stored on this device. Set a project default and select an override per conversation.')}</p>

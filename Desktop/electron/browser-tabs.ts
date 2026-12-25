@@ -150,16 +150,16 @@ export class BrowserTabs {
       load: tab.info.error ? 'failed' : tab.info.loading ? 'loading' : 'loaded' } as const;
   }
   async startPlaywright(owner: string, worker: string, { url, scope }: { url: string; scope: AutomationScope }, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void) {
+    takeReveal: () => boolean, onUserStop?: () => void, isolatedRun?: () => boolean) {
     if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
     const signedIn = scope.kind === 'public' && scope.signedIn;
     const publicProxy = scope.kind === 'public' && !signedIn ? await (this.publicProxy ??= new PublicBrowserProxy()).start() : undefined;
     if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
-    let tab = scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
+    let tab = !isolatedRun && scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
       && value.automationScope?.kind === 'local' && value.automationScope.origin === scope.origin
       && value.info.url === url && !value.info.error && !value.playwright) : undefined;
     tab ??= this.createTab(owner, url, { automationScope: scope, activate: false, publicProxy, profile: signedIn ? 'agent' : undefined });
-    return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop);
+    return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop, isolatedRun);
   }
   private handoffOrigin(tab: Tab) {
     if (tab.view.webContents.isDestroyed() || tab.info.localFile || tab.info.loading || tab.info.error || tab.playwright) return;
@@ -269,10 +269,11 @@ export class BrowserTabs {
       throw error;
     } finally { signal?.removeEventListener('abort', abort); }
   }
-  controlPlaywright(worker: string, owner: string, input: PreviewInput, signal?: AbortSignal) {
+  controlPlaywright(worker: string, owner: string, input: PreviewInput, signal?: AbortSignal, expectedTab?: string) {
     const tab = this.automation.get(worker);
     const lease = tab?.playwright;
-    if (!lease || !tab.info.testing || tab.owner !== owner) throw new Error('No approved Playwright preview in this conversation');
+    if (!lease || !tab.info.testing || tab.owner !== owner || expectedTab && tab.info.id !== expectedTab)
+      throw new Error('No approved Playwright preview in this conversation');
     this.sync();
     lease.assertAuthorized();
     if (input.action === 'show') {

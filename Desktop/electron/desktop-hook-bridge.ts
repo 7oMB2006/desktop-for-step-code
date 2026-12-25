@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hookHash, hookUuid, safeHookText } from './hook-runtime-actions';
 import { hookObject, hookObservations, hookOrigins } from './hook-runtime-schema.mjs';
 import { hookProjectPath, type HookPolicyTicket, type HookRuntimeOwner, type HookRuntimeService } from './hook-runtime-service';
@@ -103,6 +103,7 @@ interface BridgeSession {
   openedOrigin?: HookOrigin;
   taskOpened?: { project: string; checkout: string };
   localGoalApproval?: string;
+  previewRun?: string;
 }
 interface Options {
   service: HookRuntimeService;
@@ -495,6 +496,9 @@ export class DesktopHookBridge {
       if (value.type === 'desktop_hook_request' && hookUuid(value.id)) this.send(transport, value.id, blocked);
       return true;
     }
+    if (session.previewRun && value.runId === session.previewRun
+      && (value.source !== 'goal' || value.relatedSources?.length || value.parentRunId))
+      session.previewRun = undefined;
     if (value.type === 'desktop_hook_request') {
       if (!hookUuid(value.id)) return true;
       const request = requestFrom(value);
@@ -533,7 +537,19 @@ export class DesktopHookBridge {
     if (!id || worker.stopping || worker.cronGated || !this.ready.has(transport)
       || this.options.ownership(worker) !== 'local') return;
     const session = this.lease(worker, transport, id);
-    if (session) return session.localGoalApproval = randomUUID();
+    if (session) {
+      session.previewRun = undefined;
+      return session.localGoalApproval = randomUUID();
+    }
+  }
+
+  localGoalPreviewRun(worker: SessionRuntime) {
+    const session = this.sessions.get(worker);
+    if (!session?.previewRun || !session.localGoalApproval || session.ownerKey !== 'local'
+      || worker.stopping || worker.cronGated || !this.current(session)) return;
+    const run = session.runs.get(session.previewRun);
+    if (run?.started && !run.settled && !run.lifetime.signal.aborted && run.workspace === session.workspace)
+      return run.ref;
   }
 
   private localGoalApprovalCurrent(session: BridgeSession, token: unknown) {
@@ -752,6 +768,12 @@ export class DesktopHookBridge {
     if (type === 'run.started') {
       if (run.started || run.settled) return;
       run.started = true;
+      if (!scope.parentRunId) {
+        const token = session.localGoalApproval;
+        session.previewRun = token && scope.source === 'goal' && !scope.relatedSources.length
+          && value.goalRunProof === createHash('sha256').update(`${token}:${scope.runId}`).digest('hex')
+          ? scope.runId : undefined;
+      }
     }
     if (type === 'run.settled' || goalSettlement) {
       if (run.settled) return;

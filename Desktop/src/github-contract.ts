@@ -158,6 +158,8 @@ export interface GitHubOutcome {
   code?: string;
 }
 export interface GitHubBridge {
+  githubCreateRepository(input: { scope: GitHubScope; connectionId: string; revision: string;
+    name: string; visibility: 'private' | 'public' }): Promise<{ status: 'succeeded' | 'cancelled' | 'unknown'; repository: string; url?: string }>;
   githubStatus(scope?: GitHubScope): Promise<GitHubStatus>;
   githubSetEnabled(enabled: boolean): Promise<void>;
   githubConnect(input: { id?: string; revision?: string; label?: string; source?: GitHubLogin }): Promise<GitHubConnection | null>;

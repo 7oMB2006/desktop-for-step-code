@@ -187,6 +187,13 @@ export function registerGitHubIpc(options: {
           'GitHub also reruns the selected job’s dependent jobs.', 'GitHub 会同时重跑依赖此作业的作业。')] : [])].join('\n\n'), text(en, cn));
       return didConfirm === true;
     },
+    async confirmRepository({ account, repository, visibility }) {
+      const action = text('Create GitHub repository', '创建 GitHub 仓库');
+      return await modal(action, false, `@${account} · ${repository}`,
+        `${text('Visibility', '可见性')}: ${visibility === 'private' ? text('Private', '私有') : text('Public', '公开')}\n\n`
+        + text('Creates an empty remote repository. Does not change local remotes or push files.',
+          '仅创建空的远端仓库，不修改本地远端配置，也不推送文件。'), action) === true;
+    },
     async confirmDisconnect(account: GitHubConnection) {
       const confirmation = await modal(text('Disconnect GitHub', '断开 GitHub'), false,
         `@${account.login}${account.label ? ` · ${account.label}` : ''}`,
@@ -216,6 +223,7 @@ export function registerGitHubIpc(options: {
         case 'githubRead': return await service.githubRead(value as Parameters<GitHubBridge['githubRead']>[0]);
         case 'githubChooseAsset': return await service.githubChooseAsset(value, owner, checkOwner);
         case 'githubPrepare': return await service.githubPrepare(value, owner);
+        case 'githubCreateRepository': return await service.githubCreateRepository(value, checkOwner);
         case 'githubConfirm': return await service.githubConfirm(value, owner, checkOwner);
         case 'githubReceipts': return await service.githubReceipts(value);
         case 'githubVerify': return await service.githubVerify(value, checkOwner);

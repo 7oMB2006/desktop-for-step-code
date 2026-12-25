@@ -112,7 +112,7 @@ import { resolveThemeBackground, themeBrightnessPatch } from '../src/theme-packs
 import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackground, recoverBackgroundSnapshots, snapshotBackground,
   type BackgroundSource } from './plugin-background';
 import { ConversationTiming } from './conversation-timing';
-import { ModelSelections, modelThinkingLevels } from './model-selection';
+import { defaultModelThinkingLevel, ModelSelections, modelThinkingLevels } from './model-selection';
 import { subagentModelCatalog, subagentModelLevels } from '../src/subagent-role-models';
 import { defaultModelPreference, modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
@@ -371,8 +371,10 @@ let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
   playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
+  goal?: { ref: string; tabId?: string };
 };
 const localPreviewRuns = new WeakMap<SessionRuntime, LocalPreviewRun>();
+const goalPreviewRuns = new WeakMap<SessionRuntime, LocalPreviewRun>();
 const filePreviews = new FilePreviews(id => runtimes.require(id).cwd);
 const localPages = new LocalPagePreview();
 const localFileGrants = new Map<string, string>();
@@ -1310,6 +1312,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     browser?.revokePersistentHandoff(queueWorker.id);
   if (queueWorker && (event.type === 'agent_end' || event.type === 'desktop_exit')) {
     localPreviewRuns.delete(queueWorker);
+    goalPreviewRuns.delete(queueWorker);
     browser?.stopPlaywright(queueWorker.id, event.type === 'agent_end' && queueWorker.permissionPreset === 'full-access');
   }
   if (event.type === 'desktop_btw') {
@@ -1445,6 +1448,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     hookWorkspace.delete(worker);
     if (target) void target.project.then(ref => { if (ref) hooks.clearRun(ref, target.sessionId, target.runId); });
     localPreviewRuns.delete(worker);
+    goalPreviewRuns.delete(worker);
     browser?.stopPlaywright(worker.id);
     sessionTitles.cancel(worker);
     externalPreparing.delete(worker);
@@ -3032,11 +3036,18 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return browser.openPreview(browserOwner(undefined, worker), url, run ? () => { run.stoppedByUser = true; } : undefined);
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
-    const run = localPreviewRuns.get(worker);
+    const goalRef = desktopHookBridge.localGoalPreviewRun(worker);
+    const runs = goalRef ? goalPreviewRuns : localPreviewRuns;
+    let run = runs.get(worker);
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
         persistent: Boolean(run?.handoff?.persistentWorker) };
-    const localRunCurrent = () => Boolean(browser && !quitting && !quitPending && owner && run && localPreviewRuns.get(worker) === run
+    if (goalRef && run?.goal?.ref !== goalRef && worker.runActive && !hasScheduledCron(worker.cron)) {
+      run = { playwrightRevealed: false, goal: { ref: goalRef } };
+      runs.set(worker, run);
+    }
+    const localRunCurrent = () => Boolean(browser && !quitting && !quitPending && owner && run && runs.get(worker) === run
+      && run.goal?.ref === desktopHookBridge.localGoalPreviewRun(worker)
       && worker.runActive && !worker.stopping && !worker.mutating && !worker.remoteAttached && !worker.cronGated
       && !hasScheduledCron(worker.cron)
       && runtimes.workers.get(worker.id) === worker && browserOwner(undefined, worker) === owner);
@@ -3061,11 +3072,15 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
         ? 'Attached to the original shared page with Full Access tab control, without navigating. Inspect it before acting. Navigation stays on this origin. Submit only when the user’s task authorizes it; if the user will submit, fill only.'
         : 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
     }
-    if (input.action !== 'start') return tabs.controlPlaywright(worker.id, owner, input, signal);
+    if (input.action !== 'start') {
+      if (run?.goal && !run.goal.tabId) throw new Error('No approved Playwright preview in this conversation');
+      return tabs.controlPlaywright(worker.id, owner, input, signal, run?.goal?.tabId);
+    }
     if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
     const target = browserAutomationTarget(input.url);
     const scope = target.scope;
     if (scope.kind === 'public') {
+      if (run?.goal) throw new Error('Goal automation is limited to local previews');
       await tabs.profilesReady;
       scope.signedIn = tabs.profiles.usesAgentProfile(scope.site);
     }
@@ -3075,7 +3090,8 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       const { origin } = scope;
       const approved = await runtimes.confirm(worker, zh ? '允许 Playwright 验收本地预览？' : 'Allow Playwright to test this local preview?',
         zh ? `本轮仅可操作当前会话中 ${origin} 的隔离测试预览，包括填写和提交测试表单。不会读取其他标签的登录状态，也不会切到前台。你可以随时停止。`
-          : `This turn may control only an isolated ${origin} test preview in this conversation, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. It will not take foreground focus. You can stop it at any time.`, signal);
+          : `This turn may control only an isolated ${origin} test preview in this conversation, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. It will not take foreground focus. You can stop it at any time.`, signal,
+        undefined, run?.goal ? { id: randomUUID(), localOnly: true, preformatted: true } : undefined);
       if (!approved) throw new Error('Playwright preview was not approved');
     }
     if (scope.kind === 'public' && !autoApprovePublicSite(worker.permissionPreset, run, scope)) {
@@ -3094,7 +3110,8 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       return true;
     }, () => {
       if (run) run.stoppedByUser = true;
-    });
+    }, run?.goal ? localRunCurrent : undefined);
+    if (run?.goal) run.goal.tabId = preview.tabId;
     if (scope.kind === 'public' && run) {
       run.publicSite = scope.site;
       if (scope.signedIn) return { content: [{ type: 'text', text: `Opened ${scope.site} in the configured Agent profile. This is view-only; use snapshot or screenshot.` }] };
@@ -3247,7 +3264,7 @@ async function setDraftModel(draft: NonNullable<typeof sessionDraft>, type: 'set
       if (!model) throw new Error('Unknown model');
       await rememberModel(model);
       draft.model = model; draft.modelChanged = true;
-      if (!model.thinkingLevels?.includes(draft.thinkingLevel!)) draft.thinkingLevel = model.thinkingLevels?.[0];
+      if (!model.thinkingLevels?.includes(draft.thinkingLevel!)) draft.thinkingLevel = defaultModelThinkingLevel(model);
       draft.thinkingChanged = Boolean(draft.thinkingLevel);
     } else {
       const level = text(data.level, 30);
@@ -3974,7 +3991,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     const options = await admin.request('session_options', { cwd });
     options.model = preferredModel(options.models, activeDefaultModel(), options.model);
     if (!options.model?.thinkingLevels?.includes(options.thinkingLevel))
-      options.thinkingLevel = options.model?.thinkingLevels?.[0];
+      options.thinkingLevel = defaultModelThinkingLevel(options.model);
     const next: NonNullable<typeof sessionDraft> = { id: previous?.id ?? randomUUID(), workspace: selected, ...options,
       permissionPreset: previous?.permissionPreset ?? options.permissionPreset, permissionChanged: previous?.permissionChanged,
       launch: previous?.launch ?? emptyLaunch() };
@@ -3989,7 +4006,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     if (selectedModel) {
       Object.assign(next, { model: selectedModel, modelChanged: true });
       if (!selectedModel.thinkingLevels?.includes(next.thinkingLevel!))
-        next.thinkingLevel = selectedModel.thinkingLevels?.[0];
+        next.thinkingLevel = defaultModelThinkingLevel(selectedModel);
       next.thinkingChanged = Boolean(next.thinkingLevel);
     }
     if (previous?.thinkingChanged && next.model?.thinkingLevels?.includes(previous.thinkingLevel!))
@@ -6367,6 +6384,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           pendingMessages.pause(worker);
           desktopHookBridge.interrupt(worker);
           localPreviewRuns.delete(worker);
+          goalPreviewRuns.delete(worker);
           browser?.stopPlaywright(worker.id);
         }
         worker.operations++;

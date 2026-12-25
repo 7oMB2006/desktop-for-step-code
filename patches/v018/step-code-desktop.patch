@@ -11620,10 +11620,45 @@ index dfc5202c03e37d06b624eb390a53ec3ebb91b94c..c4db1a5eb063c4b2e8ce98a5133bb14e
  	});
  }
 diff --git a/packages/providers/src/step-provider/index.ts b/packages/providers/src/step-provider/index.ts
-index 8f76a894146661063eb97e45a4b40770713cc9f8..4f33c543024023a870b87804e7fc68ffe3b0399e 100644
+index 8f76a894146661063eb97e45a4b40770713cc9f8..05ea1a501f02120c1ef4cde7390b4ee17d8df8a1 100644
 --- a/packages/providers/src/step-provider/index.ts
 +++ b/packages/providers/src/step-provider/index.ts
-@@ -511,7 +511,7 @@ export async function fetchStepModels(
+@@ -112,6 +112,7 @@ const STEP_MODEL_DEFAULTS = {
+ interface StepModelMeta {
+ 	/** `max_input_tokens` -> context window. */
+ 	contextWindow?: number;
++	maxTokens?: number;
+ 	/** `enable_reason` -> extended-thinking support. */
+ 	reasoning?: boolean;
+ 	/** `enable_vision_input` -> image input support. */
+@@ -488,6 +489,10 @@ export async function fetchStepModels(
+ 			modelType: readString(record, "model_type"),
+ 			meta: {
+ 				contextWindow: readPositiveNumber(record, "max_input_tokens"),
++				maxTokens:
++					id === "deepseek-v4.1-flash" && baseUrl === "https://api.stepfun.com/step_plan/v1"
++						? readPositiveNumber(record, "max_output_tokens")
++						: undefined,
+ 				reasoning: readBoolean(record, "enable_reason"),
+ 				vision: readBoolean(record, "enable_vision_input"),
+ 				efforts: readStringArray(record, "reasoning_effort_support_list"),
+@@ -505,13 +510,22 @@ export async function fetchStepModels(
+ 	for (const entry of usable) {
+ 		if (seen.has(entry.id)) continue;
+ 		seen.add(entry.id);
+-		models.push(stepModelConfig(entry.id, entry.id, baseUrl, entry.meta));
++		let model = stepModelConfig(entry.id, entry.id, baseUrl, entry.meta);
++		if (entry.id === "deepseek-v4.1-flash" && baseUrl === "https://api.stepfun.com/step_plan/v1" && model.reasoning) {
++			// The Plan catalog advertises reasoning but currently omits its supported efforts.
++			model = {
++				...model,
++				maxTokens: entry.meta.maxTokens ?? model.maxTokens,
++				thinkingLevelMap: { ...stepThinkingLevelMap(["low", "high", "max"]), off: "none" },
++			};
++		}
++		models.push(model);
+ 	}
+ 	return models.length > 0 ? models : baseline();
  }
  
  /** Reasoning-effort levels the Step endpoint may report, in ascending order. */
@@ -11700,3 +11735,69 @@ index 7f6ba4da2a4caac0b7a5939e5aeb7c7de2b23524..fac2aeda34008d81d0a01b1fa4d8a0af
  
  for (const entry of [
  	join(appEntryDistDir, "main.js"),
+diff --git a/packages/providers/test/step-plan-deepseek.test.ts b/packages/providers/test/step-plan-deepseek.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..057de5ce507beec727e163b83a9d5092851e0918
+--- /dev/null
++++ b/packages/providers/test/step-plan-deepseek.test.ts
+@@ -0,0 +1,60 @@
++import { describe, expect, it } from "vitest";
++import { streamSimple } from "../src/compat.ts";
++import { getSupportedThinkingLevels, type RefreshModelsContext } from "../src/models.ts";
++import { fetchStepModels, normalizeStepModel, resolveStepProviderOptions } from "../src/step-provider/index.ts";
++
++const id = "deepseek-v4.1-flash";
++const plan = "https://api.stepfun.com/step_plan";
++const row = { id, model_type: "\u5927\u8bed\u8a00\u6a21\u578b", enable_reason: true, max_output_tokens: 64_000 };
++const context: RefreshModelsContext = {
++	allowNetwork: true,
++	signal: new AbortController().signal,
++	credential: { type: "api_key", key: "fixture" },
++	publish: async () => true,
++};
++
++async function discover(apiBaseUrl: string, data = [row]) {
++	const resolved = resolveStepProviderOptions({ apiBaseUrl, env: {}, fetch: async () => Response.json({ data }) });
++	return fetchStepModels(context, resolved);
++}
++
++describe("Step Plan DeepSeek discovery", () => {
++	it("only adapts a reasoning-capable DeepSeek entry returned on the official CN Plan route", async () => {
++		expect(await discover(plan, [])).toEqual([]);
++		expect((await discover("https://api.stepfun.com"))[0]?.thinkingLevelMap).toBeUndefined();
++		expect((await discover(plan, [{ ...row, enable_reason: false }]))[0]?.thinkingLevelMap).toBeUndefined();
++		const model = (await discover(plan))[0]!;
++		expect(model.maxTokens).toBe(64_000);
++		expect(
++			getSupportedThinkingLevels({ ...model, api: "openai-completions", provider: "step", baseUrl: `${plan}/v1` }),
++		).toEqual(["off", "low", "high", "max"]);
++	});
++
++	it("serializes the canonical efforts, including an explicit none when thinking is off", async () => {
++		const model = normalizeStepModel(
++			{ ...(await discover(plan))[0]!, api: "openai-completions", provider: "step", baseUrl: `${plan}/v1` },
++			`${plan}/v1`,
++		);
++		for (const [reasoning, wire] of [
++			[undefined, "none"],
++			["low", "low"],
++			["high", "high"],
++			["max", "max"],
++		] as const) {
++			let sent: unknown;
++			await streamSimple(
++				model,
++				{ messages: [{ role: "user", content: "Hi", timestamp: 1 }] },
++				{
++					apiKey: "fixture",
++					reasoning,
++					onPayload: (payload) => {
++						sent = payload;
++						throw new Error("Stop before network");
++					},
++				},
++			).result();
++			expect(sent).toMatchObject({ model: id, reasoning_effort: wire });
++		}
++	});
++});

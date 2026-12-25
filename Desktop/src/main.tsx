@@ -4101,6 +4101,9 @@ function App() {
             </div>}
           </div>}
           <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'}
+            historyMessages={!navigationTarget && !data.draftId && visibleSessionId && !composerOwnerBlocked
+              && !speechActive && !pasteRecovery && !composer.conflict && !referencesOpen && !workflowCatalogOpen
+              ? data.messages : undefined}
             suggestion={bridge && !composerToolsBlocked && !settingsOpen && !workflowCatalogOpen && !speechActive
               && !attachments.length && !quotes.length && !requests.length && !referencesOpen && !pasteRecovery
               && data.suggestions && (draft ? data.suggestions.draft : data.suggestions.next && !busy && !data.draftId

@@ -28,6 +28,7 @@ async function fixture(t: TestContext, installation: string | null = 'verified-i
     installation, installationChecks: 0, token: alpha, timestamp: Date.UTC(2026, 11, 1, 10), head,
     branch: 'feature', source: { repository: 'octo/test', ref: 'feature' } as GitHubHeadSource | undefined,
     confirm: async (_preview: GitHubPreview) => true,
+    confirmRepository: async (_preview: { account: string; repository: string; visibility: 'private' | 'public' }) => true,
     selectedFile: undefined as string | undefined,
     request: async (_url: URL, _method: string, _body: unknown) => undefined as Response | undefined,
   };
@@ -54,6 +55,7 @@ async function fixture(t: TestContext, installation: string | null = 'verified-i
     enterCredential: async () => controls.token,
     chooseAsset: async () => controls.selectedFile,
     confirm: preview => controls.confirm(preview),
+    confirmRepository: preview => controls.confirmRepository(preview),
     clock: () => controls.timestamp,
     local: async (worktree, preferred) => {
       const remote = { repository: 'octo/test', name: 'origin', pushIdentity: 'ssh' as const };
@@ -86,6 +88,64 @@ async function fixture(t: TestContext, installation: string | null = 'verified-i
   };
   return { root, controls, options, requests, service, connect };
 }
+
+test('repository creation uses the selected session account without needing a remote', async t => {
+  const f = await fixture(t);
+  const project = await f.connect();
+  f.controls.token = beta;
+  const session = await f.service.githubConnect({ label: 'Small account' });
+  assert(session);
+  await f.service.githubSelect({ scope: sessionScope, connectionId: session.id });
+  const service = createGitHubWorkspace({ ...f.options, local: async () => undefined });
+  const input = { scope: sessionScope, connectionId: session.id, revision: session.revision, name: 'new-repo', visibility: 'private' };
+  f.controls.confirmRepository = async preview => {
+    assert.deepEqual(preview, { account: 'beta', repository: 'beta/new-repo', visibility: 'private' });
+    return true;
+  };
+  f.controls.request = async (url, method, body) => {
+    if (url.pathname === '/repos/beta/new-repo') return new Response(null, { status: 404 });
+    if (url.pathname !== '/user/repos') return;
+    assert.equal(method, 'POST');
+    assert.deepEqual(body, { name: 'new-repo', private: true, auto_init: false });
+    return Response.json({ id: 99, owner: { id: 22 }, full_name: 'beta/new-repo', private: true }, { status: 201 });
+  };
+  await assert.rejects(service.githubCreateRepository({ ...input, connectionId: project.id, revision: project.revision }, checkOwner), { code: 'STALE' });
+  assert.deepEqual(await service.githubCreateRepository(input, checkOwner), {
+    status: 'succeeded', repository: 'beta/new-repo', url: 'https://github.com/beta/new-repo',
+  });
+  assert.deepEqual(f.requests.filter(request => request.method === 'POST'), [{ method: 'POST', path: '/user/repos', token: beta }]);
+});
+
+test('repository creation refuses denied, stale, existing and invalid targets before a POST', async t => {
+  const f = await fixture(t);
+  const account = await f.connect();
+  const input = { scope, connectionId: account.id, revision: account.revision, name: 'new-repo', visibility: 'public' };
+  f.controls.confirmRepository = async () => false;
+  assert.equal((await f.service.githubCreateRepository(input, checkOwner)).status, 'cancelled');
+  await assert.rejects(f.service.githubCreateRepository({ ...input, name: 'other/repo' }, checkOwner), { code: 'BAD_INPUT' });
+  f.controls.confirmRepository = async () => {
+    await f.service.githubSelect({ scope, connectionId: null });
+    return true;
+  };
+  await assert.rejects(f.service.githubCreateRepository(input, checkOwner), { code: 'STALE' });
+  await f.service.githubSelect({ scope, connectionId: account.id });
+  f.controls.confirmRepository = async () => true;
+  f.controls.request = async url => url.pathname === '/repos/alpha/new-repo' ? Response.json({ id: 99 }) : undefined;
+  await assert.rejects(f.service.githubCreateRepository(input, checkOwner), { code: 'REPOSITORY_EXISTS' });
+  assert.equal(f.requests.some(request => request.method === 'POST'), false);
+});
+
+test('a mismatched create response is unknown and is never retried automatically', async t => {
+  const f = await fixture(t);
+  const account = await f.connect();
+  f.controls.request = async url => url.pathname === '/repos/alpha/new-repo' ? new Response(null, { status: 404 })
+    : url.pathname === '/user/repos' ? Response.json({ id: 99, full_name: 'alpha/new-repo', private: false, owner: { id: 22 } }) : undefined;
+  const result = await f.service.githubCreateRepository({
+    scope, connectionId: account.id, revision: account.revision, name: 'new-repo', visibility: 'private',
+  }, checkOwner);
+  assert.deepEqual(result, { status: 'unknown', repository: 'alpha/new-repo' });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+});
 
 test('a fresh built-in workspace defaults to off, and a later plugin install does not opt in', async t => {
   const f = await fixture(t, null);

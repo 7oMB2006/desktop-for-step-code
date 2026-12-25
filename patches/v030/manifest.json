@@ -1,7 +1,7 @@
 {
   "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
   "baseTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
-  "tree": "e723b6dfae1030b7e2b7cf219537840fed5553bf",
+  "tree": "92e63ff4999b726b82dc5b37a01ba3b8ab5cd494",
   "sourceManifestSha256": "7a12a9c47025c508ef85de384c878ed3528e5e62436c691e156b4cdbfd573c15",
   "sourcesSha256": "c384ce5f4d1fbb6a4bdfc7842e6310dc9df33404bab3bead8dcde0c5c9e616fc",
   "patchIds": [
@@ -18,7 +18,7 @@
   ],
   "personalPolicy": {
     "patchFile": "desktop-personal-policy.patch",
-    "patchSha256": "3db56f5e2a095f5f0619eb9a093ee599bfc09dcb5ef974e727d9d171c84e66e3",
+    "patchSha256": "2c4ed680948e209d657178f103312e0ff92be98295f0bc602346ee0c6cafbd13",
     "patchedSources": {
       "apps/cli/src/main.ts": "524ade2454b044cc3164c788a63a803f6b7a9cea",
       "packages/coding-agent/src/core/agent-session.ts": "df5b8e3605710d9396811c82324f4c59eae5599d",
@@ -26,7 +26,7 @@
       "packages/coding-agent/src/core/desktop-hooks.ts": "c0c103253cdef1921f9f6b554f29439d9e23e61d",
       "packages/coding-agent/src/core/resident-subagent-scope.ts": "e7a04a45d15fb15f054131f1a4393dc5bbd165e9",
       "packages/coding-agent/src/features/step-runtime-context.ts": "9289197e8c5376119a7b864b8b1e76c3dbd3d971",
-      "packages/coding-agent/src/features/step-runtime-git-observation.ts": "ab2a12f01008b2ff4cf35a8b7324a06714128bde",
+      "packages/coding-agent/src/features/step-runtime-git-observation.ts": "ba4ade1b770ad8894dd121e19fb23f8118ef57b2",
       "packages/coding-agent/src/features/step-subagent-agents.ts": "7638e5588785f2dc05f72c7203c1f2c8d2c8f707",
       "packages/coding-agent/src/features/step-subagent.ts": "9aa3052ba533e43ad85b2195bcd92eef40aec362",
       "packages/coding-agent/src/features/subagent/desktop-role-names.ts": "449adebe37543d0baa326f9b97d4ec72dbaf4f6f",
@@ -45,7 +45,7 @@
       "packages/coding-agent/src/step/mcp.ts": "3d223bfd120ffefea0441ec2b112519e28d11f23",
       "packages/coding-agent/test/desktop-subagent-display-names.test.ts": "4d68eb683f74d03371ba33ad64c07a3871f8b3ea",
       "packages/coding-agent/test/resident-desktop-hooks.test.ts": "1e6237c2f2aa7145e22ab7675fd5731898273aea",
-      "packages/coding-agent/test/step-runtime-git-observation.test.ts": "6560b06b0d6a9f861c3814264b125db2b8bfa6e3",
+      "packages/coding-agent/test/step-runtime-git-observation.test.ts": "4aa079f70b292665659f5615d672ad261801a93a",
       "packages/coding-agent/test/step-subagent-description.test.ts": "d5b22df0764ba086cbe37d4a7d8921bc81809ab3",
       "packages/providers/src/step-provider/index.ts": "fd581b8394d95ad29267c6190a4093cea7ff3260",
       "packages/providers/test/step-plan-deepseek.test.ts": "06afc86554aa8706e7911247c4a62bf8e8ab85fe"

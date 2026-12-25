@@ -170,7 +170,7 @@ index e2a6a79f4905d1ccceb1fa6606eb5e7adfdefc18..9289197e8c5376119a7b864b8b1e76c3
  			readForPrompt = false;
 diff --git a/packages/coding-agent/src/features/step-runtime-git-observation.ts b/packages/coding-agent/src/features/step-runtime-git-observation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab2a12f01008b2ff4cf35a8b7324a06714128bde
+index 0000000000000000000000000000000000000000..ba4ade1b770ad8894dd121e19fb23f8118ef57b2
 --- /dev/null
 +++ b/packages/coding-agent/src/features/step-runtime-git-observation.ts
 @@ -0,0 +1,402 @@
@@ -187,8 +187,8 @@ index 0000000000000000000000000000000000000000..ab2a12f01008b2ff4cf35a8b7324a067
 +const MAX_PACKED_REFS_BYTES = 256 * 1024;
 +const MAX_REF_BYTES = 1024;
 +const OID = /^[0-9a-f]{40}\r?\n?$/;
-+const GIT_FOR_WINDOWS = /^(.+)\\(?:(cmd)|((?:mingw64|mingw32|clangarm64))\\bin)\\git\.exe$/i;
-+const GIT_PREFIXES = ["mingw64", "mingw32", "clangarm64"];
++const GIT_FOR_WINDOWS = /^(.+)\\(?:(cmd)|((?:mingw64|mingw32|clangarm64|ucrt64))\\bin)\\git\.exe$/i;
++const GIT_PREFIXES = ["mingw64", "mingw32", "clangarm64", "ucrt64"];
 +const UNSUPPORTED = new Error("Git observation requires an authoritative read");
 +
 +interface Observation {
@@ -2236,7 +2236,7 @@ index 9820b17d1cf98f843ea4682386893c7671435bc7..1e6237c2f2aa7145e22ab7675fd57318
  		const execute = vi.fn(async () => ({
 diff --git a/packages/coding-agent/test/step-runtime-git-observation.test.ts b/packages/coding-agent/test/step-runtime-git-observation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..6560b06b0d6a9f861c3814264b125db2b8bfa6e3
+index 0000000000000000000000000000000000000000..4aa079f70b292665659f5615d672ad261801a93a
 --- /dev/null
 +++ b/packages/coding-agent/test/step-runtime-git-observation.test.ts
 @@ -0,0 +1,424 @@
@@ -2250,7 +2250,7 @@ index 0000000000000000000000000000000000000000..6560b06b0d6a9f861c3814264b125db2
 +import { findNativeWindowsExecutable } from "../src/utils/resident-processes.ts";
 +
 +const installedGit = process.platform === "win32" ? findNativeWindowsExecutable("git", tmpdir()) : undefined;
-+const standardGit = installedGit && /\\(?:cmd|(?:mingw64|mingw32|clangarm64)\\bin)\\git\.exe$/i.test(installedGit);
++const standardGit = installedGit && /\\(?:cmd|(?:mingw64|mingw32|clangarm64|ucrt64)\\bin)\\git\.exe$/i.test(installedGit);
 +
 +async function withFixture(run: (fixture: Awaited<ReturnType<typeof createFixture>>) => Promise<void>) {
 +	const temp = await realpath(tmpdir());

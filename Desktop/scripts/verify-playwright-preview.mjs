@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -548,7 +549,7 @@ verification: try {
     assert.equal(tabs.filter(tab => tab.url.startsWith(origin)).length, 3);
     assert.ok(tabs.every(tab => !tab.testing));
     assert.deepEqual(await app.evaluate(() => globalThis.previewFixtureFocus), []);
-    console.log(`Parallel general preview and explore exclusion passed: ${childMode}`);
+    console.log(`Closing parallel preview fixture: ${childMode}`);
     break verification;
   }
   if (!handoffOnly) {
@@ -1177,6 +1178,10 @@ verification: try {
   throw error;
 } finally {
   if (backend?.listening) backend.closeAllConnections();
-  try { await app?.close(); }
+  try {
+    if (childMode && app && app.process().exitCode === null) await closeDesktopFixtureAndWait(app);
+    else await app?.close();
+  }
   finally { await Promise.all([frontend?.close(), publicFixture?.close(), close(backend)]); }
 }
+if (childMode) console.log(`Parallel general preview and explore exclusion passed: ${childMode}`);

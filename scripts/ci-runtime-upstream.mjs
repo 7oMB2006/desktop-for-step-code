@@ -28,6 +28,13 @@ export function windowsUpstreamGroups(baseline, stage, suites = inventory) {
     native.files[old] = 'test/max-thinking.test.ts';
     groups.push({ name: 'providers', pkg: 'providers', files: ['test/max-thinking.test.ts'] });
   }
+  if (baseline === windowsReleaseBaseline) {
+    groups.find(group => group.name === 'upstream_compatibility').files.push(
+      'test/desktop-subagent-display-names.test.ts', 'test/resident-desktop-hooks.test.ts',
+      'test/step-subagent-description.test.ts');
+    groups.find(group => group.name === 'providers').files.push('test/step-model-catalog.test.ts',
+      'test/step-plan-deepseek.test.ts');
+  }
   return groups.filter(group => stage === undefined || group.name === stage || stage === 'native' && group.name === 'providers');
 }
 

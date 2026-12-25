@@ -2,7 +2,9 @@
 
 The [release pin](manifest.json) is the Windows x64 development default.
 macOS and the rollback control stay on `v018`. The release pin extends the
-12-layer public replay with a release-only selected personal role policy.
+12-layer public replay with a release-only overlay. It retains the selected
+personal role policy and adds official CN Step Plan DeepSeek effort discovery,
+run-scoped local Goal preview proofs, and separate subagent lookup and launch.
 The [dedicated candidate](../v030-candidate/manifest.json) stays unchanged.
 Neither identifies an official CLI binary. The public source manifest and
 source inventory hashes bind the base replay; the release pin additionally
@@ -26,7 +28,9 @@ node scripts/ci-runtime-upstream.mjs --rehearse-v030 $source $upstreamOutput
 ```
 
 Check `upstream.json` for `baseline: v030`, the reviewed tree, both
-`max-thinking` files, `ultraMapping: true`, and the individual skips.
+`max-thinking` files, `ultraMapping: true`, and the individual skips. The
+release inventory also runs isolated DeepSeek catalog and wire checks, the
+Goal proof checks, and subagent role dispatch and tool-description checks.
 This does not exercise a shipping package. Continue from `Desktop/`:
 
 ```powershell

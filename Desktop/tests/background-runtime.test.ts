@@ -187,7 +187,9 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
         otherRequested = true;
         await otherGate;
         if (res.destroyed) return;
-        send({ content: `cookie=${'private-value'.repeat(3000)}\nBACKGROUND-OTHER-DONE` }, 'stop');
+        // Keep the secret longer than the output limit without triggering the single-turn repetition guard.
+        const secret = Array.from({ length: 2000 }, (_, index) => `private-value-${index.toString(36).padStart(4, '0')}`).join(' ');
+        send({ content: `cookie=${secret}\nBACKGROUND-OTHER-DONE` }, 'stop');
       } else if (/^BACKGROUND-SLOT-[0-7]$/.test(task)) {
         await new Promise<void>(resolve => { slots.set(task, resolve); });
         if (res.destroyed) return;

@@ -1,6 +1,6 @@
 {
   "name": "desktop-for-step-code",
-  "version": "2.0.0-preview.2",
+  "version": "2.0.0-preview.3",
   "private": true,
   "description": "Community desktop client for Step Code",
   "author": "Desktop for Step Code contributors",
@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "stage:runtime": "node scripts/stage-runtime.mjs",
-    "package": "pnpm build && pnpm stage:runtime && electron-builder --win nsis --x64",
+    "stage:ssh-host": "node scripts/stage-runtime.mjs --ssh-host",
+    "package": "pnpm build && pnpm stage:runtime && node scripts/release-runtime.mjs",
     "start": "electron .",
     "package:mac": "pnpm build && pnpm stage:runtime && node scripts/package-macos.mjs"
   },

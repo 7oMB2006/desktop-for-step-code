@@ -97,6 +97,8 @@ try {
     page.evaluate(() => window.desktop.command('prompt', { message: '', files: ['invalid-attachment-id'] })),
     /expired/,
   );
+  // A connected worker can still be preparing its composer tools.
+  await page.locator('.composer button[aria-label="添加附件"]:enabled').waitFor({ timeout: 60000 });
   await page.evaluate(() => {
     const transfer = new DataTransfer();
     transfer.items.add(document.querySelector('#attachment-acceptance-input').files[0]);

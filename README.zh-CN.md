@@ -53,6 +53,8 @@ Windows 安装器未签名，Mac 应用未使用 Developer ID 签名，也未公
 
 ### 资料与排查
 
+Windows：[天工·百工接入指南](docs/DFSC_WORKERS.md)（MCP、ACP、CLI） · [给外部 Agent 的 Skill](skills/dfsc-worker/SKILL.md)
+
 Windows 使用 `%APPDATA%\Desktop for Step Code`，macOS 使用 `~/Library/Application Support/Desktop for Step Code/`，不复用个人 Step Code CLI 配置。保存的 Step 凭据分别使用 Windows 当前用户或 macOS 钥匙串支持的机制加密，不能防护同一用户身份下运行的任意软件。退出登录会清理已保存的 Step 凭据。遇到启动或运行时崩溃，重装前可先查看资料目录下的 `logs/`。并发协作不提供文件锁或事务隔离。
 
 在「设置 → 插件 → 已安装 → StepPage」可主动准备官方 bundle，并由随包提供的 Node 运行。不会静默安装或复制个人 StepPage 资料，详见 [StepPage 准备与限制](docs/STEPPAGE.md)。
@@ -65,12 +67,12 @@ Windows 使用 `%APPDATA%\Desktop for Step Code`，macOS 使用 `~/Library/Appli
 
 需要 Windows x64、Git、Node.js 24.16.0 和 Corepack。Windows 上请避开 Node.js 24.0 至 24.15：其 TCP 连接路径可能导致进程崩溃（nodejs/node#63620）。构建前需在仓库根目录获取固定版本的 Step Code 上游代码，并应用本仓库维护的 Windows/Desktop 集成补丁。
 
-在仓库根目录的 PowerShell 中运行：
+Windows 默认基线：`v030` (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`)。
+各基线的[补丁入口](patches/README.md)不同。使用没有 `Step-Code` 目录的全新工作区，不设置运行时覆盖变量。
+在仓库根目录的 PowerShell 中运行，任何一步失败都应停止：
 
 ```powershell
-git clone https://github.com/stepfun-ai/Step-Code.git Step-Code
-git -C Step-Code checkout --detach 5309624e5deff3d8fee031f0853fe7e07bc68801
-node scripts/apply-step-code-desktop-patch.mjs Step-Code patches\v018\step-code-desktop.patch
+node scripts/ci-step-code.mjs all
 
 Push-Location Step-Code
 corepack pnpm install --frozen-lockfile
@@ -80,17 +82,23 @@ Pop-Location
 Push-Location Desktop
 corepack pnpm install --frozen-lockfile
 node node_modules/electron/install.js
-corepack pnpm stage:runtime
+corepack pnpm stage:runtime --ci-default
 corepack pnpm typecheck
 corepack pnpm test
-corepack pnpm build
-node scripts/verify-electron.mjs
-corepack pnpm dev
+node scripts/build.mjs --ci-source
+node scripts/verify-background-desktop.mjs
 ```
+
+运行 `corepack pnpm dev` 进行交互开发。Windows x64 会把已校验的 `v030` 运行时绑定到本次本地 Vite 服务，
+使用独立的 `DFSC Windows Development Data` 资料目录。`--ci-source` 构建仅用于[隔离验收](patches/v030/README.md)，
+打包时会重新构建，不带上述两种源码证明。
+后台检查不能替代 `node scripts/verify-electron.mjs` 的原生窗口验收。源码版的可见窗口验收须在隔离的托管 CI 中运行；
+本机须先获得明确的前台授权，并用 `DESKTOP_VERIFY_EXE` 指向已校验的解包程序。
 
 v1.0.0 两端均使用审查过的 Step Code `v018` 源码基线与 `patches/v018/`。该钉点不等于上游 GitHub Release，也不证明与上游二进制逐字节对应。见[运行时集成说明](docs/UPSTREAM_V018.md)。
 
-生成 Windows x64 安装程序：
+生成 Windows x64 安装程序前，在 `%ProgramFiles%\7-Zip\7z.exe` 安装完整版 7-Zip，
+用于[核对安装器内嵌载荷](docs/RELEASE.md)。使用客户端无需安装 7-Zip。
 
 ```powershell
 corepack pnpm package

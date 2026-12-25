@@ -14,6 +14,7 @@ export interface PermissionApprovalPresentation {
   operation: 'command' | 'file' | 'question' | 'tool' | 'project';
   action: string;
   target?: string;
+  outsideWorkspace?: string;
   preview?: string;
   previewLabel?: string;
   choices?: { label: string; description?: string }[];
@@ -161,10 +162,12 @@ export function permissionApprovalPresentation(
   if (!title || !envelope || title[3] !== envelope[1].slice(-8)) return;
   const [, callId, reasonEnvelope, summary] = envelope;
   const toolName = title[2];
-  const fused = /^(?:then_run \(run_command\): )?([^\n]+)\nthen_run: ([\s\S]+)$/.exec(reasonEnvelope);
+  const scoped = /^([\s\S]+)\nOutside the workspace: (\S[^\n]*)$/.exec(reasonEnvelope);
+  const toolReason = scoped?.[1] ?? reasonEnvelope;
+  const fused = /^(?:then_run \(run_command\): )?([^\n]+)\nthen_run: ([\s\S]+)$/.exec(toolReason);
   if (fused && !['edit_file', 'write_file'].includes(toolName)) return;
-  if (!fused && reasonEnvelope.includes('\n')) return;
-  const sourceReason = fused?.[1] ?? reasonEnvelope;
+  if (!fused && toolReason.includes('\n')) return;
+  const sourceReason = fused?.[1] ?? toolReason;
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   const analysis = /^Shell command could not be fully analyzed \(([^()\n]+)\); explicit approval is required\.$/.exec(sourceReason);
@@ -189,11 +192,17 @@ export function permissionApprovalPresentation(
   } else if (title[1] === 'Approve' && (
     sourceReason === `${toolName} can modify the workspace or execute a command` ||
     sourceReason === `Policy override for ${toolName}: confirm` ||
+    scoped && sourceReason === `${toolName} writes outside the workspace; explicit approval is required.` ||
     fused && (sourceReason === 'run_command can modify the workspace or execute a command'
-      || sourceReason === 'Policy override for run_command: confirm')
+      || sourceReason === 'Policy override for run_command: confirm'
+      || scoped && sourceReason === 'run_command writes outside the workspace; explicit approval is required.')
   )) {
     category = 'ordinary';
     reason = t('当前权限设置要求先批准这次工具操作。', 'The current permission settings require approval for this tool call.');
+  } else if (title[1] === 'Approve' && toolName === 'clarify_user' && !scoped
+    && sourceReason === 'Desktop question requires permission to ask') {
+    category = 'ordinary';
+    reason = t('当前权限设置要求先允许这次提问。', 'The current permission settings require permission to ask this question.');
   } else return;
 
   const commandTool = ['run_command', 'bash', 'powershell'].includes(toolName);
@@ -206,6 +215,7 @@ export function permissionApprovalPresentation(
     operation: commandTool ? 'command' : writingTool ? 'file' : 'tool',
     action: commandTool ? t('执行命令', 'Execute a command') : writingTool ? t('修改文件', 'Change a file') : `${t('调用工具', 'Call tool')} ${toolName}`,
     inputKind: 'summary', rawMessage: redactApprovalText(rawMessage),
+    outsideWorkspace: scoped ? redactApprovalText(scoped[2]) : undefined,
     verificationCommand: fused ? redactApprovalText(fused[2]) : undefined,
   };
   // Never recover inputs by the short display ID or from another runtime.
@@ -217,6 +227,12 @@ export function permissionApprovalPresentation(
   if (!context) { describeFused(); return result; }
   const { input } = context;
   result.agentNote = context.note;
+  if (fused && scoped && typeof input.then_run === 'string'
+    && input.then_run.replace(/\r\n/g, '\n') === `${fused[2]}\nOutside the workspace: ${scoped[2]}`) {
+    // A legacy command may itself end with the new runtime marker.
+    result.verificationCommand = redactApprovalText(input.then_run);
+    result.outsideWorkspace = undefined;
+  }
   try {
     const commandKey = ['command', 'cmd', 'script'].find(key => typeof input[key] === 'string');
     if (commandKey) {

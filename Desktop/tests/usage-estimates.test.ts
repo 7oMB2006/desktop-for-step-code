@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UsageEstimates } from '../electron/usage-estimates';
+import { emptyUsageOverview, usageDates } from '../src/usage-overview';
 import { defaultEstimateRules, estimateResponse, formatEstimate, isPeakTime, type EstimateContext } from '../src/usage-estimates';
 import type { Message, Usage } from '../src/contracts';
 
@@ -139,6 +140,39 @@ test('repeated end, history reads and compaction do not double-count or discard 
 test('third-party provider masquerading as a Step model never enters an official group', () => fixture(async f => {
   const m = f.message('step-5-preview', 'desktop-custom-example'); f.start(m); f.end(m);
   assert.equal(f.service.summary(f.worker).groups.length, 0);
+}));
+test('step-api is never priced as Plan and a switched session cannot inherit an in-flight response', () => fixture(async f => {
+  const key = f.message('step-5', 'step-api');
+  f.start(key); f.end(key);
+  assert.equal(f.service.summary(f.worker).groups.length, 0);
+  assert.equal(f.service.summary(f.worker).historicalUnknown, true);
+  f.setAuth({ step: { type: 'oauth', access: 'key-only', profile: 'platform_cn' } });
+  f.service.attach(f.worker);
+  const second = f.message('step-5', 'step-api');
+  f.start(second); f.end(second);
+  assert.equal(f.service.summary(f.worker).active?.amount, 27.7);
+  const third = f.message('step-5', 'step-api');
+  f.start(third);
+  f.worker.state.sessionId = 'session-2';
+  f.end(third);
+  assert.equal(f.service.summary(f.worker).active, undefined);
+}));
+test('identical simultaneous responses in two sessions remain distinct after restart', () => fixture(async f => {
+  const m = f.message();
+  for (const id of ['session-1', 'session-2']) {
+    f.worker.state.sessionId = id;
+    await f.service.load(id);
+    f.start(m); f.end(m); f.start(m); f.end(m);
+  }
+  await f.service.flush();
+  const restored = new UsageEstimates(f.root, f.currentAuth);
+  await restored.load('session-2');
+  assert.equal(restored.summary(f.worker).historicalUnknown, false);
+  const blank = emptyUsageOverview();
+  blank.days = [{ ...blank.days.at(-1)!, date: usageDates(new Date(weekend)).at(-1)! }];
+  const overview = await restored.overview(blank);
+  assert.equal(overview.estimates?.recorded, 2);
+  assert.equal(overview.days.at(-1)?.plan, 54.7);
 }));
 test('historical messages are not charged to the current account; unknown price retains partial status', () => fixture(async f => {
   f.worker.messages.push(f.message());

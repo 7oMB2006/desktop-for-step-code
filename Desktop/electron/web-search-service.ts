@@ -46,6 +46,9 @@ export function nativeStepSearch(node: string, entry: string, bundlePath: string
       child.stdin?.end(JSON.stringify({ ...account, query }));
     });
     const result = record(JSON.parse(output));
+    const { outcome } = result;
+    if (outcome === 'auth' || outcome === 'quota' || outcome === 'rate' || outcome === 'timeout')
+      throw new WebSearchFailure(outcome);
     if (typeof result.error === 'string') throw classifyStepSearchError(new Error(result.error));
     if (typeof result.text !== 'string' || typeof result.count !== 'number') throw new WebSearchFailure('unavailable');
     return { text: result.text, count: result.count };

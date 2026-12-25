@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { workerResources } from './worker-routes';
 import { DECISIONS_PREFIX, JEV_MODEL_REF, MODEL_SERVICES_FIELD, defaultModelPolicy, draftTarget, normalizeModelPolicy,
   purposeTarget, pluginSources, sharedModel, type LegacyModelPolicy, type ModelPolicy, type ModelPool, type ModelPurpose,
   type ModelServicesSettings, type TextResource } from '../src/model-services';
@@ -21,7 +22,7 @@ function shareKeys(resources: TextResource[]) {
 }
 
 type Auth = Record<string, unknown>;
-type Config = { revision: number; policy: ModelPolicy; jevKey?: string; bindings?: Record<string, string>;
+type Config = { revision: number; policy: ModelPolicy; jevKey?: string; bindings?: Record<string, string>; workerBindings?: Record<string, string>;
   stepSelections?: Record<string, string> };
 type StoredConfig = Omit<Config, 'policy'> & { policy: ModelPolicy | LegacyModelPolicy };
 const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -78,6 +79,11 @@ export function modelServicesSettings(auth: Auth, catalog: readonly Model[] = []
   const keys = shareKeys(pluginAccount ? [...resources, pluginAccount] : resources);
   visible.share = visible.share.filter(id => keys.has(id));
   return { revision, policy: visible, resources, ...(pluginAccount && { pluginAccount }), hasJevKey: !!jevKey };
+}
+
+// Keep worker-only resources out of plugin sharing and other text routes.
+export function routingEditorSettings(auth: Auth, catalog?: readonly Model[]): ModelServicesSettings {
+  return { ...modelServicesSettings(auth, catalog), workerResources: workerResources(auth) };
 }
 
 export function sharedStepAccount(auth: Auth, scope: { accountId: string; channel: string; region: string; model?: string }) {
@@ -160,6 +166,22 @@ export function saveModelServices(auth: Auth, input: unknown, catalog: readonly 
     completion: select(completion, auxiliaryPool, 'off'),
     decision: select(legacySave && decision !== 'off' ? 'inherit' : decision, decisionPool, 'off'),
   };
+  const workerBindings: Record<string, string> = {};
+  if (value.workerPool !== undefined || previous.policy.workerPool) {
+    const rawPool = record(value.workerPool ?? previous.policy.workerPool);
+    const { members } = rawPool;
+    if (!Array.isArray(members) || members.length > 16 || new Set(members).size !== members.length) return invalid();
+    const availableWorkers = workerResources(auth);
+    for (const ref of members) {
+      if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/u.test(ref)) return invalid();
+      const resource = availableWorkers.find(r => r.ref === ref);
+      const old = previous.policy.workerPool;
+      if (!resource && !old?.members.includes(ref)) return invalid();
+      // Re-adding a removed model must not restore an old caller's permission.
+      workerBindings[ref] = previous.workerBindings?.[ref] ?? randomUUID();
+    }
+    if (members.length) policy.workerPool = { members: [...members] };
+  }
   const target = draftTarget(policy);
   if (value.completionContextTarget !== undefined) {
     if (!target || value.completionContextTarget !== target || legacySave) return invalid();
@@ -173,6 +195,7 @@ export function saveModelServices(auth: Auth, input: unknown, catalog: readonly 
   for (const r of resources) if (r.provider === 'step' && r.model !== officialTextModel && members.has(r.ref))
     stepSelections[r.ref] = r.model;
   return { ...auth, [MODEL_SERVICES_FIELD]: { revision: previous.revision + 1, policy,
+    ...(Object.keys(workerBindings).length && { workerBindings }),
     ...(Object.keys(stepSelections).length && { stepSelections }),
     bindings: previous.bindings, jevKey: key ?? undefined } };
 }

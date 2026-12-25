@@ -13,6 +13,12 @@ import type { RuntimeEvent } from '../src/contracts';
 const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
 const node = join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
 const sdk = resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example');
+async function prepareHostFixture(root: string) {
+  await mkdir(join(root, 'agent'), { recursive: true });
+  await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
+  // Newer CLIs always materialize StepPage. Never provision its executable in a host fixture.
+  await writeFile(join(root, 'config.toml'), '[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+}
 async function waitFor(condition: () => boolean | Promise<boolean>, label: string) {
   const deadline = Date.now() + 20000;
   while (!await condition() && Date.now() < deadline) await delay(20);
@@ -62,9 +68,7 @@ test(`real native discovery launches the bundled SDK, invokes the main broker an
         invoke: async () => { brokerCalls++; return { type: 'text', text: 'Verified host summary.' }; },
       } });
     try {
-      await mkdir(join(f.root, 'agent'), { recursive: true });
-      await writeFile(join(f.root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
-      await writeFile(join(f.root, 'config.toml'), '[telemetry]\nenabled = false\n');
+      await prepareHostFixture(f.root);
       await writeFile(join(f.root, 'fixture-models.json'), JSON.stringify({ defaultProvider: 'fixture', defaultModel: 'fixture',
         providers: { fixture: { api: 'openai-completions', apiKey: 'fixture-unused', baseUrl: 'http://127.0.0.1:1/v1',
           models: [{ id: 'fixture', name: 'Local fixture', input: ['text'], contextWindow: 32768, maxTokens: 1024 }] } } }));
@@ -139,8 +143,7 @@ test(`real native unconfigured consumer stays deferred and a global override inv
     launcher = new PluginHostLauncher({ root: f.root, pool, capabilities, provider: f.provider,
       language: () => 'zh', available: () => true });
     try {
-      await mkdir(join(f.root, 'agent'), { recursive: true });
-      await writeFile(join(f.root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
+      await prepareHostFixture(f.root);
       await launcher.start();
       const env = { ...isolatedEnvironment(f.root), HOME: f.root, USERPROFILE: f.root, DFSC_RUNTIME_HOST_V1: '1', ...startupEnv };
       const worker = await pool.open(node, join(runtime, 'step/dist/bundle/step.js'), f.root, env);
@@ -181,8 +184,7 @@ test(`hosted native initialization errors cannot echo a launch into notification
         invoke: async () => { assert.fail('Startup cannot invoke a provider'); },
       } });
     try {
-      await mkdir(join(f.root, 'agent'), { recursive: true });
-      await writeFile(join(f.root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
+      await prepareHostFixture(f.root);
       await launcher.start();
       const worker = await pool.open(node, join(runtime, 'step/dist/bundle/step.js'), f.root, {
         ...isolatedEnvironment(f.root), HOME: f.root, USERPROFILE: f.root, DFSC_RUNTIME_HOST_V1: '1',
@@ -206,8 +208,7 @@ test('without the native opt-in, ordinary SDK MCP startup keeps its existing beh
     await f.broker.close();
     const pool = new SessionRuntimes(() => {});
     try {
-      await mkdir(join(f.root, 'agent'), { recursive: true });
-      await writeFile(join(f.root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
+      await prepareHostFixture(f.root);
       const worker = await pool.open(node, join(runtime, 'step/dist/bundle/step.js'), f.root,
         { ...isolatedEnvironment(f.root), HOME: f.root, USERPROFILE: f.root });
       const summary = await worker.rpc.request('get_desktop_summary');

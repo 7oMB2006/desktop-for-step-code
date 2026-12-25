@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { readAcceptanceRuntime } from './acceptance-runtime-pin.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,6 +16,7 @@ import {
 } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const requested = process.env.DESKTOP_VERIFY_EXE;
 const verifyRestart = process.argv.slice(2).includes('--restart');
@@ -31,7 +33,20 @@ const appPath = requested ? join(resources, 'app.asar') : desktop;
 const node = await realpath(join(resources, 'runtime', 'node', 'node.exe'));
 const residentHelper = verifyResident ? await realpath(join(resources, 'runtime', 'windows-resident-job.exe')) : undefined;
 const manifest = JSON.parse(await readFile(join(resources, 'runtime', 'manifest.json'), 'utf8'));
-const verifyShellIsolation = (verifyResident || verifyLegacy) && manifest.patches?.includes('desktop-resident-executor-v1');
+const releasePackage = Boolean(requested && manifest.runtimeRelease === 'v030');
+const packagedResident = releasePackage && verifyResident;
+const dedicatedPackage = manifest.runtimeCandidate === 'v030-candidate' || releasePackage && !verifyResident;
+if (packagedResident) {
+  await readAcceptanceRuntime(join(resources, 'runtime'), executablePath);
+  for (const capability of ['desktop-resident-executor-v1', 'desktop-personal-policy'])
+    assert.ok(manifest.patches?.includes(capability), `Missing packaged ${capability}`);
+  assert.equal(process.env.DESKTOP_ACCEPTANCE_MODE ?? 'background', 'background');
+}
+if (dedicatedPackage) {
+  assert.ok(verifyLegacy && !verifyResident, 'The dedicated runtime package requires --legacy');
+  assert.equal(process.env.DESKTOP_ACCEPTANCE_MODE ?? 'background', 'background');
+}
+const verifyShellIsolation = dedicatedPackage || (verifyResident || verifyLegacy) && manifest.patches?.includes('desktop-resident-executor-v1');
 for (const file of [executablePath, requested ? appPath : join(desktop, 'dist', 'main.cjs'), node]) {
   assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
 }
@@ -45,6 +60,12 @@ const localAppData = join(home, 'AppData', 'Local');
 const temporary = join(profile, 'temp');
 for (const path of [join(root, 'sessions'), workspace, appData, localAppData, temporary]) {
   await mkdir(path, { recursive: true });
+}
+if (packagedResident) await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
+if (verifyResident && (manifest.evaluationOnly || packagedResident)) {
+  // Initial plugin provisioning requires a dedicated CLI. Exercise an already provisioned offline profile.
+  await mkdir(join(root, 'plugins'));
+  await writeFile(join(root, 'plugins/.stepcode-preinstalled'), '["steppage"]');
 }
 
 const fixtureName = 'v018-command-tree.cjs';
@@ -112,6 +133,8 @@ const key = 'v018-loopback-fixture-only';
 const text = content => typeof content === 'string' ? content
   : content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '';
 const providerErrors = [];
+// Step can append a user-role runtime snapshot after the actual prompt in this non-Git workspace.
+const runtimeSnapshot = /^<system-reminder>\nCurrent runtime context\. This snapshot supersedes earlier runtime-context snapshots\.\n(?:Git: the working directory is not inside a git repository\.\n)?Today's date: \d{4}-\d{2}-\d{2}\. Use this date over any earlier date in the system prompt\.\n<\/system-reminder>$/u;
 const server = createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && req.url === '/v1/models') {
@@ -124,7 +147,7 @@ const server = createServer(async (req, res) => {
     for await (const part of req) { raw += part; assert.ok(raw.length < 8 * 1024 * 1024); }
     const { messages, model, tools } = JSON.parse(raw);
     assert.equal(model, 'fixture');
-    const user = messages.findLastIndex(message => message.role === 'user');
+    const user = messages.findLastIndex(message => message.role === 'user' && !runtimeSnapshot.test(text(message.content)));
     const tree = trees.find(candidate => candidate.prompt === text(messages[user]?.content));
     assert.ok(tree, 'Only the two explicit process fixture prompts may call the model');
     const results = messages.slice(user + 1).filter(message => message.role === 'tool');
@@ -158,8 +181,8 @@ Object.assign(env, {
   HOME: home, APPDATA: appData, LOCALAPPDATA: localAppData,
   TEMP: temporary, TMP: temporary, TMPDIR: temporary,
 });
-if (verifyResident) {
-  env.DFSC_RESIDENT_EXECUTOR = '1';
+if (verifyResident && !packagedResident) env.DFSC_RESIDENT_EXECUTOR = '1';
+if (verifyResident || dedicatedPackage) {
   // Use the real Windows protected path for the preview profile boundary test.
   delete env.APPDATA;
 }
@@ -264,11 +287,13 @@ async function assertExecutionRoutes(ownerPid) {
     await execute(residentHelper, ['members', job, ...tree.pids.slice(1).map(String)], options);
     return { pid: runtime.ProcessId, job };
   }));
+  assert.equal(routes.length, 2);
   if (verifyResident) {
     assert.equal(routes[0].pid, routes[1].pid, 'Both commands must execute through one resident host');
     assert.notEqual(routes[0].job, routes[1].job, 'The native command trees must be separately owned');
   } else assert.notEqual(routes[0].pid, routes[1].pid, 'Default Desktop must keep separate execution workers');
-  console.log(`[v018-process] verified ${verifyResident ? 'resident' : 'default legacy'} execution routes: ${JSON.stringify(routes)}`);
+  console.log(`[v018-process] verified ${verifyResident ? 'resident' : 'default legacy'} execution routes`);
+  return routes;
 }
 
 async function shellRegistrationFingerprint() {
@@ -279,7 +304,7 @@ async function shellRegistrationFingerprint() {
     '$desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)',
     "if (!$programs -or !$desktop) { throw 'Cannot resolve the Windows shell folders' }",
     "$name = 'Desktop for Step Code.lnk'",
-    '$record = [ordered]@{ programs = $null; desktop = $null; activator = $null }',
+    '$record = [ordered]@{ programs = $null; desktop = $null; activator = $null; appId = $null; appServer = $null }',
     '$sha = [Security.Cryptography.SHA256]::Create()',
     'try {',
     "  foreach ($kind in @('programs', 'desktop')) {",
@@ -290,25 +315,41 @@ async function shellRegistrationFingerprint() {
     '    }',
     '  }',
     '} finally { $sha.Dispose() }',
-    'if ($record.programs) {',
-    '  $shell = New-Object -ComObject Shell.Application',
-    "  $id = [string]$shell.Namespace($programs).ParseName($name).ExtendedProperty('System.AppUserModel.ToastActivatorCLSID')",
+    'function Read-Activator($id) {',
     '  if ($id) {',
     "    $path = 'Software\\Classes\\CLSID\\' + ([Guid]::Parse($id)).ToString('B')",
     '    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path)',
     '    if ($key) {',
     "      $server = $key.OpenSubKey('LocalServer32')",
-    "      try { $record.activator = @($id, $key.GetValue(''), $key.GetValue('CustomActivator'), $(if ($server) { $server.GetValue('') })) }",
+    "      try { return @($id, $key.GetValue(''), $key.GetValue('CustomActivator'), $(if ($server) { $server.GetValue('') })) }",
     '      finally { if ($server) { $server.Dispose() }; $key.Dispose() }',
     '    }',
     '  }',
     '}',
-    '$record | ConvertTo-Json -Compress',
+    'if ($record.programs) {',
+    '  $shell = New-Object -ComObject Shell.Application',
+    "  $id = [string]$shell.Namespace($programs).ParseName($name).ExtendedProperty('System.AppUserModel.ToastActivatorCLSID')",
+    '  $record.activator = Read-Activator $id',
+    '}',
+    "$app = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Classes\\AppUserModelId\\community.stepcode.desktop')",
+    'if ($app) {',
+    '  try {',
+    "    $id = $app.GetValue('CustomActivator')",
+    "    $record.appId = @($id, $app.GetValue('DisplayName'), $app.GetValue('IconUri'), $app.GetValue('IconBackgroundColor'))",
+    '    $record.appServer = Read-Activator $id',
+    '  } finally { $app.Dispose() }',
+    '}',
+    '$record | ConvertTo-Json -Compress -Depth 5',
   ].join('\n')], { windowsHide: true, timeout: 15000, maxBuffer: 32 * 1024 });
   assert.ok(stdout.trim(), 'Expected a read-only Windows shell registration snapshot');
   return createHash('sha256').update(stdout.trim()).digest('hex');
 }
 
+let shellBefore;
+async function checkShell(stage) {
+  if (shellBefore) assert.equal(await shellRegistrationFingerprint(), shellBefore,
+    `Production shortcuts or toast registration changed after ${stage}`);
+}
 let app;
 let verifiedProfile = false;
 let passed = false;
@@ -317,7 +358,7 @@ const progress = label => { phase = label; console.log(`[v018-process] ${label}`
 let releasePipes = () => {};
 let releaseInspector = () => {};
 try {
-  const shellBefore = verifyShellIsolation ? await shellRegistrationFingerprint() : undefined;
+  shellBefore = verifyShellIsolation ? await shellRegistrationFingerprint() : undefined;
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: key,
@@ -339,11 +380,23 @@ try {
   assert.equal(await realpath(identity.executable), executablePath);
   assert.equal(await realpath(identity.appPath), await realpath(appPath));
   const page = await app.firstWindow({ timeout: 60000 });
+  // The restart fixture tests the persistent desktop sidebar, not the responsive drawer.
+  if (verifyRestart) await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForFunction(() => Boolean(window.desktop), undefined, { timeout: 60000 });
   const initial = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(initial.preferences.autoCheckUpdates, false);
+  if (packagedResident) assert.equal(initial.runtimeExecution?.active, 'resident');
   for (const tree of trees) assert.equal(initial.sessions.find(session => session.id === tree.id)?.cwd, workspace);
 
+  if ((dedicatedPackage || packagedResident) && !verifyRestart) {
+    // Exercise session removal without putting fixture data in the user's Recycle Bin.
+    await app.evaluate(({ shell }, expected) => {
+      shell.trashItem = async file => {
+        if (file !== expected) throw new Error('Unexpected session trash target');
+        await process.getBuiltinModule('node:fs').promises.rename(file, `${expected}.fixture-trash`);
+      };
+    }, savedPath(a));
+  }
   await app.evaluate(({ BrowserWindow, dialog }, verifyRestart) => {
     if (verifyRestart) {
       const window = BrowserWindow.getAllWindows()[0];
@@ -376,18 +429,64 @@ try {
       false, 'Exercise approvals while the preview is not in the foreground');
   }
 
+  const opened = new Set();
   const select = async tree => {
+    const started = performance.now();
+    const coldNavigation = verifyRestart && !opened.has(tree.id);
     if (verifyRestart) {
       const sidebar = page.locator('.window-sidebar-toggle');
+      await page.locator('.app:not(.sidebar-compact)').waitFor();
       if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
+      await page.locator('.window-sidebar-toggle[aria-expanded="true"]').waitFor();
       const row = page.locator(`.session-row[data-reorder-id="${tree.id}"] > button`).first();
+      await settleLayout(row);
       await row.click();
       await row.and(page.locator('[aria-current="page"]')).waitFor();
     } else await page.evaluate(id => window.desktop.navigateSession(id), tree.id);
-    const selected = await waitForSessionFixtureSnapshot(page, state =>
-      state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`);
+    const selected = await (async () => {
+      // The host separately allows 60s for process readiness and session restore.
+      // Avoid polling full host snapshots while a cold navigation is still preparing.
+      if (coldNavigation) await page.locator('.session-navigation-pending[aria-busy="true"]')
+        .waitFor({ state: 'hidden', timeout: 120000 });
+      return waitForSessionFixtureSnapshot(page, state =>
+        state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`);
+    })().catch(async error => {
+      if (verifyRestart && !page.isClosed()) {
+        const navigation = await page.evaluate(async targetId => {
+          const status = document.querySelector('.session-reading-status')?.textContent ?? '';
+          const banner = document.querySelector('.app-error-banner');
+          const message = banner?.querySelector('.app-error-message')?.textContent ?? '';
+          const knownErrors = [
+            'Workspace operation in progress', 'Shared settings operation in progress', 'Undo in progress',
+            'Session navigation was cancelled', 'Conversation state changed; try again',
+            'This session history is unavailable', 'Session history identity changed',
+            'Window reloaded; retry the current action', 'Runtime timed out:', 'Runtime exited',
+            'Session runtime stopped during startup', 'Session operation cancelled',
+          ];
+          const snapshot = await window.desktop.snapshot();
+          return {
+            status: status.startsWith('Runtime disconnected') ? 'disconnected'
+              : status.startsWith('Connecting runtime') ? 'connecting' : status ? 'other' : 'absent',
+            busy: Boolean(document.querySelector('.session-navigation-pending[aria-busy="true"]')),
+            history: Boolean(document.querySelector('.session-reading-preview')),
+            unavailable: Boolean(document.querySelector('.session-reading-unavailable')),
+            runtimeCount: snapshot.runtimes.length,
+            targetPresent: snapshot.runtimes.some(runtime => runtime.sessionId === targetId),
+            targetSelected: snapshot.state?.sessionId === targetId,
+            error: banner?.getAttribute('data-kind') === 'workspace' ? 'workspace'
+              : banner ? knownErrors.find(known => message.includes(known)) ?? 'other' : 'absent',
+          };
+        }, tree.id).catch(() => ({ status: 'page-unavailable' }));
+        console.error('[v018-process] navigation diagnostic:', JSON.stringify({
+          elapsedMs: Math.round(performance.now() - started), coldNavigation, ...navigation,
+        }));
+      }
+      throw error;
+    });
     assert.ok(selected.runtimeId);
     assert.equal(selected.runtimes.find(runtime => runtime.runtimeId === selected.runtimeId)?.cwd, workspace);
+    opened.add(tree.id);
+    if (coldNavigation) progress(`connected ${tree.id} in ${Math.round(performance.now() - started)}ms`);
     return selected.runtimeId;
   };
   const start = async (tree, runtimeId, otherRuntimeId) => {
@@ -458,7 +557,8 @@ try {
   await assertAlive(a);
   await start(b, runtimeB, runtimeA);
   assert.equal(new Set([...a.pids, ...b.pids]).size, 6);
-  if (verifyResident || verifyLegacy) await assertExecutionRoutes(identity.pid);
+  const routes = verifyResident || verifyLegacy ? await assertExecutionRoutes(identity.pid) : [];
+  await checkShell('approvals');
   for (const [tree, runtimeId] of [[a, runtimeA], [b, runtimeB]]) {
     progress(`switching back to ${tree.id}; both original trees must still run`);
     assert.equal(await select(tree), runtimeId);
@@ -543,6 +643,7 @@ try {
     assert.equal(await page.evaluate(id => window.desktop.deleteSession(id), a.id), true);
     assert.equal(await app.evaluate(() => globalThis.v018FixtureDeleteCount), 1);
     await assert.rejects(stat(savedPath(a)), { code: 'ENOENT' });
+    if (dedicatedPackage || packagedResident) await stat(`${savedPath(a)}.fixture-trash`);
     await stat(savedPath(b));
     const afterDelete = await page.evaluate(() => window.desktop.snapshot());
     assert.equal(afterDelete.state.sessionId, b.id);
@@ -552,6 +653,11 @@ try {
     await assertAlive(b);
   }
 
+  if (dedicatedPackage) {
+    await waitFor('retirement of the original A CLI', () => !alive(routes[0].pid));
+    assert.ok(alive(routes[1].pid), 'The original B CLI must survive');
+  }
+  await checkShell(verifyRestart ? 'restart' : 'deletion');
   progress('requesting normal app quit with B still running');
   const bridgeDescriptor = join(root, 'bvr', 'host.json');
   if (verifyRestart) assert.ok((await stat(bridgeDescriptor)).isFile(), 'Expected a BVR bridge descriptor before normal quit');
@@ -568,15 +674,16 @@ try {
   assert.deepEqual(await bounded('normal Electron quit', exit, 45000), { code: 0, signal: null });
   assert.equal(alive(identity.pid), false, 'Electron main process must be gone');
   await assertDead(b);
+  if (dedicatedPackage) await waitFor('retirement of the B CLI', () => !alive(routes[1].pid));
+  if (packagedResident) await waitFor('retirement of the shared Resident host', () => !alive(routes[0].pid));
   await bounded('Playwright shutdown', contextClosed);
   if (verifyRestart) {
     await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Normal quit must retire the BVR bridge descriptor');
     progress('normal quit removed the BVR bridge descriptor');
   }
   if (verifyShellIsolation) {
-    assert.equal(await shellRegistrationFingerprint(), shellBefore,
-      'Preview approvals and normal quit must not alter the production Start Menu shortcut, desktop link or toast registration');
-    progress('Start Menu, desktop link and toast registration were unchanged during preview approvals and quit');
+    await checkShell('normal quit');
+    progress('Start Menu, desktop link and toast registration were unchanged at all checkpoints');
   }
   assert.deepEqual(providerErrors, []);
   assert.deepEqual(trees.map(tree => tree.requests), [2, 2]);
@@ -609,6 +716,7 @@ try {
   releaseInspector();
   server.closeAllConnections();
   if (server.listening) await new Promise(resolve => server.close(resolve));
+  if (!passed) await checkShell('failure cleanup');
 }
 await removeTestProfile(profile);
 progress(verifyRestart

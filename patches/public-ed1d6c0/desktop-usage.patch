@@ -1,0 +1,415 @@
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index 9fd0c91df2923e596e2567b533617910b606d13d..e8fcd4dabc0bbf9543319694e0e34153b4341896 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -98,6 +98,8 @@ Features connect through existing extension and session-event interfaces. Reuse
+ 
+ ## Validation and documentation
+ 
++- Desktop usage: keep live increments separate from transcript replay and imported history. Validate bounded cold/warm scans, fork origins and the managed bundle ledger against [account usage](docs/account-usage.md).
++
+ - Run `pnpm exec vitest --run <test-path>` from this directory. For session regressions, prefer `test/suite/harness.ts` and faux providers; see the [test harness](test/suite/README.md).
+ - Run root `pnpm run check:coding-agent-entry-freeze`.
+ - Lifecycle changes cover cancellation, retries, compaction, queues, session replacement, and RPC. Permission tests use harmless shell fixtures; feature tests use fake RPC children, VM executors, and clocks. VM mocks do not replace actual isolation validation.
+diff --git a/packages/coding-agent/docs/account-usage.md b/packages/coding-agent/docs/account-usage.md
+index ecca18a11043b83e705550d542ba7c0ddb235fce..ef7731f49ab6fe148e432816737a45d2643a09d0 100644
+--- a/packages/coding-agent/docs/account-usage.md
++++ b/packages/coding-agent/docs/account-usage.md
+@@ -1,5 +1,9 @@
+ # Account usage and local activity
+ 
++Desktop excludes imported rows before indexing and prioritizes recently modified files within the file inventory. The record budget still limits coverage, including the tail of a single oversized file. Cache v1 projection 2 invalidates earlier projections without changing the host cache key.
++
++Managed Desktop bundles also forward new entries to the adjacent host ledger before transcript persistence. This includes in-memory children but not replayed history. The host records only usage facts and attribution, not prompts. This local record is independent of remote account quotas and does not establish a billed amount.
++
+ `/usage` opens two tabs: **Overview** and **Account**. `/usage overview` and `/usage account` open either tab directly. `/usage --refresh` and `/usage account --refresh` refresh Account. Session and History are not separate tabs or commands.
+ 
+ ## Overview
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index 90dcee053e8d2910f39d0a24ff484f94044caa83..97e3f29709ea07917f1afa5c762e3fd0d73840dd 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -1,3 +1,4 @@
++import { createRequire } from "node:module";
+ import type { AgentMessage } from "@step-harness/agent-core";
+ import { type ImageContent, type Message, type TextContent, type Usage, uuidv7 } from "@step-harness/providers";
+ import { randomUUID } from "crypto";
+@@ -19,13 +20,13 @@ import {
+ 	writeFileSync,
+ } from "fs";
+ import { readdir, stat } from "fs/promises";
+-import { join, resolve } from "path";
++import { basename, isAbsolute, join, relative, resolve } from "path";
+ import { createInterface } from "readline";
+ import { StringDecoder } from "string_decoder";
+ import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
+ import { normalizePath, resolvePath } from "../utils/paths.ts";
+ import type { ImageAttachmentStore } from "./attachments/image-store.ts";
+-import { CHILD_SESSION_ORIGIN } from "./child-session.ts";
++import { CHILD_SESSION_ORIGIN, isChildAgentSession } from "./child-session.ts";
+ import {
+ 	type BashExecutionMessage,
+ 	type CustomMessage,
+@@ -1552,6 +1553,30 @@ export class SessionManager {
+ 
+ 	private _appendEntry(entry: SessionEntry): void {
+ 		this._attachEntryImages(entry);
++		// Completed requests outlive transcript failures, including in-memory child sessions.
++		const root = process.env.STEPCODE_DESKTOP_USAGE_ROOT;
++		const helper = process.env.STEPCODE_DESKTOP_USAGE_MODULE;
++		if (process.env.STEP_CLIENT === "desktop-for-step-code" && root && helper && isAbsolute(root)) {
++			try {
++				const bundle =
++					basename(import.meta.dirname) === "chunks" ? resolve(import.meta.dirname, "..") : import.meta.dirname;
++				const writer = resolve(bundle, "../../../usage-ledger.cjs");
++				if (!isAbsolute(helper) || relative(writer, helper)) throw new Error("Unexpected Desktop usage helper");
++				const header = this.getHeader();
++				createRequire(import.meta.url)(writer).recordEntry(
++					root,
++					this.sessionId,
++					entry,
++					header && isChildAgentSession(header),
++				);
++			} catch {
++				// A statistics failure must never retry the request or roll back a session entry.
++				try {
++					writeFileSync(join(root, "write-incomplete"), "", { flag: "a", mode: 0o600 });
++				} catch {}
++				process.stderr.write("Desktop usage ledger helper unavailable\n");
++			}
++		}
+ 		const previousLeaf = this.leafId;
+ 		const previousFlushed = this.flushed;
+ 		this.fileEntries.push(entry);
+diff --git a/packages/coding-agent/src/core/usage-lineage.ts b/packages/coding-agent/src/core/usage-lineage.ts
+index 8fa4b34cd1a2e6cac35373f5be4866da5c1b3b0f..6a26ad4c85f59adbeca0ff061d0ed63c91b0e734 100644
+--- a/packages/coding-agent/src/core/usage-lineage.ts
++++ b/packages/coding-agent/src/core/usage-lineage.ts
+@@ -1,4 +1,5 @@
+ import { randomUUID } from "node:crypto";
++import { isChildAgentSession } from "./child-session.ts";
+ import type { CustomEntry, SessionEntry, SessionHeader } from "./session-manager.ts";
+ 
+ export class UsageLineageTooLargeError extends Error {
+@@ -43,20 +44,16 @@ export function createUsageLineage(
+ 			e.customType === "step.activity_capabilities" &&
+ 			(e.data as { sessionId?: string })?.sessionId === source.id,
+ 	) as CustomEntry<{ sessionRole?: string; parentCwd?: string }> | undefined;
+-	const role =
+-		cap?.data?.sessionRole === "subagent" || source.id.startsWith("subagent-") || source.id.startsWith("workflow-")
+-			? "subagent"
+-			: "user";
++	const role = cap?.data?.sessionRole === "subagent" || isChildAgentSession(source) ? "subagent" : "user";
+ 	const origin = { sessionId: source.id, cwd: cap?.data?.parentCwd ?? source.cwd, role } as const;
+ 	const copiedIds = new Set(copied.map((entry) => entry.id));
+ 	const supplemental: CustomEntry[] = [];
+ 	for (const entry of full) {
+ 		if (entry.type !== "custom" || copiedIds.has(entry.id)) continue;
+-		const data = entry.data as { usageEntryId?: string; sessionId?: string } | undefined;
++		const data = entry.data as { usageEntryId?: string; summaryEntryId?: string; sessionId?: string } | undefined;
++		const target = data?.usageEntryId ?? data?.summaryEntryId;
+ 		if (
+-			(entry.customType === "step.usage_provenance" &&
+-				typeof data?.usageEntryId === "string" &&
+-				copiedIds.has(data.usageEntryId)) ||
++			(entry.customType === "step.usage_provenance" && typeof target === "string" && copiedIds.has(target)) ||
+ 			(entry.customType === "step.activity_capabilities" && data?.sessionId === source.id)
+ 		) {
+ 			supplemental.push({ ...entry, parentId });
+diff --git a/packages/coding-agent/src/step/usage/activity-engine.ts b/packages/coding-agent/src/step/usage/activity-engine.ts
+index bb14c5a7cadc4ac179d45d3c0362bad79da824e8..3b536aa45f54de330ad11c9395d0a3b2c24a0908 100644
+--- a/packages/coding-agent/src/step/usage/activity-engine.ts
++++ b/packages/coding-agent/src/step/usage/activity-engine.ts
+@@ -3,6 +3,7 @@ import { constants, type Dir } from "node:fs";
+ import { lstat, mkdir, open, opendir, realpath, rename, stat, unlink } from "node:fs/promises";
+ import { dirname, join, relative, resolve } from "node:path";
+ import lockfile from "proper-lockfile";
++import { isChildAgentSession } from "../../core/child-session.ts";
+ import { entryUsage, normalizeUsage } from "../../core/usage-totals.ts";
+ import { projectUsageJson, UsageProjectionLimit } from "./json-projection.ts";
+ import type { UsageOverview } from "./types.ts";
+@@ -33,6 +34,7 @@ export interface ActivityScanOptions {
+ const MAX_ENTRIES = 25000,
+ 	MAX_FILES = 10000,
+ 	MAX_LINE = 16 * 1024 * 1024;
++const RECORD_LIMIT = "Record inventory budget exceeded";
+ 
+ async function inventory(
+ 	roots: string[],
+@@ -186,7 +188,11 @@ async function readLines(
+ 	}
+ }
+ 
+-async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Promise<Map<string, FileIndex>> {
++async function readCache(
++	options: ActivityScanOptions,
++	signal?: AbortSignal,
++	includeEntries = true,
++): Promise<Map<string, FileIndex>> {
+ 	const files = new Map<string, FileIndex>(),
+ 		limited = new Set<string>(),
+ 		chunks = new Map<string, number>();
+@@ -203,7 +209,7 @@ async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Pr
+ 			(row) => {
+ 				const d = row.data as Row | undefined;
+ 				if (row.type === "usage-cache-meta") {
+-					matching = d?.key === options.key && d.version === 1;
++					matching = d?.key === options.key && d.version === 1 && d.projection === 2;
+ 					complete = d?.complete === true;
+ 					return;
+ 				}
+@@ -234,8 +240,9 @@ async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Pr
+ 				)
+ 					throw new Error("cache chunk");
+ 				chunks.set(d.path, d.chunk + 1);
+-				if (old) old.entries.push(...(d.entries as Row[]));
+-				else {
++				if (old) {
++					if (includeEntries) old.entries.push(...(d.entries as Row[]));
++				} else {
+ 					if (
+ 						d.chunk !== 0 ||
+ 						typeof d.digest !== "string" ||
+@@ -252,7 +259,7 @@ async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Pr
+ 						parsedBytes: d.parsedBytes,
+ 						digest: d.digest,
+ 						header: d.header as Row,
+-						entries: d.entries as Row[],
++						entries: includeEntries ? (d.entries as Row[]) : [],
+ 						limited: d.limited,
+ 					});
+ 				}
+@@ -306,7 +313,7 @@ async function commitCache(
+ 			retries: { retries: 4, factor: 1, minTimeout: 50, maxTimeout: 50 },
+ 		});
+ 		signal?.throwIfAborted();
+-		const latest = await readCache(options, signal),
++		const latest = await readCache(options, signal, false),
+ 			current = await inventory(options.roots, signal);
+ 		for (const [path, live] of current) {
+ 			const candidate = files.get(path),
+@@ -316,7 +323,10 @@ async function commitCache(
+ 				!sameSource(candidate, live) ||
+ 				live.size < candidate.size ||
+ 				(live.size === candidate.size && live.mtime !== candidate.mtime) ||
+-				(previous && sameSource(previous, candidate) && previous.parsedBytes > candidate.parsedBytes)
++				(previous &&
++					sameSource(previous, candidate) &&
++					(previous.size > candidate.size ||
++						(previous.parsedBytes > candidate.parsedBytes && !candidate.limited.includes(RECORD_LIMIT))))
+ 			)
+ 				return false;
+ 			if (candidate.digest && (await prefixDigest(live, candidate.parsedBytes)) !== candidate.digest) return false;
+@@ -324,7 +334,8 @@ async function commitCache(
+ 		for (const path of files.keys()) if (!current.has(path)) return false;
+ 		const fd = await open(temp, "wx", 0o600);
+ 		try {
+-			await fd.write(`${JSON.stringify({ type: "usage-cache-meta", data: { key: options.key, version: 1 } })}\n`);
++			const metadata = { key: options.key, version: 1, projection: 2 };
++			await fd.write(`${JSON.stringify({ type: "usage-cache-meta", data: metadata })}\n`);
+ 			let bytes = 0;
+ 			for (const file of files.values()) {
+ 				signal?.throwIfAborted();
+@@ -348,9 +359,7 @@ async function commitCache(
+ 					await fd.write(line);
+ 				} while (index < file.entries.length);
+ 			}
+-			await fd.write(
+-				`${JSON.stringify({ type: "usage-cache-meta", data: { key: options.key, version: 1, complete: true } })}\n`,
+-			);
++			await fd.write(`${JSON.stringify({ type: "usage-cache-meta", data: { ...metadata, complete: true } })}\n`);
+ 		} finally {
+ 			await fd.close();
+ 		}
+@@ -452,7 +461,7 @@ function buildOverview(
+ 		const metadata = fileMetadata.get(file)!,
+ 			cap = metadata.cap;
+ 		const role =
+-			cap?.sessionRole === "subagent" || sessionId.startsWith("subagent-") || sessionId.startsWith("workflow-")
++			cap?.sessionRole === "subagent" || isChildAgentSession({ id: sessionId, origin: header.origin })
+ 				? "subagent"
+ 				: "user";
+ 		let result: Origin = { sessionId, cwd: typeof cap?.parentCwd === "string" ? cap.parentCwd : cwd, role };
+@@ -611,13 +620,39 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 		let entries = 0,
+ 			changed = files.size !== cached.size;
+ 		if (files.limited) limited.add("File inventory budget exceeded");
+-		for (const file of files.values()) {
++		// Directory order can exhaust the budget on old sessions before reaching active ones.
++		const recentFirst = [...files.values()].sort((a, b) => {
++			const left = BigInt(a.mtime),
++				right = BigInt(b.mtime);
++			return left === right ? a.path.localeCompare(b.path) : left > right ? -1 : 1;
++		});
++		for (const file of recentFirst) {
+ 			signal?.throwIfAborted();
+-			const old = cached.get(file.path);
++			let old = cached.get(file.path);
++			cached.delete(file.path);
++			const remaining = MAX_ENTRIES - entries;
++			if (remaining === 0) {
++				file.digest = "";
++				file.limited.push(RECORD_LIMIT);
++				limited.add(RECORD_LIMIT);
++				if (
++					old?.digest ||
++					!old?.limited.includes(RECORD_LIMIT) ||
++					old.size !== file.size ||
++					old.mtime !== file.mtime
++				)
++					changed = true;
++				continue;
++			}
++			// A budget-truncated cache has dropped records, not just an unread tail.
++			const sameBudgetSnapshot =
++				old?.entries.length === remaining && old.size === file.size && old.mtime === file.mtime;
+ 			let reusable =
+ 				old &&
+ 				!!old.digest &&
+ 				sameSource(old, file) &&
++				old.entries.length <= remaining &&
++				(!old.limited.includes(RECORD_LIMIT) || sameBudgetSnapshot) &&
+ 				file.size >= old.size &&
+ 				(file.size > old.size || file.mtime === old.mtime);
+ 			if (reusable && old && file.size > old.size) {
+@@ -634,14 +669,9 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 				file.parsedBytes = old.parsedBytes;
+ 				file.digest = old.digest;
+ 				file.limited = old.limited.filter((reason) => reason !== "Incomplete trailing records");
+-			}
++			} else old = undefined;
+ 			const fileLimited = new Set(file.limited);
+ 			entries += file.entries.length;
+-			if (entries >= MAX_ENTRIES) {
+-				file.limited.push("Record inventory budget exceeded");
+-				for (const reason of file.limited) limited.add(reason);
+-				continue;
+-			}
+ 			if (reusable && old && old.size === file.size && old.mtime === file.mtime && old.parsedBytes === old.size) {
+ 				for (const reason of file.limited) limited.add(reason);
+ 				continue;
+@@ -652,6 +682,7 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 					file.parsedBytes,
+ 					file.size,
+ 					(row) => {
++						if (row.imported) return;
+ 						if (row.type === "session") file.header = row;
+ 						else if (
+ 							row.type === "thinking_level_change" ||
+@@ -668,7 +699,7 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 							if (entries < MAX_ENTRIES) {
+ 								file.entries.push(row);
+ 								entries++;
+-							} else fileLimited.add("Record inventory budget exceeded");
++							} else fileLimited.add(RECORD_LIMIT);
+ 						}
+ 					},
+ 					fileLimited,
+diff --git a/packages/coding-agent/src/step/usage/json-projection.ts b/packages/coding-agent/src/step/usage/json-projection.ts
+index 6326d3d8241d4c2e1f6e99c80c22af2da0148719..f93051452d41b95e1859f4f5a82fc52e351a5e42 100644
+--- a/packages/coding-agent/src/step/usage/json-projection.ts
++++ b/packages/coding-agent/src/step/usage/json-projection.ts
+@@ -9,6 +9,8 @@ const top = new Set([
+ 	"version",
+ 	"cwd",
+ 	"parentSession",
++	"origin",
++	"imported",
+ 	"message",
+ 	"usage",
+ 	"customType",
+@@ -26,6 +28,10 @@ const dataKeys = new Set([
+ 	"originSessionId",
+ 	"sourceLeafId",
+ 	"usageEntryId",
++	"summaryEntryId",
++	"provider",
++	"model",
++	"projection",
+ 	"reasoningAtDispatch",
+ 	"requestedProvider",
+ 	"requestedModel",
+@@ -171,12 +177,16 @@ export function projectUsageJson(source: string): Record<string, unknown> {
+ 					if (source[cursor++] !== ":") return fail();
+ 				}
+ 				const nextPath = keep && path ? (object ? [...path, key] : path) : undefined;
+-				const selected = nextPath !== undefined && keepPath(nextPath),
+-					parsed = value(selected ? nextPath : undefined, depth + 1);
++				const selected = nextPath !== undefined && keepPath(nextPath);
++				// Validate the provenance but retain neither source identifiers nor historical usage.
++				const importMarker = selected && key === "imported" && depth === 0;
++				if (importMarker) space();
++				const imported = importMarker && source[cursor] === "{";
++				const parsed = value(selected && !importMarker ? nextPath : undefined, depth + 1);
+ 				if (keep && selected) {
+ 					if (object) {
+ 						if (Object.hasOwn(result, key)) return fail();
+-						(result as Record<string, unknown>)[key] = parsed;
++						(result as Record<string, unknown>)[key] = importMarker ? imported : parsed;
+ 					} else (result as unknown[]).push(parsed);
+ 				}
+ 				space();
+diff --git a/packages/coding-agent/test/step-usage.test.ts b/packages/coding-agent/test/step-usage.test.ts
+index 1929dd913dffc51268a6c6b192b3ca0fc0df70cd..59f6717d7e944b8d9003c722483d050b3e27a698 100644
+--- a/packages/coding-agent/test/step-usage.test.ts
++++ b/packages/coding-agent/test/step-usage.test.ts
+@@ -150,6 +150,28 @@ describe("usage totals and bounded projection", () => {
+ });
+ 
+ describe("annual local activity and cache", () => {
++	it("drops imported history before caching, invalidates old projections and respects child headers", async () => {
++		const path = root(),
++			opts = options(path, "project"),
++			file = join(path, "sessions", "import.jsonl");
++		const imported = { source: "codex", sessionId: "PRIVATE_SOURCE", itemId: "PRIVATE_ITEM" };
++		write(file, [
++			header("inbound"),
++			{ ...row("remote", 999, 1), imported },
++			{ ...row("q", 0, 0, 0, 0, "user"), imported },
++		]);
++		write(join(path, "sessions", "child.jsonl"), [{ ...header("child"), origin: "subagent" }, row("child", 2, 3)]);
++		for (let i = 0; i < 2; i++) expect(await scanActivity(opts)).toMatchObject({ tokens: 5, chats: 0 });
++		const cache = readFileSync(opts.cachePath, "utf8");
++		expect(cache).not.toMatch(/PRIVATE_|remote/);
++		writeFileSync(
++			opts.cachePath,
++			cache.replaceAll('"projection":2', '"projection":1').replace('"input":2', '"input":999'),
++		);
++		expect(await scanActivity(opts)).toMatchObject({ tokens: 5, chats: 0 });
++		appendFileSync(file, `${JSON.stringify(row("local", 7, 3, 5, 1))}\n`);
++		for (let i = 0; i < 2; i++) expect(await scanActivity(opts)).toMatchObject({ tokens: 21, chats: 1 });
++	});
+ 	it("retains dispatch provenance when a fork selects the earlier assistant leaf", async () => {
+ 		const path = root(),
+ 			file = join(path, "sessions", "fork.jsonl"),
+@@ -174,14 +196,27 @@ describe("annual local activity and cache", () => {
+ 		expect(got.tokens).toBe(135);
+ 		expect(got.reasoning).toContainEqual(["high", 1]);
+ 	});
+-	it("skips directory/file symlinks and concurrent cache readers do not duplicate totals", async () => {
++	it("skips file symlinks", async (ctx) => {
++		const path = root(),
++			outside = join(path, "outside", "extra.jsonl");
++		write(join(path, "sessions", "main.jsonl"), [header("main"), ...mainRows()]);
++		write(outside, [header("extra"), row("extra", 999, 0)]);
++		try {
++			symlinkSync(outside, join(path, "sessions", "linked.jsonl"));
++		} catch (error) {
++			if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM")
++				return ctx.skip("Windows file symlink privilege unavailable");
++			throw error;
++		}
++		expect((await scanActivity(options(path))).tokens).toBe(235);
++	});
++	it("skips linked directories and concurrent cache readers do not duplicate totals", async () => {
+ 		const path = root(),
+ 			source = join(path, "sessions", "main.jsonl"),
+ 			outside = join(path, "outside");
+ 		write(source, [header("main"), ...mainRows()]);
+ 		write(join(outside, "extra.jsonl"), [header("extra"), row("extra", 999, 0)]);
+-		symlinkSync(outside, join(path, "sessions", "linked"), "dir");
+-		symlinkSync(join(outside, "extra.jsonl"), join(path, "sessions", "linked.jsonl"));
++		symlinkSync(outside, join(path, "sessions", "linked"), process.platform === "win32" ? "junction" : "dir");
+ 		const results = await Promise.all([scanActivity(options(path)), scanActivity(options(path))]);
+ 		expect(results.map((x) => x.tokens)).toEqual([235, 235]);
+ 		expect((await scanActivity(options(path))).tokens).toBe(235);

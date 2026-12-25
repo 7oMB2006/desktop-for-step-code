@@ -73,6 +73,12 @@ async function dispatch(message) {
     case 'subagent_definitions': return subagentDefinitions.list();
     case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models, message.context);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
+    case 'prepare_resident_plugins': {
+      if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || !upstream.ensureBuiltinPluginsInstalled)
+        throw new Error('Resident plugin preparation requires the bound Windows runtime');
+      await upstream.ensureBuiltinPluginsInstalled();
+      return null;
+    }
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);
@@ -271,10 +277,12 @@ async function dispatch(message) {
       const config = upstream.readGlobalStepConfig();
       const status = await upstream.getStepLoginStatus({ authPath });
       const credential = upstream.readStepLoginCredential(authPath);
-      const userId = status.loggedIn && typeof credential?.uid === 'string' && status.account === credential.uid.trim()
+      // The new CLI reports credential presence separately from the validation verdict.
+      const loggedIn = (status.credentialConfigured ?? status.loggedIn) === true;
+      const userId = loggedIn && typeof credential?.uid === 'string' && status.account === credential.uid.trim()
         ? credential.uid.trim().slice(0, 256) : undefined;
       return {
-        account: { loggedIn: status.loggedIn, validity: status.validity, profile: status.profile, ...(userId ? { userId } : {}) },
+        account: { loggedIn, validity: status.validity, profile: status.profile, ...(userId ? { userId } : {}) },
         profiles: upstream.resolveStepLoginProfiles().map(({ id, title, description, credentialSource }) => ({ id, title, description, credentialSource })),
         mcp: safeMcp(config.mcp_servers ?? {}),
         skills: upstream.loadSkills({ cwd: message.cwd, agentDir, skillPaths: [], includeDefaults: true, configDirName: '.stepcode' }).skills.map(({ name, description, source }) => ({ name, description, source })),

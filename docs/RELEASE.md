@@ -107,9 +107,25 @@ https://github.com/7oMB2006/desktop-for-step-code/actions/runs/37619401736/job/1
 
 ## 构建与证据记录
 
-当前 main 的 `pnpm package` 会 build、stage runtime，再调用 electron-builder。不能假设旧工作区的 `scripts/package.mjs` 已合并，也不能跳过固定 runtime 校验复用未知来源的 dist。
+Windows 的 `pnpm package` 和 `package-verification.mjs` 的 NSIS 路径共用[安装包准入和载荷复核](../Desktop/scripts/release-runtime.mjs)。
+Windows 默认基线：`v030` (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`)。
+安装器只接受当前默认基线，要求新暂存的完整摘要。构建机须有 `%ProgramFiles%\7-Zip\7z.exe`（完整版，随构建器附带的 `7za` 不支持 NSIS）。
+构建器不发布产物。检查从它本次返回的安装 EXE 中提取 `app-64.7z`，复核主程序、`app.asar` 和整个运行时与
+`win-unpacked` 一致，并核对运行时与暂存目录一致。临时解包目录由测试生命周期管理。核对成功才写入
+`installer-runtime.json`，须比对其中的版本和 EXE SHA-256；旧报告不能证明新 EXE 通过。
+默认值为 `v030` 时，两个入口还要求对同一解包目录后台实跑独立 CLI 重启和删除场景，
+检查宿主退出及当前用户的生产快捷方式、通知应用标识和关联 Toast 注册项，成功才记录 `processIsolation`。
+删除场景仅在测试目录内模拟回收站。演练报告 `process-isolation.json` 不能替代正式包记录。
+另用 `node --import tsx scripts/check-update-package.mjs <输出目录>` 复核更新清单。以上不执行安装器，也不替代升级验收。
+正式 `v030` 恢复常驻执行选择，保留已有选择，新配置仍默认独立执行。Windows `sessions` 用普通发行解包目录校验常驻 PID、独立 Job 和个人角色按父会话选择工具。
+评估版、独立的 Resident 预览版、任务预览版和独立候选均不可作为安装器输入。不要直接运行 electron-builder 绕过检查。
+本机[双基线演练](../patches/v030-candidate/README.md)不替代正式安装器升级和回退验收。
+`--rollback-v018` 只重建外置对照运行时，不降级安装或恢复资料。关于页的 `v0.3.0-candidate`
+仅标识独立进程候选，不是正式发行版本或官方 CLI 二进制等价证明。
+另有[Windows 正式身份演练](../patches/v030/README.md)。它显示 `v0.3.0-rehearsal`，只生成后台隔离解包目录，
+不得作为安装器输入。正式构建必须从源码重新暂存、构建并验收。
 
-Windows 开发构建运行时预期：Step Code `b5dbed938d9ae589397cf522dcf2ff89ecf4c494`（v0.1.5 公告对应源码基线），Node `v24.16.0`（包含 Windows TCP 连接崩溃修复，nodejs/node#63620），使用 `patches/v015/` 的 Desktop 集成补丁及源文件校验。macOS 0.6.0 经维护者于 2026-10-24 授权，也使用该 v0.1.5 固定源码与完整补丁集，另加受校验的 Darwin 进程树清理补丁；Mac Node 为 `v24.15.0`。双平台草稿交接与 Mac 人工验收见 [0.6.0 Mac 准备](releases/v0.6.0-macos-preparation.zh-CN.md)。已发布 v0.5.1 的运行时不变；开发钉点更新不代表新功能、真实模型或安装包验收已经完成。独立 `Step-Code/` checkout 与 staged runtime 分开管理，不修改用户已有 checkout。
+历史记录（0.6.0 准备阶段，非当前默认）：Step Code `b5dbed938d9ae589397cf522dcf2ff89ecf4c494`（v0.1.5 公告对应源码基线），Node `v24.16.0`（包含 Windows TCP 连接崩溃修复，nodejs/node#63620），使用 `patches/v015/` 的 Desktop 集成补丁及源文件校验。macOS 0.6.0 经维护者于 2026-10-24 授权，也使用该 v0.1.5 固定源码与完整补丁集，另加受校验的 Darwin 进程树清理补丁；Mac Node 为 `v24.15.0`。双平台草稿交接与 Mac 人工验收见 [0.6.0 Mac 准备](releases/v0.6.0-macos-preparation.zh-CN.md)。已发布 v0.5.1 的运行时不变；开发钉点更新不代表新功能、真实模型或安装包验收已经完成。独立 `Step-Code/` checkout 与 staged runtime 分开管理，不修改用户已有 checkout。
 
 候选证据记录应包含：
 

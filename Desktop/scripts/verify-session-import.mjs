@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, realpath, rmdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -60,11 +61,12 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 const errors = [];
 const launch = async () => {
-  const app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE }
-    : { args: [resolve('.')] }), env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  const app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000,
+    args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
   await app.firstWindow();
-  // Hidden packaged windows can stall screenshot capture on Windows.
   await app.evaluate(({ BrowserWindow }) => {
+    if (process.env.DESKTOP_ACCEPTANCE_MODE === 'background') return;
     const window = BrowserWindow.getAllWindows()[0];
     window.setOpacity(0);
     window.setIgnoreMouseEvents(true);

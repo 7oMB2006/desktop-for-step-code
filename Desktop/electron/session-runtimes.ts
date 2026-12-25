@@ -35,6 +35,8 @@ import type { PluginUpdateRestorationFailure } from '../src/plugin-update';
 import type { MobilePermissionInteraction } from './web-remote-permission';
 
 export interface BoundRuntimeStart {
+  /** Explicit host capability, never inferred from a model request or project config. */
+  subagentApproval?: boolean;
   node: string;
   entry: string;
   cwd: string;
@@ -288,7 +290,7 @@ export class SessionRuntimes {
     // Reviewed imports can contain 128 MiB of source history plus embedded
     // images. Keep history RPC bounded without disconnecting at 32 MiB.
     private create: (receive: (event: RuntimeEvent) => void) => WorkerTransport = receive =>
-      new RpcProcess(receive, 256 * 1024 * 1024, true),
+      new RpcProcess(receive, 256 * 1024 * 1024, true, this.hooks.windowsJobVerifier),
     private hooks: { launch?: (worker: SessionRuntime) => { env: Record<string, string>; args: string[] }; dispose?: (worker: SessionRuntime) => void;
       instructions?: (sessionId?: string) => Promise<{ names: string[]; prompt: string }>;
       canReuseEmpty?: (worker: SessionRuntime) => boolean;
@@ -316,6 +318,7 @@ export class SessionRuntimes {
       desktopHookLocalGoalApproval?: (worker: SessionRuntime, rpc: WorkerTransport) => string | undefined;
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
       retain?: (worker: SessionRuntime) => boolean;
+      windowsJobVerifier?: () => string | undefined;
       beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void>;
       stopResident?: () => Promise<void> } = {},
   ) {}

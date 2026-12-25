@@ -16,7 +16,7 @@ const resources = executablePath ? (process.platform === 'darwin'
   ? resolve(dirname(executablePath), '../Resources') : join(dirname(executablePath), 'resources')) : resolve('.');
 const runtime = join(resources, 'runtime');
 await mkdir(join(root, 'plugins'), { recursive: true });
-await cp(resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example'), directory, { recursive: true });
+await cp(new URL('../../examples/plugins/sdk-host-starter/plugins/dfsc-host-example/', import.meta.url), directory, { recursive: true });
 for (const [file, source] of [
   ['routed-host-start.mjs', '../tests/fixtures/routed-host-start.mjs'],
   ['configuration.mjs', '../../examples/plugins/config-starter/plugins/dfsc-config-example/server/configuration.mjs'],

@@ -147,7 +147,8 @@ export function PermissionApproval({ presentation, requestId, open, language, on
     </header>
     <div id={contentId} className="permission-approval-content">
       {p.category === 'hazardous' && p.verificationCommand === undefined && <p className="permission-approval-reason hazardous"><strong>{p.operation === 'project' ? t('持久授权', 'Persistent authorization') : t('命中高风险规则', 'High-risk rule matched')}</strong> · {p.reason}</p>}
-      {p.target && <p className="permission-approval-target"><span>{p.operation === 'command' ? t('工作目录', 'Working directory') : t('目标', 'Target')}</span><code>{p.target}</code></p>}
+      {p.outsideWorkspace && <p className="permission-approval-target"><span>{t('工作区外路径', 'Outside the workspace')}</span><code>{p.outsideWorkspace}</code></p>}
+      {p.target && (p.operation === 'command' || p.target !== p.outsideWorkspace) && <p className="permission-approval-target"><span>{p.operation === 'command' ? t('工作目录', 'Working directory') : t('目标', 'Target')}</span><code>{p.target}</code></p>}
       {p.verificationCommand !== undefined && <div className="permission-approval-verification">
         <div className="permission-approval-input-heading"><strong>{t('文件修改后执行', 'Run after the file change')}</strong></div>
         <pre className="permission-approval-input" tabIndex={0}>{p.verificationCommand}</pre>

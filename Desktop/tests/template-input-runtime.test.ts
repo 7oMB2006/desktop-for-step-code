@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
+import { RpcProcess } from '../electron/runtime';
+import { backgroundEnvironment } from './fixtures/background-environment';
 import type { Message } from '../src/contracts';
 import { messageText } from '../src/conversation-presentation';
 import { submittedInputContent } from '../src/template-input';
@@ -65,7 +66,7 @@ test('native template inputs keep source, model expansion and queued receipts th
       baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, api: 'openai-completions',
       apiKey: 'local-fixture-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 1024 }],
     } } }));
-    rpc.start(node, entry, directory, isolatedEnvironment(profile));
+    rpc.start(node, entry, directory, await backgroundEnvironment(profile, `http://127.0.0.1:${(server.address() as { port: number }).port}`));
     await rpc.request('get_state', {}, 60000);
     const commands = (await rpc.request('get_commands')).commands;
     assert.ok(commands.some((command: any) => command.name === 'bvr' && command.source === 'prompt'));

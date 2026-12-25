@@ -17,6 +17,48 @@ export function searchWorkerText(contents: string, query: unknown) {
   return { matches, truncated: false };
 }
 
+// Traverse only the caller's view (including handback projections). Each
+// directory/file still goes through the same identity-checked reader.
+export async function searchWorkerTree(root: string, query: string,
+  read: (mode: 'list' | 'read', path: string) => Promise<string>, current: () => boolean, reserve = () => true) {
+  searchWorkerText('', query);
+  const queue = [root === '.' ? '' : root];
+  const matches: { path: string; line: number; text: string; clipped: boolean }[] = [];
+  let scanned = 0, skipped = 0, truncated = false, operations = 0;
+  while (queue.length) {
+    if (!current()) throw new Error('worker:revoked');
+    if (++operations > 64 || !reserve()) { truncated = true; break; }
+    const path = queue.shift()!;
+    const directory = !path || path.endsWith('/');
+    let text;
+    try { text = await read(directory ? 'list' : 'read', path ? path.replace(/\/$/u, '') : '.'); }
+    catch {
+      if (operations === 1 || !current()) throw new Error('worker:scope');
+      skipped++;
+      continue;
+    }
+    if (!current()) throw new Error('worker:revoked');
+    if (directory) {
+      for (const child of text.split('\n')) {
+        if (!child) continue;
+        if (child === '...' || queue.length >= 512) { truncated = true; break; }
+        if (!/^[^./\\][^/\\]*\/?$/u.test(child) || /^(node_modules|dist|build|target)\//iu.test(child)
+          || path.length + child.length > 512) { skipped++; continue; }
+        queue.push(path + child);
+      }
+    } else {
+      scanned++;
+      const found = searchWorkerText(text, query);
+      truncated ||= found.truncated;
+      for (const hit of found.matches) {
+        if (matches.length >= 20) return { matches, scanned, skipped, truncated: true };
+        matches.push({ path, ...hit });
+      }
+    }
+  }
+  return { matches, scanned, skipped, truncated: truncated || skipped > 0 };
+}
+
 export async function workerRead(helper: string, root: DirectoryIdentity, mode: 'list' | 'read' | 'snapshot', path: string,
   current: () => boolean, signal: AbortSignal) {
   const denied = () => new Error('worker:scope');

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { conflictingSubagentNames } from '../src/subagent-definitions';
 import { importRole, exportRole } from '../src/personal-role';
 
@@ -50,6 +51,20 @@ const draft = {
   slug: 'reviewer', displayName: '代码审查员', description: 'Inspect changes', prompt: 'Check correctness.',
   model: null, profile: 'read', revision: null,
 };
+
+test('staged runtime exports allow the Desktop store to save and remove a personal role', async t => {
+  const bundle = resolve(process.env.DESKTOP_SUBAGENT_TEST_RUNTIME ?? 'runtime', 'step/dist/bundle/index.js');
+  const upstream = await import(pathToFileURL(bundle).href);
+  const { root } = await fixture(t);
+  const store = createSubagentDefinitions(upstream, root, join(root, 'agent'));
+  const input = { ...draft, model: 'openai/gpt-5' };
+  const saved = await store.save(input, [input.model]);
+  assert.equal(saved.id, 'custom:reviewer');
+  assert.equal(saved.model, input.model);
+  assert.ok(saved.tools.includes('read_file'));
+  await store.remove({ slug: input.slug, revision: saved.revision });
+  assert.deepEqual(await readdir(join(root, 'subagent-roles')), []);
+});
 
 test('personal selections preserve zero tools and validate live server, project and effort', async t => {
   const { store, root } = await fixture(t);

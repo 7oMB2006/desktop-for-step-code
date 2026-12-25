@@ -64,6 +64,7 @@ function harness(reducedMotion = false) {
     const setSettingsClosing = value => { state.closing = value; };
     const setSettingsQuery = () => {};
     const setSettingsLocation = () => {};
+    const setSshSettingsTarget = () => {};
     const setTab = value => { state.tab = value; };
     const setSettings = () => {};
     const setLoginProfile = () => {};

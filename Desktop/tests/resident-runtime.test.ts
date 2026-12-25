@@ -12,11 +12,11 @@ import { mkdtemp, removeTestProfile, retainTestProfile } from '../scripts/test-p
 const legacyFollow = JSON.stringify({ schemaVersion: 2, mode: 'dfsc', hostAccess: 'confirm' });
 const bvrId = 'bilibili-video-research';
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, requireResident = false) {
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-resident-bvr-')));
   const config = join(profile, 'bvr', 'config.json');
   const entry = join(profile, 'step', 'dist', 'bundle', 'fixture.cjs');
-  const runtime = new ResidentRuntime(profile, 'unused-helper', 'unused-verifier');
+  const runtime = new ResidentRuntime(profile, 'unused-helper', 'unused-verifier', undefined, undefined, requireResident);
   const transports: ReturnType<ResidentRuntime['create']>[] = [];
   t.after(async () => {
     try {
@@ -87,6 +87,21 @@ test('a legacy route may follow a confirmed decline but cannot then change to re
   start();
   await assert.rejects(bind(), /Resident execution host disconnected/);
   assert.equal(rpc.isResident, false);
+});
+
+test('shipping Resident refuses unbound sessions or identity drift without launching a dedicated worker', async t => {
+  const { attempt, prepare } = await fixture(t, true);
+  const unbound = prepare('no-binding');
+  await assert.rejects(unbound.bind({ DESKTOP_SESSION_TOKEN: undefined }), /missing its Desktop session binding/);
+  assert.throws(unbound.start, /Resident execution host disconnected/);
+
+  const live = attempt('bound');
+  assert.equal(await live.bound, true);
+  const pid = await live.rpc.request('pid');
+  const drifted = prepare('drifted');
+  await assert.rejects(drifted.bind({ DFSC_FIXTURE_ENVIRONMENT: 'different' }), /different session settings/);
+  assert.throws(drifted.start, /Resident execution host disconnected/);
+  assert.equal(await live.rpc.request('pid'), pid);
 });
 
 test('stopping during resident eligibility cannot open a lane or start the legacy route', async t => {

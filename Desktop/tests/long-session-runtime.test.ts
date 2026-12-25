@@ -11,6 +11,7 @@ import { PendingMessages, promptNeedsQueue } from '../electron/pending-messages'
 import { SessionRuntimes } from '../electron/session-runtimes';
 import { isolatedEnvironment } from '../electron/runtime';
 import type { RuntimeEvent } from '../src/contracts';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 
 const packagedEntry = resolve('runtime/step/dist/bundle/step.js');
 const candidate = process.env.DESKTOP_LONG_SESSION_ENTRY;
@@ -228,21 +229,34 @@ test('a large final tool result triggers native compaction without replaying the
     assert.equal(tools[0].isError, false);
     assert.ok(Buffer.byteLength(tools[0].result.content[0].text) > 48000);
     assert.equal(worker.busy, true);
-    assert.ok(requests[3].body.includes('context summarization assistant'));
-    answer(3, 'Condensed history before the tool');
-    // This fixture cuts inside the active turn: history and the turn prefix
-    // are summarized separately, then merged before the actor resumes.
-    await wait('split-turn prefix summary', () => requests.length === 5);
-    assert.ok(requests[4].body.includes('context summarization assistant'));
-    answer(4, 'Summary preserving the large tool result');
-    await wait('continuation after the threshold summary', () => requests.length === 6);
-    assert.ok(requests[5].body.includes('Condensed history before the tool'));
-    assert.ok(requests[5].body.includes('Summary preserving the large tool result'));
-    assert.ok(requests[5].body.includes('TOOL-RESULT-MARKER'));
-    answer(5, 'Read completed after compaction');
+    const warm = await usesPublicProtocol(resolve(entry, '../../../..'));
+    if (warm) {
+      const messages = JSON.parse(requests[3].body).messages;
+      assert.match(JSON.stringify(messages.at(-1)), /The conversation above is this session.*Produce a structured handoff summary/u);
+      assert.match(requests[3].body, /Older reply 0/u);
+      const tool = messages.find((message: { role: string }) => message.role === 'tool');
+      const marker = JSON.stringify(tool?.content ?? '').match(/TOOL-RESULT-MARKER/u)?.[0];
+      assert.ok(marker, 'Warm summarization receives the actual read result');
+      answer(3, `Condensed history before the tool. Summary preserving the large tool result: ${marker}`);
+    } else {
+      // v018 summarizes the history and active turn prefix separately.
+      assert.ok(requests[3].body.includes('context summarization assistant'));
+      answer(3, 'Condensed history before the tool');
+      await wait('split-turn prefix summary', () => requests.length === 5);
+      assert.ok(requests[4].body.includes('context summarization assistant'));
+      answer(4, 'Summary preserving the large tool result');
+    }
+    const continuation = warm ? 4 : 5;
+    await wait('continuation after the threshold summary', () => requests.length === continuation + 1);
+    assert.ok(requests[continuation].body.includes('Condensed history before the tool'));
+    assert.ok(requests[continuation].body.includes('Summary preserving the large tool result'));
+    assert.ok(requests[continuation].body.includes('TOOL-RESULT-MARKER'));
+    if (warm) assert.doesNotMatch(requests[continuation].body, /call_large_result/u);
+    answer(continuation, 'Read completed after compaction');
     await wait('final tool turn settles', () => events.some(event => event.type === 'agent_settled'));
     assert.equal(worker.busy, false);
-    assert.equal(requests.length, 6);
+    assert.equal(requests.length, continuation + 1);
+    assert.equal(events.filter(event => event.type === 'compaction_start').length, 1);
     assert.equal(events.filter(event => event.type === 'tool_execution_start').length, 1);
     assert.equal(events.filter(event => event.type === 'desktop_task_completed').length, 1);
     const journal = (await readFile(worker.state!.sessionFile!, 'utf8')).trim().split(/\r?\n/u).map(line => JSON.parse(line));

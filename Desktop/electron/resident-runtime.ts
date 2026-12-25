@@ -133,6 +133,8 @@ class ResidentLane {
     const { env } = input;
     const ack = await this.host.control({
       op: 'open', ...this.addressing, job: this.job, cwd: input.cwd, sessionFile: input.sessionFile,
+      ...(input.subagentApproval === true && !input.remote && env.DFSC_HOOK_BRIDGE_V1 === '1'
+        ? { subagentApproval: true } : {}),
       sessionId: input.sessionFile ? undefined : input.sessionId,
       startup: { runtimeId: input.runtimeId, configurationRevision: env.DFSC_CONFIGURATION_REVISION },
       launch: {
@@ -313,10 +315,11 @@ class ResidentLane {
 export class ResidentRuntime {
   private engine?: ResidentEngine;
   private generation = 0;
-  constructor(private profileRoot: string, private helper: string, private previewVerifier: string, private playwrightMcp?: string) {}
+  constructor(private profileRoot: string, private helper: string, private previewVerifier: string, private playwrightMcp?: string,
+    private windowsJobVerifier?: () => string, private requireResident = false) {}
 
   create(receive: (event: RuntimeEvent) => void): WorkerTransport {
-    const legacy = new RpcProcess(receive, recordLimit, true);
+    const legacy = new RpcProcess(receive, recordLimit, true, this.windowsJobVerifier);
     let lane: ResidentLane | undefined;
     let stopped = false;
     let routeClaimed = false;
@@ -332,12 +335,19 @@ export class ResidentRuntime {
       openBound: async input => {
         claimRoute();
         // Only an explicit decline permits the caller to start a dedicated CLI.
-        const decline = () => { routeClaimed = false; return false; };
-        if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET
-          || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return decline();
+        const decline = (reason?: string) => {
+          if (this.requireResident && reason)
+            throw new Error(`${reason} Restart in independent execution mode to use this session.`);
+          routeClaimed = false;
+          return false;
+        };
+        if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET || input.env.DESKTOP_CRON_SCOPE_DIR)
+          return decline();
+        if (!input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN)
+          return decline('Resident is missing its Desktop session binding.');
         const dedicated = await bvrRequiresDedicatedRuntime(this.profileRoot);
         if (stopped) throw offline();
-        if (dedicated) return decline();
+        if (dedicated) return decline('This plugin setup requires an independent runtime.');
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>
           value !== undefined && !generationEnv.has(key),
         ));
@@ -349,7 +359,7 @@ export class ResidentRuntime {
           const current = this.engine;
           if (current && (current.identity !== identity || !current.live)) {
             if (current.lanes.size) {
-              if (current.live) return decline();
+              if (current.live) return decline('The running Resident host uses different session settings.');
               // A crashed engine cannot acknowledge close. Only its actual
               // exit plus proof for every reserved Job lets it yield ownership.
               await Promise.all([...current.lanes.values()].map(lane => lane.recoverAfterHostExit()));
@@ -368,7 +378,7 @@ export class ResidentRuntime {
           if (stopped) throw offline();
           if (opened) return true;
           lane = undefined;
-          return decline();
+          return decline('Resident could not admit this session.');
         }
       },
       request: (...args) => lane ? lane.request(...args) : legacy.request(...args),

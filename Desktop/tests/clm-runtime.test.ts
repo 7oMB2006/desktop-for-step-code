@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -20,6 +21,7 @@ for (const mode of ['plan', 'goal', 'active-goal', 'fallback', 'cancel']) {
     : mode === 'cancel' ? 'real CLM cancellation suppresses fallback and preserves queued work for explicit recovery'
     : `real CLM preserves ${mode} state, canonical history and revision on reopen`;
   test(name, { timeout: 90000 }, async () => {
+    const evaluation = await usesPublicProtocol();
     const errors: unknown[] = [];
     const requests: any[] = [];
     let forkRequest = false;
@@ -146,12 +148,20 @@ for (const mode of ['plan', 'goal', 'active-goal', 'fallback', 'cancel']) {
           queue.delivered(owner, event.message.content, event.message.timestamp);
         queue.runtimeEvent(owner, event);
       }
+      if (evaluation && event.type === 'extension_ui_request' && event.method === 'confirm') {
+        const tool = mode === 'active-goal' ? 'update_goal'
+          : mode === 'plan' ? [undefined, 'write_file', 'exit_plan_mode'][planStage] : undefined;
+        const confirmed = Boolean(tool && event.title?.startsWith(`Approve ${tool} [`));
+        if (!confirmed) errors.push(`Unexpected permission request at ${mode}:${planStage}: ${/^Approve (\w+)/.exec(event.title)?.[1]}`);
+        pool.respondToRequest(pool.require(event.runtimeId), { id: event.id, confirmed });
+      }
       if (event.type === 'extension_ui_request' && event.method === 'select' && event.title?.startsWith('Desktop Plan review')) {
         assert.match(event.title, /protocol magic d371/);
         pool.respondToRequest(pool.require(event.runtimeId), { id: event.id, value: 'Approve plan' });
       }
     }, undefined, {
-      launch: () => ({ env: {}, args: ['--desktop-plan-review', '--plan-review-surface'] }),
+      // Keep the fixed context budget independent of AGENTS.md above the temporary workspace.
+      launch: () => ({ env: {}, args: ['--desktop-plan-review', '--plan-review-surface', '--no-context-files'] }),
     });
     const node = resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node');
     const step = resolve('runtime/step/dist/bundle/step.js');

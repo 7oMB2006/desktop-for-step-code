@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
+import { cp, link, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { CapabilityService } from '../electron/capability-service';
 import { LocalPluginWatch } from '../electron/local-plugin-watch';
 import { isolatedEnvironment } from '../electron/runtime';
 import { removeLinkEntry } from './fixtures/artifact-cleanup';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 import type { CapabilityMutation } from '../src/capabilities';
 
 const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
@@ -50,8 +51,10 @@ async function marketplace(folder: string, options: { id?: string; link?: boolea
 
 test('explicit initialization materializes the built-in market; catalog reads never initialize storage', async t => {
   const { root, service } = await fixture(t);
+  const before = await readdir(root);
   const empty = await service.catalog();
   assert.deepEqual(empty.marketplaces, []);
+  assert.deepEqual(await readdir(root), before);
   await assert.rejects(readFile(join(root, 'config.toml')), { code: 'ENOENT' });
   await service.initialize();
   await assert.rejects(readFile(join(root, 'config.toml')), { code: 'ENOENT' });
@@ -71,10 +74,10 @@ test('only a unique runtime-preinstalled StepPage copy is identified for setup w
   await service.initialize();
   const entry = async () => (await service.catalog()).available.find(plugin => plugin.name === 'steppage')!;
   const original = await entry();
-  const manifest = await readFile(join(root, 'marketplaces', original.marketplace, 'steppage', 'step.plugin.json'));
+  const source = join(root, 'marketplaces', original.marketplace, 'steppage');
+  const manifest = await readFile(join(source, 'step.plugin.json'));
   const plugin = join(root, 'plugins', 'steppage');
-  await mkdir(plugin, { recursive: true });
-  await writeFile(join(plugin, 'step.plugin.json'), manifest);
+  await cp(source, plugin, { recursive: true });
   assert.equal((await entry()).runtimePreinstalled, undefined, 'Matching files alone do not prove preinstallation');
   await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
   const preinstalled = await entry();
@@ -84,6 +87,28 @@ test('only a unique runtime-preinstalled StepPage copy is identified for setup w
   assert.equal(preinstalled.installedId, undefined);
   assert.equal((await service.catalog()).available.find(item => item.name === 'playwright')?.runtimePreinstalled, undefined);
   await assert.rejects(service.mutate({ action: 'plugin-install', name: preinstalled.name, marketplace: preinstalled.marketplace }));
+
+  if (await usesPublicProtocol(runtime)) {
+    const skill = join(plugin, 'skills', 'steppage-site', 'SKILL.md');
+    const bytes = await readFile(skill);
+    await writeFile(skill, 'Changed skill');
+    assert.equal((await entry()).runtimePreinstalled, undefined, 'The manifest and markers cannot vouch for a changed skill');
+    await writeFile(skill, bytes);
+    const marker = join(plugin, '.stepcode-builtin.json');
+    const metadata = await readFile(marker);
+    await writeFile(marker, '{}');
+    assert.equal((await entry()).runtimePreinstalled, undefined, 'The refresh marker is part of the reviewed bytes');
+    await writeFile(marker, metadata);
+    assert.equal((await entry()).runtimePreinstalled, true);
+
+    const config = join(root, 'config.toml');
+    const disabled = '[plugins.steppage]\nenabled = false\n';
+    assert.ok((await service.catalog()).skills.some(item => item.name === 'steppage-site'));
+    await writeFile(config, disabled);
+    assert.ok(!(await service.catalog()).skills.some(item => item.name === 'steppage-site'));
+    assert.equal(await readFile(config, 'utf8'), disabled);
+    await rm(config);
+  }
 
   await writeFile(join(plugin, 'step.plugin.json'), JSON.stringify({ ...JSON.parse(manifest.toString('utf8')), description: 'Modified copy' }));
   assert.equal((await entry()).runtimePreinstalled, undefined, 'A changed copy is still a conflict');
@@ -206,7 +231,8 @@ test('built-in plugin placeholders use Step branding, not a third-party matching
   await service.initialize();
   const entry = (await service.catalog()).available.find(plugin => plugin.name === 'playwright')!;
   assert.deepEqual(entry.icon, { kind: 'step' });
-  await service.mutate({ action: 'plugin-install', name: entry.name, marketplace: entry.marketplace });
+  assert.ok(entry.package?.ref);
+  await service.mutate({ action: 'plugin-install', name: entry.name, marketplace: entry.marketplace, ref: entry.package.ref });
   assert.deepEqual((await service.catalog()).plugins[0].icon, { kind: 'step' });
   const path = join(root, 'plugins', 'playwright', 'step.plugin.json');
   const manifest = JSON.parse(await readFile(path, 'utf8'));

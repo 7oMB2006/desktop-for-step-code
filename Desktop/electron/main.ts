@@ -3,7 +3,7 @@ import { WorkspaceDirectoryError } from '../src/workspace-directory-error';
 import { statusAccount } from './status-account';
 import { statusBuild } from './session-status';
 import { defaultFeedbackPath, feedbackDirectory, FeedbackPreview, feedbackReport, feedbackTurnKeys, listFeedbackTurns, prepareFeedbackDirectory } from './feedback-export';
-import { bundledStepCode } from './app-build-info';
+import { bundledStepCode, isDedicatedRuntimeCandidate, isWindowsRuntimeRelease } from './app-build-info';
 import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification, safeStorage } from 'electron';
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,7 +60,7 @@ import { composerKey, type ComposerOwner, type WindowPresentation } from '../src
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
-import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
+import { modelServicesSettings, routingEditorSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
   type DecisionOutcome } from './model-services';
 import { ReplyCache } from './reply-cache';
 import { textBindingChanges, textChoices } from './plugin-text-resources';
@@ -120,6 +120,9 @@ import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
 import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
+import { SshWorkspaceClient, stepLoginUrl } from './ssh-client';
+import { uploadSshAttachments } from './ssh-attachments';
+import { readSshCandidates } from './ssh-hosts';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
 import { CapabilityService } from './capability-service';
@@ -132,6 +135,7 @@ import { diagnoseCapabilityMutation, type CapabilityPhaseMarker } from './capabi
 import { capabilityFailureCode, capabilityFailureDetails } from './capability-failure.mjs';
 import { UsageEstimates } from './usage-estimates';
 import { providerInfos, providerModelNames, runtimeAuth, mergeRuntimeAuth, saveProviderAuth, deleteProviderAuth, projectProviders, discoverProviderModels, keylessEnvironment } from './custom-providers';
+import { activeWorkerSources } from './worker-routes';
 import { SubagentRoleStore } from './subagent-role-store';
 import { DesktopNetwork, validateNetwork } from './network';
 import { ModelCatalog } from './model-catalog';
@@ -178,6 +182,7 @@ import { readWorkflowCatalog } from './workflow-catalog';
 import { workflowsFromMessages, workflowIsActive } from '../src/workflow-state';
 import { TerminalSessions } from './terminal-sessions';
 import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
+import { sshBrowserKey } from '../src/ssh-workspace';
 import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
 import { FrontendFailure, PluginFrontendBroker, type FrontendBinding } from './plugin-frontend-broker';
 import { PluginFrontendIpc, type FrontendAttachment } from './plugin-frontend-ipc';
@@ -246,6 +251,7 @@ const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : re
 const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
 const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const taskPreview = packageMetadata.dfscTaskPreview === true;
+const sshPreview = packageMetadata.dfscSshPreview === true;
 const refuseResidentPackage = (message: string): never => {
   process.stderr.write(`${message}\n`);
   process.exit(1);
@@ -286,6 +292,53 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+const evaluationHash = packageMetadata.dfscRuntimeEvaluation;
+declare const DFSC_WINDOWS_RELEASE_BASELINE: string;
+declare const DFSC_WINDOWS_SOURCE_PROOF: { baseline: string; manifestSha256: string; entrySha256: string; devUrl?: string };
+const dedicatedCandidate = packageMetadata.dfscRuntimeCandidate !== undefined;
+const sourceRelease = !app.isPackaged && typeof DFSC_WINDOWS_SOURCE_PROOF !== 'undefined';
+const releaseBound = sourceRelease || packageMetadata.dfscRuntimeRelease !== undefined;
+const runtimeProof = sourceRelease ? DFSC_WINDOWS_SOURCE_PROOF
+  : releaseBound ? packageMetadata.dfscRuntimeRelease : packageMetadata.dfscRuntimeCandidate;
+const releaseRehearsal = releaseBound && runtimeProof?.rehearsal === true;
+const developmentSource = sourceRelease && DFSC_WINDOWS_SOURCE_PROOF.devUrl !== undefined;
+if (sourceRelease && (releaseRehearsal || (developmentSource
+  ? acceptanceMode !== 'gui' || process.env.DESKTOP_TEST_USER_DATA !== undefined
+    || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(DFSC_WINDOWS_SOURCE_PROOF.devUrl!)
+    || process.env.DESKTOP_DEV_URL !== DFSC_WINDOWS_SOURCE_PROOF.devUrl
+  : process.env.DESKTOP_DEV_URL !== undefined || !backgroundAcceptance && acceptanceMode !== 'isolated-ci')))
+  refuseResidentPackage('Source runtime release requires the matching development server or isolated Windows acceptance');
+// The older public-image carrier uses patchedTree and its own preview metadata.
+if (evaluationHash === undefined && !dedicatedCandidate && !releaseBound && (runtimeSetup.manifest?.tree !== undefined
+    || runtimeSetup.manifest?.evaluationOnly === true && !runtimeSetup.manifest.patchedTree && !taskPreview))
+  refuseResidentPackage('Runtime evaluation is missing its package binding');
+if (releaseBound || dedicatedCandidate || runtimeSetup.manifest?.runtimeCandidate !== undefined
+    || runtimeSetup.manifest?.runtimeRelease !== undefined || runtimeSetup.manifest?.releaseRehearsal !== undefined) {
+  const staged = runtimeSetup.manifest;
+  // Packaging a rehearsal cannot promote it: the installed route also requires a matching build-time default.
+  const admitted = releaseBound
+    ? !dedicatedCandidate && isWindowsRuntimeRelease(staged) && runtimeProof?.baseline === staged.runtimeRelease
+      && (releaseRehearsal ? backgroundAcceptance && staged.releaseRehearsal === true
+        : runtimeProof.rehearsal === undefined && staged.releaseRehearsal === undefined
+          && typeof DFSC_WINDOWS_RELEASE_BASELINE !== 'undefined' && DFSC_WINDOWS_RELEASE_BASELINE === staged.runtimeRelease)
+    : backgroundAcceptance && isDedicatedRuntimeCandidate(staged);
+  if (!admitted || process.platform !== 'win32' || process.arch !== 'x64'
+      || packagedResidentPreview || taskPreview || (residentPatch && !releaseBound) || process.env.DFSC_RESIDENT_EXECUTOR === '1'
+      || evaluationHash !== undefined || packageMetadata.dfscResidentCandidate !== undefined
+      || staged.platform !== 'win32' || staged.arch !== 'x64'
+      || !runtimeProof || runtimeProof.manifestSha256 !== runtimeSetup.sha256 || staged.entry !== 'step/dist/bundle/step.js'
+      || !matchesResidentAsset(join(runtimeRoot, staged.entry), runtimeProof.entrySha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'node/node.exe'), staged.nodeSha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'windows-resident-job.exe'), staged.windowsResidentJobSha256)
+      || !matchesResidentAsset(join(runtimeRoot, 'windows-task-resources.exe'), staged.taskResourceHelperSha256))
+    refuseResidentPackage(releaseBound ? 'Runtime release requires its matching Windows package'
+      : 'Runtime candidate requires its matching dedicated Windows background package');
+}
+if (evaluationHash !== undefined && (!backgroundAcceptance || !packagedResidentPreview || taskPreview
+    || process.platform !== 'win32' || process.arch !== 'x64' || !residentPatch
+    || packageMetadata.dfscResidentCandidate !== undefined || runtimeSetup.manifest?.evaluationOnly !== true
+    || evaluationHash !== runtimeSetup.sha256))
+  refuseResidentPackage('Runtime evaluation requires its matching isolated Windows background package');
 let moveRecoveryBlocked = false;
 if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
     || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
@@ -310,12 +363,17 @@ const residentDaily = (() => {
     return Boolean(proof);
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
-const residentPreview = !residentDaily && (packagedResidentPreview || residentPatch);
+const shippingResident = releaseBound && !releaseRehearsal && residentPatch;
+const residentConfigurable = residentDaily || shippingResident;
+const residentPreview = !residentConfigurable && !releaseBound && (packagedResidentPreview || residentPatch);
 const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
 if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
-const isolatedPreview = residentPreview || residentRequested;
+if (sshPreview && (process.platform !== 'win32' || residentDaily || residentPreview || residentRequested))
+  refuseResidentPackage('The SSH preview requires a non-resident Windows runtime');
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
+const isolatedPreview = residentPreview || residentRequested || sshPreview || dedicatedCandidate || releaseRehearsal || sourceRelease
+  || releaseBound && requestedProfile !== undefined;
 const workerEndpoint = process.platform === 'win32' ? process.env.DFSC_WORKER_BACKGROUND : undefined;
 delete process.env.DFSC_WORKER_BACKGROUND;
 let workerOnly = workerEndpoint !== undefined;
@@ -326,17 +384,19 @@ const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    const automatic = taskPreview && requestedProfile === undefined;
-    const profile = automatic ? join(app.getPath('appData'), 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+    const automatic = (taskPreview || developmentSource || sshPreview) && requestedProfile === undefined;
+    const profile = automatic ? join(app.getPath('appData'),
+      sshPreview ? 'DFSC SSH Preview Data' : developmentSource ? 'DFSC Windows Development Data' : 'DFSC Runtime Tasks Preview Data') : requestedProfile;
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
     return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
-    ]);
+    ], { allowParentAlias: releaseBound && !releaseRehearsal && !developmentSource });
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
+  : sshPreview ? 'community.stepcode.desktop.ssh-preview'
   : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
@@ -358,6 +418,14 @@ const conversationTiming = new ConversationTiming(join(app.getPath('userData'), 
 const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model-changes'),
   worker => publishModelSelection(worker), error => { void crashLog.record('model-changes', error); });
 let window: BrowserWindow;
+let sshBrowserOwner: string | undefined;
+const sshWorkspace = new SshWorkspaceClient(join(app.getPath('userData'), 'ssh-workspace'), (id, reason) => {
+  if (sshBrowserOwner?.startsWith(`ssh:${id}:`)) sshBrowserOwner = undefined;
+  browser?.discardSsh(id);
+  browser?.sync();
+  if (window && !window.isDestroyed() && !window.webContents.isCrashed())
+    window.webContents.send('desktop-ssh:disconnected', id, reason);
+});
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
 let nativeBrowser: { owner: string; view: string } | undefined;
@@ -382,6 +450,7 @@ const fileAssociationScript = () => join(app.isPackaged ? join(process.resources
 let preferences: Preferences = { theme: 'system', language: 'zh', workspaces: [], autoGenerateSessionTitles: true };
 let hookWorkspaceGenerations: HookWorkspaceGenerations = new Map();
 // Provider requests share Chromium's selected proxy/PAC policy.
+const workerSources = activeWorkerSources();
 const providerFetch = (url: string, options: RequestInit) => net.fetch(url, options);
 const modelCatalog = new ModelCatalog(providerFetch);
 const network = new DesktopNetwork({
@@ -409,7 +478,7 @@ const deviceStorage = new DeviceStorage({
   runtimeRoot,
   browserCache: profile => session.fromPartition(partitions[profile]),
 });
-const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
+const installer = new UpdateInstaller(updateVersion, !isolatedPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
   () => process.platform === 'darwin' ? new MacUpdateDriver(updateRoot, { resources: process.resourcesPath, target: macAppTarget(),
@@ -552,7 +621,8 @@ const undoStore = new TurnUndoStore(join(app.getPath('userData'), 'turn-undo'));
 // in-flight work is aggregated per worker so `turnUndo` waits for the WHOLE batch.
 const undoCaptures = new Map<string, Promise<void>>();
 const attachedFiles = new Map<string, string>();
-async function importAttachment(path: string) {
+const sshAttachedFiles = new Map<string, { path: string; scope: string }>();
+async function importAttachment(path: string, sshScope?: string) {
   const canonical = await realpath(path);
   const info = await stat(canonical);
   if (!info.isFile()) throw new Error('Only regular files can be attached');
@@ -566,16 +636,21 @@ async function importAttachment(path: string) {
     if (!mimeType) throw new Error('Unsupported image');
     return { kind: 'image' as const, name: basename(canonical), content: { type: 'image', mimeType, data: bytes.toString('base64') } };
   }
-  if (attachedFiles.size >= 100) attachedFiles.delete(attachedFiles.keys().next().value!);
   const id = randomUUID();
-  attachedFiles.set(id, canonical);
+  if (sshScope) {
+    if (sshAttachedFiles.size >= 100) sshAttachedFiles.delete(sshAttachedFiles.keys().next().value!);
+    sshAttachedFiles.set(id, { path: canonical, scope: sshScope });
+  } else {
+    if (attachedFiles.size >= 100) attachedFiles.delete(attachedFiles.keys().next().value!);
+    attachedFiles.set(id, canonical);
+  }
   return { kind: 'file' as const, id, name: basename(canonical), size: info.size };
 }
-async function importSelectedAttachments(paths: string[]) {
+async function importSelectedAttachments(paths: string[], sshScope?: string) {
   const items: Awaited<ReturnType<typeof importAttachment>>[] = [];
   const images: { data: string }[] = [];
   for (const path of paths) {
-    const item = await importAttachment(path);
+    const item = await importAttachment(path, sshScope);
     if (item.kind === 'image') {
       images.push(item.content);
       if (imageBatchTooLarge(images)) throw new Error('Total image size exceeds 20 MiB');
@@ -588,6 +663,11 @@ const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const predictedTurns = new ReplyPredictions(new ReplyCache(join(app.getPath('userData'), 'reply-predictions.enc'), safeStorage));
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
+const windowsJobVerifier = releaseBound || dedicatedCandidate ? () => {
+  const path = join(runtimeRoot, 'windows-hook-job.exe');
+  if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('capability:release-unconfirmed');
+  return path;
+} : undefined;
 const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
   'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
 if (residentRequested && (!residentPreview || !matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256)))
@@ -1354,8 +1434,9 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // Deliver the authoritative message before publishing the newer queue revision.
   if (consumed) pendingMessages.publish(queueWorker!);
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
-}, residentDaily || residentRequested ? receive => residentRuntime?.create(receive)
-  ?? new RpcProcess(receive, 256 * 1024 * 1024, true) : undefined, {
+}, residentConfigurable || residentRequested ? receive => residentRuntime?.create(receive)
+  ?? new RpcProcess(receive, 256 * 1024 * 1024, true, windowsJobVerifier) : undefined, {
+  windowsJobVerifier,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
@@ -1486,8 +1567,11 @@ const notifications = new DesktopNotifications({
   workers: () => runtimes.workers,
   foreground: isForegroundSession,
   create: options => {
-    // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
-    if (backgroundAcceptance || isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
+    // Probing Windows toasts registers shell state. Only hosted source CI exercises
+    // it from an isolated profile, using the isolated shell identity above.
+    const hostedSourceAcceptance = sourceRelease && acceptanceMode === 'isolated-ci';
+    if (backgroundAcceptance || (isolatedWindowsShell && !hostedSourceAcceptance) || residentDaily
+      || !Notification.isSupported()) return undefined;
     return new Notification(process.platform === 'win32' ? options : {
       ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
     });
@@ -2344,6 +2428,7 @@ const webRemote = new WebRemoteServer({
       const current = () => webAvailable() && webWorker(id, cwd) === worker && worker.rpc === rpc
         && !worker.mobileProposal && !worker.remoteAttached && !externallyOwned(worker);
       const canStop = () => current() && worker.runActive && worker.webTurn && !worker.stopping
+        && !hasBackgroundWork(worker) && ![...worker.pendingUI.values()].some(request => request.method === 'editor')
         && !worker.queued && !worker.mutating && !worker.state?.isCompacting && !worker.state?.pendingMessageCount
         && worker.launch?.goal?.status !== 'active' && !worker.launch?.ultracode && !worker.launch?.ultracodeTurn
         && !['pending', 'reviewing'].includes(worker.launch?.review?.status ?? '');
@@ -2521,6 +2606,11 @@ function workerDirectoryEligible(path: string) {
   const privateRoot = resolve(app.getPath('userData')).toLowerCase() + '\\';
   return root.length > 4 && !privateRoot.startsWith(root) && !root.startsWith(privateRoot);
 }
+function workerFixtureAccount() {
+  const port = process.env.DESKTOP_TEST_WORKER_PORT;
+  if (!testUserData || app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
+  return { id: 'fixture', channel: 'fixture' as const, endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
+}
 const workerHost = new WorkerHost({
   instructions: worker => instructionModules.resolve({ worker }),
   files: ids => Promise.all(ids.map(async id => {
@@ -2598,6 +2688,7 @@ const workerHost = new WorkerHost({
   converted: () => emit({ type: 'desktop_sessions_changed' }),
   labelAllowed: id => allSessionLabels(preferences.sessionLabels ?? EMPTY_SESSION_LABELS).some(label => label.id === id),
   root: workerRoot, runtime: runtimeRoot,
+  packagedResources: app.isPackaged ? process.resourcesPath : undefined,
   keyHelper: join(app.isPackaged ? join(process.resourcesPath, 'workers') : __dirname, 'windows-worker-key.exe'),
   projects: () => preferences.workspaces,
   available: () => process.platform === 'win32' && safeStorage.isEncryptionAvailable()
@@ -2612,14 +2703,22 @@ const workerHost = new WorkerHost({
   decrypt: value => safeStorage.decryptString(value),
   account: () => {
     if (officialAccountChanging || quitting || quitPending || updateInstalling || providerApplyFailed) return;
-    if (testUserData) {
-      const port = process.env.DESKTOP_TEST_WORKER_PORT;
-      if (app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
-      return { id: 'fixture', channel: 'fixture', endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
-    }
+    if (testUserData) return workerFixtureAccount();
     const active = pluginHostAccount(appliedAuthData), saved = pluginHostAccount(authData);
     if (!active || active.binding.id !== saved?.binding.id || active.account.channel !== saved.account.channel) return;
     return { id: active.binding.id, channel: active.account.channel, endpoint: active.account.endpoint, key: active.account.key };
+  },
+  sources: secret => {
+    if (providerApplyFailed || officialAccountChanging) return [];
+    if (testUserData) {
+      const account = workerFixtureAccount();
+      const id = 'a'.repeat(64);
+      return account ? [{ route: { id, model: 'fixture-chat', provider: 'Local fixture', efforts: ['high'] },
+        account: { ...account, id }, mapping: { high: 'high' } },
+        { route: { id: 'b'.repeat(64), model: 'fixture-alternative', provider: 'Local fixture', efforts: [] },
+          account: { ...account, id: 'b'.repeat(64) }, mapping: {} }] : [];
+    }
+    return workerSources(authData, appliedAuthData, secret);
   },
   request: providerFetch,
 });
@@ -4114,7 +4213,7 @@ function currentRoutingModels() {
 async function readRoutingSettings() {
   const account = pluginHostAccount(authData)?.binding.id;
   if (!account || officialAccountChanging || account !== pluginHostAccount(appliedAuthData)?.binding.id)
-    return modelServicesSettings(authData);
+    return routingEditorSettings(authData);
   let models = sessionDraft?.models ?? runtimes.active?.models ?? [];
   if (!models.some(m => m.provider === 'step' && !m.catalogFallback)) {
     try {
@@ -4126,7 +4225,7 @@ async function readRoutingSettings() {
     throw new Error('model-services:stale');
   const step = models.filter(m => m.provider === 'step' && !m.catalogFallback);
   if (step.length) routingCatalog = { account, models: step };
-  return modelServicesSettings(authData, currentRoutingModels());
+  return routingEditorSettings(authData, currentRoutingModels());
 }
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
   { hookAdminCurrent = () => true, taskCurrent = () => false, configuringTask, cold }: {
@@ -6584,7 +6683,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         pluginHosts.invalidateTextBindings(changes.lost);
       }
       emit({ type: 'desktop_suggestions', flags: suggestionFlags(appliedAuthData) });
-      return modelServicesSettings(authData, currentRoutingModels());
+      return routingEditorSettings(authData, currentRoutingModels());
     }
     case 'saveWebSearch': {
       if (transition || undoBusy || quitting || quitPending || updateInstalling) throw new Error('web-search:busy');
@@ -7566,6 +7665,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
 app.on('will-quit', () => {
   // Schedule a relaunch only after the existing shutdown flow has succeeded.
   if (restartAfterStartupQuit) { restartAfterStartupQuit = false; app.relaunch(); }
+  sshWorkspace.detachAll();
   notifications.dispose(); startupWindow?.destroy(); tray?.dispose(); tray = undefined;
   localPages.dispose(); updates.dispose(); installer.dispose();
 });
@@ -7698,11 +7798,14 @@ else app.whenReady().then(async () => {
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
   // Detect older profiles before startup creates runtime configuration or preferences.
   startupCheckpoint('profile');
-  if (residentDaily) {
+  if (residentConfigurable) {
+    if (shippingResident && !matchesResidentAsset(residentJobVerifier, DFSC_NATIVE_JOB_HASH))
+      refuseResidentPackage('Missing verified Windows runtime Job verifier');
     runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
       matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
     if (runtimeExecution.snapshot().active === 'resident')
-      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp);
+      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp,
+        windowsJobVerifier, shippingResident);
   }
   await firstRun.initialize();
   startupCheckpoint('storage');
@@ -7781,11 +7884,11 @@ else app.whenReady().then(async () => {
   const themeMaterial = () => resolveThemeMaterial(themePacks.packs, preferences.theme);
   startupWindow?.setAppearance({ material: themeMaterial(), motion: preferences.themeMotion !== false });
   preferences.updateChannel = preferences.updateChannel === 'stable' ? 'stable' : 'preview';
-  preferences.autoCheckUpdates = preferences.autoCheckUpdates !== false;
+  preferences.autoCheckUpdates = !sshPreview && preferences.autoCheckUpdates !== false;
   updates.setChannel(preferences.updateChannel);
   const defaultRuntimeConfig = 'permissionPreset = "ask"\n[telemetry]\nenabled = false\n';
   // Allow the first verification turn to use the resident path with Ask unchanged.
-  const verificationMcp = residentPreview ? '[mcp_servers.steppage__steppage]\nenabled = false\n' : '';
+  const verificationMcp = residentPreview || sshPreview ? '[mcp_servers.steppage__steppage]\nenabled = false\n' : '';
   try { await writeFile(join(dataRoot, 'config.toml'), defaultRuntimeConfig + verificationMcp, { flag: 'wx' }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   startupCheckpoint('admin');
@@ -7805,12 +7908,17 @@ else app.whenReady().then(async () => {
     const desktopBundle = (await stepPage.snapshot()).installed;
     const rejectedBundlePath = !desktopBundle && existsSync(stepPage.bundlePath) ? stepPage.bundlePath : undefined;
     const steppageBundle = process.env.DESKTOP_STEPPAGE_BUNDLE?.trim()
-      || (residentPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
+      || (isolatedPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
         ? stepPage.bundlePath : join(homedir(), '.steppage-mcp', 'bin', 'steppage-mcp.mjs'));
     await admin.request('reconcile_steppage', { bundlePath: steppageBundle, rejectedBundlePath,
       ...(steppageBundle === stepPage.bundlePath ? { homePath: stepPage.homePath } : {}) });
   } catch {
     // Registration failure must not prevent launching the rest of Desktop.
+  }
+  if (shippingResident && runtimeExecution?.snapshot().active === 'resident'
+    && !existsSync(join(dataRoot, 'plugins/.stepcode-preinstalled'))) {
+    // Provision embedded plugins outside the Resident host before it owns a lane.
+    await admin.request('prepare_resident_plugins', {}, 15000).catch(error => crashLog.record('resident-plugin-preparation', error));
   }
   startupCheckpoint('workspace-shell');
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
@@ -7954,8 +8062,11 @@ else app.whenReady().then(async () => {
   crashLog.setPhase('window created');
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
-  }, () => preferences.language, () => nativeBrowser?.owner ?? browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
-  window.webContents.on('did-start-loading', leaveNativeBrowser);
+  }, () => preferences.language, () => sshBrowserOwner ?? nativeBrowser?.owner ?? browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
+  window.webContents.on('did-start-loading', () => {
+    sshBrowserOwner = undefined;
+    leaveNativeBrowser();
+  });
   pluginSidebar = new PluginSidebarDock(window, () => browserOwner(sessionDraft, runtimes.active), snapshot => {
     if (!window.isDestroyed()) window.webContents.send('plugin-sidebar-changed', snapshot);
   }, backgroundAcceptance);
@@ -7982,6 +8093,78 @@ else app.whenReady().then(async () => {
   window.on('hide', () => speech.cancel());
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
+  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) {
+      sshWorkspace.detachAll();
+      filePreviewZoomFocus = false;
+    }
+  });
+  window.webContents.on('render-process-gone', () => sshWorkspace.detachAll());
+  window.once('closed', () => sshWorkspace.detachAll());
+  ipcMain.handle('desktop-ssh', async (event, method, ...args) => {
+    if (window.isDestroyed() || event.sender !== window.webContents || !event.senderFrame
+      || event.senderFrame !== window.webContents.mainFrame) throw new Error('Untrusted sender');
+    if (quitting || quitPending || updateInstalling) throw new Error('SSH_CLIENT_BUSY');
+    switch (method) {
+      case 'hosts': return sshWorkspace.hosts();
+      case 'candidates': return readSshCandidates(requestedProfile ? testUserData : undefined);
+      case 'deployment': return sshWorkspace.deployment(args[0]);
+      case 'install': return sshWorkspace.install(args[0], args[1], args[2], args[3]);
+      case 'chooseIdentity': {
+        const result = await dialog.showOpenDialog(window, { title: preferences.language === 'zh' ? '选择 SSH 私钥文件' : 'Select SSH identity file', properties: ['openFile'] });
+        return result.canceled ? null : result.filePaths[0] ?? null;
+      }
+      case 'inspectHost': return sshWorkspace.inspectHost(args[0]);
+      case 'testHost': return sshWorkspace.testHost(args[0], args[1]);
+      case 'saveHost': return sshWorkspace.saveHost(args[0], args[1], args[2]);
+      case 'removeHost': return sshWorkspace.removeHost(args[0]);
+      case 'connect': return sshWorkspace.connect(args[0], args[1] === true);
+      case 'disconnect': return sshWorkspace.disconnect(args[0]);
+      case 'loginStep': {
+        const [id, request] = args;
+        try {
+          const { flowId } = await sshWorkspace.call(id, 'models.login', request);
+          await shell.openExternal(stepLoginUrl(request.region, flowId));
+        } catch {
+          await sshWorkspace.call(id, 'models.cancel', { epoch: request?.epoch, actionId: request?.actionId }).catch(() => {});
+          throw new Error('SSH_LOGIN_FAILED');
+        }
+        return;
+      }
+      case 'chooseAttachments': {
+        const scope = sshWorkspace.attachmentScope(args[0], args[1]);
+        const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'] });
+        if (result.canceled) return [];
+        if (result.filePaths.length > MAX_ATTACHMENTS) throw new Error('Maximum 10 attachments');
+        return importSelectedAttachments(result.filePaths, scope);
+      }
+      case 'importFile': return importAttachment(text(args[2], 4096), sshWorkspace.attachmentScope(args[0], args[1]));
+      case 'upload': {
+        const scope = sshWorkspace.attachmentScope(args[0], args[1]);
+        const files = new Map<string, string>();
+        for (const [id, file] of sshAttachedFiles) if (file.scope === scope) files.set(id, file.path);
+        return uploadSshAttachments(sshWorkspace, args[0], args[1], args[2], files);
+      }
+      case 'call':
+        if (args[1] === 'models.login' || args[1] === 'attachment.write') throw new Error('SSH_INVALID_REQUEST');
+        return sshWorkspace.call(args[0], args[1], args[2]);
+      case 'forwards': return sshWorkspace.forwards(args[0]);
+      case 'forward': return sshWorkspace.forward(args[0], args[1]);
+      case 'unforward':
+        browser?.discardSsh(args[0], new URL(sshWorkspace.previewUrl(args[0], args[1])).origin);
+        return sshWorkspace.unforward(args[0], args[1]);
+      case 'browserScope':
+        if (args[0] !== undefined) sshWorkspace.forwards(args[0]);
+        sshBrowserOwner = args[0] === undefined ? undefined : sshBrowserKey(args[0], text(args[1], 1024));
+        browser?.sync();
+        return;
+      case 'previewInPanel':
+        browser!.openPreview(sshBrowserKey(args[0], text(args[1], 1024)), sshWorkspace.previewUrl(args[0], args[2]));
+        return;
+      case 'openPreview': return shell.openExternal(sshWorkspace.previewUrl(args[0], args[1]));
+      default: throw new Error('SSH_INVALID_REQUEST');
+    }
+  });
   const filePreviewSender = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
     !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
   ipcMain.handle('desktop:file-preview-drop', async (event, paths: unknown) => {
@@ -8488,7 +8671,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !residentPreview && !residentDaily) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !isolatedPreview && !residentDaily) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();

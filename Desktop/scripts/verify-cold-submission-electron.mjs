@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { closeFixtureInputHelper } from './close-fixture-input-helper.mjs';
-import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { isSessionFixtureReminder, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 
 const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
@@ -35,6 +35,8 @@ const targetProvider = 'desktop-custom-11111111-1111-4111-8111-111111111111';
 const unnamedProvider = 'desktop-custom-22222222-2222-4222-8222-222222222222';
 const otherProvider = 'desktop-custom-33333333-3333-4333-8333-333333333333';
 let app, phase = 'setup', failure, finalState;
+const messageText = ({ content }) => typeof content === 'string' ? content
+  : (content ?? []).filter(block => block.type === 'text' || block.type === 'input_text').map(block => block.text).join('\n');
 const server = createServer(async (req, res) => {
   try {
     const responses = req.url === '/v1/responses';
@@ -44,8 +46,8 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     const messages = responses ? body.input : body.messages;
-    const contents = JSON.stringify(messages.findLast(message => message.role === 'user')?.content);
-    const token = contents?.match(/TOKEN-[A-Z-]+/)?.[0];
+    const prompt = messages.findLast(message => message.role === 'user' && !isSessionFixtureReminder(messageText(message)));
+    const token = prompt && /^TOKEN-[A-Z-]+$/u.exec(messageText(prompt))?.[0];
     assert.ok(token, 'Fixture received an unrecognized prompt');
     requests.push({ token, path: req.url, time: Date.now(), model: body.model, effort: responses ? body.reasoning?.effort : body.reasoning_effort,
       history: ['A', 'B', 'C', 'D', 'E'].filter(id => JSON.stringify(messages).includes(`history-${id}`)) });

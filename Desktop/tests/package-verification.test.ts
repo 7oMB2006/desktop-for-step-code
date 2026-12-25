@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import test from 'node:test';
 import { acceptanceContract } from '../electron/acceptance-mode.mjs';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
-import { defaultRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
+import { windowsDefaultRuntimeBaseline, rollbackRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
 
 const copiedHelpers = ['admin.mjs', 'windows-runtime-job.ps1', 'capability-admin.mjs', 'capability-failure.mjs',
   'marketplace-refresh.mjs', 'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
@@ -45,8 +45,12 @@ async function fixture(action: (value: Fixture) => Promise<void>,
   try {
     const script = join(desktop, 'scripts/package-verification.mjs');
     for (const path of ['scripts/package-verification.mjs', 'scripts/runtime-baseline.mjs',
-      'scripts/verification-artifacts.mjs', 'electron/acceptance-mode.mjs']) {
-      await file(join(desktop, path), await readFile(new URL(`../${path}`, import.meta.url)));
+      'scripts/verification-artifacts.mjs', 'scripts/release-runtime.mjs', 'scripts/test-profile.mjs', 'electron/acceptance-mode.mjs']) {
+      const bytes = await readFile(new URL(`../${path}`, import.meta.url));
+      // The tiny stock and Resident fixtures implement the v018 layout, not the layered release.
+      await file(join(desktop, path), path === 'scripts/runtime-baseline.mjs'
+        ? bytes.toString().replace(`windowsDefaultRuntimeBaseline = '${windowsDefaultRuntimeBaseline}'`, `windowsDefaultRuntimeBaseline = '${rollbackRuntimeBaseline}'`)
+        : bytes);
     }
     for (const path of [runtime, terminal, electron, join(desktop, 'node_modules/electron')])
       await mkdir(path, { recursive: true });
@@ -61,7 +65,7 @@ async function fixture(action: (value: Fixture) => Promise<void>,
     const patchedSources = { 'fixture/source.ts': 'fixture-source-hash' };
     const commit = 'fixture-pinned-commit';
     const patchIds = ['fixture-base'];
-    const basePath = join(repository, 'patches', defaultRuntimeBaseline);
+    const basePath = join(repository, 'patches', rollbackRuntimeBaseline);
     await file(join(basePath, 'manifest.json'), JSON.stringify({ commit, patchedSources, patchIds }));
     const overlaySources = { 'fixture/resident.ts': 'fixture-resident-hash' };
     const entry = 'step/dist/bundle/step.js';
@@ -149,7 +153,7 @@ function invokePackage(value: Fixture, output: string, args: string[] = [], over
     'The fixture must never pass real package input paths to the CLI');
   return spawnSync(process.execPath, [value.script, output, ...args], {
     encoding: 'utf8', timeout: 15000, windowsHide: true,
-    env: { ...process.env, DESKTOP_RUNTIME_BASELINE: defaultRuntimeBaseline, DESKTOP_VERIFY_RUNTIME: undefined, ...overrides },
+    env: { ...process.env, DESKTOP_RUNTIME_BASELINE: rollbackRuntimeBaseline, DESKTOP_VERIFY_RUNTIME: undefined, ...overrides },
   });
 }
 
@@ -183,6 +187,202 @@ for (const name of [...copiedHelpers, ...bundledHelpers, hookJob]) {
     }, { missing: name }));
 }
 
+test('evaluation packaging refuses implicit selection, installer, daily authorization and a changed payload', windowsOnly,
+  () => fixture(async value => {
+    const output = join(value.root, 'verification-output');
+    const env = { DESKTOP_RUNTIME_BASELINE: 'public-ed1d6c0', DESKTOP_VERIFY_RUNTIME: value.runtime };
+    const flags = ['--dir', '--runtime-evaluation'];
+    await rejectedBeforeOutput(value, output, /explicit Windows x64 evaluation/, ['--dir'], env);
+    await rejectedBeforeOutput(value, output, /Select the public runtime/, flags);
+    await rejectedBeforeOutput(value, output, /requires --dir/, ['--runtime-evaluation'], env);
+    await rejectedBeforeOutput(value, output, /without --resident-candidate/, [...flags, '--resident-candidate'], env);
+    if (process.arch !== 'x64') return;
+    const dir = join(dirname(value.desktop), 'patches', env.DESKTOP_RUNTIME_BASELINE);
+    await mkdir(dir, { recursive: true });
+    const patchFile = 'fixture.patch';
+    await writeFile(join(dir, patchFile), 'fixture');
+    const pin = { upstreamCommit: 'fixture-pinned-commit', patchFile, patchSha256: sha256('fixture'),
+      pluginBridge: { patchedTree: 'tree' }, lockfileSha256: sha256('lock'), evaluationPatchIds: ['fixture-base'] };
+    await writeFile(join(dir, 'manifest.json'), JSON.stringify(pin));
+    await writeFile(join(dir, 'sources.json'), JSON.stringify({ patchedSources: { 'fixture/source.ts': 'fixture-source-hash' } }));
+    const path = join(value.runtime, 'manifest.json');
+    const manifest = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...manifest, evaluationOnly: true, upstreamCommits: [], node: 'v24.16.0', tree: 'tree',
+      lockfileSha256: pin.lockfileSha256, patchSha256: { [patchFile]: pin.patchSha256 }, payloadSha256: sha256('wrong') }));
+    await rejectedBeforeOutput(value, output, /Staged evaluation payload changed/, flags, env);
+    await writeFile(join(dir, patchFile), 'changed');
+    await rejectedBeforeOutput(value, output, /Unexpected bytes: fixture.patch/, flags, env);
+  }));
+
+test('dedicated runtime cannot use another package mode or consume unreviewed source inputs', windowsOnly,
+  () => fixture(async value => {
+    const output = join(value.root, 'verification-output');
+    const env = { DESKTOP_RUNTIME_BASELINE: 'v030-candidate', DESKTOP_VERIFY_RUNTIME: value.runtime };
+    const flags = ['--dir', '--runtime-candidate'];
+    await rejectedBeforeOutput(value, output, /explicit Windows x64 candidate/, ['--dir'], env);
+    await rejectedBeforeOutput(value, output, /explicit Windows x64 candidate/, ['--dir', '--runtime-evaluation'], env);
+    await rejectedBeforeOutput(value, output, /Select the dedicated runtime candidate/, flags);
+    for (const args of [['--runtime-candidate'], [...flags, '--resident-candidate'], [...flags, '--runtime-evaluation']])
+      await rejectedBeforeOutput(value, output, /Runtime candidate requires --dir/, args, env);
+    if (process.arch !== 'x64') return;
+    const patches = join(dirname(value.desktop), 'patches');
+    const dir = join(patches, 'public-ed1d6c0');
+    const reviewed = join(patches, env.DESKTOP_RUNTIME_BASELINE);
+    await mkdir(dir);
+    await mkdir(reviewed);
+    const patchIds = ['desktop-background-task-rpc-v1', 'desktop-task-resources-v1', 'desktop-cli-task-jobs-v1'];
+    const pin = JSON.stringify({ upstreamCommit: 'fixture-pinned-commit', pluginBridge: { patchedTree: 'tree' },
+      evaluationPatchIds: [...patchIds, 'desktop-resident-executor-v1'], patchFile: 'test.patch', patchSha256: sha256('patch') });
+    await writeFile(join(dir, 'test.patch'), 'patch');
+    await writeFile(join(dir, 'manifest.json'), pin);
+    await writeFile(join(dir, 'sources.json'), '{}');
+    const approved = { commit: 'fixture-pinned-commit', tree: 'tree', patchIds,
+      sourceManifestSha256: sha256(pin), sourcesSha256: sha256('{}') };
+    const selection = join(reviewed, 'manifest.json');
+    for (const ids of [patchIds.slice(1), [...patchIds, patchIds[0]], [...patchIds, 'desktop-resident-executor-v1']]) {
+      await writeFile(selection, JSON.stringify({ ...approved, patchIds: ids }));
+      await rejectedBeforeOutput(value, output, /Invalid dedicated runtime candidate capabilities/, flags, env);
+    }
+    await writeFile(selection, JSON.stringify(approved));
+    await rejectedBeforeOutput(value, output, /Unexpected runtime candidate status/, flags, env);
+    const path = join(value.runtime, 'manifest.json');
+    const manifest = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...manifest, evaluationOnly: true, runtimeCandidate: env.DESKTOP_RUNTIME_BASELINE }));
+    await rejectedBeforeOutput(value, output, /Unexpected runtime evaluation status/, flags, env);
+    await writeFile(join(dir, 'sources.json'), '{"modified":true}');
+    await rejectedBeforeOutput(value, output, /differ from the reviewed runtime candidate/, flags, env);
+    await writeFile(join(dir, 'sources.json'), '{}');
+    await writeFile(join(dir, 'manifest.json'), pin + '\n');
+    await rejectedBeforeOutput(value, output, /differ from the reviewed runtime candidate/, flags, env);
+  }));
+
+test('v030 staging and rehearsal flags never authorize an installer', windowsOnly,
+  () => fixture(async value => {
+    const output = join(value.root, 'verification-output');
+    const env = { DESKTOP_RUNTIME_BASELINE: 'v030', DESKTOP_VERIFY_RUNTIME: value.runtime };
+    await rejectedBeforeOutput(value, output, /explicit Windows x64 release rehearsal/, [], env);
+    for (const flags of [[], ['--dir', '--runtime-candidate'], ['--dir', '--resident-candidate'], ['--dir', '--runtime-evaluation']])
+      await rejectedBeforeOutput(value, output, /Release rehearsal requires --dir/, ['--rehearse-v030', ...flags], env);
+    const file = join(value.runtime, 'manifest.json');
+    const original = JSON.parse(await readFile(file, 'utf8'));
+    for (const extra of [{ runtimeRelease: 'v030' }, { releaseRehearsal: true }]) {
+      await writeFile(file, JSON.stringify({ ...original, ...extra }));
+      await rejectedBeforeOutput(value, output, /Unexpected Windows release status|Unexpected release rehearsal status/);
+    }
+  }));
+
+test('process rehearsal rejects candidate, shipping and redirected receipts before launching Electron', windowsOnly,
+  () => fixture(async ({ root, desktop }) => {
+    const executable = 'win-unpacked/Desktop for Step Code.exe';
+    for (const receipt of [
+      { executable, runtimeCandidate: { baseline: 'v030-candidate' } },
+      { executable, runtimeRelease: { baseline: 'v030' } },
+      { executable: '../other.exe', runtimeRelease: { baseline: 'v030', rehearsal: true } },
+    ]) {
+      await writeFile(join(root, 'package-integrity.json'), JSON.stringify(receipt));
+      const probe = spawnSync(process.execPath, ['scripts/release-runtime.mjs', '--check-rehearsal', root],
+        { cwd: desktop, windowsHide: true, encoding: 'utf8' });
+      assert.ifError(probe.error);
+      assert.equal(probe.status, 1);
+      assert.match(probe.stderr, receipt.executable === executable ? /Expected a rehearsal receipt/ : /other\.exe/);
+      await assert.rejects(lstat(join(root, 'process-isolation.json')), { code: 'ENOENT' });
+    }
+  }));
+
+test('a simulated future Windows default admits only the independently pinned release, never its rehearsal',
+  { skip: process.platform !== 'win32' || process.arch !== 'x64' || process.version !== 'v24.16.0' },
+  () => fixture(async value => {
+    // Only the disposable selector changes. No Electron, compiler or installer is invoked.
+    const selector = join(value.desktop, 'scripts/runtime-baseline.mjs');
+    const source = await readFile(selector, 'utf8');
+    await writeFile(selector, source.replace("windowsDefaultRuntimeBaseline = 'v018'", "windowsDefaultRuntimeBaseline = 'v030'"));
+    await writeFile(join(value.desktop, 'scripts/acceptance-runtime-pin.mjs'),
+      await readFile(new URL('../scripts/acceptance-runtime-pin.mjs', import.meta.url)));
+    const asar = join(value.desktop, 'node_modules/@electron/asar');
+    await mkdir(asar, { recursive: true });
+    await writeFile(join(asar, 'index.js'), `exports.extractFile = path => require('node:fs').readFileSync(path);`);
+    await mkdir(join(value.desktop, 'tests/fixtures'), { recursive: true });
+    await writeFile(join(value.desktop, 'tests/fixtures/public-evaluation.ts'),
+      await readFile(new URL('./fixtures/public-evaluation.ts', import.meta.url)));
+    const patches = join(dirname(value.desktop), 'patches');
+    const pin = JSON.parse(await readFile(new URL('../../patches/public-ed1d6c0/manifest.json', import.meta.url), 'utf8'));
+    const layers = [pin, ...Object.values(pin).filter((item: any) => item?.patchFile)];
+    for (const path of ['v030/manifest.json', 'v030/desktop-personal-policy.patch', 'public-ed1d6c0/manifest.json', 'public-ed1d6c0/sources.json',
+      ...layers.map(layer => `public-ed1d6c0/${layer.patchFile}`)]) {
+      await mkdir(dirname(join(patches, path)), { recursive: true });
+      await writeFile(join(patches, path), await readFile(new URL(`../../patches/${path}`, import.meta.url)));
+    }
+    const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { join } from 'node:path';
+      import { writeFile } from 'node:fs/promises';
+      import { readRuntimeBaseline } from './scripts/runtime-baseline.mjs';
+      import { checkInstallerRuntime, checkWindowsRuntime } from './scripts/release-runtime.mjs';
+      import { readAcceptanceRuntime } from './scripts/acceptance-runtime-pin.mjs';
+      import { usesPublicProtocol } from './tests/fixtures/public-evaluation.ts';
+      import { sha256, sha256File, sha256Tree } from './scripts/verification-artifacts.mjs';
+      const root = process.argv[1];
+      const { manifest: pin } = await readRuntimeBaseline('v030');
+      const entry = 'step/dist/bundle/step.js';
+      const file = join(root, 'manifest.json');
+      const save = value => writeFile(file, JSON.stringify(value));
+      const staged = { runtimeRelease: 'v030', commit: pin.commit, tree: pin.tree, patchSha256: pin.patches,
+        lockfileSha256: pin.lockfileSha256, upstreamCommits: [], patches: pin.patchIds, patchedSourceHashes: pin.patchedSources,
+        platform: 'win32', arch: 'x64', entry, node: process.version };
+      // The fixture's tiny node.exe stands in for the staging Node; it is never run.
+      Object.defineProperty(process, 'execPath', { value: join(root, 'node/node.exe') });
+      await writeFile(join(root, 'step/dist/bundle/index.js'), 'sdk');
+      for (const [name, field] of Object.entries({
+        'node/node.exe': 'nodeSha256', 'windows-hook-job.exe': 'windowsHookJobSha256',
+        'windows-worker-read.exe': 'windowsWorkerReadSha256', 'windows-worker-edit.exe': 'windowsWorkerEditSha256',
+        'worker-restricted.mjs': 'workerRestrictedSha256', 'worker-cases.cjs': 'workerCasesSha256',
+        'windows-resident-job.exe': 'windowsResidentJobSha256', 'windows-task-resources.exe': 'taskResourceHelperSha256',
+      })) {
+        await writeFile(join(root, name), name);
+        staged[field] = sha256(name);
+      }
+      staged.payloadSha256 = await sha256Tree(root, { excludeManifest: true });
+      await save(staged);
+      const proof = await checkInstallerRuntime(root, {});
+      assert.deepEqual(await readAcceptanceRuntime(root), staged);
+      const packaged = () => readAcceptanceRuntime(root, 'fixture.exe');
+      const rejected = /Use the ordinary staged v030 runtime/;
+      for (const metadata of [{}, { dfscRuntimeRelease: { ...proof, rehearsal: true } },
+        { dfscRuntimeRelease: proof, dfscRuntimeCandidate: {} }, { dfscRuntimeRelease: proof }]) {
+        await writeFile(join(root, '../app.asar'), JSON.stringify(metadata));
+        if (metadata.dfscRuntimeRelease === proof && !metadata.dfscRuntimeCandidate)
+          assert.deepEqual(await packaged(), staged);
+        else await assert.rejects(packaged(), rejected);
+      }
+      assert.equal(await usesPublicProtocol(root, {}), true);
+      await assert.rejects(usesPublicProtocol(root, { DFSC_TEST_RELEASE_REHEARSAL: '1' }));
+      await assert.rejects(usesPublicProtocol(root, { DFSC_TEST_RUNTIME_CANDIDATE: '1' }));
+      assert.deepEqual(proof, { baseline: 'v030', manifestSha256: await sha256File(file), entrySha256: await sha256File(join(root, entry)) });
+      await assert.rejects(checkInstallerRuntime(root, { dfscRuntimeRelease: proof }), /Unexpected installer metadata/);
+      await assert.rejects(checkInstallerRuntime(root, { dfscSshPreview: true }), /Unexpected installer metadata/);
+      await save({ ...staged, releaseRehearsal: true });
+      await assert.rejects(usesPublicProtocol(root, {}));
+      assert.equal(await usesPublicProtocol(root, { DFSC_TEST_RELEASE_REHEARSAL: '1' }), true);
+      assert.equal((await checkWindowsRuntime(root, 'v030', { releaseRehearsal: true })).rehearsal, true);
+      await assert.rejects(checkInstallerRuntime(root, {}), assert.AssertionError);
+      for (const extra of [{ runtimeRelease: undefined }, { runtimeCandidate: 'v030-candidate' }, { evaluationOnly: true },
+        { tree: 'other' }, { lockfileSha256: 'other' }, { patchSha256: {} }, { patchedSourceHashes: {} },
+        { patches: [...pin.patchIds, 'desktop-resident-executor-v1'] }, { windowsResidentJobSha256: 'wrong' },
+        { taskResourceHelperSha256: 'wrong' }]) {
+        await save({ ...staged, ...extra });
+        await assert.rejects(checkInstallerRuntime(root, {}), assert.AssertionError);
+        await assert.rejects(readAcceptanceRuntime(root), rejected);
+      }
+      await save(staged);
+      await writeFile(join(root, entry), 'changed');
+      await assert.rejects(checkInstallerRuntime(root, {}), /payload changed/);
+      await assert.rejects(packaged(), rejected);
+    `, value.runtime], { cwd: value.desktop, windowsHide: true, encoding: 'utf8',
+      env: { ...process.env, DESKTOP_RUNTIME_BASELINE: undefined } });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 0, probe.stderr);
+  }));
+
 test('package preflight rejects a copied helper that differs from the checkout', windowsOnly,
   () => fixture(async value => {
     await writeFile(join(value.runtime, 'marketplace-refresh.mjs'), '// Different fixture bytes\n');
@@ -202,6 +402,20 @@ test('package preflight rejects a staged Windows hook job that differs from the 
     await writeFile(join(value.runtime, hookJob), 'Different staged launcher bytes.');
     await rejectedBeforeOutput(value, join(value.root, 'verification-output'),
       /Staged Windows hook job must match its runtime manifest/);
+  }));
+
+test('Windows installers reject mixed preview resources even with the default commit and patch inventory', windowsOnly,
+  () => fixture(async value => {
+    const file = join(value.runtime, 'manifest.json');
+    const original = JSON.parse(await readFile(file, 'utf8'));
+    const output = join(value.root, 'installer');
+    for (const field of ['dailyCandidate', 'tree', 'patchedTree', 'patchSha256', 'taskResourceHelperSha256', 'windowsResidentJobSha256']) {
+      await writeFile(file, JSON.stringify({ ...original, [field]: false }));
+      await rejectedBeforeOutput(value, output, new RegExp(`Unexpected ${field} in the Windows release runtime`));
+    }
+    await writeFile(file, JSON.stringify(original));
+    await writeFile(join(value.runtime, 'windows-task-resources.exe'), 'Unexpected candidate helper');
+    await rejectedBeforeOutput(value, output, /Unexpected Windows helper: windows-task-resources.exe/);
   }));
 
 test('package preflight rejects unknown and repeated flags without writing outputs', windowsOnly,
@@ -265,12 +479,18 @@ test('package sources cannot inject resident candidate authorization', windowsOn
       /Resident package metadata must be generated by the packager/, candidateFlags, residentEnv(value));
   }, { resident: true, metadata: { dfscResidentCandidate: {} } }));
 
-for (const mode of ['stock', 'preview', 'candidate']) {
+test('SSH previews cannot produce installers or mix with resident candidates', windowsOnly,
+  () => fixture(async value => {
+    for (const flags of [['--ssh-preview'], [...candidateFlags, '--ssh-preview']])
+      await rejectedBeforeOutput(value, join(value.root, 'verification-output'), /SSH preview requires --dir/, flags);
+  }));
+
+for (const mode of ['stock', 'preview', 'candidate', 'ssh']) {
   test(`packaging preserves the ${mode} metadata and launcher contract`, windowsOnly, () => fixture(async value => {
     const output = join(value.root, 'verification-output');
     const candidate = mode === 'candidate', preview = mode === 'preview';
-    const result = invokePackage(value, output, candidate ? candidateFlags : ['--dir'],
-      mode === 'stock' ? {} : residentEnv(value));
+    const result = invokePackage(value, output, candidate ? candidateFlags : mode === 'ssh' ? ['--dir', '--ssh-preview'] : ['--dir'],
+      preview || candidate ? residentEnv(value) : {});
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     const resources = join(output, 'package/win-unpacked/resources');
@@ -280,6 +500,7 @@ for (const mode of ['stock', 'preview', 'candidate']) {
     assert.equal(receipt.acceptanceContract, acceptanceContract);
     assert.equal(receipt.desktopFiles, 1);
     assert.equal(metadata.dfscResidentPreview, preview ? true : undefined);
+    assert.equal(metadata.dfscSshPreview, mode === 'ssh' ? true : undefined);
     if (candidate) {
       const hashRuntime = async (path: string) => sha256(await readFile(join(resources, 'runtime', path)));
       const expected = {
@@ -306,7 +527,7 @@ for (const mode of ['stock', 'preview', 'candidate']) {
       if (preview) assert.equal(sha256(await readFile(path)), receipt.launcherFiles[launcher]);
       else await assert.rejects(lstat(path), { code: 'ENOENT' });
     }
-  }, { resident: mode !== 'stock', fakeBuilder: true }));
+  }, { resident: mode === 'preview' || mode === 'candidate', fakeBuilder: true }));
 }
 
 test('a packaged app without the acceptance contract cannot receive an integrity receipt', windowsOnly,

@@ -206,6 +206,7 @@ export class DeviceStorage {
       plugins: [this.profile('step-runtime', 'plugins'), this.profile('step-runtime', 'marketplaces')],
       workspaces: [this.profile('workspaces', 'independent')],
       worktrees: [this.profile('task-worktrees')],
+      workers: [this.profile('workers-v1')],
       'runtime-cache': [this.profile('step-runtime', 'compile-cache')],
       updates: [this.profile('app-updates', 'download-cache')],
       other: [this.profile()],
@@ -262,7 +263,7 @@ export class DeviceStorage {
         if (id === 'app' && !this.installRoot) return [id, { bytes: null, limited: false }] as const;
         const excluded = id === 'app' ? [this.runtimeRoot, this.profileRoot]
           : id === 'runtime' ? [this.profileRoot]
-          : id === 'other' ? [...profileExclusions, ...categorizedProfilePaths]
+          : id === 'other' ? [...profileExclusions, ...categorizedProfilePaths, this.profile('worker-launch-v1', 'resources').path]
           : profileExclusions;
         return [id, await measureTrees(roots[id], excluded)] as const;
       })),

@@ -1,0 +1,531 @@
+diff --git a/apps/cli/src/bootstrap/environment.ts b/apps/cli/src/bootstrap/environment.ts
+index 91db144aa319d1e8e5436ad14f92c9c9dacd8aca..d329d4dbec0797fe562db5e81209b5b3ec413fbe 100644
+--- a/apps/cli/src/bootstrap/environment.ts
++++ b/apps/cli/src/bootstrap/environment.ts
+@@ -16,7 +16,9 @@
+ process.env.STEPCODE_ENTRYPOINT ??= "1";
+ 
+ // RPC children run this binary but keep their parent host's marker.
+-if (process.env.STEPCODE_SUBAGENT_CHILD !== "1") process.env.STEP_CLIENT = "stepcode-cli";
++if (process.env.STEPCODE_SUBAGENT_CHILD !== "1" && process.env.STEP_CLIENT !== "desktop-for-step-code") {
++	process.env.STEP_CLIENT = "stepcode-cli";
++}
+ 
+ // Drop an inherited Electron Node mode before anything can pass it on.
+ //
+diff --git a/packages/coding-agent/src/core/auth-storage.ts b/packages/coding-agent/src/core/auth-storage.ts
+index b7d72e885b80c53e17920a405ec7ce9612a3e2e7..6f095f553daca08f706adcffa33957d58b265e19 100644
+--- a/packages/coding-agent/src/core/auth-storage.ts
++++ b/packages/coding-agent/src/core/auth-storage.ts
+@@ -6,7 +6,7 @@
+ import { createHash } from "node:crypto";
+ import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@step-harness/providers";
+ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+-import { dirname, join } from "path";
++import { dirname, join, resolve } from "path";
+ import lockfile from "proper-lockfile";
+ import { setTimeout as sleep } from "timers/promises";
+ import { getAgentDir } from "../config.ts";
+@@ -38,6 +38,46 @@ type AuthFileReadState = {
+ };
+ 
+ let sharedAuthFileReadState: { authPath: string; readState: AuthFileReadState } | undefined;
++const desktopAuthPath = process.env.STEPCODE_DESKTOP_AUTH_PATH;
++const desktopAuthPayload = process.env.STEPCODE_DESKTOP_AUTH_DATA;
++delete process.env.STEPCODE_DESKTOP_AUTH_PATH;
++delete process.env.STEPCODE_DESKTOP_AUTH_DATA;
++function pathKey(path: string): string {
++	const absolute = resolve(normalizePath(path));
++	return process.platform === "win32" ? absolute.toLowerCase() : absolute;
++}
++export const desktopAuthActive = desktopAuthPath !== undefined || desktopAuthPayload !== undefined;
++if (desktopAuthActive) {
++	const expected = process.env.STEPCODE_AUTH_PATH;
++	if (!expected || !desktopAuthPath || pathKey(expected) !== pathKey(desktopAuthPath) || !desktopAuthPayload) {
++		throw new Error("Invalid Desktop credential binding");
++	}
++	let data: unknown;
++	try {
++		data = JSON.parse(desktopAuthPayload);
++	} catch {
++		throw new Error("Invalid Desktop credential payload");
++	}
++	if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid Desktop credential payload");
++}
++let desktopAuthBackend: InMemoryAuthStorageBackend | undefined;
++
++function desktopStorage(path: string): InMemoryAuthStorageBackend | undefined {
++	if (!desktopAuthPath) return undefined;
++	if (pathKey(path) !== pathKey(desktopAuthPath)) throw new Error("Unexpected Desktop credential path");
++	if (!desktopAuthBackend) {
++		desktopAuthBackend = new InMemoryAuthStorageBackend();
++		desktopAuthBackend.withLock(() => ({ result: undefined, next: desktopAuthPayload }));
++	}
++	return desktopAuthBackend;
++}
++
++/** Desktop-only snapshot for the parent process to encrypt after management writes. */
++export function readDesktopAuthData(): Record<string, Credential> {
++	if (!desktopAuthPath) throw new Error("Desktop credential storage is not active");
++	const content = desktopStorage(desktopAuthPath)!.withLock((current) => ({ result: current }));
++	return content ? (JSON.parse(content) as AuthStorageData) : {};
++}
+ 
+ /**
+  * auth.json is small and can be edited by another process between reads. A
+@@ -234,7 +274,11 @@ export class ReadOnlyAuthStorage implements CredentialStore {
+ 
+ 		let parsed: unknown;
+ 		try {
+-			parsed = JSON.parse(stripBom(readFileSync(this.authPath, "utf-8")));
++			const memory = desktopStorage(this.authPath);
++			const content = memory
++				? memory.withLock((current) => ({ result: current ?? "{}" }))
++				: readFileSync(this.authPath, "utf-8");
++			parsed = JSON.parse(stripBom(content));
+ 		} catch (error) {
+ 			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+ 				this.data = {};
+@@ -367,7 +411,11 @@ export class AuthStorage implements CredentialStore {
+ 
+ 	static create(authPath: string = join(getAgentDir(), "auth.json")): AuthStorage {
+ 		const normalizedAuthPath = normalizePath(authPath);
+-		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
++		const memory = desktopStorage(normalizedAuthPath);
++		return new AuthStorage(
++			memory ?? new FileAuthStorageBackend(normalizedAuthPath),
++			memory ? undefined : normalizedAuthPath,
++		);
+ 	}
+ 
+ 	static fromStorage(storage: AuthStorageBackend): AuthStorage {
+@@ -519,7 +567,11 @@ export function readStoredCredential(
+ 	authPath: string = join(getAgentDir(), "auth.json"),
+ ): Credential | undefined {
+ 	try {
+-		const data = JSON.parse(stripBom(readFileSync(normalizePath(authPath), "utf-8"))) as AuthStorageData;
++		const memory = desktopStorage(authPath);
++		const content = memory
++			? memory.withLock((current) => ({ result: current ?? "{}" }))
++			: readFileSync(normalizePath(authPath), "utf-8");
++		const data = JSON.parse(stripBom(content)) as AuthStorageData;
+ 		return data[providerId];
+ 	} catch {
+ 		return undefined;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index a3462952ce9471903cd5f938f01fbf639ed35c9c..13deedb492d5d8f1dc71c4633d9fd12fdf9ac66d 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -90,7 +90,7 @@ export {
+ 	readImageAttachment,
+ 	readImageAttachmentSync,
+ } from "./core/attachments/image-store.ts";
+-export { AuthStorage, readStoredCredential } from "./core/auth-storage.ts";
++export { AuthStorage, readDesktopAuthData, readStoredCredential } from "./core/auth-storage.ts";
+ export {
+ 	CACHE_TTL_MS,
+ 	type CacheMiss,
+@@ -699,6 +699,7 @@ export {
+ 	isStepProvider,
+ 	isStepProviderId,
+ 	loadStepCatalog,
++	loginStepOAuth,
+ 	STEP_API_PROVIDER_ID,
+ 	STEP_PROVIDER_ID,
+ 	type StepModelConfig,
+@@ -923,6 +924,7 @@ export {
+ 	type StepLoginHost,
+ 	type StepLoginOutcome,
+ 	syncStepLoginProfileEndpoint,
++	writeStepLoginCredential,
+ } from "./step/login-flow.ts";
+ export {
+ 	buildStepLoginState,
+diff --git a/packages/coding-agent/src/migrations.ts b/packages/coding-agent/src/migrations.ts
+index a653683b32cc5910267ccd8051417f4fa8cf6fd4..316efe851fc5a7a185036539ed17e01736b2315a 100644
+--- a/packages/coding-agent/src/migrations.ts
++++ b/packages/coding-agent/src/migrations.ts
+@@ -15,6 +15,7 @@ import {
+ 	showDeprecationWarnings,
+ } from "@step-harness/config";
+ import { CONFIG_DIR_NAME, getAgentDir } from "./config.ts";
++import { desktopAuthActive } from "./core/auth-storage.ts";
+ import { migrateKeybindingsConfig } from "./core/keybindings.ts";
+ import { isStepStorageContext, resolveStepAgentDir } from "./step/environment.ts";
+ 
+@@ -59,6 +60,7 @@ export function runMigrations(
+ 	deprecationWarnings: string[];
+ } {
+ 	return runMigrationsCore(cwd, {
++		skipAuthMigration: desktopAuthActive,
+ 		agentDir: resolveAgentDir(options),
+ 		configDirName: options.configDirName?.trim() || CONFIG_DIR_NAME,
+ 		migrateKeybindings: migrateKeybindingsConfig,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index eb95251f286655bfb59e8452c482a03a4b500945..6fae1f115bb44b222db3f0acfa5521841eb4c200 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -12,6 +12,7 @@
+  */
+ 
+ import * as crypto from "node:crypto";
++import { isAbsolute } from "node:path";
+ import type { AgentSessionRuntimeHost } from "../../core/agent-session-runtime.ts";
+ import type {
+ 	ExtensionUIContext,
+@@ -635,7 +636,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			}
+ 
+ 			case "switch_session": {
+-				const result = await runtimeHost.switchSession(command.sessionPath);
++				const cwdOverride = process.env.STEP_CLIENT === "desktop-for-step-code" ? command.cwdOverride : undefined;
++				if (cwdOverride !== undefined && (typeof cwdOverride !== "string" || !isAbsolute(cwdOverride))) {
++					return error(id, "switch_session", "Expected absolute workspace path");
++				}
++				const result = await runtimeHost.switchSession(command.sessionPath, { cwdOverride });
+ 				return success(id, "switch_session", result);
+ 			}
+ 
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 1565bd4ab5bea1d427fb11a4a7218187d8a91db7..8f3127c7964fe578253a611c84a55465e1816c5d 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -58,7 +58,7 @@ export type RpcCommand =
+ 	// Session
+ 	| { id?: string; type: "get_session_stats" }
+ 	| { id?: string; type: "export_html"; outputPath?: string }
+-	| { id?: string; type: "switch_session"; sessionPath: string }
++	| { id?: string; type: "switch_session"; sessionPath: string; cwdOverride?: string }
+ 	| { id?: string; type: "fork"; entryId: string }
+ 	| { id?: string; type: "clone" }
+ 	| { id?: string; type: "get_fork_messages" }
+diff --git a/packages/coding-agent/src/step/auth.ts b/packages/coding-agent/src/step/auth.ts
+index 5780515ec6a85b8ff7538c669a741b9125f78f1f..0626fc9e0c25f83e4989bb3a891203fce96ae432 100644
+--- a/packages/coding-agent/src/step/auth.ts
++++ b/packages/coding-agent/src/step/auth.ts
+@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
+ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+ import { dirname, join, normalize } from "node:path";
+ import type { Credential } from "@step-harness/providers";
+-import { AuthStorage, readStoredCredential } from "../core/auth-storage.ts";
++import { AuthStorage, desktopAuthActive, readStoredCredential } from "../core/auth-storage.ts";
+ import { STEP_PROVIDER_ID, STEP_STATIC_REFRESH_TOKEN } from "../features/step-provider/index.ts";
+ import { LEGACY_RENAMED_CONFIG_DIR, resolveStepConfigRoot, resolveStepHomeDir } from "./environment.ts";
+ import { clearStepLoginState } from "./login-state.ts";
+@@ -73,6 +73,7 @@ export async function migrateLegacyStepCredential(
+ 	const nativePath = normalize(options.nativePath ?? getStepAuthPath());
+ 	const legacyPath = normalize(options.legacyPath ?? getLegacyStepAuthPath());
+ 	const base = { nativePath, legacyPath };
++	if (desktopAuthActive) return { ...base, migrated: false, reason: "explicit_credential" };
+ 
+ 	// Do not let a legacy file overwrite a credential created by pi or a prior
+ 	// migration. `readStoredCredential` is intentionally tolerant of a missing
+@@ -144,6 +145,11 @@ export async function logoutStepCredentials(
+ 	const legacyPath = normalize(options.legacyPath ?? getLegacyStepAuthPath());
+ 	let removedNative = false;
+ 	let removedLegacy = false;
++	if (desktopAuthActive) {
++		removedNative = Boolean(readStoredCredential(STEP_PROVIDER_ID, nativePath));
++		if (removedNative) await AuthStorage.create(nativePath).delete(STEP_PROVIDER_ID);
++		return { removedNative, removedLegacy, removedLoginState: false, nativePath, legacyPath, remainingSource: null };
++	}
+ 
+ 	if (nativePath === legacyPath) {
+ 		// In a custom setup the paths can intentionally converge. Delete only the
+diff --git a/packages/coding-agent/src/step/login-state.ts b/packages/coding-agent/src/step/login-state.ts
+index 27ab7574f80222cb3373b506c5c9df9654248f7a..fcc45c2eef80e711d4a04e182daa62a4edf5f640 100644
+--- a/packages/coding-agent/src/step/login-state.ts
++++ b/packages/coding-agent/src/step/login-state.ts
+@@ -19,6 +19,7 @@ import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+ import { dirname, join, resolve } from "node:path";
+ import type { StepCliLoginState } from "@step-harness/providers/step-provider";
+ import { refreshStepLoginState, StepLoginRefreshError } from "@step-harness/providers/step-provider";
++import { desktopAuthActive } from "../core/auth-storage.ts";
+ import { acquireSettingsLockSync } from "../core/settings-manager.ts";
+ import { resolveStepBusinessUrl } from "./business-environments.ts";
+ import { resolveStepConfigRoot } from "./environment.ts";
+@@ -84,6 +85,7 @@ export function getStepLoginStatePath(env: Record<string, string | undefined> =
+  * error: the CLI must keep working for users who only ever had an API key.
+  */
+ export function readStepLoginState(env: Record<string, string | undefined> = process.env): StepLoginState | undefined {
++	if (desktopAuthActive) return undefined;
+ 	const path = getStepLoginStatePath(env);
+ 	if (!existsSync(path)) return undefined;
+ 	let parsed: unknown;
+@@ -106,6 +108,7 @@ export function readStepLoginState(env: Record<string, string | undefined> = pro
+  * in. A new sign-in overwrites the file and a sign-out removes it.
+  */
+ export function readStepLoginExpiredAt(env: Record<string, string | undefined> = process.env): number | undefined {
++	if (desktopAuthActive) return undefined;
+ 	const path = getStepLoginStatePath(env);
+ 	if (!existsSync(path)) return undefined;
+ 	let parsed: unknown;
+@@ -209,6 +212,7 @@ export async function saveStepLoginState(
+ 	state: StepLoginState,
+ 	env: Record<string, string | undefined> = process.env,
+ ): Promise<boolean> {
++	if (desktopAuthActive) return false;
+ 	const path = await ensureLoginStateFile(env);
+ 	const release = acquireSessionLock(path);
+ 	if (!release) return false;
+@@ -263,6 +267,7 @@ async function ensureLoginStateFile(env: Record<string, string | undefined>): Pr
+  * disk is worse than failing.
+  */
+ export async function clearStepLoginState(env: Record<string, string | undefined> = process.env): Promise<boolean> {
++	if (desktopAuthActive) return false;
+ 	const path = getStepLoginStatePath(env);
+ 	if (!existsSync(path)) return true;
+ 	const release = acquireSessionLock(path);
+diff --git a/packages/coding-agent/src/step/mcp-environment.ts b/packages/coding-agent/src/step/mcp-environment.ts
+index d46ee0c3e07fbcd2432b43bd355080e52e3aca50..e668638e26a32b7ad72ab15c5e75a92b4c791e2b 100644
+--- a/packages/coding-agent/src/step/mcp-environment.ts
++++ b/packages/coding-agent/src/step/mcp-environment.ts
+@@ -9,21 +9,20 @@
+  */
+ 
+ import { DEFAULT_INHERITED_ENV_VARS } from "@modelcontextprotocol/sdk/client/stdio.js";
+-import { readStoredCredential } from "../core/auth-storage.ts";
++import { desktopAuthActive, readStoredCredential } from "../core/auth-storage.ts";
+ import { getStepAuthPath } from "./auth.ts";
+ 
+ /**
+- * The variables a Step login can supply on its own, so callers can tell a user
+- * whose only gap is `/login` apart from one who has to configure a variable
+- * StepCode knows nothing about.
++ * Desktop account credentials are not an implicit MCP configuration source.
++ * Keep the doctor on the same policy as the actual server launch.
+  */
+-export const STEP_LOGIN_SUPPLIED_ENV: readonly string[] = ["STEPFUN_API_KEY"];
++const desktop = desktopAuthActive || process.env.STEP_CLIENT === "desktop-for-step-code";
++export const STEP_LOGIN_SUPPLIED_ENV: readonly string[] = desktop ? [] : ["STEPFUN_API_KEY"];
+ 
+ /**
+- * Resolve the environment passed to a plugin server, including Step login fallback.
++ * Resolve the server environment without exporting the Desktop account.
+  *
+- * Match the MCP SDK's default environment allowlist instead of exposing every
+- * variable held by the Step process to an arbitrary local MCP executable.
++ * Standalone CLI retains its Step login fallback.
+  */
+ export function resolveStepMcpEnvironment(
+ 	declared: Record<string, string> | undefined,
+@@ -36,7 +35,7 @@ export function resolveStepMcpEnvironment(
+ 		if (value !== undefined && !value.startsWith("()")) resolved[key] = value;
+ 	}
+ 	Object.assign(resolved, declared ?? {});
+-	if (!resolved.STEPFUN_API_KEY?.trim()) {
++	if (!desktop && !resolved.STEPFUN_API_KEY?.trim()) {
+ 		const credential = readStoredCredential("step", input.authPath ?? getStepAuthPath());
+ 		if (credential?.type === "oauth" && typeof credential.access === "string" && credential.access.trim()) {
+ 			resolved.STEPFUN_API_KEY = credential.access;
+diff --git a/packages/coding-agent/src/step/permissions.ts b/packages/coding-agent/src/step/permissions.ts
+index a402ab813ac3f710b50463f82830df5495f50589..5d2eb8cd4f2cdc5ec0047a3c383d50600936529f 100644
+--- a/packages/coding-agent/src/step/permissions.ts
++++ b/packages/coding-agent/src/step/permissions.ts
+@@ -304,6 +304,8 @@ function resolveStepPermissionPresetWithProvenance(
+ 	if (isTruthy(env.STEP_AUTOPILOT)) {
+ 		return { preset: "ask", defaulted: false };
+ 	}
++	// Old Desktop profiles may have a config file but no persisted permission tier.
++	if (env.STEP_CLIENT === "desktop-for-step-code") return { preset: "ask", defaulted: true };
+ 	// Default to Approve for Me: routine tools run without approval prompts.
+ 	// Explicit CLI flags, STEP_* env vars, and any persisted preset are all
+ 	// resolved above this line, so they continue to override the default.
+diff --git a/packages/coding-agent/test/step-permissions.test.ts b/packages/coding-agent/test/step-permissions.test.ts
+index 1a43cd0f1162e40c7715509a521fa657e0f5944f..fe2716282b81c6f67c724e4c5175c105cc446f51 100644
+--- a/packages/coding-agent/test/step-permissions.test.ts
++++ b/packages/coding-agent/test/step-permissions.test.ts
+@@ -18,6 +18,15 @@ import {
+ } from "../src/step/permissions.ts";
+ 
+ describe("Step permission presets", () => {
++	it("defaults only Desktop to Ask and preserves explicit approval", () => {
++		const env = { STEP_CLIENT: "desktop-for-step-code" };
++		expect(resolveInitialStepPermissionPreset({ env })).toBe("ask");
++		expect(resolveInitialStepPermissionPreset({ env: { ...env, STEP_APPROVAL_MODE: "auto" } })).toBe(
++			"approve-for-me",
++		);
++		expect(resolveInitialStepPermissionPreset({ env: {} })).toBe("approve-for-me");
++	});
++
+ 	it("exposes the three stable presets in cycle order", () => {
+ 		expect(STEP_PERMISSION_PRESETS.map((preset) => preset.id)).toEqual(["ask", "approve-for-me", "full-access"]);
+ 		const controller = new StepPermissionController({ env: {} });
+@@ -871,8 +880,12 @@ describe("workspace write boundary", () => {
+ 
+ 	it("confirms an absolute write_file outside the workspace", () => {
+ 		const decision = decide("write_file", { path: "/etc/x", content: "x" });
+-		expect(decision).toMatchObject({ action: "confirm", hazardous: false, outsideWorkspace: ["/etc/x"] });
+-		expect(decision.reason).toContain(`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`);
++		expect(decision).toMatchObject({
++			action: "confirm",
++			hazardous: false,
++			outsideWorkspace: [path.resolve("/etc/x")],
++		});
++		expect(decision.reason).toContain(`${OUTSIDE_WORKSPACE_REASON_PREFIX}${path.resolve("/etc/x")}`);
+ 	});
+ 
+ 	it.each(["edit_file", "write", "edit"])("confirms %s outside the workspace", (toolName) => {
+@@ -883,14 +896,24 @@ describe("workspace write boundary", () => {
+ 	});
+ 
+ 	it("confirms a write through a symlinked directory pointing outside", () => {
+-		symlinkSync("/etc", path.join(workspace, "link"));
++		const target = process.platform === "win32" ? path.join(base, "outside") : "/etc";
++		if (process.platform === "win32") {
++			// A junction does not require administrator privileges. Keep its target outside the writable temp root.
++			mkdirSync(target);
++			vi.stubEnv("TEMP", workspace);
++			vi.stubEnv("TMP", workspace);
++		}
++		symlinkSync(target, path.join(workspace, "link"), process.platform === "win32" ? "junction" : "dir");
+ 		const decision = decide("write_file", { path: "link/x", content: "x" });
+-		expect(decision).toMatchObject({ action: "confirm", outsideWorkspace: [path.join(realpathSync("/etc"), "x")] });
++		expect(decision).toMatchObject({ action: "confirm", outsideWorkspace: [path.join(realpathSync(target), "x")] });
+ 	});
+ 
+ 	it("allows new nested paths inside the workspace and /tmp", () => {
+ 		expect(decide("write_file", { path: "src/new/deep/file.ts", content: "x" }).action).toBe("allow");
+-		expect(decide("write_file", { path: "/tmp/x", content: "x" }).action).toBe("allow");
++		expect(decide("write_file", { path: path.join(tmpdir(), "x"), content: "x" }).action).toBe("allow");
++		expect(decide("write_file", { path: "/tmp/x", content: "x" }).action).toBe(
++			process.platform === "win32" ? "confirm" : "allow",
++		);
+ 		expect(decide("read_file", { path: "/etc/hosts" }).action).toBe("allow");
+ 	});
+ 
+@@ -898,30 +921,33 @@ describe("workspace write boundary", () => {
+ 		expect(decide("run_command", { command: "echo probe > /etc/sc58-probe" })).toMatchObject({
+ 			action: "confirm",
+ 			hazardous: false,
+-			outsideWorkspace: ["/etc/sc58-probe"],
++			outsideWorkspace: [path.resolve("/etc/sc58-probe")],
+ 		});
+-		expect(decide("run_command", { command: "echo x > /tmp/a" }).action).toBe("allow");
++		expect(decide("run_command", { command: "echo x > a", cwd: tmpdir() }).action).toBe("allow");
++		expect(decide("run_command", { command: "echo x > /tmp/a" }).action).toBe(
++			process.platform === "win32" ? "confirm" : "allow",
++		);
+ 		expect(decide("run_command", { command: "echo x > out.txt && cat /etc/hosts" }).action).toBe("allow");
+ 	});
+ 
+ 	it("resolves relative shell targets against run_command cwd", () => {
+ 		expect(decide("run_command", { command: "echo x > hosts", cwd: "/etc" })).toMatchObject({
+ 			action: "confirm",
+-			outsideWorkspace: ["/etc/hosts"],
++			outsideWorkspace: [path.resolve("/etc/hosts")],
+ 		});
+ 		expect(decide("run_command", { command: "cat hosts", cwd: "/etc" }).action).toBe("allow");
+ 	});
+ 
+ 	it("checks both halves of then_run", () => {
+ 		const outsideCommand = decide("write_file", { path: "a.txt", content: "x", then_run: "cp a.txt /etc/a" });
+-		expect(outsideCommand).toMatchObject({ action: "confirm", outsideWorkspace: ["/etc/a"] });
++		expect(outsideCommand).toMatchObject({ action: "confirm", outsideWorkspace: [path.resolve("/etc/a")] });
+ 		expect(outsideCommand.reason).toContain("then_run: cp a.txt /etc/a");
+ 		const outsideFile = decide("write_file", { path: "/etc/b", content: "x", then_run: "echo ok > log.txt" });
+-		expect(outsideFile).toMatchObject({ action: "confirm", outsideWorkspace: ["/etc/b"] });
++		expect(outsideFile).toMatchObject({ action: "confirm", outsideWorkspace: [path.resolve("/etc/b")] });
+ 		const both = decide("edit_file", { path: "/etc/b", search: "a", replace: "b", then_run: "touch /etc/c" });
+-		expect(both.outsideWorkspace).toEqual(["/etc/b", "/etc/c"]);
++		expect(both.outsideWorkspace).toEqual([path.resolve("/etc/b"), path.resolve("/etc/c")]);
+ 		expect(both.reason.split("\n").filter((line) => line.startsWith(OUTSIDE_WORKSPACE_REASON_PREFIX))).toEqual([
+-			`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/b, /etc/c`,
++			`${OUTSIDE_WORKSPACE_REASON_PREFIX}${path.resolve("/etc/b")}, ${path.resolve("/etc/c")}`,
+ 		]);
+ 		expect(decide("write_file", { path: "a.txt", content: "x", then_run: "echo ok > log.txt" }).action).toBe("allow");
+ 	});
+@@ -934,9 +960,13 @@ describe("workspace write boundary", () => {
+ 
+ 	it("names the location in Ask confirmations", () => {
+ 		const outside = decide("write_file", { path: "/etc/x", content: "x" }, askState);
+-		expect(outside).toMatchObject({ action: "confirm", hazardous: false, outsideWorkspace: ["/etc/x"] });
++		expect(outside).toMatchObject({
++			action: "confirm",
++			hazardous: false,
++			outsideWorkspace: [path.resolve("/etc/x")],
++		});
+ 		expect(outside.reason).toBe(
+-			`write_file can modify the workspace or execute a command\n${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`,
++			`write_file can modify the workspace or execute a command\n${OUTSIDE_WORKSPACE_REASON_PREFIX}${path.resolve("/etc/x")}`,
+ 		);
+ 		const inside = decide("write_file", { path: "a.txt", content: "x" }, askState);
+ 		expect(inside.outsideWorkspace).toBeUndefined();
+@@ -966,7 +996,9 @@ describe("workspace write boundary", () => {
+ 			await controller.handleToolCall(event, { hasUI: true, cwd: workspace, ui: { confirm } } as never),
+ 		).toBeUndefined();
+ 		expect(confirm).toHaveBeenCalledTimes(1);
+-		expect(String((confirm.mock.calls[0] as unknown[])[1])).toContain(`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`);
++		expect(String((confirm.mock.calls[0] as unknown[])[1])).toContain(
++			`${OUTSIDE_WORKSPACE_REASON_PREFIX}${path.resolve("/etc/x")}`,
++		);
+ 		const widened = new StepPermissionController({
+ 			env: {},
+ 			initialPreset: "approve-for-me",
+diff --git a/packages/config/src/migrations.ts b/packages/config/src/migrations.ts
+index df4d0154672190e83e7c82a0004ae9f01339adbe..efe96643df6bfd80fa13ac0f017bcb4d3fb2cc5c 100644
+--- a/packages/config/src/migrations.ts
++++ b/packages/config/src/migrations.ts
+@@ -8,7 +8,7 @@
+  */
+ 
+ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+-import { dirname, join } from "node:path";
++import { basename, dirname, join } from "node:path";
+ import chalk from "chalk";
+ 
+ const MIGRATION_GUIDE_URL =
+@@ -32,6 +32,8 @@ export type KeybindingsMigrator = (config: Record<string, unknown>) => Keybindin
+ 
+ /** Inputs for the full startup migration run. */
+ export interface RunMigrationsOptions {
++	/** Hosts with their own credential store must not import legacy keys into plaintext files. */
++	skipAuthMigration?: boolean;
+ 	/** Resolved global agent directory (for example `~/.stepcode/agent`). */
+ 	agentDir: string;
+ 	/** Project config directory name (for example `.stepcode`). */
+@@ -142,8 +144,7 @@ export function migrateSessionsFromAgentRoot(agentDir: string): void {
+ 			}
+ 
+ 			// Move the file
+-			const fileName = file.split("/").pop() || file.split("\\").pop();
+-			const newPath = join(correctDir, fileName!);
++			const newPath = join(correctDir, basename(file));
+ 
+ 			if (existsSync(newPath)) continue; // Skip if target exists
+ 
+@@ -342,7 +343,7 @@ export function runMigrations(
+ 	deprecationWarnings: string[];
+ } {
+ 	const { agentDir, configDirName, migrateKeybindings } = options;
+-	const migratedAuthProviders = migrateAuthToAuthJson(agentDir);
++	const migratedAuthProviders = options.skipAuthMigration ? [] : migrateAuthToAuthJson(agentDir);
+ 	migrateSessionsFromAgentRoot(agentDir);
+ 	migrateToolsToBin(agentDir);
+ 	migrateKeybindingsConfigFile(agentDir, migrateKeybindings);
+diff --git a/scripts/build-coding-agent-bundle.mjs b/scripts/build-coding-agent-bundle.mjs
+index 8ab31eb4dd1f32bb8d45b56cda8bd7b51363a98b..1a992c8e9028c3399c86e00bc798b41e9280184f 100644
+--- a/scripts/build-coding-agent-bundle.mjs
++++ b/scripts/build-coding-agent-bundle.mjs
+@@ -72,11 +72,16 @@ function readStepBuildDefines() {
+ // stays self-contained despite the entry now living in the app package. Always
+ // rebuild rather than trusting a pre-existing dist/main.js: a stale app compile
+ // from an earlier checkout would otherwise be baked into the bundle.
+-execFileSync("npm", ["--prefix", appEntryDir, "run", "build"], {
+-	stdio: "inherit",
+-	cwd: repoRoot,
+-	shell: process.platform === "win32",
+-});
++const args = ["--prefix", appEntryDir, "run", "build"];
++const options = { stdio: "inherit", cwd: repoRoot };
++if (process.platform === "win32") {
++	// cmd.exe splits an unquoted --prefix at spaces; run the lifecycle CLI directly.
++	const entry = process.env.npm_execpath ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
++	if (!/\.[cm]?js$/i.test(entry) || !existsSync(entry)) throw new Error("Build with npm or Corepack pnpm");
++	execFileSync(process.execPath, [entry, ...args], options);
++} else {
++	execFileSync("npm", args, options);
++}
+ 
+ for (const entry of [
+ 	join(appEntryDistDir, "main.js"),

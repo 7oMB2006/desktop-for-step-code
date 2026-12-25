@@ -139,10 +139,16 @@ export function AppTooltip() {
     };
     const observer = new ResizeObserver(() => { if (!anchorVisible()) setActive(null); });
     observer.observe(active.anchor);
+    const changes = new MutationObserver(() => {
+      const text = active.anchor.dataset.tooltip;
+      setActive(current => current?.anchor !== active.anchor ? current : text ? { anchor: active.anchor, text } : null);
+    });
+    changes.observe(active.anchor, { attributes: true, attributeFilter: ['data-tooltip'] });
     document.addEventListener('beforetoggle', hideWithSurface, true);
     document.addEventListener('close', hideWithSurface, true);
     return () => {
       observer.disconnect();
+      changes.disconnect();
       document.removeEventListener('beforetoggle', hideWithSurface, true);
       document.removeEventListener('close', hideWithSurface, true);
       if (element.matches(':popover-open')) element.hidePopover();
@@ -171,6 +177,13 @@ export function AppTooltip() {
     }
     element.style.removeProperty('max-width');
     const box = element.getBoundingClientRect();
+    if (active.anchor.dataset.tooltipSide === 'right') {
+      const edge = active.anchor.closest('.sidebar')?.getBoundingClientRect().right ?? anchor.right;
+      const left = Math.max(8, Math.min(window.innerWidth - box.width - 8, edge + 8));
+      const top = Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top));
+      setPosition({ left, top });
+      return;
+    }
     if (active.anchor.dataset.tooltipSide === 'left') {
       const left = Math.max(8, anchor.left - box.width - 9);
       let top = Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top + (anchor.height - box.height) / 2));
@@ -190,7 +203,7 @@ export function AppTooltip() {
   }, [active, session, project, status, revision]);
 
   return createPortal(active && <div ref={tooltip} popover="manual" className={`app-tooltip${session || project ? ' session-tip' : ''}`}
-    role="tooltip" style={position ?? { left: -9999, top: -9999 }}>
+    role="tooltip" data-side={active.anchor.dataset.tooltipSide} style={position ?? { left: -9999, top: -9999 }}>
     {session ? <SessionTooltip {...active}/> : project ? <>
       <div className="session-tip-heading"><strong>{active.text}</strong></div>
       <div className="session-tip-details project-tip-path"><Folder size={14} aria-hidden="true"/><span>{project}</span></div>

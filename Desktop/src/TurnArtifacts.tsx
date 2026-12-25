@@ -13,7 +13,8 @@ const kinds = { website: ['网页', 'Website'], image: ['图片', 'Image'], docu
 export function ArtifactIcon({ kind, size = 16 }: { kind: ArtifactKind; size?: number }) { const Icon = icons[kind]; return <Icon size={size} aria-hidden="true"/>; }
 export function FileReference({ href, children }: { href: string; children: ReactNode }) {
   const { runtimeId, onError } = useContext(ArtifactContext);
-  const { openFile } = useContext(FileOpeningContext);
+  const { openFile, remote } = useContext(FileOpeningContext);
+  if (remote) return <span className="message-link-label">{children}</span>;
   const path = localReference(href)!;
   return <a className="message-link file-reference" href={href} onClick={event => {
     event.preventDefault();

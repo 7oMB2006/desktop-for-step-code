@@ -31,6 +31,13 @@ test('resident preview requires an independent physical profile and rejects link
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
     await symlink(profile, rootAlias, linkType);
     assert.throws(() => residentPreviewProfile(rootAlias, protectedRoots), refused);
+    assert.throws(() => residentPreviewProfile(rootAlias, protectedRoots, { allowParentAlias: true }), refused);
+    const parentAlias = join(root, 'parent-alias');
+    await symlink(root, parentAlias, linkType);
+    const aliasedProfile = join(parentAlias, 'daily-preview');
+    assert.throws(() => residentPreviewProfile(aliasedProfile, protectedRoots), refused);
+    assert.equal(residentPreviewProfile(aliasedProfile, protectedRoots, { allowParentAlias: true }), profile);
+    assert.throws(() => residentPreviewProfile(join(parentAlias, 'daily'), protectedRoots, { allowParentAlias: true }), refused);
     await symlink(protectedRoot, join(nested, 'aliased-session-dir'), linkType);
     assert.throws(() => residentPreviewProfile(profile, protectedRoots), refused);
 

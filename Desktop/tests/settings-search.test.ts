@@ -12,12 +12,19 @@ const categories: readonly SettingsCategory[] = [
 ];
 
 test('worker storage search follows availability and only indexes the ledger label', () => {
-  const available: SettingsCategory[] = [...categories, ['worker-storage', '派工存储', 'Worker storage']];
+  const options = { workerLedger: true };
   assert.deepEqual(searchSettings('设备存储', categories, 'zh').map(hit => hit.category), ['device-storage']);
-  const results = searchSettings('设备存储', available, 'zh');
-  assert.equal(results[0]?.category, 'device-storage');
-  assert.deepEqual(results.filter(hit => hit.category === 'worker-storage').map(hit => hit.anchor), ['ledger']);
-  assert.equal(searchSettings('dispatch ledger', available, 'en')[0]?.category, 'worker-storage');
+  assert.deepEqual(searchSettings('派工账本', categories, 'zh'), []);
+  assert.deepEqual(searchSettings('派工存储', categories, 'zh', options).map(hit => hit.anchor), ['ledger']);
+  assert.equal(searchSettings('dispatch ledger', categories, 'en', options)[0]?.category, 'device-storage');
+});
+
+test('remote device aliases only lead to SSH in windows with the SSH bridge', () => {
+  const desktop: SettingsCategory[] = [...categories, ['ssh', 'SSH 连接', 'SSH connections']];
+  for (const query of ['管理设备', '远端模型服务', 'remote host', 'ssh project']) {
+    assert.equal(searchSettings(query, desktop, 'zh')[0]?.category, 'ssh');
+    assert.equal(searchSettings(query, categories, 'en').some(result => result.category === 'ssh'), false);
+  }
 });
 
 test('finds settings across languages and ranks exact labels ahead of aliases', () => {

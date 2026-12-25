@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { isolatedEnvironment } from '../electron/runtime';
+import { backgroundEnvironment, backgroundJobVerifier, completionNotice, expectNotices } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
@@ -30,12 +30,14 @@ test(`${process.platform} RPC without trusted stop observes independent service 
   const executable = mac ? process.env.DFSC_TEST_MACOS_TASK_NODE || process.execPath : process.execPath;
   const entry = join(profile, 'runtime', 'step', 'dist', 'bundle', 'step.js');
   const pool = new SessionRuntimes(() => {}, undefined, {
+    windowsJobVerifier: backgroundJobVerifier,
     backgroundAvailable: () => false,
     backgroundCommandsAvailable: () => true,
     idleLimit: () => 0,
   });
   const failures: unknown[] = [];
   const calls = new Map<string, number>();
+  const notices = new Set<number>();
   const server = createServer(async (req, res) => {
     try {
       assert.equal(req.headers.authorization, 'Bearer background-command-fixture');
@@ -45,19 +47,21 @@ test(`${process.platform} RPC without trusted stop observes independent service 
       const prompt = text(body.messages.findLast((part: { role: string; content: unknown }) =>
         part.role === 'user' && requests.includes(text(part.content)))?.content);
       assert.ok(requests.includes(prompt), 'Unexpected model request');
-      const count = (calls.get(prompt) ?? 0) + 1;
-      calls.set(prompt, count);
-      assert.ok(count <= 2, 'Unexpected repeat model request');
       const slot = requests.indexOf(prompt);
       const id = `start-background-command-${slot}`;
       const tool = body.messages.find((part: { role: string; tool_call_id?: string }) =>
         part.role === 'tool' && part.tool_call_id === id);
+      const completed = completionNotice(text(body.messages.at(-1)?.content), text(tool?.content), slot, notices);
+      const count = (calls.get(prompt) ?? 0) + (completed ? 0 : 1);
+      calls.set(prompt, count);
+      assert.ok(count <= 2 && (!completed || count === 2), 'Unexpected repeat model request');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id, object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: 'assistant', content: '' });
-      if (tool) send({ content: `STARTED-${slot}` }, 'stop');
+      if (completed) send({ content: `ENDED-${slot}` }, 'stop');
+      else if (tool) send({ content: `STARTED-${slot}` }, 'stop');
       else {
         assert.ok(body.tools.some((item: { function?: { name: string } }) => item.function?.name === 'run_command'));
         const node = JSON.stringify(process.execPath.replaceAll('\\', '/'));
@@ -122,7 +126,7 @@ test(`${process.platform} RPC without trusted stop observes independent service 
       api: 'openai-completions', baseUrl: origin, apiKey: 'background-command-fixture',
       models: [{ id: 'fixture', name: 'Background command fixture', contextWindow: 100000, maxTokens: 2048 }],
     } } }));
-    const env = isolatedEnvironment(profile);
+    const env = await backgroundEnvironment(profile, origin);
     const a = await pool.open(executable, entry, workspace, env);
     const pidA = await start(a, 0);
     const b = await pool.open(executable, entry, workspace, env);
@@ -171,7 +175,14 @@ test(`${process.platform} RPC without trusted stop observes independent service 
     await waitFor('peer exit observed', async () =>
       !alive(pidB) && (await state(b)).desktopBackgroundCommands.count === 0);
     await assertCommands(b, 0);
+    if (expectNotices) {
+      await waitFor('both exit notices settled', () => [a, b].every((worker, slot) =>
+        !pool.isBusy(worker) && worker.messages.some(m => m.role === 'assistant' && text(m.content) === `ENDED-${slot}`)));
+      assert.equal(notices.size, 2);
+      t.diagnostic('both natural exits delivered one notice each');
+    }
     await pool.stopAll();
+    assert.deepEqual(failures, []);
     assert.deepEqual([...calls.values()], [2, 2]);
   } finally {
     server.closeAllConnections();

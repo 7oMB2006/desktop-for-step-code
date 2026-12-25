@@ -5,6 +5,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { parseWebRemoteAction } from '../src/web-remote';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
+import { hasBackgroundWork } from '../electron/background-work';
 
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -14,6 +15,35 @@ function find(predicate: (node: ts.Node) => boolean, file = source) {
   const visit = (node: ts.Node) => { if (predicate(node)) result = node; else ts.forEachChild(node, visit); };
   visit(file); assert.ok(result); return result;
 }
+
+test('Web stop rechecks live background work, local editors and the current turn at dispatch', async () => {
+  const property = find(node => ts.isPropertyAssignment(node) && node.name.getText() === 'controls'
+    && node.initializer.getText().includes('desktop_interrupt_turn'));
+  const calls: unknown[] = [];
+  const worker = { state: { sessionId: 'session' }, cwd: 'project', status: 'connected', backgroundActive: false,
+    pendingUI: new Map(), runActive: true, webTurn: 'first', operations: 0,
+    rpc: { request: async (...args: unknown[]) => { calls.push(args); return { stopped: true }; } } };
+  const controls = new Function('runtimes', 'externallyOwned', 'webAvailable', 'webWorker', 'hasBackgroundWork',
+    'webRemoteDecision', `${javascript(`const owner = { ${property.getText()} };`)} return owner.controls;`)(
+    { workers: new Map([['session', worker]]), publish() {} }, () => false, () => true, () => worker,
+    hasBackgroundWork, () => undefined);
+  const snapshot = () => [...controls(() => true)][0];
+  const first = snapshot();
+  assert.equal(first.stop, 'first');
+  worker.backgroundActive = true;
+  assert.equal(snapshot().stop, undefined);
+  assert.equal(await first.interrupt('first'), false);
+  worker.backgroundActive = false;
+  worker.pendingUI.set('local', { method: 'editor' });
+  assert.equal(snapshot().stop, undefined);
+  assert.equal(await first.interrupt('first'), false);
+  worker.pendingUI.clear();
+  worker.webTurn = 'next';
+  assert.equal(await first.interrupt('first'), false);
+  assert.equal(await snapshot().interrupt('next'), true);
+  assert.deepEqual(calls, [['desktop_interrupt_turn', { sessionId: 'session', turn: 'next' }, 9000]]);
+  assert.equal(worker.operations, 0);
+});
 
 test('actual Web catalog uses only directory metadata and excludes archived, child, external-owned and isolated worktree sessions', () => {
   const sessionsFunction = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'webSessions');

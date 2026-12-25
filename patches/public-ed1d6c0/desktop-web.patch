@@ -1,0 +1,507 @@
+diff --git a/docs/step-configuration.md b/docs/step-configuration.md
+index af1217a626a28a2b94abdbc051e5f07975d19939..7000560e786c339714ed19c6ff479e6a50207c5a 100644
+--- a/docs/step-configuration.md
++++ b/docs/step-configuration.md
+@@ -463,6 +463,9 @@ Subagents run as separate processes and still start their own MCP connections.
+ 
+ ## Web search backend selection
+ 
++The following chain applies to standalone search. Desktop-managed sessions
++use the Desktop search settings and broker instead.
++
+ `search_web` picks its backend from `[search] provider` in `config.toml`, or the
+ `STEPCODE_SEARCH_PROVIDER` environment variable, which takes precedence:
+ 
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index 71d87783349c091901083eac0b3d9a914ee24b28..8a6a142b3c18a6076f0fbcc51d131cd1cfecd285 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -101,6 +101,7 @@ Features connect through existing extension and session-event interfaces. Reuse
+ - Keep CLI, model suffixes, schemas and compaction ceilings aligned with `THINKING_LEVEL_OPTIONS`; `ultra` is not UltraCode.
+ 
+ - Desktop usage: keep live increments separate from transcript replay and imported history. Validate bounded cold/warm scans, fork origins and the managed bundle ledger against [account usage](docs/account-usage.md).
++- Desktop Web: test broker-only search, reserved tool registration and exact-turn stop with concurrent endpoints. Never send Desktop queries through the standalone fallback chain or sweep other work on a Web stop.
+ 
+ - Run `pnpm exec vitest --run <test-path>` from this directory. For session regressions, prefer `test/suite/harness.ts` and faux providers; see the [test harness](test/suite/README.md).
+ - Run root `pnpm run check:coding-agent-entry-freeze`.
+diff --git a/packages/coding-agent/docs/extensions.md b/packages/coding-agent/docs/extensions.md
+index 247501bfc9f35a54239754b6bdb12888d766bb62..32aa8b190cedf7395626801304b6ae5960ab99b6 100644
+--- a/packages/coding-agent/docs/extensions.md
++++ b/packages/coding-agent/docs/extensions.md
+@@ -4,6 +4,10 @@
+ 
+ Extensions are TypeScript modules that extend step's behavior. They can subscribe to lifecycle events, register custom tools callable by the LLM, add commands, and more.
+ 
++Desktop-managed search reserves `search_web` for the Desktop broker. Other
++registrations of this name are ignored, including in `registerTools` batches.
++Use a distinct name for an independent search tool.
++
+ > **Placement for /reload:** Put extensions in `~/.stepcode/agent/extensions/` (global) or `.stepcode/extensions/` (project-local) for auto-discovery. Use `step -e ./path.ts` only for quick tests. Extensions in auto-discovered locations can be hot-reloaded with `/reload`.
+ 
+ **Key capabilities:**
+diff --git a/packages/coding-agent/docs/rpc.md b/packages/coding-agent/docs/rpc.md
+index 327aaf3531ab847996e4d5604a9025fa59899ed5..5b09c28c52d35b5674e29191c386a95f406268c4 100644
+--- a/packages/coding-agent/docs/rpc.md
++++ b/packages/coding-agent/docs/rpc.md
+@@ -39,6 +39,14 @@ also stop current resident children. `desktop_subagents` is scoped by
+ and `reply` additionally requires `prompt` and a unique `requestId`.
+ Do not retry an uncertain delivery with a new identity.
+ 
++Desktop main endpoints attach an opaque `desktopWebTurn` to `agent_start`.
++`desktop_interrupt_turn` requires that token as `turn` and the current `sessionId`.
++The token expires at attempt end or rebinding. Mismatches, queued messages,
++compaction, background lanes, Goal, Ultracode, completion review and pending
++editors return `{ stopped: false }`. An admitted stop consumes the token,
++emits `desktop_web_stopping`, cancels pending approvals and dialogs, and
++aborts that turn without sweeping resident children. It returns `{ stopped: true }`.
++
+ Desktop `get_state.desktopBackgroundCommands` reports a versioned count.
+ `get_desktop_tasks` requires `sessionId` and returns `hostId` and opaque task IDs.
+ `desktop_task_action` takes all three identities (`sessionId`, `hostId`, `taskId`)
+diff --git a/packages/coding-agent/docs/step-integration.md b/packages/coding-agent/docs/step-integration.md
+index 9db273909edcaae5d5d91506ff348038cd3ae545..a527be91688b408c66281bea197388c4ffc71988 100644
+--- a/packages/coding-agent/docs/step-integration.md
++++ b/packages/coding-agent/docs/step-integration.md
+@@ -117,7 +117,12 @@ from it, and `step login status` validates the credential against that profile's
+ binary updates and the steppage plugin still use mainland endpoints regardless of
+ profile.
+ 
+-The Step tool profile also registers `search_web`, which resolves an ordered
++When `DFSC_WEB_SEARCH_ROUTING=1`, Desktop reserves `search_web` for its
++broker extension. Its separate `desktopStepOnly` invocation requires an explicit
++Step endpoint and key. It neither follows redirects nor chooses another provider.
++Desktop owns availability, provider order and fallback.
++
++The standalone Step tool profile also registers `search_web`, which resolves an ordered
+ candidate chain on every call instead of binding one endpoint when the session
+ starts.
+ 
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index de61ad293af31456ed68a7a91e1ae70d65f20ee7..b50981c9963ae69135bbc810dc489cf6b5ec7a4f 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -294,6 +294,16 @@ function createExtensionAPI(
+ 		loadingUnsubscribers.length = 0;
+ 	};
+ 
++	// Desktop owns this one name even when its broker is temporarily unavailable.
++	const canRegister = (name: string) => {
++		if (name !== "search_web" || process.env.DFSC_WEB_SEARCH_ROUTING !== "1") return true;
++		if (process.env.STEPCODE_SUBAGENT_CHILD === "1" || process.env.DFSC_HOOK_CHILD_V1 === "1") return false;
++		return (
++			extension.resolvedPath === "<inline:desktop-web-search.mjs>" ||
++			(Boolean(process.argv[1]) &&
++				extension.resolvedPath === path.resolve(path.dirname(process.argv[1]), "../../../desktop-web-search.mjs"))
++		);
++	};
+ 	const api = {
+ 		// Registration methods - write to extension
+ 		on(event: string, handler: HandlerFn): void {
+@@ -305,6 +315,7 @@ function createExtensionAPI(
+ 
+ 		registerTool(tool: ToolDefinition): void {
+ 			assertActive();
++			if (!canRegister(tool.name)) return;
+ 			extension.tools.set(tool.name, {
+ 				definition: tool,
+ 				sourceInfo: extension.sourceInfo,
+@@ -319,6 +330,7 @@ function createExtensionAPI(
+ 				if (extension.tools.delete(name)) changed = true;
+ 			}
+ 			for (const tool of tools) {
++				if (!canRegister(tool.name)) continue;
+ 				extension.tools.set(tool.name, {
+ 					definition: tool,
+ 					sourceInfo: extension.sourceInfo,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index c9dc2d9a5b836777b1f36e09687771d6c7bf4e3b..d00aa3148cf1100b23bcce7d1f425d17ace8a126 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -163,6 +163,8 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 
+ 	const btw = new DesktopBtw(() => session, output);
+ 	const mainWorker = !hookChild && process.env.STEPCODE_SUBAGENT_CHILD !== "1";
++	const desktopMain = mainWorker && process.env.STEP_CLIENT === "desktop-for-step-code";
++	let desktopWebTurn: string | undefined;
+ 	let desktopUltracode = false;
+ 	let desktopBackgroundWork = false;
+ 	const review = new DesktopCompletionReview(
+@@ -187,7 +189,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	// Pending extension UI requests waiting for response
+ 	const pendingExtensionRequests = new Map<
+ 		string,
+-		{ resolve: (value: RpcExtensionUIResponse) => void; cancel: () => void }
++		{ resolve: (value: RpcExtensionUIResponse) => void; cancel: () => void; webCancellable: boolean }
+ 	>();
+ 	const cancelDialogs = () => {
+ 		for (const pending of [...pendingExtensionRequests.values()]) pending.cancel();
+@@ -231,6 +233,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			}
+ 
+ 			pendingExtensionRequests.set(id, {
++				webCancellable: request.method === "select" || request.method === "confirm" || request.method === "input",
+ 				resolve: (response: RpcExtensionUIResponse) => {
+ 					cleanup();
+ 					resolve(parseResponse(response));
+@@ -316,7 +319,8 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			if (key === "ultracode") desktopUltracode = Boolean(text);
+ 			if (key === "desktop-subagents") {
+ 				try {
+-					desktopBackgroundWork = JSON.parse(text ?? "{}").lanes?.length > 0;
++					const lanes = text === undefined ? [] : JSON.parse(text).lanes;
++					desktopBackgroundWork = !Array.isArray(lanes) || lanes.length > 0;
+ 				} catch {
+ 					desktopBackgroundWork = true;
+ 				}
+@@ -453,6 +457,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	});
+ 
+ 	const rebindSession = async (): Promise<void> => {
++		desktopWebTurn = undefined;
+ 		btw.reset();
+ 		review.detach();
+ 		desktopUltracode = false;
+@@ -480,7 +485,12 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// The projection owns the record policy (frames are opt-in); filtering
+ 			// here as well would let the two decisions drift.
+ 			const projected = toJsonEvent(event, { includeLiveEvents });
+-			if (projected) output(projected);
++			// isStreaming can span retries. A Web stop belongs to one live attempt only.
++			if (event.type === "agent_end" || event.type === "agent_settled") desktopWebTurn = undefined;
++			if (desktopMain && projected && event.type === "agent_start") {
++				desktopWebTurn = crypto.randomUUID();
++				output({ ...projected, desktopWebTurn });
++			} else if (projected) output(projected);
+ 			if (event.type === "agent_settled") {
+ 				void checkShutdownRequested();
+ 			}
+@@ -663,6 +673,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			}
+ 
+ 			case "abort": {
++				desktopWebTurn = undefined;
+ 				review.skip("cancelled");
+ 				desktopHooks?.cancel();
+ 				cancelDialogs();
+@@ -670,6 +681,32 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 				return success(id, "abort");
+ 			}
+ 
++			case "desktop_interrupt_turn": {
++				if (
++					!desktopWebTurn ||
++					command.turn !== desktopWebTurn ||
++					runtimeHost.session !== session ||
++					command.sessionId !== session.sessionId ||
++					!session.isStreaming ||
++					session.isCompacting ||
++					session.pendingMessageCount !== 0 ||
++					review.running ||
++					desktopBackgroundWork ||
++					desktopUltracode ||
++					getStepGoalStatus(session.sessionManager.getBranch(), session.sessionId) === "active" ||
++					[...pendingExtensionRequests.values()].some((pending) => !pending.webCancellable)
++				)
++					return success(id, command.type, { stopped: false });
++
++				// Consume before any cancellation. The full abort also drains unrelated background lanes.
++				desktopWebTurn = undefined;
++				output({ type: "desktop_web_stopping", desktopWebTurn: command.turn });
++				desktopHooks?.cancel();
++				cancelDialogs();
++				await session.abort();
++				return success(id, command.type, { stopped: true });
++			}
++
+ 			case "clear_queue": {
+ 				await options.stopResidentChildren?.();
+ 				return success(id, "clear_queue", session.clearQueue());
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index db77f21eb38b24994dc3f99642eb6ce60d4e728e..6a8d1bb397b9f38b0fe5a38a2438a641fcfb35b9 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -87,6 +87,7 @@ export type RpcCommand =
+ 			desktopHookChildRunId?: string;
+ 	  }
+ 	| { id?: string; type: "abort" }
++	| { id?: string; type: "desktop_interrupt_turn"; sessionId: string; turn: string }
+ 	| { id?: string; type: "clear_queue" }
+ 	| { id?: string; type: "new_session"; parentSession?: string }
+ 
+@@ -215,6 +216,7 @@ export type RpcResponse =
+ 	| { id?: string; type: "response"; command: "steer"; success: true }
+ 	| { id?: string; type: "response"; command: "follow_up"; success: true }
+ 	| { id?: string; type: "response"; command: "abort"; success: true }
++	| { id?: string; type: "response"; command: "desktop_interrupt_turn"; success: true; data: { stopped: boolean } }
+ 	| {
+ 			id?: string;
+ 			type: "response";
+diff --git a/packages/coding-agent/src/step/search-web-tool.ts b/packages/coding-agent/src/step/search-web-tool.ts
+index 9898340c7223f653b15e60771dc0ee1bea887105..81f23f288a8b3aee3ba01e06f0783ee8917c0116 100644
+--- a/packages/coding-agent/src/step/search-web-tool.ts
++++ b/packages/coding-agent/src/step/search-web-tool.ts
+@@ -48,6 +48,8 @@ const searchWebSchema = Type.Object({
+ type SearchWebInput = Static<typeof searchWebSchema>;
+ 
+ export interface SearchWebToolOptions {
++	/** The Desktop broker already chose the endpoint and owns all fallback decisions. */
++	desktopStepOnly?: boolean;
+ 	/** Explicit endpoint override, mainly useful for embedded hosts and tests. */
+ 	url?: string;
+ 	/** Explicit search credential. It is never included in a tool result. */
+@@ -208,6 +210,7 @@ export function createSearchWebTool(
+ 		execute: async (_toolCallId, args: SearchWebInput, signal, _onUpdate, _ctx: ExtensionContext) => {
+ 			const query = args.query.trim();
+ 			if (!query) throw new Error("search_web query must not be empty");
++			if (options.desktopStepOnly) return desktopStepSearch(options, query, invokeTool, signal);
+ 
+ 			// Backend, credential and endpoint are resolved per call. A login or a
+ 			// configuration edit that happens during the session must be usable
+@@ -275,6 +278,49 @@ export function createSearchWebTool(
+ 	};
+ }
+ 
++async function desktopStepSearch(
++	options: SearchWebToolOptions,
++	query: string,
++	invokeTool: SearchWebInvoker,
++	signal?: AbortSignal,
++): Promise<AgentToolResult<SearchWebDetails>> {
++	const apiKey = normalizeCredential(options.apiKey);
++	if (!apiKey || !options.url || options.provider !== "step") throw new Error("Invalid Desktop search binding");
++	const endpoint = new URL(options.url).href;
++	let status: number | undefined;
++	const attempt = await invokeStepFun({
++		apiKey,
++		query,
++		signal,
++		timeoutMs: 7500,
++		candidate: { endpoint, toolName: SEARCH_WEB_TOOL_NAME },
++		invokeTool: (input) =>
++			invokeTool({
++				...input,
++				fetch: async (target, init) => {
++					if (new URL(target instanceof Request ? target.url : target).href !== endpoint) {
++						throw new Error("Unexpected Desktop search endpoint");
++					}
++					const response = await fetch(target, { ...init, redirect: "error" });
++					// The optional event stream can return 405 even on a healthy server.
++					const method = init?.method ?? (target instanceof Request ? target.method : "GET");
++					if (!response.ok && method === "POST") {
++						// Do not let the MCP transport turn a rejected key into an OAuth discovery request.
++						status ??= response.status;
++						await response.body?.cancel();
++						throw new Error("Desktop search HTTP failure");
++					}
++					return response;
++				},
++			}),
++	});
++	if (!attempt.ok) {
++		const failure = status === undefined ? attempt.failure : classifyFailure({ status });
++		throw new Error("Desktop search failed", { cause: { kind: failure.kind, status } });
++	}
++	return renderSearchResults(query, { outcome: attempt.outcome, provider: "stepfun", degraded: false });
++}
++
+ async function invokeStepFun(input: {
+ 	invokeTool: SearchWebInvoker;
+ 	apiKey: string;
+@@ -369,7 +415,10 @@ function resolveSearchWebAuthPath(options: SearchWebToolOptions, env: Record<str
+ 	);
+ }
+ 
+-function renderSearchResults(query: string, result: SearchChainResult): AgentToolResult<SearchWebDetails> {
++function renderSearchResults(
++	query: string,
++	result: Pick<SearchChainResult, "outcome" | "provider" | "degraded">,
++): AgentToolResult<SearchWebDetails> {
+ 	const details: SearchWebDetails = {
+ 		query,
+ 		resultCount: result.outcome.hits.length,
+diff --git a/packages/coding-agent/test/extensions-tool-catalog.test.ts b/packages/coding-agent/test/extensions-tool-catalog.test.ts
+index 275405f14e71b5fcf44df4c808f88d8e5e1cbf9b..97a5719ddfed9e6a8248c7b8161e6521b0a7bc3e 100644
+--- a/packages/coding-agent/test/extensions-tool-catalog.test.ts
++++ b/packages/coding-agent/test/extensions-tool-catalog.test.ts
+@@ -45,6 +45,20 @@ function resultText(result: { content: Array<{ type: string; text?: string }> })
+ 	return result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+ }
+ 
++test("Desktop reserves only the broker tool across individual and batch registration", async () => {
++	vi.stubEnv("DFSC_WEB_SEARCH_ROUTING", "1");
++	try {
++		const { extensions } = await setup([
++			(pi) => pi.registerTool(definition("search_web")),
++			(pi) => pi.registerTools([definition("search_web"), definition("custom_search")]),
++		]);
++		expect([...extensions[0].tools.keys()]).toEqual([]);
++		expect([...extensions[1].tools.keys()]).toEqual(["custom_search"]);
++	} finally {
++		vi.unstubAllEnvs();
++	}
++});
++
+ test("a replacement batch removes only its owner's tools and refreshes the session once", async () => {
+ 	let owner!: ExtensionAPI;
+ 	const { session, runtime, extensions } = await setup([
+diff --git a/packages/coding-agent/test/resident-desktop-hooks.test.ts b/packages/coding-agent/test/resident-desktop-hooks.test.ts
+index b9d732ad631b5c5e5a8f2fec0a951d68d6041a83..9820b17d1cf98f843ea4682386893c7671435bc7 100644
+--- a/packages/coding-agent/test/resident-desktop-hooks.test.ts
++++ b/packages/coding-agent/test/resident-desktop-hooks.test.ts
+@@ -28,7 +28,8 @@ describe("resident Desktop Hooks", () => {
+ 		await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+ 	});
+ 
+-	async function startEndpoint(name: string) {
++	async function startEndpoint(name: string, client = "desktop-for-step-code") {
++		vi.stubEnv("STEP_CLIENT", client);
+ 		const execute = vi.fn(async () => ({
+ 			content: [{ type: "text" as const, text: "tool completed" }],
+ 			details: {},
+@@ -61,7 +62,9 @@ describe("resident Desktop Hooks", () => {
+ 			},
+ 		);
+ 		const output: Record<string, unknown>[] = [];
++		const stopResidentChildren = vi.fn();
+ 		const endpoint = createRpcEndpoint(runtime, {
++			stopResidentChildren,
+ 			output: (message) => {
+ 				const frame = record(message);
+ 				if (frame) output.push(frame);
+@@ -91,6 +94,7 @@ describe("resident Desktop Hooks", () => {
+ 		]);
+ 		return {
+ 			endpoint,
++			stopResidentChildren,
+ 			output,
+ 			execute,
+ 			session,
+@@ -104,6 +108,22 @@ describe("resident Desktop Hooks", () => {
+ 		};
+ 	}
+ 
++	it("does not offer Web interruption to a standalone client", async () => {
++		const cli = await startEndpoint("standalone", "stepcode-cli");
++		await cli.endpoint.receive({ type: "prompt", message: "standalone" });
++		for (const phase of ["before-prompt", "commit"]) {
++			const { id } = await cli.waitForFrame({ type: "desktop_hook_request", phase });
++			await cli.endpoint.receive({
++				type: "desktop_hook_response",
++				version: 1,
++				id,
++				decision: { kind: "continue", ticket: "cli" },
++			});
++		}
++		expect(await cli.waitForFrame({ type: "agent_start" })).not.toHaveProperty("desktopWebTurn");
++		await cli.endpoint.receive({ type: "abort" });
++	});
++
+ 	it("rejects generic resident reload before its session lifecycle is mutated", async () => {
+ 		const endpoint = await startEndpoint("reload");
+ 		const bridge = desktopHookBridge(endpoint.sessionManager);
+@@ -115,7 +135,7 @@ describe("resident Desktop Hooks", () => {
+ 		expect(desktopHookBridge(endpoint.sessionManager)).toBe(bridge);
+ 	});
+ 
+-	it("routes approvals by endpoint, and aborts A while B commits and runs its tool", async () => {
++	it.each(["abort", "desktop_interrupt_turn"])("%s stops only A while B commits and runs its tool", async (type) => {
+ 		const a = await startEndpoint("A");
+ 		const b = await startEndpoint("B");
+ 		const answer = (client: typeof a, id: unknown, decision: object) =>
+@@ -149,7 +169,20 @@ describe("resident Desktop Hooks", () => {
+ 			b.waitForFrame({ type: "extension_ui_request", method: "confirm" }),
+ 		]);
+ 		await confirm(b, dialogA.id);
+-		await a.endpoint.receive({ type: "abort", id: "abort-A" });
++		const sessionId = toolA.sessionId;
++		const turn = (await a.waitForFrame({ type: "agent_start" })).desktopWebTurn;
++		expect(turn).toEqual(expect.any(String));
++		if (type === "desktop_interrupt_turn") {
++			const peer = (await b.waitForFrame({ type: "agent_start" })).desktopWebTurn;
++			await a.endpoint.receive({ type, id: "peer", sessionId, turn: peer });
++			expect(await a.waitForFrame({ type: "response", id: "peer" })).toMatchObject({ data: { stopped: false } });
++			expect(a.output.some((frame) => frame.type === "desktop_hook_approval_cancel")).toBe(false);
++		}
++		await a.endpoint.receive({ type, id: "abort-A", sessionId, turn });
++		if (type === "desktop_interrupt_turn") {
++			expect(await a.waitForFrame({ type: "response", id: "abort-A" })).toMatchObject({ data: { stopped: true } });
++			expect(a.stopResidentChildren).not.toHaveBeenCalled();
++		}
+ 		await a.waitForFrame({ type: "desktop_hook_approval_cancel", id: dialogA.id });
+ 		await a.waitForFrame({ type: "desktop_hook_event", event: "run.settled" });
+ 		await confirm(a, dialogA.id);
+diff --git a/packages/coding-agent/test/step-search-web.test.ts b/packages/coding-agent/test/step-search-web.test.ts
+index 938d222f836de4bc3b628679c56c9674d305d331..80ab313ecd5cdded64e08d3ae94efc0705259fa5 100644
+--- a/packages/coding-agent/test/step-search-web.test.ts
++++ b/packages/coding-agent/test/step-search-web.test.ts
+@@ -26,6 +26,39 @@ describe("Step search_web tool", () => {
+ 		vi.stubEnv("STEP_CLIENT", "custom-client");
+ 	});
+ 
++	it("uses only the Desktop binding, without consulting the login, provider chain or route callback", async () => {
++		const route = vi.fn(() => null);
++		const options = {
++			desktopStepOnly: true,
++			provider: "step" as const,
++			url: "https://example.org/scoped",
++			route,
++			env: { STEP_API_KEY: "unused", STEPCODE_SEARCH_PROVIDER: "auto" },
++		};
++		const invoke = vi.fn(async (input: SearchWebInvocation) => {
++			expect(input.serverUrl).toBe(options.url);
++			expect(input.headers?.Authorization).toBe("Bearer explicit");
++			expect(input.arguments.query).toBe("query");
++			await expect(input.fetch?.("https://example.org/other")).rejects.toThrow("Unexpected Desktop");
++			return { isError: true, content: "daily_cap_reached" };
++		});
++		const call = (apiKey?: string) =>
++			createSearchWebTool({ ...options, apiKey }, invoke).execute(
++				"desktop",
++				{ query: " query " },
++				undefined,
++				undefined,
++				undefined as never,
++			);
++		await expect(call()).rejects.toThrow("Invalid Desktop");
++		await expect(call("explicit")).rejects.toMatchObject({
++			message: "Desktop search failed",
++			cause: { kind: "quota" },
++		});
++		expect(invoke).toHaveBeenCalledTimes(1);
++		expect(route).not.toHaveBeenCalled();
++	});
++
+ 	it("resolves endpoint origins and preserves explicit paths", () => {
+ 		expect(resolveSearchWebServerUrl("https://search.example.com")).toBe(
+ 			"https://search.example.com/v1/mcp/web_search/mcp",
+diff --git a/packages/coding-agent/test/step-tool-profile.test.ts b/packages/coding-agent/test/step-tool-profile.test.ts
+index a2bf10c76da90be9371bccc456390f0b812fc497..db21e89e28035530c1a1624e99b546419677550d 100644
+--- a/packages/coding-agent/test/step-tool-profile.test.ts
++++ b/packages/coding-agent/test/step-tool-profile.test.ts
+@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
+ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+-import { describe, expect, it } from "vitest";
++import { describe, expect, it, vi } from "vitest";
+ import { createAgentSession } from "../src/core/sdk.ts";
+ import { SessionManager } from "../src/core/session-manager.ts";
+ import { SettingsManager } from "../src/core/settings-manager.ts";
+@@ -19,6 +19,17 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
+ }
+ 
+ describe("Step tool profile", () => {
++	it("omits only native search when Desktop owns routing", () => {
++		vi.stubEnv("DFSC_WEB_SEARCH_ROUTING", "1");
++		try {
++			expect(createStepToolProfile(process.cwd()).map((tool) => tool.name)).toEqual(
++				stepToolNames.filter((name) => name !== "search_web"),
++			);
++		} finally {
++			vi.unstubAllEnvs();
++		}
++	});
++
+ 	it("publishes the legacy Step tool names and schemas", () => {
+ 		const tools = createStepToolProfile(process.cwd());
+ 		expect(tools.map((tool) => tool.name)).toEqual([...stepToolNames]);

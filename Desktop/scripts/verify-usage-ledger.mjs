@@ -87,10 +87,34 @@ try {
   await mkdir(unavailable, { recursive: true });
   recordEntry(interrupted, 'original', entry('outbox', 19));
   recordEntry(interrupted, 'original', entry('outbox', 19));
+  const summary = { type: 'branch_summary', id: 'summary', timestamp, usage: usage(23), summary: 'PRIVATE-SUMMARY' };
+  const provenance = { type: 'custom', id: 'trace', timestamp, customType: 'step.usage_provenance',
+    data: { originSessionId: 'original', summaryEntryId: 'summary', requestedProvider: 'step-api',
+      requestedModel: 'summary-model', requestId: 'PRIVATE-REQUEST' } };
+  recordEntry(interrupted, 'original', summary);
+  recordEntry(interrupted, 'original', { ...provenance, imported: { source: 'codex' } });
+  recordEntry(interrupted, 'original', { ...provenance, data: { ...provenance.data, originSessionId: 'other' } });
   await rmdir(unavailable);
-  assert.equal(await recoverUsage(interrupted), true);
-  assert.equal(await recoverUsage(interrupted), true);
-  assert.equal(readUsage(interrupted).days.reduce((sum, day) => sum + day.official, 0), 19);
+  // SQLite is available for the trace but the linked summary has not been replayed yet.
+  recordEntry(interrupted, 'original', provenance);
   ledger(interrupted).close();
+  assert.equal(await recoverUsage(interrupted), true);
+  assert.equal(await recoverUsage(interrupted), true);
+  const recovered = readUsage(interrupted);
+  assert.equal(recovered.days.reduce((sum, day) => sum + day.official, 0), 42);
+  assert.equal(recovered.days.flatMap(day => day.samples).find(s => s.model === 'summary-model')?.total, 23);
+  const clm = { type: 'custom', customType: 'step-auto-clm-usage', id: 'clm', timestamp,
+    data: { sessionId: 'original', provider: 'step-api', model: 'maintenance', missingUsage: true, stopReason: 'error' } };
+  recordEntry(interrupted, 'original', clm);
+  assert.ok(readUsage(interrupted).limited.includes('usage-unreported'));
+  recordEntry(interrupted, 'original', { ...clm, data: { ...clm.data, usage: usage(0) } });
+  assert.ok(readUsage(interrupted).limited.includes('usage-unreported'));
+  recordEntry(interrupted, 'original', { ...clm, data: { ...clm.data, usage: usage(29), missingUsage: false } });
+  assert.ok(!readUsage(interrupted).limited.includes('usage-unreported'));
+  assert.equal(readUsage(interrupted).days.flatMap(day => day.samples).find(s => s.model === 'maintenance')?.total, 29);
+  await writeFile(join(interrupted, 'pending', '00000000-0000-0000-0000-000000000000.tmp'), '{"partial":');
+  assert.ok(readUsage(interrupted, now, await recoverUsage(interrupted)).limited.includes('write-incomplete'));
+  ledger(interrupted).close();
+  assert.ok(!(await readFile(join(interrupted, 'usage.sqlite'))).includes('PRIVATE-'));
   console.log('PASS usage ledger: 25,001 historical events, import/fork, continuation, concurrent runtime processes, in-memory child, maintenance, idempotence, outbox recovery and reopen');
 } finally { ledger(root).close(); }

@@ -6,4 +6,11 @@ patches/v016/*.patch whitespace=-blank-at-eol,-space-before-tab
 patches/v017/*.patch whitespace=-blank-at-eol,-space-before-tab
 patches/v018/*.patch whitespace=-blank-at-eol,-space-before-tab
 patches/public-e1f1f19/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+patches/public-ed1d6c0/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+# Preserve the reviewed bytes of these pinned patches.
+patches/public-ed1d6c0/desktop-models.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+patches/public-ed1d6c0/desktop-storage.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+patches/public-ed1d6c0/desktop-tasks.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+patches/public-ed1d6c0/*.json text eol=lf
+patches/v030/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 examples/plugins/sdk-host-starter/plugins/dfsc-host-example/dist/* text eol=lf

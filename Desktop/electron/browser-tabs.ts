@@ -14,7 +14,7 @@ import type { BrowserAction, BrowserBounds, BrowserEvent, BrowserHandoffMode, Br
 type Tab = { view: WebContentsView; info: BrowserTab; owner: string; navigation: number; faviconRevision: number;
   faviconAbort?: AbortController; faviconPage?: URL; previewOrigin?: string;
   automationScope?: AutomationScope; initialLoad?: Promise<void>; playwright?: PlaywrightPreview; onPlaywrightUserStop?: () => void;
-  onPreviewUserStop?: () => void;
+  onPreviewUserStop?: () => void; isolatedPreview?: boolean;
   document: number; attached?: Extract<AutomationScope, { kind: 'attached' }> };
 type TabOptions = { local?: { path: string; origin: string }; activate?: boolean; previewOrigin?: string;
   automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile };
@@ -143,7 +143,7 @@ export class BrowserTabs {
   }
   open(address: string): BrowserSnapshot {
     const url = browserUrl(address);
-    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && !tab.info.localFile
+    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && !tab.info.localFile && !tab.isolatedPreview
       && tab.automationScope?.kind !== 'public' && tab.info.profile !== 'agent' && tab.info.url === url);
     return existing ? this.select(existing.info.id) : this.create(url);
   }
@@ -152,7 +152,7 @@ export class BrowserTabs {
     if (this.disposed || this.window.isDestroyed()) throw new Error('Browser is closed');
     const url = browserPreviewUrl(address);
     const origin = new URL(url).origin;
-    const existing = [...this.tabs.values()].find(tab => tab.owner === owner && tab.automationScope?.kind === 'local'
+    const existing = [...this.tabs.values()].find(tab => tab.owner === owner && !tab.isolatedPreview && tab.automationScope?.kind === 'local'
       && tab.automationScope.origin === origin && tab.info.url === url);
     const tab = existing ?? this.createTab(owner, url, { previewOrigin: origin, automationScope: { kind: 'local', origin } });
     tab.onPreviewUserStop = onUserStop;
@@ -173,8 +173,9 @@ export class BrowserTabs {
     if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
     let tab = !isolatedRun && scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
       && value.automationScope?.kind === 'local' && value.automationScope.origin === scope.origin
-      && value.info.url === url && !value.info.error && !value.playwright) : undefined;
+      && value.info.url === url && !value.info.error && !value.playwright && !value.isolatedPreview) : undefined;
     tab ??= this.createTab(owner, url, { automationScope: scope, activate: false, publicProxy, profile: signedIn ? 'agent' : undefined });
+    if (isolatedRun) tab.isolatedPreview = true;
     return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop, isolatedRun);
   }
   private handoffOrigin(tab: Tab) {
@@ -306,7 +307,12 @@ export class BrowserTabs {
       this.changed();
     });
   }
+  hasPreview(worker: string, tabId: string) {
+    return this.automation.get(worker)?.info.id === tabId;
+  }
   stopPlaywright(worker: string, keepPersistent = false) {
+    for (const [key, tab] of this.automation)
+      if (key.startsWith(`${worker}:preview:`)) tab.playwright?.close();
     for (const [owner, grant] of this.handoffs) {
       if (grant.worker !== worker && grant.persistentWorker !== worker) continue;
       if (keepPersistent && grant.persistentWorker) grant.worker = undefined;

@@ -23,6 +23,25 @@ export const composerKey = (owner?: ComposerOwner) => owner
 
 export function composerErrorText(error: unknown, language: 'zh' | 'en') {
   const message = String(error instanceof Error ? error.message : error);
+  const admission = /\bRESIDENT_ADMISSION:(\w+)/.exec(message)?.[1];
+  if (admission === 'unconfirmed') return language === 'zh'
+    ? '无法确认常驻会话已安全关闭。未自动重试，请先核对会话状态。'
+    : 'Resident session closure could not be confirmed. Check the conversation before retrying. No automatic retry was made.';
+  if (admission) {
+    const reasons = new Map([
+      ['plugin', ['插件安装或托管声明', 'plugin installation or hosting declaration']],
+      ['steppage', ['StepPage 初始化', 'StepPage setup']],
+      ['oauth', ['MCP OAuth 授权', 'MCP OAuth authorization']],
+      ['launcher', ['工具启动命令', 'tool launcher']],
+      ['config', ['命令型配置', 'command-based configuration']],
+      ['extension', ['外部扩展', 'external extension']],
+      ['history', ['历史记录迁移或修复', 'history migration or repair']],
+    ]);
+    const [zh, en] = reasons.get(admission) ?? ['当前会话配置', 'session configuration'];
+    return language === 'zh'
+      ? `常驻模式无法打开会话：${zh}不兼容。消息未发送。请检查配置，或在设置中选择每会话独立 CLI 后重启应用。`
+      : `Resident mode cannot open this conversation: incompatible ${en}. Message not sent. Check settings or select Per-session CLI and restart the app.`;
+  }
   if (/\bSTARTUP_NOT_READY:/.test(message)) return language === 'zh'
     ? '消息未发送。请等待工具就绪后重试；如果连接失败，请重新连接此会话。'
     : 'Message not sent. Retry when tools are ready, or reconnect this conversation if the connection failed.';

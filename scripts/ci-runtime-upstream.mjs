@@ -31,7 +31,8 @@ export function windowsUpstreamGroups(baseline, stage, suites = inventory) {
   if (baseline === windowsReleaseBaseline) {
     groups.find(group => group.name === 'upstream_compatibility').files.push(
       'test/desktop-subagent-display-names.test.ts', 'test/resident-desktop-hooks.test.ts',
-      'test/step-subagent-description.test.ts');
+      'test/step-subagent-description.test.ts', 'test/step-runtime-context.test.ts',
+      'test/step-runtime-git-observation.test.ts');
     groups.find(group => group.name === 'providers').files.push('test/step-model-catalog.test.ts',
       'test/step-plan-deepseek.test.ts');
   }

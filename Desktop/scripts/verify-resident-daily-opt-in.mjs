@@ -479,7 +479,7 @@ async function toggle(active, desired, before) {
   await page.locator('.sidebar-settings').click();
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
   await settings.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'General', exact: true }).click();
-  const control = settings.getByRole('switch', { name: 'Resident runtime (Beta)', exact: true });
+  const control = settings.getByRole('switch', { name: 'Resident runtime', exact: true });
   const status = settings.locator('#settings-runtime-execution-status');
   const lines = async () => (await status.innerText()).split(/\r?\n/);
   const activeLine = `Current launch: ${modeName[active]}.`;

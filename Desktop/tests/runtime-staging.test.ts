@@ -371,7 +371,7 @@ test('Windows release pin requires rehearsal until selected as the default', asy
   const { manifest, patchFile } = await rehearsal;
   assert.equal(patchFile, 'patches/v030/manifest.json');
   assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
-  assert.equal(manifest.tree, '4c9f1c56a1d10bac213ce434af1ea516250c22e5');
+  assert.equal(manifest.tree, 'e723b6dfae1030b7e2b7cf219537840fed5553bf');
   assert.equal(Object.keys(manifest.patches).length, 13);
   assert.equal(manifest.patchIds?.length, 29);
   for (const id of ['desktop-resident-executor-v1', 'desktop-personal-policy'])

@@ -23,6 +23,23 @@ const generationEnv = new Set([
 type Pending = { receive: (message: any) => void; fail: (error: Error) => void };
 type Control = { ok: boolean; code?: string; message?: string; data?: any };
 type ReleaseKind = 'native' | 'keeper-exit' | 'unopened';
+const admissionReasons = new Map([
+  ['Desktop plugin hosting requires a dedicated CLI', 'plugin'],
+  ['Host-authorized or ambiguous MCP declarations require a dedicated CLI', 'plugin'],
+  ['Initial plugin provisioning requires a dedicated CLI', 'plugin'],
+  ['Managed StepPage provisioning requires a dedicated CLI', 'steppage'],
+  ['MCP OAuth requires a dedicated CLI', 'oauth'],
+  ['This command requires an interpreter, launcher, or shim unsupported by the resident runtime', 'launcher'],
+  ['An MCP launcher could not be admitted as a native Windows executable', 'launcher'],
+  ['Command-backed configuration requires a dedicated CLI', 'config'],
+  ['Native extension code requires a dedicated CLI', 'extension'],
+  ['Configured extension packages require a dedicated CLI', 'extension'],
+  ['Explicit external extensions require a dedicated CLI', 'extension'],
+  ['Repairing a saved transcript requires a dedicated CLI', 'history'],
+  ['Initializing an empty saved transcript requires a dedicated CLI', 'history'],
+  ['Migrating an older saved transcript requires a dedicated CLI', 'history'],
+  ['Relocating a legacy transcript requires a dedicated CLI', 'history'],
+]);
 
 class ResidentEngine {
   readonly lanes = new Map<string, ResidentLane>();
@@ -147,7 +164,11 @@ class ResidentLane {
     if (!ack.ok) {
       const release = this.releaseKind(ack.data);
       if (release) this.retire();
-      if (release === 'unopened' && ack.code === 'legacy_required' && !this.closeRequested) return false;
+      if (ack.code === 'legacy_required') {
+        if (release !== 'unopened' || this.closeRequested)
+          throw new RpcCommandError('RESIDENT_ADMISSION:unconfirmed', { code: ack.code });
+        return admissionReasons.get(ack.message ?? '') ?? 'unknown';
+      }
       throw new RpcCommandError(ack.message ?? 'Resident execution failed to open the session', { code: ack.code });
     }
     const data = ack.data;
@@ -376,9 +397,9 @@ export class ResidentRuntime {
           engine.lanes.set(input.runtimeId, next);
           const opened = await next.open(input);
           if (stopped) throw offline();
-          if (opened) return true;
+          if (opened === true) return true;
           lane = undefined;
-          return decline('Resident could not admit this session.');
+          return decline(`RESIDENT_ADMISSION:${opened}`);
         }
       },
       request: (...args) => lane ? lane.request(...args) : legacy.request(...args),

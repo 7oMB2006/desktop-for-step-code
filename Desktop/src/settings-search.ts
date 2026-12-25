@@ -2,8 +2,8 @@ export type SettingsCategory = readonly [id: string, label: string, alternateLab
 
 export const runtimeExecutionSetting = {
   anchor: 'runtime-execution',
-  zh: '常驻 Runtime（Beta）',
-  en: 'Resident runtime (Beta)',
+  zh: '常驻 Runtime',
+  en: 'Resident runtime',
 } as const;
 
 const entries = [

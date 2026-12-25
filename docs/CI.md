@@ -162,8 +162,19 @@ No matrix fail-fast can hide another group's diagnosis.
 Windows `sessions` packages the already staged Windows default using the
 ordinary `package-verification.mjs --dir` entry. The packaged native Job,
 cold-submission, resident-session-isolation and worker-package checks share
-this executable, each with a disposable profile. Native command trees must
-be in distinct Jobs under one Resident host. Session isolation also requires
+this executable, each with a disposable profile. Before the generic runner,
+`verify-first-run.mjs --resident-default` checks the first message with untouched
+built-ins, the Resident PID, restart, the Settings switch and older profiles.
+`verify-v018-process-electron.mjs` must prove distinct Jobs under one Resident
+host (`--resident`) and separate CLI processes (`--legacy`).
+`verify-resident-plugin-host-electron.mjs` runs with and without `--legacy-control`
+against the same package. It installs two offline SDK fixtures, checks the actual
+process route, approval ownership, stale grants and cleanup. A held Resident
+handshake must not block the other session. `verify-playwright-preview.mjs` runs
+with `--child-resident` and `--child-legacy` to verify parallel local tabs,
+read-only parent inspection and role restrictions. These direct invocations are guarded
+by `scripts/ci-docs.mjs`. Session isolation also requires an upgraded profile
+with the old Playwright declaration connected and a disabled hosted consumer,
 selected-tool policy, the original parent and live MCP instance, wrong-workspace
 and stale-approval rejection, reconnect and an empty child tool list. The worker
 probe also compares the packaged launcher and key helper with the current build,

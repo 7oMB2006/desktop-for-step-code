@@ -46,8 +46,8 @@ function Harness() {
     restoreDisclosures: (entries: [string, { revision: string; expanded: boolean }][]) => setDisclosures(new Map(entries)),
     thought, command, result,
   } });
-  const agents: Message[] = [{ role: 'assistant', content: [{ type: 'toolCall', id: 'agents', name: 'subagent', arguments: { tasks: [{ agent: 'reviewer', task: '核对交互边界' }] } }] },
-    { role: 'toolResult', toolName: 'subagent', toolCallId: 'agents', content: '', details: { results: [{ agent: 'reviewer', task: '核对交互边界', status: 'running', messages: [] }] } }];
+  const agents: Message[] = [{ role: 'assistant', content: [{ type: 'toolCall', id: 'agents', name: 'subagent', arguments: { tasks: [{ agent: 'review', task: '核对交互边界' }] } }] },
+    { role: 'toolResult', toolName: 'subagent', toolCallId: 'agents', content: '', details: { results: [{ agent: 'review', task: '核对交互边界', status: 'running', messages: [] }] } }];
   return <div className="disclosure-fixture">
     <nav aria-label="Preview controls">
       <button onClick={() => { setMessages([thought]); setBusy(true); }}>单条思考</button>

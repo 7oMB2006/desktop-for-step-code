@@ -1,42 +1,50 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { freemem, totalmem } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { closeFixtureInputHelper } from './close-fixture-input-helper.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { fixtureModel, readJson, seedFixtureSession, wait, writeJson } from './resident-executor-fixture.mjs';
 import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
 const [evidenceArg, baselineArg, candidateArg, ...options] = process.argv.slice(2);
-const projectOptions = options.filter(option => option === '--git' || option === '--linked-worktree');
-const [pairArg, ...unexpected] = options.filter(option => !projectOptions.includes(option));
+const projectOptions = options.filter(option => ['--git', '--linked-worktree', '--worktree-config'].includes(option));
+const domProbe = options.includes('--dom-probe');
+const [pairArg, ...unexpected] = options.filter(option => !projectOptions.includes(option) && option !== '--dom-probe');
 const pairs = Number(pairArg ?? 8);
 assert.ok(evidenceArg && baselineArg && candidateArg && !unexpected.length && projectOptions.length <= 1
   && Number.isInteger(pairs) && pairs >= 7 && pairs <= 20,
-  'Usage: node verify-resident-switch-performance.mjs <new evidence dir> <main Desktop build> <resident Desktop build> [7-20 pairs] [--git | --linked-worktree]');
+  'Usage: node verify-resident-switch-performance.mjs <new evidence dir> <main Desktop build> <resident Desktop build> [7-20 pairs] [--git | --linked-worktree | --worktree-config] [--dom-probe]');
 assert.equal(process.platform, 'win32');
 const targetsPerPair = 3;
-const linkedProject = projectOptions[0] === '--linked-worktree';
+const worktreeConfig = projectOptions[0] === '--worktree-config';
+const linkedProject = worktreeConfig || projectOptions[0] === '--linked-worktree';
 const gitProject = projectOptions.length > 0;
 const gitBranch = 'dfsc-switch-fixture';
 const clockToleranceMs = 3;
 const execute = promisify(execFile);
-const electronPath = await realpath(fileURLToPath(new URL('../node_modules/electron/dist/electron.exe', import.meta.url)));
+const packaged = /\.exe$/i.test(baselineArg);
+const electronPath = await realpath(packaged ? baselineArg : fileURLToPath(new URL('../node_modules/electron/dist/electron.exe', import.meta.url)));
+if (packaged) assert.equal(await realpath(candidateArg), electronPath, 'Compare the two saved modes in one package');
 const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, index) => {
-  const root = await realpath(arg);
+  const root = packaged ? join(dirname(electronPath), 'resources') : await realpath(arg);
   const runtime = join(root, 'runtime');
   const git = (...args) => execute('git', args, { cwd: root, windowsHide: true }).then(({ stdout }) => stdout.trim());
   return {
     root, variant: index === 0 ? 'worker' : 'resident', pin: (await readJson(join(runtime, 'manifest.json'))).commit,
-    desktopHead: await git('rev-parse', 'HEAD'),
-    trackedChanges: Boolean(await git('status', '--porcelain', '--untracked-files=no')),
+    ...(packaged ? { asarSha256: await sha256(join(root, 'app.asar')) } : {
+      desktopHead: await git('rev-parse', 'HEAD'),
+      trackedChanges: Boolean(await git('status', '--porcelain', '--untracked-files=no')),
+      mainSha256: await sha256(join(root, 'dist', 'main.cjs')),
+      desktopDistTreeSha256: await sha256Tree(join(root, 'dist')),
+    }),
     nodeSha256: await sha256(join(runtime, 'node', 'node.exe')),
-    mainSha256: await sha256(join(root, 'dist', 'main.cjs')),
-    desktopDistTreeSha256: await sha256Tree(join(root, 'dist')),
     runtimeManifestSha256: await sha256(join(runtime, 'manifest.json')),
     windowsLegacyJobSha256: await sha256(join(runtime, 'windows-runtime-job.ps1')),
     ...(index === 0 ? {} : { windowsResidentJobSha256: await sha256(join(runtime, 'windows-resident-job.exe')) }),
@@ -47,22 +55,32 @@ const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, ind
 assert.ok(builds[0].pin && builds[0].pin === builds[1].pin, 'The upstream Step Code pin must match');
 assert.equal(builds[0].nodeSha256, builds[1].nodeSha256, 'Both runs need the same staged Node binary');
 assert.ok(builds.every(build => !build.trackedChanges), 'Benchmark both committed Desktop builds');
-assert.notEqual(builds[0].desktopHead, builds[1].desktopHead, 'The main build is the independent worker control');
-assert.equal(builds[0].desktopHead, (await execute('git', ['merge-base', builds[0].desktopHead, builds[1].desktopHead],
+if (!packaged) assert.notEqual(builds[0].desktopHead, builds[1].desktopHead, 'The main build is the independent worker control');
+if (!packaged) assert.equal(builds[0].desktopHead, (await execute('git', ['merge-base', builds[0].desktopHead, builds[1].desktopHead],
   { cwd: builds[1].root, windowsHide: true })).stdout.trim(), 'Worker build must be an ancestor of the candidate');
 const evidence = resolve(evidenceArg);
 await mkdir(evidence);
-const report = { builds, pairs, targetsPerPair, project: linkedProject ? 'linked-worktree' : gitProject ? 'git' : 'directory',
+if (!gitProject) {
+  for (let dir = await realpath(evidence); ; dir = dirname(dir)) {
+    const marker = await lstat(join(dir, '.git')).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    assert.ok(!marker, 'For the non-Git benchmark choose an evidence directory outside any repository');
+    if (dirname(dir) === dir) break;
+  }
+}
+const report = { builds, pairs, targetsPerPair, project: worktreeConfig ? 'worktree-config' : linkedProject ? 'linked-worktree' : gitProject ? 'git' : 'directory',
   machine: { arch: process.arch, totalBytes: totalmem(), freeAtStartBytes: freemem() },
   electronSha256: await sha256(electronPath),
   harnessSha256: await sha256(fileURLToPath(import.meta.url)),
+  readinessObserver: domProbe ? 'diagnostic DOM polling, not a frame gate' : 'requestAnimationFrame',
   runs: [], gates: {}, measurements: {
     cold: 'Click to successful native prompt ACK for an unbound session after priming another session',
     warm: 'Click to successful native prompt ACK on the same open execution route',
     first: 'First session click to successful native prompt ACK (app already showing the session list)',
     history: 'Click to saved message in the visible transcript viewport',
     draftEditable: 'Click to editable draft; it can precede runtime binding and Send enablement',
-    sendEnabled: 'Click to a controlled, filled composer with Send enabled, observed on a rendering frame',
+    sendEnabled: 'Click to a controlled, filled composer with Send enabled, observed by the selected readiness observer',
     dispatch: 'Time from the renderer observing enabled Send to the fixture dispatching Enter',
     model: 'Send to fixture receiving the first matching model request',
     memory: 'Sum of Windows working sets of Electron main and all descendants, not unique physical memory',
@@ -88,14 +106,21 @@ async function treeMemory(pid) {
 async function observeNative(app, sessionIds) {
   return app.evaluate(({ app, BrowserWindow }, ids) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    if (window.isVisible() || window.isFocusable()) throw new Error('Expected background fixture');
+    window.setSize(1440, 960);
+    // Keep Chromium producing real frames after the hidden window settles.
+    // Count presentations without storing images or driving the renderer clock.
+    const contents = window.webContents;
+    globalThis.residentFrameCount = 0;
+    contents.beginFrameSubscription(true, () => globalThis.residentFrameCount++);
     const { resolve, basename, join } = process.getBuiltinModule('node:path');
     const { StringDecoder } = process.getBuiltinModule('node:string_decoder');
     const childProcess = process.getBuiltinModule('node:child_process');
     const clock = () => performance.timeOrigin + performance.now();
     const spawn = childProcess.spawn;
-    const entry = resolve(app.getAppPath(), 'runtime/step/dist/bundle/step.js');
-    const oldHelper = resolve(app.getAppPath(), 'runtime/windows-runtime-job.ps1');
+    const root = app.isPackaged ? process.resourcesPath : app.getAppPath();
+    const entry = resolve(root, 'runtime/step/dist/bundle/step.js');
+    const oldHelper = resolve(root, 'runtime/windows-runtime-job.ps1');
     const trackedSessions = new Set(ids);
     const trace = globalThis.residentPerformanceTrace = { spawns: [], bindings: [], acknowledgements: [], sample: null };
     const bind = (sessionId, route, at) => {
@@ -181,7 +206,10 @@ async function observeNative(app, sessionIds) {
       });
       return child;
     };
-    globalThis.restoreResidentSpawn = () => { childProcess.spawn = spawn; };
+    globalThis.restoreResidentSpawn = () => {
+      childProcess.spawn = spawn;
+      if (!contents.isDestroyed()) contents.endFrameSubscription();
+    };
     return process.pid;
   }, sessionIds);
 }
@@ -229,10 +257,10 @@ const active = (page, lane, plan) => wait(async () => {
 }, 'selected conversation connected and idle', 60_000);
 
 async function measure(app, page, model, lane, peer, variant, phase, clocks) {
-  const plan = model.plan(lane, peer, phase, { gitBranch: gitProject ? gitBranch : undefined });
+  const plan = model.plan(lane, peer, phase, gitProject ? { gitBranch } : { outsideRepository: true });
   assert.equal(await setSample(app, plan.id, plan.prompt, lane.sessionId), phase === 'warm',
     'Target attachment did not match the requested warm or cold state before the click');
-  await page.evaluate(({ sessionId, seed }) => {
+  await page.evaluate(({ sessionId, seed, domProbe }) => {
     const selector = `.session-row[data-reorder-id="${CSS.escape(sessionId)}"]`;
     const input = '.composer > .composer-input';
     const target = document.querySelector(`${selector} > button`);
@@ -256,7 +284,10 @@ async function measure(app, page, model, lane, peer, variant, phase, clocks) {
       if (!timing.draftEditableAt && document.querySelector(selector)?.classList.contains('selected')
         && composer instanceof HTMLElement && composer.isContentEditable
         && composer.getAttribute('aria-disabled') === 'false') timing.draftEditableAt = now();
-      if (!timing.historyAt || !timing.draftEditableAt) requestAnimationFrame(observeReadiness);
+      if (!timing.historyAt || !timing.draftEditableAt) {
+        if (domProbe) setTimeout(observeReadiness, 16);
+        else requestAnimationFrame(observeReadiness);
+      }
     };
     const observeSend = event => {
       if (window.residentSwitchTiming !== timing || timing.sendAt !== undefined) return;
@@ -269,9 +300,10 @@ async function measure(app, page, model, lane, peer, variant, phase, clocks) {
     timing.clickAt = now();
     target.click();
     observeReadiness();
-  }, lane);
+  }, { ...lane, domProbe });
+  const polling = domProbe ? 16 : 'raf';
   await page.waitForFunction(() => Boolean(window.residentSwitchTiming?.draftEditableAt),
-    undefined, { timeout: 60_000, polling: 'raf' });
+    undefined, { timeout: 60_000, polling });
   const composer = page.locator('.composer > .composer-input');
   await composer.fill(plan.prompt);
   await page.waitForFunction(prompt => {
@@ -281,10 +313,10 @@ async function measure(app, page, model, lane, peer, variant, phase, clocks) {
     if (!timing?.draftEditableAt || !send || composer?.textContent !== prompt) return false;
     timing.sendEnabledAt ??= performance.timeOrigin + performance.now();
     return true;
-  }, plan.prompt, { timeout: 60_000, polling: 'raf' });
+  }, plan.prompt, { timeout: 60_000, polling });
   await composer.press('Enter');
   await page.waitForFunction(() => window.residentSwitchTiming?.sendAt && window.residentSwitchTiming?.historyAt,
-    undefined, { timeout: 60_000 });
+    undefined, { timeout: 60_000, polling });
   const rendererTiming = await page.evaluate(() => window.residentSwitchTiming);
   const timing = Object.fromEntries(Object.entries(rendererTiming)
     .map(([key, stamp]) => [key, stamp + clocks.renderer.offsetMs]));
@@ -336,12 +368,13 @@ async function run(build, pair) {
   const chromium = join(sandbox, 'chromium');
   const storage = join(profile, 'step-runtime');
   const sessions = join(storage, 'sessions');
-  const cwd = join(profile, 'project');
+  const checkout = join(profile, 'project');
+  const cwd = worktreeConfig ? join(checkout, 'nested', 'workspace') : checkout;
   const record = { pair, variant: build.variant, samples: [], freeBeforeBytes: freemem() };
   report.runs.push(record);
   let app, model;
   try {
-    await Promise.all([sessions, cwd, home, chromium, join(storage, 'plugins')]
+    await Promise.all([sessions, checkout, home, chromium, join(storage, 'plugins')]
       .map(path => mkdir(path, { recursive: true })));
     await writeJson(join(profile, 'preferences.json'), {
       language: 'en', theme: 'light', workspaces: [cwd], workspace: cwd,
@@ -356,14 +389,16 @@ async function run(build, pair) {
       seedFixtureSession(sessions, cwd, `Switch-${index}`)));
     const [anchor, ...targets] = lanes;
     model = await fixtureModel(storage);
-    const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
+    if (packaged) await writeJson(join(profile, 'runtime-execution.json'), { mode: build.variant === 'resident' ? 'resident' : 'legacy' });
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture)$/i.test(key))),
+      DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
       DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-steppage-bundle.mjs'),
-      DFSC_RESIDENT_EXECUTOR: build.variant === 'resident' ? '1' : '0',
+      ...(!packaged ? { DFSC_RESIDENT_EXECUTOR: build.variant === 'resident' ? '1' : '0' } : {}),
+      USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming'), TEMP: chromium, TMP: chromium,
+      HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1',
     };
-    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME$|XDG_CONFIG_HOME$)/i.test(key)
-      || /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|COOKIE)$/i.test(key)) delete env[key];
-    // HOME isolates Git config. Redirecting Windows' shell/IME directories can
-    // leave those shared services holding the disposable fixture open.
+    await Promise.all([env.LOCALAPPDATA, env.APPDATA, join(home, 'Documents')].map(path => mkdir(path, { recursive: true })));
     Object.assign(env, { HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
     if (gitProject) {
       const repository = linkedProject ? join(sandbox, 'source-repository') : cwd;
@@ -373,10 +408,18 @@ async function run(build, pair) {
       await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
         'commit', '--quiet', '--allow-empty', '-m', 'Fixture']);
       if (linkedProject)
-        await git(['worktree', 'add', '--quiet', '--no-checkout', '--no-guess-remote', '--no-track', '-b', gitBranch, cwd, 'HEAD']);
+        await git(['worktree', 'add', '--quiet', '--no-checkout', '--no-guess-remote', '--no-track', '-b', gitBranch, checkout, 'HEAD']);
+      if (worktreeConfig) {
+        await git(['config', '--local', 'extensions.worktreeConfig', 'true']);
+        await mkdir(cwd, { recursive: true });
+        assert.equal((await git(['-C', cwd, 'config', '--bool', 'extensions.worktreeConfig'])).stdout.trim(), 'true');
+      }
     }
-    app = await electron.launch({ executablePath: electronPath, args: [build.root, `--user-data-dir=${chromium}`],
-      cwd: build.root, env, timeout: 60_000 });
+    app = await launchDesktopAcceptance(electron, { executablePath: electronPath,
+      args: [...(packaged ? [] : [build.root]), '--disable-background-networking', '--proxy-server=http://127.0.0.1:9',
+        '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'],
+      cwd: packaged ? cwd : build.root, env, timeout: 60_000 },
+    { controller: { ...process.env, DESKTOP_ACCEPTANCE_MODE: 'background' } });
     const page = await app.firstWindow();
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
@@ -385,6 +428,16 @@ async function run(build, pair) {
     await page.waitForFunction(count => document.querySelectorAll('.session-row').length === count,
       lanes.length, { timeout: 60_000 });
     assert.equal((await snapshot(page)).runtimes.length, 0, 'Auto-opened runtime invalidates the first session sample');
+    const frameIntervals = () => page.evaluate(async () => {
+      const frames = [];
+      for (let i = 0; i < 4; i++) frames.push(await new Promise(resolve => requestAnimationFrame(resolve)));
+      return frames.slice(1).map((stamp, index) => stamp - frames[index]);
+    });
+    // Retain resize/startup jitter separately. Never open or prewarm a lane here.
+    record.startupFrameIntervalsMs = await frameIntervals();
+    await page.waitForTimeout(500);
+    assert.equal((await snapshot(page)).runtimes.length, 0);
+    record.frameIntervalsMs = await frameIntervals();
     record.clocks = { start: await calibrateClocks(app) };
     const clocks = record.clocks.start;
     record.samples.push(await measure(app, page, model, anchor, targets[0], build.variant, 'first', clocks));
@@ -403,6 +456,14 @@ async function run(build, pair) {
       await selectAnchor();
     }
     record.clocks.end = await calibrateClocks(app);
+    record.endFrameIntervalsMs = await frameIntervals();
+    record.presentations = await app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      if (window.isVisible() || window.isFocusable()) throw new Error('Expected background fixture');
+      return globalThis.residentFrameCount;
+    });
+    console.log(`Frames ${pair} ${build.variant}: ${record.presentations} presentations, intervals ${
+      [...record.frameIntervalsMs, ...record.endFrameIntervalsMs].map(Math.round).join(',')} ms`);
     for (const [name, { lowerMs, upperMs }] of Object.entries(record.clocks.end)) {
       const start = clocks[name];
       assert.ok(lowerMs <= start.upperMs && upperMs >= start.lowerMs
@@ -422,7 +483,9 @@ async function run(build, pair) {
     try {
       if (app) {
         await app.evaluate(() => globalThis.restoreResidentSpawn?.()).catch(() => {});
+        const parents = await app.evaluate(({ app }) => [process.pid, ...app.getAppMetrics().map(item => item.pid)]);
         await closeDesktopFixtureAndWait(app);
+        await closeFixtureInputHelper(home, parents);
       }
     } finally {
       await model?.close();
@@ -463,6 +526,8 @@ try {
   const nonRegression = (baseline, candidate) => candidate.p95 <= baseline.p95 + acceptableNoiseMs(baseline.p95);
   report.coldP95Improvement = 1 - resident.cold.clickToAckMs.p95 / worker.cold.clickToAckMs.p95;
   report.gates = {
+    unthrottledFrames: report.runs.every(run => run.presentations > 0 &&
+      [...run.frameIntervalsMs, ...run.endFrameIntervalsMs].every(ms => ms > 0 && ms < 100)),
     coldP95AtLeast30PercentBetter: report.coldP95Improvement >= 0.30,
     warmAckP95NonRegression: nonRegression(worker.warm.clickToAckMs, resident.warm.clickToAckMs),
     coldHistoryP95NonRegression: nonRegression(worker.cold.clickToReadableMs, resident.cold.clickToReadableMs),
@@ -472,8 +537,8 @@ try {
   report.error = error.stack ?? String(error);
   console.error(report.error);
 } finally {
-  report.passed = !report.error && Object.keys(report.gates).length > 0 && Object.values(report.gates).every(Boolean);
+  report.passed = !domProbe && !report.error && Object.keys(report.gates).length > 0 && Object.values(report.gates).every(Boolean);
   await writeJson(join(evidence, 'comparison.json'), report);
   console.log(`Evidence: ${evidence}`);
-  process.exitCode = report.passed ? 0 : 1;
+  process.exitCode = report.passed || (domProbe && !report.error) ? 0 : 1;
 }

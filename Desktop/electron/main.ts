@@ -437,6 +437,8 @@ let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
+  previewRun?: string;
+  children?: Map<string, { tabId?: string; released?: boolean }>;
   playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
   goal?: { ref: string; tabId?: string };
@@ -3140,6 +3142,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     let run = runs.get(worker);
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
+        ...(!goalRef && run && !run.handoff && !run.stoppedByUser ? { previewRun: run.previewRun ??= randomUUID() } : {}),
         persistent: Boolean(run?.handoff?.persistentWorker) };
     if (goalRef && run?.goal?.ref !== goalRef && worker.runActive && !hasScheduledCron(worker.cron)) {
       run = { playwrightRevealed: false, goal: { ref: goalRef } };
@@ -3156,7 +3159,38 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       return browser;
     };
     const tabs = requireLocalRun();
-    const input = previewInput(raw);
+    const { lane, previewRun, childId, ...request } = raw;
+    if (!run) throw new Error('Preview turn expired');
+    const children = run.children ??= new Map<string, { tabId?: string; released?: boolean }>();
+    const childKey = (id: string) => `${worker.id}:preview:${id}`;
+    if (lane === undefined && previewRun === undefined && raw.operation === 'list_children' && Object.keys(raw).length === 2)
+      return { content: [{ type: 'text', text: JSON.stringify([...children].filter(([id, child]) =>
+        child.tabId && !child.released && tabs.hasPreview(childKey(id), child.tabId)).map(([id]) => id)) }] };
+    if (childId !== undefined) {
+      const child = typeof childId === 'string' && children.get(childId);
+      if (!child || child.released || !child.tabId || lane !== undefined || previewRun !== undefined ||
+          !['snapshot', 'screenshot'].includes(String(raw.operation))) throw new Error('Child preview unavailable or read-only');
+      return tabs.controlPlaywright(childKey(childId as string), owner, previewInput(request), signal, child.tabId);
+    }
+    let child: { tabId?: string; released?: boolean } | undefined;
+    let controller = worker.id;
+    if (lane !== undefined || previewRun !== undefined) {
+      if (typeof lane !== 'string' || !/^[a-f0-9-]{36}$/.test(lane) || !run.previewRun || previewRun !== run.previewRun ||
+          run.goal || run.handoff || raw.operation === 'attach') throw new Error('Invalid child preview authority');
+      controller = childKey(lane);
+      child = children.get(lane);
+      if (!child) {
+        if (children.size >= 128) throw new Error('Child preview limit reached');
+        children.set(lane, child = {});
+      }
+      if (raw.operation === 'release-child') {
+        child.released = true;
+        tabs.stopPlaywright(controller);
+        return { released: true };
+      }
+      if (child.released || run.stoppedByUser) throw new Error('Child preview stopped');
+    }
+    const input = previewInput(request);
     if (input.action === 'attach') {
       const grant = run?.handoff;
       if (!run || !grant || run.stoppedByUser || run.handoffAttempted)
@@ -3173,11 +3207,12 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     }
     if (input.action !== 'start') {
       if (run?.goal && !run.goal.tabId) throw new Error('No approved Playwright preview in this conversation');
-      return tabs.controlPlaywright(worker.id, owner, input, signal, run?.goal?.tabId);
+      return tabs.controlPlaywright(controller, owner, input, signal, child?.tabId ?? run?.goal?.tabId);
     }
     if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
     const target = browserAutomationTarget(input.url);
     const scope = target.scope;
+    if (child && scope.kind !== 'local') throw new Error('Subagents require a local HTTP preview');
     if (scope.kind === 'public') {
       if (run?.goal) throw new Error('Goal automation is limited to local previews');
       await tabs.profilesReady;
@@ -3202,14 +3237,18 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
             : `This turn may browse ${scope.site} in an isolated built-in tab without using your sign-ins, uploading files or taking foreground focus. You can stop it at any time.`), signal);
       if (!approved) throw new Error('Browser site was not approved');
     }
-    const preview = await requireLocalRun().startPlaywright(owner, worker.id, target, signal, () => {
+    const childCurrent = () => localRunCurrent() && !child?.released && !run?.stoppedByUser;
+    if (child && !childCurrent()) throw new Error('Child preview stopped');
+    const preview = await requireLocalRun().startPlaywright(owner, controller, target, signal, () => {
       requireLocalRun();
       if (!run || scope.kind === 'public' || run.playwrightRevealed) return false;
       run.playwrightRevealed = true;
       return true;
     }, () => {
-      if (run) run.stoppedByUser = true;
-    }, run?.goal ? localRunCurrent : undefined);
+      if (child) child.released = true;
+      else if (run) run.stoppedByUser = true;
+    }, child ? childCurrent : run?.goal ? localRunCurrent : undefined);
+    if (child) child.tabId = preview.tabId;
     if (run?.goal) run.goal.tabId = preview.tabId;
     if (scope.kind === 'public' && run) {
       run.publicSite = scope.site;
@@ -7798,16 +7837,18 @@ else app.whenReady().then(async () => {
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
   // Detect older profiles before startup creates runtime configuration or preferences.
   startupCheckpoint('profile');
+  if (shippingResident && !matchesResidentAsset(residentJobVerifier, DFSC_NATIVE_JOB_HASH))
+    refuseResidentPackage('Missing verified Windows runtime Job verifier');
+  const residentAvailable = residentConfigurable && matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256);
+  const residentForNewProfiles = shippingResident && app.isPackaged && process.platform === 'win32' && process.arch === 'x64';
+  await firstRun.initialize(residentForNewProfiles && residentAvailable);
   if (residentConfigurable) {
-    if (shippingResident && !matchesResidentAsset(residentJobVerifier, DFSC_NATIVE_JOB_HASH))
-      refuseResidentPackage('Missing verified Windows runtime Job verifier');
     runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
-      matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
+      residentAvailable, residentForNewProfiles && firstRun.residentDefault);
     if (runtimeExecution.snapshot().active === 'resident')
       residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp,
         windowsJobVerifier, shippingResident);
   }
-  await firstRun.initialize();
   startupCheckpoint('storage');
   await mkdir(dataRoot, { recursive: true });
   await pastedText.clearStaging();

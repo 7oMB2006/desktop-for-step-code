@@ -11,10 +11,38 @@ async function profile(t: TestContext) {
   return root;
 }
 
+test('resident default applies only to new profiles and survives setup', async t => {
+  for (const outcome of ['completed', 'skipped'] as const) {
+    const root = await profile(t);
+    const first = new FirstRun(root);
+    await first.initialize(true);
+    assert.equal(first.residentDefault, true);
+    const interrupted = new FirstRun(root);
+    await interrupted.initialize(true);
+    assert.equal(interrupted.residentDefault, true);
+    await interrupted.finish(outcome);
+    const restarted = new FirstRun(root);
+    await restarted.initialize(true);
+    assert.equal(restarted.residentDefault, true);
+  }
+});
+
+test('an old pending setup or pre-existing mode file does not join the resident cohort', async t => {
+  for (const file of ['first-run.json', 'runtime-execution.json']) {
+    const root = await profile(t);
+    await writeFile(join(root, file), file === 'first-run.json' ? '{"version":1,"outcome":"pending"}' : '{"mode":"legacy"}');
+    const first = new FirstRun(root);
+    await first.initialize(true);
+    assert.equal(first.required, true);
+    assert.equal(first.residentDefault, false);
+  }
+});
+
 test('fresh Desktop profiles stay pending through interrupted setup and renderer reload', async t => {
   const root = await profile(t);
   const first = new FirstRun(root);
   await first.initialize();
+  assert.equal(first.residentDefault, false);
   assert.equal(first.required, true);
   await writeFile(join(root, 'preferences.json'), '{}');
   const restarted = new FirstRun(root);
@@ -30,7 +58,8 @@ for (const outcome of ['completed', 'skipped'] as const) {
     await first.finish(outcome);
     await first.finish(outcome);
     const restarted = new FirstRun(root);
-    await restarted.initialize();
+    await restarted.initialize(true);
+    assert.equal(restarted.residentDefault, false);
     assert.equal(restarted.required, false);
     assert.equal(JSON.parse(await readFile(join(root, 'first-run.json'), 'utf8')).outcome, outcome);
     const clean = new FirstRun(await profile(t));
@@ -48,8 +77,9 @@ for (const name of ['preferences.json', 'step-runtime/config.toml', 'step-runtim
     await mkdir(join(file, '..'), { recursive: true });
     await writeFile(file, 'existing user-owned data');
     const first = new FirstRun(root);
-    await first.initialize();
+    await first.initialize(true);
     assert.equal(first.required, false);
+    assert.equal(first.residentDefault, false);
     assert.equal(await readFile(file, 'utf8'), 'existing user-owned data');
     const restarted = new FirstRun(root);
     await restarted.initialize();

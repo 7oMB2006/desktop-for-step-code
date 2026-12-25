@@ -219,8 +219,26 @@ jobs:
           if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Ordinary Windows executable missing' }
           $env:DESKTOP_VERIFY_EXE = $exe
           $env:DESKTOP_ACCEPTANCE_MODE = 'background'
+          node --import tsx scripts/resident-admission-guards.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Resident admission guard checks failed' }
+          $env:DESKTOP_VERIFY_OUTPUT = Join-Path $PWD 'test-results/packaged-first-run'
+          node scripts/verify-first-run.mjs --resident-default
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Resident first-run default failed' }
+          Remove-Item Env:DESKTOP_VERIFY_OUTPUT
           node scripts/verify-v018-process-electron.mjs --resident
           if ($LASTEXITCODE -ne 0) { throw 'Packaged Resident PID and native Job checks failed' }
+          node scripts/verify-v018-process-electron.mjs --legacy
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged independent CLI and native Job checks failed' }
+          $env:DESKTOP_VERIFY_OUTPUT = Join-Path $PWD 'test-results/packaged-plugin-host'
+          node scripts/verify-resident-plugin-host-electron.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Resident plugin isolation failed' }
+          node scripts/verify-resident-plugin-host-electron.mjs --legacy-control
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI plugin isolation failed' }
+          Remove-Item Env:DESKTOP_VERIFY_OUTPUT
+          node scripts/verify-playwright-preview.mjs --child-resident
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Resident subagent browser failed' }
+          node scripts/verify-playwright-preview.mjs --child-legacy
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI subagent browser failed' }
           "exe=$exe" >> $env:GITHUB_OUTPUT
 
       - name: Serial Electron acceptance
@@ -286,6 +304,7 @@ jobs:
             Desktop/test-results/runtime-tasks/*.tap
             Desktop/test-results/cold-submission/results.json
             Desktop/test-results/resident-session-isolation/result.json
+            Desktop/test-results/packaged-plugin-host/*.json
           if-no-files-found: ignore
           retention-days: 7
 

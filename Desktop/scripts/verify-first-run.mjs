@@ -1,7 +1,7 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
-import { mkdtemp } from './test-profile.mjs';
+import { mkdtemp, ownedTestProfile, retainTestProfile } from './test-profile.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { captureAccount } from './account-capture.mjs';
 import { tmpdir } from 'node:os';
@@ -13,8 +13,15 @@ import { settleLayout } from './settle-layout.mjs';
 import { submitColdSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { verifyFirstRunExit } from './first-run-exit-checks.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
+import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
+import { closeFixtureInputHelper } from './close-fixture-input-helper.mjs';
 
-const output = resolve('test-results/first-run-native');
+const residentDefault = process.argv.includes('--resident-default');
+if (residentDefault) {
+  assert.ok(process.platform === 'win32' && process.env.DESKTOP_VERIFY_EXE && process.env.DESKTOP_VERIFY_OUTPUT);
+  assert.ok(!process.argv.includes('--exit-only') && !process.argv.includes('--account-only'));
+}
+const output = resolve(residentDefault ? process.env.DESKTOP_VERIFY_OUTPUT : 'test-results/first-run-native');
 await mkdir(output, { recursive: true });
 const requests = [];
 const officialRequests = [];
@@ -106,20 +113,42 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const address = `http://127.0.0.1:${server.address().port}/v1`;
 const secret = 'isolated-first-run-fixture-key';
 const errors = [];
-let app, page, phase = 'launch';
+let app, page, activeScratch, phase = 'launch';
 const mark = value => { phase = value; console.log(`First-run acceptance: ${value}`); };
-const profile = async () => realpath(await mkdtemp(join(tmpdir(), 'desktop-first-run-native-')));
+const profile = async () => {
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), 'desktop-first-run-native-')));
+  if (!residentDefault) return scratch;
+  const root = join(scratch, 'profile');
+  await mkdir(root);
+  return root;
+};
 const launch = async root => {
+  activeScratch = await ownedTestProfile(root);
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: root, DESKTOP_TEST_NO_FOCUS: '1' };
+  if (residentDefault) {
+    for (const key of Object.keys(env))
+      if (!/^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture|DESKTOP_TEST_USER_DATA|DESKTOP_TEST_NO_FOCUS)$/i.test(key)) delete env[key];
+    const home = join(root, '..', 'home');
+    Object.assign(env, { HOME: home, USERPROFILE: home, TEMP: join(home, 'temp'), TMP: join(home, 'temp'),
+      LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming'),
+      HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1' });
+    for (const dir of [env.TEMP, env.LOCALAPPDATA, env.APPDATA, join(home, 'Documents')]) await mkdir(dir, { recursive: true });
+  }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_TEST_STARTUP_WINDOW;
   delete env.DESKTOP_DEV_URL;
   delete env.STEP_API_KEY;
   app = await launchDesktopAcceptance(electron, {
+    ...(residentDefault ? { cwd: env.HOME, args: ['--disable-background-networking', '--proxy-server=http://127.0.0.1:9'] } : {}),
     ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000,
   });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
+  if (residentDefault) await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (window.isVisible() || window.isFocusable()) throw new Error('Expected a hidden first-run fixture');
+    window.webContents.beginFrameSubscription(true, () => {});
+  });
   await app.evaluate(({ BrowserWindow, dialog, nativeTheme }) => {
     const window = BrowserWindow.getAllWindows()[0];
     window.setSize(1280, 900);
@@ -127,15 +156,41 @@ const launch = async root => {
     dialog.showMessageBox = async () => ({ response: 1 });
   });
 };
-const close = async () => {
-  if (!app) return;
+const closeFixture = async () => {
   const child = app.process();
+  const fixture = residentDefault && await app.evaluate(({ app, BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0]?.webContents.endFrameSubscription();
+    return { root: process.env.USERPROFILE, parents: [process.pid, ...app.getAppMetrics().map(item => item.pid)] };
+  });
   await closeDesktopFixtureAndWait(app);
+  if (fixture) await closeFixtureInputHelper(fixture.root, fixture.parents);
   assert.equal(child.exitCode, 0, 'first-run launcher exits successfully before reusing its profile');
   assert.equal(app.windows().length, 0, 'first-run windows close before relaunch');
   app = undefined;
 };
+const close = async () => {
+  if (!activeScratch) return;
+  const scratch = activeScratch;
+  activeScratch = undefined;
+  if (!app) {
+    retainTestProfile(scratch);
+    return;
+  }
+  try { await closeFixture(); }
+  catch (error) {
+    retainTestProfile(scratch);
+    throw error;
+  }
+};
 const snapshot = () => page.evaluate(() => window.desktop.snapshot());
+const checkRoute = async resident => {
+  const pid = await app.evaluate(() => process.pid);
+  const live = fixtureRuntimeChildren(pid, { resident });
+  assert.equal(live.length, 1);
+  assert.deepEqual(fixtureRuntimeChildren(pid, { resident: !resident }), []);
+  assert.equal((await snapshot()).runtimeExecution.active, resident ? 'resident' : 'legacy');
+  mark(`verified ${resident ? 'resident' : 'legacy'} PID ${live[0]}`);
+};
 const stopIntro = async () => {
   await page.getByRole('heading', { name: '连接模型服务', exact: true }).waitFor({ timeout: 60000 });
   await page.waitForFunction(() => !document.querySelector('.first-run-skip-motion'));
@@ -180,8 +235,9 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
 const accountOnly = process.argv.includes('--account-only');
 if (accountOnly && process.argv.includes('--exit-only')) throw new Error('Choose either --account-only or --exit-only');
 try {
-  if (!accountOnly) await verifyFirstRunExit(output);
+  if (!accountOnly && !residentDefault) await verifyFirstRunExit(output);
   if (!process.argv.includes('--exit-only')) {
+  if (!residentDefault) {
   mark('fresh profile, real production entry and interrupted setup');
   const root = await profile();
   await launch(root);
@@ -235,13 +291,21 @@ try {
   await page.locator('.new-session').waitFor({ timeout: 60000 });
   assert.equal(await page.locator('.first-run-production').count(), 0, 'skip survives relaunch/reinstall with retained data');
   await close();
+  }
+  }
 
+  if (!accountOnly) {
   mark('real custom-provider configuration, native project chooser and draft handoff');
   const customRoot = await profile();
   await launch(customRoot);
   await stopIntro();
-  // Use the real settings API only after fresh-profile detection has completed.
-  await page.evaluate(async () => {
+  if (residentDefault) {
+    assert.equal((await snapshot()).firstRun.required, true);
+    assert.equal((await snapshot()).runtimeExecution.active, 'resident');
+    await assert.rejects(readFile(join(customRoot, 'runtime-execution.json')), { code: 'ENOENT' });
+  }
+  // Exercise the packaged default with untouched first-run plugin settings.
+  if (!residentDefault) await page.evaluate(async () => {
     const settings = await window.desktop.settings();
     await window.desktop.saveMcp('steppage__steppage', {
       command: 'node', args: [], ...settings.mcp.steppage__steppage, enabled: false,
@@ -264,7 +328,7 @@ try {
   assert.equal(requests.length, 0, 'model discovery and saving make no inference request');
   await next();
   await page.getByRole('heading', { name: '从哪里开始？', exact: true }).waitFor();
-  const project = join(customRoot, 'User project');
+  const project = join(customRoot, residentDefault ? '..' : '.', 'User project');
   await mkdir(project);
   await app.evaluate(({ dialog }) => { dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] }); });
   await page.getByRole('button', { name: '浏览文件夹', exact: true }).click();
@@ -349,6 +413,10 @@ try {
       && message.stopReason === 'stop' && JSON.stringify(message.content).includes('First-run loopback reply.')),
   'the first completed onboarding reply');
   assert.equal(completed.state.model.id, 'first-run-alternative');
+  if (residentDefault) {
+    assert.ok(completed.state.desktopStartup.firstPromptAcceptedAt);
+    await checkRoute(true);
+  }
   const saved = (await readFile(completed.state.sessionFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.equal(saved[0].id, completed.state.sessionId, 'the completed session has a durable header');
   assert.ok(saved.some(entry => entry.type === 'message' && entry.message.role === 'assistant'
@@ -372,9 +440,31 @@ try {
   await page.getByRole('menuitemradio', { name: /请求批准/ }).click();
   await waitForSessionFixtureSnapshot(page, value => value.permissionPreset === 'ask', 'restored Ask permissions');
   assert.equal(requests.length, 1, 'restoring runtime controls does not send another model request');
+  if (residentDefault) {
+    await checkRoute(true);
+    await page.locator('.sidebar-settings').click();
+    await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '通用', exact: true }).click();
+    const control = page.getByRole('switch', { name: '常驻 Runtime', exact: true });
+    assert.equal(await control.isChecked(), true);
+    await control.click();
+    await waitForSessionFixtureSnapshot(page, s => s.runtimeExecution?.desired === 'legacy', 'explicit CLI preference');
+    const status = page.locator('#settings-runtime-execution-status');
+    await status.filter({ hasText: '下次启动：每会话独立 CLI。' }).waitFor();
+    assert.match(await status.innerText(), /本次启动：常驻 Runtime。/);
+    assert.equal((await snapshot()).runtimeExecution.active, 'resident');
+    await close();
+    await launch(customRoot);
+    await page.locator('.new-session').waitFor({ timeout: 60000 });
+    await page.evaluate(id => window.desktop.switchSession(id), completed.state.sessionId);
+    await waitForSessionFixtureSnapshot(page, s => s.status === 'connected' && s.state?.sessionId === completed.state.sessionId,
+      'restored explicit CLI choice');
+    await checkRoute(false);
+    assert.equal(requests.length, 1);
+  }
   await close();
   }
 
+  if (!residentDefault) {
   mark('official API regions, invalid credentials, Plan cancellation and Full Access safety');
   const accountRoot = await profile();
   await launch(accountRoot);
@@ -448,6 +538,7 @@ try {
   assert.equal((await snapshot()).permissionPreset, 'ask');
   assert.equal((await snapshot()).messages.filter(message => message.role === 'user').length, 0);
   await close();
+  }
 
   if (!accountOnly) {
   mark('legacy upgrade bypass preserves settings');
@@ -456,6 +547,10 @@ try {
   await launch(legacy);
   await page.locator('.new-session').waitFor({ timeout: 60000 });
   const value = await snapshot();
+  if (residentDefault) {
+    assert.equal(value.runtimeExecution.active, 'legacy');
+    await assert.rejects(readFile(join(legacy, 'runtime-execution.json')), { code: 'ENOENT' });
+  }
   assert.equal(value.firstRun.required, false);
   assert.equal(value.preferences.language, 'en');
   assert.equal(value.preferences.theme, 'dark');
@@ -469,6 +564,7 @@ try {
   await launch(future);
   await page.locator('.new-session').waitFor({ timeout: 60000 });
   assert.equal((await snapshot()).firstRun.required, false);
+  if (residentDefault) assert.equal((await snapshot()).runtimeExecution.active, 'legacy');
   assert.equal(await readFile(join(future, 'first-run.json'), 'utf8'), futureRecord);
   await close();
   }

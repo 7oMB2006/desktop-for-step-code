@@ -46,7 +46,12 @@ test('Windows default and documentation must move together without changing hist
 test('rehearsal and legacy builds cannot silently follow another pin or bypass installer checks', () => {
   for (const [path, text] of [
     ['.github/workflows/windows-integration.yml', 'node scripts/package-verification.mjs $package --dir'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-first-run.mjs --resident-default'],
     ['.github/workflows/windows-integration.yml', 'node scripts/verify-v018-process-electron.mjs --resident'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-v018-process-electron.mjs --legacy'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-resident-plugin-host-electron.mjs --legacy-control'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-playwright-preview.mjs --child-resident'],
+    ['.github/workflows/windows-integration.yml', 'node scripts/verify-playwright-preview.mjs --child-legacy'],
     ['.github/workflows/windows-integration.yml', 'steps.cold_submission_package.outputs.exe'],
     ['.github/workflows/public-step-code-candidate.yml', 'all v018-resident'],
     ['.github/workflows/runtime-v030-candidate.yml', 'all v030-candidate'],

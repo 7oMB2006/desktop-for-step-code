@@ -125,11 +125,12 @@ export async function fixtureModel(root, { subagentNotifications = false, imageI
       assert.equal(++plan.requests, results.length + 1, 'Unexpected model retry or repeated tool call');
       assert.ok(plan.requests <= (plan.tool ? 2 : 1));
       plan.firstRequestAt ??= performance.timeOrigin + performance.now();
-      if (plan.gitBranch) {
+      if (plan.gitBranch || plan.outsideRepository) {
         const latest = messages.map(message => text(message.content))
           .findLast(content => content.includes('Current runtime context. This snapshot supersedes'));
-        assert.ok(latest?.split(/\r?\n/).includes(`Git branch: ${plan.gitBranch}`),
-          'Model did not get the current Git branch');
+        const expected = plan.outsideRepository
+          ? 'Git: the working directory is not inside a git repository.' : `Git branch: ${plan.gitBranch}`;
+        assert.ok(latest?.split(/\r?\n/).includes(expected), 'Model did not get the expected Git context');
       }
       if (results.length) {
         assert.equal(results[0].tool_call_id, plan.id);

@@ -18,6 +18,7 @@
 
 ## Runtime Boundary
 
+- Before upgrading the Step Code CLI baseline or changing Resident admission or fallback policy, follow [the baseline upgrade checklist](docs/CLI_BASELINE_UPGRADE.md). On Windows, verify both per-session CLI and actual Resident execution before promoting the candidate. A successful CLI fallback is not Resident coverage.
 - The Electron main process owns the Step Code child process and its JSONL RPC stream.
 - The renderer must not receive Node.js access or filesystem access. Use the typed preload bridge and narrow IPC handlers.
 - Store desktop-owned Step Code configuration, credentials, and sessions under Electron's `userData` directory. Never fall back to the user's personal Step Code profile.

@@ -33,11 +33,13 @@ export class RuntimeExecutionPreference {
     this.active = available ? desired : 'legacy';
   }
 
-  static async load(file: string, available: boolean) {
+  static async load(file: string, available: boolean, residentDefault = false) {
     let mode: RuntimeExecutionMode = 'legacy';
     try {
       if (JSON.parse(await readFile(file, 'utf8'))?.mode === 'resident') mode = 'resident';
-    } catch {}
+    } catch (error) {
+      if (residentDefault && available && (error as NodeJS.ErrnoException).code === 'ENOENT') mode = 'resident';
+    }
     return new RuntimeExecutionPreference(file, available, mode);
   }
 

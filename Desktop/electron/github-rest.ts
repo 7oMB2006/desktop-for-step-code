@@ -396,6 +396,15 @@ export function githubTransport(request = fetch) {
     }
     return { slug, web, get, change, upload, page, all, read, rawPull, rawRelease, rawJob, attemptJobs, tagCommit, requiredChecks, mergePolicy };
   }
-  return { actor, repository, graph };
+  async function createPersonalRepository(token: string, actor: { id: number; login: string }, name: string, privateRepo: boolean) {
+    const slug = `${actor.login}/${name}`;
+    if (!validRepo(slug)) return fail('BAD_INPUT');
+    const created = row(await json(await send(token, api, '/user/repos', 'POST', { name, private: privateRepo, auto_init: false })));
+    if (typeof created.full_name !== 'string' || created.full_name.toLowerCase() !== slug.toLowerCase()
+      || row(created.owner).id !== actor.id || created.private !== privateRepo) return fail('BAD_RESPONSE');
+    id(created.id);
+    return `https://github.com/${slug}`;
+  }
+  return { actor, repository, graph, createPersonalRepository };
 }
 export type GitHubRemoteClient = ReturnType<ReturnType<typeof githubTransport>['repository']>;

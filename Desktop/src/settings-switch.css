@@ -1,3 +1,16 @@
+.settings-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  min-height: 34px;
+  margin: 0;
+  padding: 5px;
+  padding-inline-start: 0;
+}
+.settings-switch-row > span { min-width: 0; overflow-wrap: anywhere; }
+
 /* The interface page overlays its input; compact settings use the input itself. */
 input[type=checkbox][role=switch]:not(.interface-option input) {
   appearance: none;

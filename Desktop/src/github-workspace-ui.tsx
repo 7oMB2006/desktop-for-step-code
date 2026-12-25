@@ -78,6 +78,7 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'MERGE_NOT_READY': return t('GitHub 目前未将此 PR 标记为可合并。', 'GitHub has not marked this PR as mergeable.');
     case 'REVIEW_UNVERIFIED': return t('未能核实 GitHub 的评审要求。', 'Could not verify GitHub review requirements.');
     case 'ALREADY_EXISTS': return t('同一目标已有记录。请刷新并检查。', 'A record already exists for this target. Refresh to inspect it.');
+    case 'REPOSITORY_EXISTS': return t('该账户下已存在同名仓库。', 'A repository with this name already exists under the selected account.');
     case 'ASSET_CHANGED': return t('附件已变化或选择已过期。请重新选择文件。', 'The asset changed or the selection expired. Choose the file again.');
     case 'ASSET_NAME_UNSUPPORTED': return t('附件名称不符合上传要求。请用字母、数字、空格、点、下划线或连字符。', 'The asset name is unsupported. Use letters, numbers, spaces, dots, underscores, or hyphens.');
     case 'RATE_LIMITED': return t('GitHub 请求已达到限制。请稍后重新读取。', 'GitHub rate-limited the request. Refresh later.');

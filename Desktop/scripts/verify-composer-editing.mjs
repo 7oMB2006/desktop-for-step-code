@@ -1,5 +1,7 @@
 import { _electron as electron } from 'playwright';
-import { prepareSessionFixture } from './session-fixture.mjs';
+import { prepareSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -10,7 +12,7 @@ const profile = await mkdtemp(join(tmpdir(), 'step-composer-editing-'));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark', workspaces: [] }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
+const app = await launchDesktopAcceptance(electron, {
   ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
   env, timeout: 60000,
 });
@@ -18,11 +20,14 @@ try {
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0];
-    win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive();
-  });
-  const snapshot = await prepareSessionFixture(page);
+  const owner = await prepareSessionFixture(page);
+  const snapshot = await waitForSessionFixtureSnapshot(page, state =>
+    state.runtimeId === owner.runtimeId && state.state?.sessionId && !state.draftId, 'active composer session');
+  snapshot.messages = [
+    { role: 'user', content: 'First prompt' },
+    { role: 'assistant', content: 'Not a prompt' },
+    { role: 'user', content: 'Latest\nprompt' },
+  ];
   await app.evaluate(({ ipcMain }, snapshot) => {
     globalThis.editingCommands = [];
     ipcMain.removeHandler('desktop');
@@ -64,6 +69,45 @@ try {
     const element = document.querySelector('.composer-input');
     return element?.selectionStart === expected && element.selectionEnd === expected;
   }, expected, { timeout: 5000 });
+  await input.focus();
+  await input.press('ArrowUp');
+  await value('Latest\nprompt');
+  await input.press('ArrowUp');
+  await value('First prompt');
+  await input.press('ArrowUp');
+  await value('First prompt');
+  await input.press('ArrowDown');
+  await value('Latest\nprompt');
+  await input.press('ArrowDown');
+  await value('');
+  await caret(0);
+  await input.fill('draft\nsecond');
+  await input.evaluate(element => element.setSelectionRange(9, 9));
+  await input.press('ArrowUp');
+  await value('draft\nsecond');
+  await input.evaluate(element => element.setSelectionRange(2, 2));
+  await input.press('ArrowUp');
+  await value('Latest\nprompt');
+  await input.press('ArrowDown');
+  await value('draft\nsecond');
+  await caret(2);
+  await input.press('Shift+ArrowUp');
+  await value('draft\nsecond');
+  await input.evaluate(element => element.setSelectionRange(0, 2));
+  await input.press('ArrowUp');
+  await value('draft\nsecond');
+  const wrapped = 'line '.repeat(120);
+  await input.fill(wrapped);
+  await value(wrapped);
+  await input.evaluate(element => element.setSelectionRange(element.value.length, element.value.length));
+  await caret(wrapped.length);
+  await input.press('ArrowUp');
+  await page.waitForFunction(() => {
+    const element = document.querySelector('.composer > .composer-input');
+    return element.selectionStart < element.value.length;
+  }, undefined, { timeout: 5000 });
+  await value(wrapped);
+  console.log('PASS: prompt recall, boundaries, draft caret, selection, multiline and wrapped lines.');
   for (let attempt = 0; attempt < 3; attempt++) {
     console.log(`Composer draft replacement: ${attempt + 1}`);
     await input.fill('Retained empty project draft');
@@ -130,5 +174,5 @@ try {
   assert.deepEqual(errors, []);
   console.log('Composer editing acceptance passed: select-all deletion, partial selection, undo/redo, native character deletion, newline and busy state.');
 } finally {
-  await app.close();
+  await closeDesktopFixtureAndWait(app);
 }

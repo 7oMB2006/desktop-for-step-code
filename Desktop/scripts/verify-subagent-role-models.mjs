@@ -316,6 +316,18 @@ try {
     parent('ROLE-PARENT-workflow'),
   ]);
 
+  if (process.env.DESKTOP_VERIFY_LEGACY_ROLE_MODELS !== '1') {
+    delegations.set('ROLE-PARENT-placeholders', {
+      agent: 'explore', task: 'ROLE-CHILD-placeholders', requestedDisplayName: '',
+      list_roles: { query: '', offset: 0 }, tasks: [], chain: [],
+    });
+    const rows = await run('placeholders');
+    assert.deepEqual(rows.map(row => [row.agent, row.status, row.desktopModel]), [
+      ['explore', 'completed', { provider: ids.parent, id: 'fast', effort: 'low', source: 'role' }],
+    ]);
+    console.log('PASS: empty optional fields preserve a single explore dispatch and its model route.');
+  }
+
   const settingsFile = join(runtimeData, 'desktop-subagent-models.json');
   for (const [name, id, effort] of [['missing', 'same-i', 'medium'], ['unsupported', 'same-id', 'low']]) {
     // Reproduce stale settings after a provider catalog change without allowing

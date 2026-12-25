@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -97,6 +97,45 @@ function fixture() {
   };
   return { bridge, receive, worker, transport, request, start, observes, requests, pending, nativeApprovalAnswers, config };
 }
+
+test('Goal preview is bound to a verified local run, not a Goal status or a previous turn', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  const issue = () => f.bridge.issueLocalGoalApproval(f.worker, f.transport)!;
+  const token = issue();
+  const proof = (id: string) => createHash('sha256').update(`${token}:${id}`).digest('hex');
+  const preview = () => f.bridge.localGoalPreviewRun(f.worker);
+  const start = (source = 'goal', relatedSources: string[] = [], stale?: string) => {
+    const scope = { ...rootScope(), source, relatedSources, unattended: true };
+    f.receive({ ...scope, type: 'desktop_hook_event', event: 'run.started', payload: {},
+      goalRunProof: stale ?? proof(scope.runId) });
+    return scope;
+  };
+  f.config.interactive = false;
+  const first = start();
+  assert.ok(preview());
+  f.receive({ ...first, type: 'desktop_hook_event', event: 'run.settled', payload: { status: 'completed' } });
+  assert.equal(preview(), undefined);
+  start('goal', [], proof(first.runId));
+  assert.equal(preview(), undefined);
+  for (const origin of ['remote', 'cron', 'external', 'queue']) {
+    start(origin);
+    assert.equal(preview(), undefined);
+    start('goal', [origin]);
+    assert.equal(preview(), undefined);
+  }
+  const next = start();
+  assert.ok(preview());
+  f.receive({ ...next, type: 'desktop_hook_event', event: 'turn.started', payload: { turn: 2 }, relatedSources: ['remote'] });
+  assert.equal(preview(), undefined);
+  start();
+  assert.ok(preview());
+  issue();
+  start();
+  assert.equal(preview(), undefined);
+  await until(() => f.observes.length > 0);
+  assert.ok(!JSON.stringify(f.observes).includes(proof(first.runId)));
+});
 
 test('the unnegotiated native bridge cannot admit an unknown required route', async () => {
   const f = fixture();

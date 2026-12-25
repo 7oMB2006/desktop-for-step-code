@@ -96,8 +96,8 @@ export async function verifyGitLabWorkspace({ app, page, project }) {
 
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
   const accounts = settings.getByRole('region', { name: 'GitLab settings', exact: true });
-  await accounts.getByRole('checkbox', { name: 'Enable GitLab workspace', checked: false }).click();
-  await accounts.getByRole('checkbox', { name: 'Enable GitLab workspace', checked: true }).waitFor();
+  await accounts.getByRole('switch', { name: 'Enable GitLab workspace', checked: false }).click();
+  await accounts.getByRole('switch', { name: 'Enable GitLab workspace', checked: true }).waitFor();
   await accounts.getByRole('textbox', { name: 'Account label (optional)' }).fill('Fixture Lab');
   await accounts.getByRole('button', { name: 'Connect GitLab', exact: true }).click();
   await accounts.getByText('Verified and connected @lab-fixture.').waitFor();

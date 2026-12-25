@@ -25,19 +25,26 @@ test('required Windows jobs keep native unconditional and seven runtime-only gro
     'The source build must bind the runtime staged for this job');
 });
 
-test('only the legacy Ultra path is replaced, in two separate packages', () => {
+test('public runtimes replace legacy Ultra and only the Windows release adds compatibility regressions', () => {
   const control = windowsUpstreamGroups('v018');
   assert.equal(control.flatMap(group => group.files).length, 54);
+  const candidate = windowsUpstreamGroups('v030-candidate');
+  assert.equal(candidate.flatMap(group => group.files).length, 55);
+  assert.deepEqual(candidate.at(-1), { name: 'providers', pkg: 'providers', files: ['test/max-thinking.test.ts'] });
   const groups = windowsUpstreamGroups('v030');
-  assert.deepEqual(groups, windowsUpstreamGroups('v030-candidate'));
-  assert.equal(groups.flatMap(group => group.files).length, 55);
+  assert.equal(groups.flatMap(group => group.files).length, 60);
   assert.deepEqual(groups.find(group => group.name === 'native').files,
     ['test/desktop-plugin-host.test.ts', 'src/step/mcp.test.ts', 'test/max-thinking.test.ts']);
-  assert.deepEqual(groups.at(-1), { name: 'providers', pkg: 'providers', files: ['test/max-thinking.test.ts'] });
+  assert.deepEqual(groups.at(-1), { name: 'providers', pkg: 'providers', files: [
+    'test/max-thinking.test.ts', 'test/step-model-catalog.test.ts', 'test/step-plan-deepseek.test.ts'] });
   for (const group of control) {
     const selected = windowsUpstreamGroups('v030', group.name);
     if (group.name === 'native') assert.deepEqual(selected, [groups.find(g => g.name === 'native'), groups.at(-1)]);
+    else if (group.name === 'upstream_compatibility') assert.deepEqual(selected, [{ ...group, files: [
+      ...group.files, 'test/desktop-subagent-display-names.test.ts', 'test/resident-desktop-hooks.test.ts',
+      'test/step-subagent-description.test.ts'] }]);
     else assert.deepEqual(selected, [group]);
+    if (group.name !== 'native') assert.deepEqual(windowsUpstreamGroups('v030-candidate', group.name), [group]);
     assert.deepEqual(windowsUpstreamGroups('v018', group.name), [group]);
   }
   assert.ok(inventory.native.includes('test/desktop-ultra.test.ts'));

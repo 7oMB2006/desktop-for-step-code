@@ -3,7 +3,7 @@ import { constants, openAsBlob } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { GitHubAuthor, GitHubLogin, GitHubConnection, GitHubFileGrant, GitHubHeadSource, GitHubMutation, GitHubOutcome, GitHubPreview,
-  GitHubQuery, GitHubReadResult, GitHubScope, GitHubStatus } from '../src/github-contract';
+  GitHubBridge, GitHubQuery, GitHubReadResult, GitHubScope, GitHubStatus } from '../src/github-contract';
 import { sameGitHubHeadSource } from '../src/github-branch-match';
 import { createGitHubAccountVault, GitHubAccountError, type GitHubAccount } from './github-account-vault';
 import { githubLocal } from './github-local';
@@ -143,6 +143,7 @@ export function createGitHubWorkspace(options: {
   authorize?(source: GitHubLogin): Promise<string | undefined>;
   chooseAsset(): Promise<string | undefined>;
   confirm(preview: GitHubPreview): Promise<boolean>;
+  confirmRepository?(input: { account: string; repository: string; visibility: 'private' | 'public' }): Promise<boolean>;
   confirmDisconnect?(account: GitHubConnection): Promise<boolean>;
   local?: typeof githubLocal;
   request?: typeof fetch;
@@ -306,6 +307,52 @@ export function createGitHubWorkspace(options: {
   }
 
   const service = {
+    async githubCreateRepository(value: unknown, checkOwner: () => void): ReturnType<GitHubBridge['githubCreateRepository']> {
+      const input = inputObject(value);
+      const scope = readScope(input.scope);
+      const key = inputUuid(input.connectionId), revision = inputUuid(input.revision);
+      const name = input.name, visibility = input.visibility;
+      if (typeof name !== 'string' || !validRepo(`owner/${name}`) || name.includes('/') || redact(name) !== name
+        || (visibility !== 'private' && visibility !== 'public')) return fail('BAD_INPUT');
+      if (!options.confirmRepository) return fail('UNAVAILABLE');
+      const generation = enableGeneration;
+      const initial = await options.resolveScope(scope);
+      const selected = async () => {
+        const [saved, resolved, account] = await Promise.all([enabledState(), options.resolveScope(scope), credential(key)]);
+        if (enableGeneration !== generation || resolved.project !== initial.project || resolved.sessionId !== initial.sessionId
+          || resolved.worktree !== initial.worktree || selections(saved, resolved).selectedId !== key || account.revision !== revision)
+          return fail('STALE');
+        return account;
+      };
+      const account = await selected();
+      const actor = await transport.actor(account.token);
+      if (actor.id !== account.accountId || name.includes(account.token)) return fail('ACCOUNT_CHANGED');
+      const repository = `${actor.login}/${name}`;
+      const lock = `repo-create:${actor.id}:${name.toLowerCase()}`;
+      if (inFlight.has(lock)) return fail('BUSY');
+      inFlight.add(lock);
+      try {
+        checkOwner();
+        const expires = now() + approvalWindow;
+        if (!await options.confirmRepository({ account: actor.login, repository, visibility })) return { status: 'cancelled', repository };
+        const confirmed = await selected();
+        const verified = await transport.actor(confirmed.token);
+        if (verified.id !== actor.id || verified.login !== actor.login) return fail('ACCOUNT_CHANGED');
+        try { await transport.repository(confirmed.token, repository).get(''); return fail('REPOSITORY_EXISTS'); }
+        catch (error) { if (!(error instanceof GitHubError) || error.code !== 'NOT_FOUND') throw error; }
+        const final = await selected();
+        if (now() >= expires) return fail('STALE');
+        checkOwner();
+        try {
+          const url = await transport.createPersonalRepository(final.token, actor, name, visibility === 'private');
+          return { status: 'succeeded', repository, url };
+        } catch (error) {
+          if (confirmedRejection(error)) throw error;
+          return { status: 'unknown', repository };
+        }
+      } finally { inFlight.delete(lock); }
+    },
+
     async githubStatus(value?: unknown): Promise<GitHubStatus> {
       const saved = await state();
       const result: GitHubStatus = { installed: true, enabled: saved.enabled, connections: [], remotes: [] };

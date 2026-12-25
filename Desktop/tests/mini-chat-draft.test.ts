@@ -8,6 +8,7 @@ import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { defaultModelPreference, modelPreference, preferredModel } from '../electron/model-preference';
+import { defaultModelThinkingLevel } from '../electron/model-selection';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
 import { statusAccount } from '../electron/status-account';
 import type { SessionRuntime } from '../electron/session-runtimes';
@@ -148,7 +149,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     } },
     app: { getPath: () => 'C:/mini-chat-fixture/documents' },
     randomUUID: () => `new-draft-${++sequence}`,
-    preferredModel, modelPreference, defaultModelPreference, statusAccount,
+    preferredModel, modelPreference, defaultModelPreference, defaultModelThinkingLevel, statusAccount,
     emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
     workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
     queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},

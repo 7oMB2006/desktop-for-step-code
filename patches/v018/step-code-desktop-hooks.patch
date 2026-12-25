@@ -703,7 +703,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..ac19b3f91a964c1fd874789acb872ddfd2069a32
 --- /dev/null
 +++ b/packages/coding-agent/src/core/desktop-hooks.ts
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,783 @@
 +import { createHash, randomUUID } from "node:crypto";
 +import { lstatSync, realpathSync } from "node:fs";
 +import path from "node:path";
@@ -1110,8 +1110,11 @@ index 0000000000000000000000000000000000000000..ac19b3f91a964c1fd874789acb872ddf
 +
 +	event<K extends ObservationName>(event: K, scope: DesktopHookScope, payload: ObservationFields[K]): void {
 +		const { sessionId, runId, source, unattended, parentRunId, parentSessionId, lane, relatedSources } = scope;
++		// Bind the local Goal to this run without publishing the reusable approval.
++		const token = event === "run.started" && desktopHookNativeLocalGoalApproval(scope);
 +		this.output({
 +			type: "desktop_hook_event", version: 1, event,
++			...(token && { goalRunProof: createHash("sha256").update(`${token}:${runId}`).digest("hex") }),
 +			sessionId, runId, source, unattended, parentRunId, parentSessionId, lane, relatedSources, payload,
 +		});
 +	}

@@ -28,6 +28,28 @@ test('Beijing peak boundaries do not depend on local timezone', () => {
   for (const time of ['08:59', '12:00', '13:59', '18:00']) assert.equal(isPeakTime(Date.parse(`2026-10-16T${time}:00+08:00`)), false);
   assert.equal(isPeakTime(weekend), false);
 });
+test('DeepSeek uses domestic Plan Credits and API rates with its own Beijing peak rules', () => {
+  const model = 'deepseek-v4.1-flash';
+  const plan = context(), api = context('api');
+  plan.rules.planProtected = true;
+  api.rules.apiLegacyCache = true;
+  for (const current of [plan, api]) {
+    const amount = (when: string, tokens = usage) => estimateResponse(current, model, tokens, Date.parse(when));
+    assert.equal(amount('2026-12-23T00:59:59Z'), 5.02);
+    assert.equal(amount('2026-12-23T01:00:00Z'), 10.04);
+    assert.equal(amount('2026-12-23T04:00:00Z'), 5.02);
+    assert.equal(amount('2026-12-23T06:00:00Z'), 10.04);
+    assert.equal(amount('2026-12-23T10:00:00Z'), 5.02);
+    assert.equal(amount('2027-01-01T09:00:00+08:00'), 5.02);
+    assert.equal(amount('2027-06-09T09:00:00+08:00'), 5.02);
+    assert.equal(amount('2027-06-10T09:00:00+08:00'), 10.04);
+    assert.equal(amount('2027-01-02T09:00:00+08:00'), 5.02);
+    assert.equal(amount('2028-01-03T09:00:00+08:00'), undefined);
+    assert.equal(amount('2028-01-03T08:00:00+08:00'), 5.02);
+    assert.equal(amount('2026-12-23T18:00:00+08:00', { ...usage, cacheWrite: 1_000_000 }), 6.02);
+    assert.equal(estimateResponse({ ...current, region: 'global' }, model, usage, weekday), undefined);
+  }
+});
 test('API standard, API legacy cache, and global USD rates stay separate from Plan rules', () => {
   const api = context('api');
   assert.equal(estimateResponse(api, 'step-5', usage, weekday), 27.7);
@@ -66,7 +88,7 @@ async function createFixture() {
     role: 'assistant', provider, model, timestamp: ++timestamp, content: [{ type: 'text', text: 'hello' }], usage,
   });
   const start = (m: Message, at = weekend) => service.event(worker, { type: 'message_start', message: { ...m, content: [] } }, at);
-  const end = (m: Message) => { service.event(worker, { type: 'message_end', message: m }); worker.messages.push(m); };
+  const end = (m: Message, at?: number) => { service.event(worker, { type: 'message_end', message: m }, at); worker.messages.push(m); };
   return { root, service, worker, message, start, end, setAuth: (value: Record<string, unknown>) => { auth = value; },
     currentAuth: () => auth };
 }
@@ -97,6 +119,16 @@ test('official Step 5 contributes to the Plan estimate after the response', () =
   assert.equal(f.service.summary(f.worker).active, undefined);
   f.end(m);
   assert.equal(formatEstimate(f.service.summary(f.worker).active!, 'en'), '54.7000M');
+}));
+test('DeepSeek records Plan Credits without attributing a same-ID third-party request', () => fixture(async f => {
+  const start = Date.parse('2026-12-23T11:59:59+08:00');
+  const official = f.message('deepseek-v4.1-flash');
+  f.start(official, start); f.end(official, start + 2000);
+  const thirdParty = f.message('deepseek-v4.1-flash', 'desktop-custom-deepseek');
+  f.start(thirdParty, start); f.end(thirdParty);
+  const active = f.service.summary(f.worker).active!;
+  assert.equal(active.responses, 1);
+  assert.equal(formatEstimate(active, 'en'), '10.0400M');
 }));
 test('repeated end, history reads and compaction do not double-count or discard recorded costs', () => fixture(async f => {
   const m = f.message(); f.start(m); f.end(m); f.end(m);

@@ -226,6 +226,7 @@ verification: try {
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
+  let goalStep;
   backend = createServer(async (request, response) => {
     try {
       let data = '';
@@ -248,6 +249,25 @@ verification: try {
         ].includes(contentText(message.content))));
       const prompt = contentText(user?.content);
       const last = payload.messages.findLast(message => message.role === 'tool');
+      if (goalStep !== undefined) {
+        const index = goalStep++;
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (index % 3 !== 0 || index === 9) {
+          assert.equal(last?.tool_call_id, `goal-preview-${index - 1}`);
+          if (index % 3 === 1) assert.match(contentText(last.content), /original preview tab/);
+          if (index % 3 === 2) assert.match(contentText(last.content), /Apply example/);
+        }
+        if (index === 5) return response.write(chunk({ role: 'assistant' })); // Pause mid-stream, then resume.
+        // Return prose once without completing the Goal to exercise native auto-continuation.
+        if (index === 2 || index === 9)
+          return response.end(chunk({ role: 'assistant', content: `Goal preview pass ${index}.` }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+        assert.ok(index < 9);
+        const operation = index % 3 === 0 ? { operation: 'start', url: origin } : { operation: 'snapshot' };
+        const call = index === 8 ? { name: 'update_goal', arguments: '{"status":"complete"}' }
+          : { name: tool, arguments: JSON.stringify(operation) };
+        return response.end(chunk({ tool_calls: [{ index: 0, id: `goal-preview-${index}`, type: 'function', function: call }] })
+          + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+      }
       // Context compaction can omit the latest user prompt from a tool continuation.
       const explicit = Object.keys(scenarios).find(key => prompt.includes(`browser scenario ${key}.`));
       const scenario = pendingTools.get(last?.tool_call_id) ?? explicit ?? (prompt.includes('normal handoff') ? 'normal'
@@ -433,6 +453,7 @@ verification: try {
   const panel = page.getByRole('complementary', { name: 'Browser', exact: true });
   const rail = page.locator('button[aria-controls="browser-panel"]');
   const activity = panel.locator('.browser-tab-activity');
+  let verifyGoalPreview;
   if (!handoffOnly) {
   const reveals = () => page.evaluate(() => window.previewFixture.reveals);
   const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
@@ -674,7 +695,33 @@ verification: try {
   await page.getByText('Fixture unrelated verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('unrelated:start'), /original preview tab/);
   assert.equal(await totalConfirmations(), beforeFullAccess + 1);
+  verifyGoalPreview = async () => {
+    const previousTabs = await page.evaluate(async () => (await window.desktop.browserList()).tabs.map(tab => tab.id));
+    const confirmations = await totalConfirmations();
+    goalStep = 0;
+    await page.evaluate(async () => {
+      const { runtimeId } = await window.desktop.snapshot();
+      await window.desktop.command('set_launch_mode', { mode: 'goal', enabled: true }, runtimeId);
+      await window.desktop.command('prompt', { message: 'Check the local preview twice.' }, runtimeId);
+    });
+    await waitFor(() => goalStep === 6, 'two local Goal preview runs');
+    const goalAction = action => page.evaluate(async action => {
+      const { runtimeId } = await window.desktop.snapshot();
+      await window.desktop.command('goal_action', { action }, runtimeId);
+    }, action);
+    await goalAction('pause');
+    await page.waitForFunction(async () => (await window.desktop.snapshot()).launch.goal?.status === 'paused');
+    await goalAction('resume');
+    await waitFor(() => goalStep === 10, 'resumed Goal preview');
+    await page.waitForFunction(async () => (await window.desktop.snapshot()).launch.goal?.status === 'complete');
+    goalStep = undefined;
+    const tabs = await page.evaluate(async () => (await window.desktop.browserList()).tabs);
+    assert.equal(tabs.filter(tab => !previousTabs.includes(tab.id) && tab.url === `${origin}/`).length, 3);
+    assert.equal(await totalConfirmations(), confirmations);
+    console.log('Goal preview opened and read separate local tabs on first, continued and manually resumed turns.');
+  };
   if (permissionsOnly && !browserPermissions) {
+    await verifyGoalPreview();
     console.log('Local Playwright verification passed, including Full Access, existing services and user stop.');
     break verification;
   }
@@ -705,6 +752,7 @@ verification: try {
     assert.equal(await publicConfirmations(), 0);
     assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
     assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
+    await verifyGoalPreview();
     console.log('Local and anonymous cross-site browser permissions passed.');
     break verification;
   }
@@ -995,6 +1043,7 @@ verification: try {
   await fullAccess();
   await share();
   if (!handoffOnly) {
+    await verifyGoalPreview();
     await app.evaluate(async ({ session }, url) => {
       const agent = session.fromPartition('persist:desktop-browser-agent');
       await agent.cookies.set({ url, name: 'persist_fixture', value: 'restart', expirationDate: Date.now() / 1000 + 86400 });

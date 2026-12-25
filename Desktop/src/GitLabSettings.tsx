@@ -57,12 +57,12 @@ export function GitLabSettings({ bridge, language, onChanged }: {
   const credentialsDisabled = disabled || !status?.enabled || status.storageUnavailable;
   return <section className="gitlab-settings gitlab-stack" aria-label={t('GitLab 设置', 'GitLab settings')} aria-busy={busy || read.loading}>
     <h3>{t('GitLab 账户', 'GitLab accounts')}</h3>
-    {status && <label className="gitlab-row">
-      <input type="checkbox" checked={status.enabled} disabled={disabled} onChange={event => {
+    {status && <label className="settings-switch-row">
+      <span>{t('启用 GitLab 工作区', 'Enable GitLab workspace')}</span>
+      <input type="checkbox" role="switch" checked={status.enabled} disabled={disabled} onChange={event => {
         const enabled = event.currentTarget.checked;
         void run(async () => { await bridge.gitlabSetEnabled(enabled); return true; });
       }}/>
-      {t('启用 GitLab 工作区', 'Enable GitLab workspace')}
     </label>}
     {read.loading && <p className="gitlab-muted" role="status">{t('正在读取 GitLab 设置…', 'Loading GitLab settings…')}</p>}
     {(error !== undefined || read.error !== undefined) && <div className="gitlab-row">

@@ -5609,13 +5609,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'relocateWorkspace': {
       if (transition || deletingArchived || sessionNavigation.busy || miniNavigation.busy) throw new Error('Workspace operation in progress');
-      const path = text(args[0], 2048);
+      const path = registeredWorkspace(preferences, text(args[0], 2048));
+      if (!path) throw new Error('Unknown workspace');
       const primary = primaryWorkspace(path);
       if (cronWakeLaunches.hasWorkspace(primary)) throw new Error('This project is preparing a scheduled task; try again shortly');
       if (miniView.worker && pathKey(miniView.worker.cwd) === pathKey(primary) && miniView.runtimeId !== runtimes.activeId
         || miniView.draft?.workspace && pathKey(miniView.draft.workspace) === pathKey(path) && miniView.draft !== sessionDraft)
         throw new Error(preferences.language === 'zh' ? '请先将该项目的小窗会话返回主窗口，再重新定位项目' : 'Return this project’s MiniChat conversation to main before relocating it');
-      if (!preferences.workspaces.some(value => pathKey(value) === pathKey(path))) throw new Error('Unknown workspace');
       const peers = () => [...runtimes.workers.values()].filter(worker => pathKey(worker.cwd) === pathKey(primary)
         && workerProject(worker) && pathKey(workerProject(worker)!) === pathKey(path));
       const assertRelocationIdle = async () => {
@@ -5641,8 +5641,42 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           pathKey(preferences.workspace) === pathKey(path);
         await assertRelocationIdle();
         await workerHost.retireProject([path, primary]);
-        await editWorkspaceMembership(() => retireHookWorkspace(primary,
-          current => relocateWorkspace(current, path, destination, sessions), destination, nextProject));
+        await editWorkspaceMembership(async () => {
+          const update = (current: Preferences) => relocateWorkspace(current, path, destination, sessions);
+          const commit = () => retireHookWorkspace(primary, update, destination, nextProject);
+          if (!residentPatch || pathKey(primary) === pathKey(destination)) return commit();
+          if (moveRecoveryBlocked) throw new Error('attachment-recovery');
+          const redirects = update(preferences).workspaceSessionRedirects;
+          // Authorize the old scope from the registered primary, never from a
+          // transcript or the directory picked as the replacement.
+          const moves = sessions.filter(s => s.path && pathKey(s.cwd) === pathKey(primary)
+            && redirects?.[s.id] === destination && (s.messageCount !== 0 || existsSync(s.path))).map(s => {
+            assertCronOwnerNotOpening(s.id);
+            runtimes.assertSessionReleased(s.id, s.path);
+            if (openingSessions.has(s.id)) throw new Error('Session is opening');
+            return { file: s.path, sessionId: s.id, cwd: primary, destination };
+          });
+          await assertRelocationIdle();
+          const locked = peers();
+          for (const worker of locked) worker.mutating = true;
+          try {
+            const finish = await prepareSessionMove(dataRoot, moves,
+              input => admin.request('stage_session_move', { ...input, relocation: true }, 60000));
+            try { await commit(); }
+            finally {
+              if (finish) {
+                const committed = moves.every(move => preferences.workspaceSessionRedirects?.[move.sessionId] === destination);
+                try { await finish(committed); }
+                catch { throw new Error('attachment-recovery'); }
+              }
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message === 'attachment-recovery') moveRecoveryBlocked = true;
+            throw error;
+          } finally {
+            for (const worker of locked) worker.mutating = false;
+          }
+        });
         for (const worker of new Set([...affected, ...peers()])) await runtimes.remove(worker);
         if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) {
           sessionDraft.workspace = nextProject;

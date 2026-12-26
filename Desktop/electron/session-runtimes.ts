@@ -13,7 +13,8 @@ import { desktopSystemPolicy } from './workspace-policy';
 import { applyMessageEvent } from '../src/message-events';
 import { activeHistory, type BranchOperation } from './session-branching';
 import { feedbackHistory, type FeedbackHistory } from './feedback-history';
-import { sessionTranscript } from './session-transcript';
+import { guardStopReason, lastGuardTool, sessionTranscript, sessionTranscriptState } from './session-transcript';
+import { canResumeGuard, guardPrompt } from './guard-recovery';
 import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
@@ -187,6 +188,9 @@ export interface SessionRuntime {
   uiTimers: Map<string, NodeJS.Timeout>;
   failed: boolean;
   interrupted: boolean;
+  guardStop?: RuntimeSummary['guardStop'];
+  liveGuardId?: string;
+  guardInput?: { text: string; timestamp?: number };
   runActive: boolean;
   webTurn?: string;
   revision: number;
@@ -258,6 +262,7 @@ function cronBlocksResourceWrite(state: CronState | undefined, options: RuntimeI
 
 // A worker owns one session identity until disposal; edits move its history leaf.
 export class SessionRuntimes {
+  private guardActions = new Map<string, { id: string; action: 'ignored' | 'dispatched' }>();
   private updateLeases = new WeakSet<RuntimeUpdateLease>();
   private drainingTransports = new Map<WorkerTransport, TransportRetirement>();
   private startupTargets = new WeakMap<WorkerTransport, { file: string; sessionId?: string }>();
@@ -450,6 +455,8 @@ export class SessionRuntimes {
         || worker.startup.catalogRevision !== state.catalogRevision || startupBlocked(worker.startup)))
       throw new Error('STARTUP_NOT_READY: submission context changed');
     this.assertSessionReleased(sessionId, worker.state?.sessionFile);
+    // A later, ordinary send must never inherit a previous unconfirmed action.
+    worker.guardInput = undefined;
     dispatched();
     const previous = this.hookSubmissions.get(worker);
     this.hookSubmissions.delete(worker);
@@ -676,6 +683,58 @@ export class SessionRuntimes {
     if (worker.interrupted || taskOutcome(worker.messages) === 'interrupted') return 'interrupted';
     return worker.state?.sessionId && this.unreadSessionIds.has(worker.state.sessionId) ? 'completed' : 'idle';
   }
+  private guardAction(worker: SessionRuntime) {
+    const action = this.guardActions.get(worker.state?.sessionId ?? '');
+    return action && action.id === worker.guardStop?.id ? action.action : undefined;
+  }
+  private visibleStop(worker: SessionRuntime) {
+    if (worker.status !== 'connected' || worker.runActive || !worker.guardStop) return;
+    const action = this.guardAction(worker);
+    if (action === 'ignored') return;
+    return action === 'dispatched' ? { ...worker.guardStop, unconfirmed: true } : worker.guardStop;
+  }
+  ignoreGuard(worker: SessionRuntime, id: string) {
+    if (!worker.state?.sessionId || this.visibleStop(worker)?.id !== id || worker.mutating) throw new Error('Stop changed');
+    this.guardActions.set(worker.state.sessionId, { id, action: 'ignored' });
+    this.publish();
+  }
+  async resumeGuard(worker: SessionRuntime, id: string, zh: boolean, current: () => boolean,
+    onDispatch: () => void, hookLocal: boolean) {
+    const { rpc, guardStop: stop, permissionPreset, stopRevision } = worker;
+    const model = worker.state?.model;
+    const sessionId = worker.state?.sessionId;
+    const valid = (submissions: number) => current() && this.workers.get(worker.id) === worker
+      && worker.rpc === rpc && worker.state?.sessionId === sessionId && worker.permissionPreset === permissionPreset
+      && worker.stopRevision === stopRevision && worker.state?.model?.id === model?.id && worker.state?.model?.provider === model?.provider
+      && worker.guardStop === stop && !this.guardAction(worker) && canResumeGuard(worker, submissions);
+    if (!sessionId || !stop || stop.id !== id || worker.mutating || !valid(0)) throw new Error('Stop changed');
+    const message = guardPrompt(stop.reason, zh);
+    worker.mutating = true;
+    try {
+      await this.assertIdle(worker, { verifyState: true });
+      if (!valid(0)) throw new Error('Stop changed');
+      await this.preparePrompt(worker, message);
+      if (!valid(0)) throw new Error('Stop changed');
+      worker.submissions++;
+      try {
+        await this.submitPrompt(worker, { message }, true, 30000, () => valid(1), () => {
+          onDispatch();
+          this.guardActions.set(sessionId, { id: stop.id, action: 'dispatched' });
+          worker.guardInput = { text: message };
+        }, hookLocal);
+      } catch (error) {
+        if (this.guardAction(worker) !== 'dispatched') throw error;
+        // A transport failure after dispatch is not evidence of non-delivery.
+        return { unconfirmed: true };
+      } finally { worker.submissions--; }
+    } finally { worker.mutating = false; this.publish(); }
+  }
+  private displayStatus(worker: SessionRuntime): RuntimeSummary['status'] {
+    // Web and mobile admission also use activityStatus. A historical stop is presentation only.
+    const status = this.activityStatus(worker);
+    if (this.guardAction(worker) === 'ignored' && status === 'interrupted' && !worker.interrupted) return 'idle';
+    return this.visibleStop(worker) && (status === 'idle' || status === 'completed') ? 'interrupted' : status;
+  }
   summaries() {
     return [...this.workers.values()].filter(worker => worker.state?.sessionId && !worker.cronGated && !worker.mobileProposal).map(worker => ({
       runtimeId: worker.id, sessionId: worker.state!.sessionId!, cwd: worker.cwd,
@@ -684,7 +743,8 @@ export class SessionRuntimes {
         && worker.automaticTitle.name === worker.state.sessionName ? worker.automaticTitle.name : undefined,
       backgroundCount: worker.status === 'connected' ? worker.backgroundLanes?.length : undefined,
       background: this.backgroundActivity(worker),
-      status: this.activityStatus(worker),
+      guardStop: this.visibleStop(worker),
+      status: this.displayStatus(worker),
     }));
   }
   publish() { this.emit({ type: 'desktop_runtimes', runtimes: this.summaries(), unreadSessionIds: [...this.unreadSessionIds] }); }
@@ -764,6 +824,7 @@ export class SessionRuntimes {
     worker.cronScopeDirectory = env.DESKTOP_CRON_SCOPE_DIR ?? existing?.cronScopeDirectory;
     worker.cronGated = env.DESKTOP_CRON_RECOVERY === '1';
     worker.status = 'connecting';
+    worker.guardInput = undefined;
     worker.startupTiming = undefined;
     worker.startup = undefined;
     worker.startupConfigurationRevision = randomUUID();
@@ -853,7 +914,7 @@ export class SessionRuntimes {
           if (worker.state) worker.state = { ...worker.state, isStreaming: false };
           if (review.status === 'failed') worker.failed = true;
           if (review.status === 'cancelled') worker.interrupted = true;
-          if (event.completed && !worker.failed && !worker.interrupted && !worker.queued && !hasBackgroundWork(worker)
+          if (event.completed && !worker.failed && !worker.interrupted && !worker.guardStop && !worker.queued && !hasBackgroundWork(worker)
             && notifiedGeneration !== runGeneration && runGeneration > 0) {
             notifiedGeneration = runGeneration;
             if (worker.id !== this.activeId) this.unreadSessionIds.add(review.sessionId);
@@ -870,16 +931,27 @@ export class SessionRuntimes {
       if (event.type === 'agent_end' || event.type === 'desktop_exit') worker.webTurn = undefined;
       if (event.type === 'agent_start') {
         worker.webTurn = typeof event.desktopWebTurn === 'string' ? event.desktopWebTurn : undefined;
+        worker.guardStop = undefined;
         if (!worker.runActive) this.startHookRun(worker, transport, ++runGeneration);
         worker.busy = true; worker.runActive = true; worker.failed = false;
         if (!event.desktopRecoveryContinuation) worker.interrupted = false;
         if (worker.state) { this.unreadSessionIds.delete(worker.state.sessionId!); worker.state = { ...worker.state, isStreaming: true }; }
+      }
+      // A loop guard can stop on a tool result, without a final assistant message.
+      if (event.type === 'task_stop' || event.type === 'agent_settled' && event.failure?.kind === 'guard_stop') {
+        const reason = guardStopReason(event.type === 'task_stop' ? event.reason : event.failure.reason);
+        if (reason && worker.guardStop?.reason !== reason) {
+          worker.liveGuardId = randomUUID();
+          worker.guardStop = { id: worker.liveGuardId, reason,
+            ...(reason === 'repeated_tool_calls' && { toolIndex: lastGuardTool(worker.messages) }) };
+        }
       }
       if (event.type === 'agent_settled' && !worker.runActive && !reviewing) {
         worker.busy = false;
         if (worker.state) worker.state = { ...worker.state, isStreaming: false };
       }
       if (event.type === 'message_start' && event.message?.role === 'user') {
+        worker.guardStop = undefined;
         const content = event.message.content;
         const text = typeof content === 'string' ? content : content?.find((block: any) => block.type === 'text')?.text ?? '';
         if (isUltracodeInput(text)) {
@@ -891,7 +963,7 @@ export class SessionRuntimes {
       if (['compaction_end', 'auto_compaction_end', 'auto_clm_end'].includes(event.type) && worker.state) worker.state = { ...worker.state, isCompacting: false };
       if ((event.type === 'agent_end' && !event.desktopRecoveryPending || event.desktopRecoverySettled) && !reviewing) {
         const completedGeneration = runGeneration;
-        const completed = worker.runActive && !worker.failed && !worker.interrupted && taskOutcome(worker.messages) === 'completed';
+        const completed = worker.runActive && !worker.failed && !worker.interrupted && !worker.guardStop && taskOutcome(worker.messages) === 'completed';
         worker.runActive = false; worker.busy = false; worker.touched = Date.now();
         if (worker.state) worker.state = { ...worker.state, isStreaming: false, pendingMessageCount: 0 };
         if (worker.launch?.ultracodeTurn) { worker.launch.ultracodeTurn = false; this.publishLaunch(worker); }
@@ -1352,7 +1424,7 @@ export class SessionRuntimes {
     });
     if (!data || worker.status !== 'connected' || !ownsRead()) return;
     const [state, { models }, stats, history] = data;
-    const savedMessages = sessionTranscript(history.entries ?? [], history.leafId ?? null);
+    const { messages: savedMessages, stop } = sessionTranscriptState(history.entries ?? [], history.leafId ?? null);
     if (revision === worker.revision && state.sessionId)
       worker.launch = projectLaunch(history.entries ?? [], history.leafId ?? null, state.sessionId, worker.launch);
     const decorated = this.hooks.messages ? await this.hooks.messages(worker, savedMessages) : savedMessages;
@@ -1366,6 +1438,13 @@ export class SessionRuntimes {
     // Saved entries do not contain the in-flight assistant.
     if (transcriptRevision === this.transcriptRevision(worker) && !state.isStreaming && !worker.runActive) {
       worker.messages = decorated;
+      // The native event has no entry ID. Carry a click across its first saved snapshot only.
+      if (worker.liveGuardId && worker.guardStop?.id === worker.liveGuardId && stop?.reason === worker.guardStop.reason && state.sessionId) {
+        const action = this.guardActions.get(state.sessionId);
+        if (action?.id === worker.liveGuardId) action.id = stop.id;
+      }
+      worker.liveGuardId = undefined;
+      if (worker.guardStop?.id !== stop?.id || worker.guardStop?.reason !== stop?.reason) worker.guardStop = stop;
       worker.leafId = history.leafId ?? undefined;
       if (state.sessionId) this.feedbackHistories.set(worker, { leafId: worker.leafId, rpc, messages: decorated,
         history: feedbackHistory(history.entries ?? [], history.leafId ?? null, state.sessionId, decorated) });

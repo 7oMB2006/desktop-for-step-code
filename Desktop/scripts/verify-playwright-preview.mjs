@@ -161,20 +161,21 @@ verification: try {
   const index = await fetch(origin, { headers: { Accept: 'text/html' } });
   assert.equal(index.status, 200, 'Vite must serve the isolated frontend index');
   assert.match(await index.text(), /<title>Playwright preview fixture<\/title>/);
+  const padded = () => ({ key: '', level: 'error', ref: '', text: '', url: '', values: [''] });
   const stoppedOperations = [
-    ['start', () => ({ url: origin })],
-    ['snapshot'],
+    ['start', () => ({ ...padded(), url: origin })],
+    ['snapshot', padded],
     ['type', () => ({ ref: ref(resultByOperation.get('snapshot'), 'textbox "Name"'), text: 'Right sidebar' })],
     ['snapshot'],
     ['click', () => ({ ref: ref(resultByOperation.get('snapshot'), 'button "Apply example"') })],
-    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot'], ['network'],
+    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot', padded], ['network'],
     ['show'], ['show'], ['snapshot'], ['start', () => ({ url: origin })],
   ];
   const normalOperations = [['start', () => ({ url: origin })], ['snapshot']];
   const deniedOperations = [['start', () => ({ url: origin })], ['start', () => ({ url: 'https://127.0.0.1/' })]];
   const backgroundOperations = [['start', () => ({ url: `${origin}/?background-connect` })]];
   let ownedOrigin;
-  const ownedOperations = [['command'], ['start', () => ({ url: ownedOrigin })], ['snapshot'], ['start', () => ({ url: ownedOrigin })]];
+  const ownedOperations = [['command'], ['start', () => ({ ...padded(), url: ownedOrigin })], ['snapshot', padded], ['start', () => ({ url: ownedOrigin })]];
   const unrelatedOperations = [['start', () => ({ url: origin })]];
   const publicDeniedOperations = [['start', () => ({ url: publicHome })]];
   const publicOperations = browserPermissions ? [

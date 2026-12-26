@@ -26,8 +26,9 @@ fragment RequiredCommit on Commit {
 
 type Scope = {
   slug: string;
+  privateRepo?: boolean;
   get(path: string): Promise<unknown>;
-  all(path: string, map: (value: GitHubRow) => GitHubRow): Promise<{ items: GitHubRow[]; complete: boolean }>;
+  all(path: string, map: (value: GitHubRow) => GitHubRow, query?: Record<string, string>): Promise<{ items: GitHubRow[]; complete: boolean }>;
   rawPull(number: number, head?: string): Promise<GitHubRow>;
   graph(query: string, variables: Record<string, unknown>): Promise<GitHubRow>;
   label(value: unknown, limit?: number): string;
@@ -94,28 +95,59 @@ function summarise(states: CheckState[]): CheckState {
   return 'passing';
 }
 
+function explicitlyUnprotected(branch: GitHubRow, filteredList = false) {
+  if (branch.protected !== false) return false;
+  if (branch.protection === undefined) return filteredList;
+  const protection = row(branch.protection);
+  if (protection.enabled !== false && !(filteredList && protection.enabled === undefined)) return false;
+  if (!protection.required_status_checks) return false;
+  const status = row(protection.required_status_checks);
+  return status.enforcement_level === 'off' && Array.isArray(status.contexts) && !status.contexts.length
+    && ((filteredList && status.checks === undefined) || (Array.isArray(status.checks) && !status.checks.length));
+}
+
 export async function requiredChecksForPull(client: Scope, pull: GitHubRow) {
   const headSha = sha(row(pull.head).sha);
   let checks: GitHubRequiredChecks['checks'] = [];
+  let unavailableAt: GitHubRequiredChecks['unavailableAt'];
+  let rulesUnavailable: GitHubRequiredChecks['rulesUnavailable'];
   try {
     const base = row(pull.base);
     const baseName = contextName(base.ref), baseSha = sha(base.sha), number = pull.number;
     const testSha = pull.merge_commit_sha == null ? undefined : sha(pull.merge_commit_sha);
     const branchRoute = `/branches/${segment(baseName)}`;
-    const [branchData, rules] = await Promise.all([client.get(branchRoute),
-      client.all(`/rules${branchRoute}`, item => item)]);
-    const branch = row(branchData);
+    unavailableAt = 'base-branch';
+    const branch = row(await client.get(branchRoute));
     if (branch.name !== baseName || row(branch.commit).sha !== baseSha) return fail('BASE_CHANGED');
+    unavailableAt = 'branch-rules';
+    let rules: Awaited<ReturnType<Scope['all']>>;
+    try {
+      rules = await client.all(`/rules${branchRoute}`, item => item);
+    } catch (error) {
+      if (!(error instanceof GitHubError) || error.code !== 'RULES_PLAN_RESTRICTED' || !client.privateRepo
+        || !explicitlyUnprotected(branch)) throw error;
+      // The server-side filter excludes both classic protection and rulesets.
+      // Require a positive match, never infer absence from a denied or empty list.
+      rulesUnavailable = error.code;
+      unavailableAt = 'unprotected-branches';
+      const list = await client.all('/branches', item => item, { protected: 'false' });
+      const matching = list.items.filter(item => item.name === baseName);
+      if (!list.complete || matching.length !== 1 || !explicitlyUnprotected(matching[0], true)) return fail('CHECKS_INCOMPLETE');
+      if (row(matching[0].commit).sha !== baseSha) return fail('BASE_CHANGED');
+      rules = { items: [], complete: true };
+    }
     if (typeof branch.protected !== 'boolean' || !rules.complete) return fail('CHECKS_INCOMPLETE');
     const metadata = branch.protection ? row(branch.protection) : undefined;
     const metadataContexts = metadata?.required_status_checks ? row(metadata.required_status_checks).contexts : undefined;
     const noClassicProtection = branch.protected === false
       || (metadata?.enabled === false && Array.isArray(metadataContexts) && !metadataContexts.length);
+    unavailableAt = 'classic-protection';
     const classic = noClassicProtection ? undefined : row(await client.get(`${branchRoute}/protection`));
     const classicConfig = classic?.required_status_checks;
     const required = classicRequired(classicConfig);
     let strict = Boolean(classicConfig && row(classicConfig).strict === true);
     const applicable = [];
+    unavailableAt = 'branch-rules';
     for (const rule of rules.items) {
       if (typeof rule.type !== 'string') return fail('BAD_RESPONSE');
       if (rule.type === 'merge_queue') return fail('MERGE_QUEUE');
@@ -132,6 +164,7 @@ export async function requiredChecksForPull(client: Scope, pull: GitHubRow) {
     checks = unique.map(value => ({ name: client.label(value.name, 512), integrationId: value.integrationId, state: 'unverified' }));
     if (!positive(number)) return fail('BAD_RESPONSE');
     async function recheck() {
+      unavailableAt = 'pull-recheck';
       if (!positive(number)) return fail('BAD_RESPONSE');
       const after = await client.rawPull(number, headSha);
       if (row(after.base).sha !== baseSha || row(after.base).ref !== baseName || after.state !== pull.state
@@ -142,6 +175,8 @@ export async function requiredChecksForPull(client: Scope, pull: GitHubRow) {
       if (metadataContexts !== undefined && (!Array.isArray(metadataContexts) || metadataContexts.length))
         return fail('CHECKS_INCOMPLETE');
       await recheck();
+      if (rulesUnavailable) return { summary: { state: 'none', headSha, checks, rulesUnavailable,
+        source: 'unprotected-branches' } satisfies GitHubRequiredChecks, evidence: [...configuration, 'unprotected-branches'] };
       return { summary: { state: 'none', headSha, checks } satisfies GitHubRequiredChecks, evidence: configuration };
     }
     if (strict && pull.mergeable_state === 'behind') {
@@ -149,6 +184,7 @@ export async function requiredChecksForPull(client: Scope, pull: GitHubRow) {
       return { summary: { state: 'pending', headSha, checks, reason: 'BASE_UPDATE_REQUIRED' } satisfies GitHubRequiredChecks };
     }
     const [owner, name] = client.slug.split('/');
+    unavailableAt = 'required-rollup';
     const query = await client.graph(requiredRollup, { owner, name, number, head: headSha, test: testSha ?? headSha, includeTest: Boolean(testSha) });
     const repository = row(query.repository), pr = row(repository.pullRequest);
     if (repository.nameWithOwner !== client.slug || pr.number !== number || pr.headRefOid !== headSha
@@ -178,6 +214,7 @@ export async function requiredChecksForPull(client: Scope, pull: GitHubRow) {
   } catch (error) {
     if (error instanceof GitHubError && error.code === 'HEAD_CHANGED') throw error;
     const reason = error instanceof GitHubError ? error.code : 'REQUEST_FAILED';
-    return { summary: { state: 'unverified', headSha, checks, reason } satisfies GitHubRequiredChecks };
+    return { summary: { state: 'unverified', headSha, checks, reason, unavailableAt,
+      ...(rulesUnavailable && { rulesUnavailable }) } satisfies GitHubRequiredChecks };
   }
 }

@@ -2,10 +2,40 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   allSessionLabels, changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels,
-  sessionLabelIds, visibleSessionLabel, type SessionLabelState,
+  sessionLabelIds, sshLabelKey, sshLabelState, visibleSessionLabel, type SessionLabelState,
 } from '../src/session-labels';
 
 const toggle = (state: SessionLabelState, id: string) => changeSessionLabel(state, 'test-session', { type: 'toggle', id }, () => 'unused').state;
+
+test('SSH assignments share custom and recent labels without aliasing local or other remote sessions', () => {
+  const target = { hostId: '11111111-1111-1111-1111-111111111111', projectId: 'a'.repeat(32), sessionId: 'test-session' };
+  const other = { ...target, hostId: '22222222-2222-2222-2222-222222222222' };
+  const key = sshLabelKey(target);
+  const local = changeSessionLabel(EMPTY_SESSION_LABELS, key, { type: 'toggle', id: 'decision' }, () => '').state;
+  const { id, state } = changeSessionLabel(local, target, { type: 'create', name: 'Check SSH', emoji: '' }, () => 'example');
+  const next = changeSessionLabel(state, other, { type: 'toggle', id: 'status-red' }, () => '').state;
+  const restored = normalizeSessionLabels(JSON.parse(JSON.stringify(toggle(next, id))));
+  assert.deepEqual(sessionLabelIds(restored, key), ['decision']);
+  assert.deepEqual(sessionLabelIds(restored, 'test-session'), [id]);
+  assert.deepEqual(sessionLabelIds(sshLabelState(restored), key), [id]);
+  assert.deepEqual(sessionLabelIds(sshLabelState(restored), sshLabelKey(other)), ['status-red']);
+  assert.equal(sessionLabelIds(sshLabelState(restored), sshLabelKey({ ...target, projectId: 'b'.repeat(32) })), undefined);
+  assert.equal(restored.recent[0], id);
+  assert.equal(restored.custom[0].zh, 'Check SSH');
+});
+
+test('SSH label keys round-trip long IDs and reject malformed targets on write and restart', () => {
+  const target = { hostId: '11111111-1111-1111-1111-111111111111', projectId: 'a'.repeat(32), sessionId: '"\\'.repeat(64) };
+  const action = { type: 'toggle', id: 'resume' };
+  const { state } = changeSessionLabel(EMPTY_SESSION_LABELS, target, action, () => '');
+  for (const bad of [{ ...target, hostId: 'bad' }, { ...target, projectId: 'bad' }, { ...target, sessionId: 'x'.repeat(129) }]) {
+    assert.throws(() => changeSessionLabel(state, bad, action, () => ''), /session-label:invalid/);
+    state.bySshSession![sshLabelKey(bad)] = ['decision'];
+  }
+  const restored = normalizeSessionLabels(JSON.parse(JSON.stringify(state)));
+  assert.deepEqual(Object.keys(restored.bySshSession!), [sshLabelKey(target)]);
+  assert.deepEqual(sessionLabelIds(sshLabelState(restored), sshLabelKey(target)), ['resume']);
+});
 
 test('ordinary labels stack and recent labels only change when applied', () => {
   const one = toggle(EMPTY_SESSION_LABELS, 'decision');

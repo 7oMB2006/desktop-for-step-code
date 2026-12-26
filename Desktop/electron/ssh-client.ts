@@ -10,6 +10,7 @@ import {
 import { SshHosts, sshExecutable, type PinnedSshHost } from './ssh-hosts';
 import { deploymentPayload, parseDeployment, probeDeployment } from './ssh-deploy';
 import { safePreviewText } from './ssh-preview-policy';
+import type { SshLabelTarget } from '../src/session-labels';
 
 const maxPending = 32;
 const maxForwards = 4;
@@ -160,6 +161,8 @@ type Attachment = {
 
 export class SshWorkspaceClient {
   private hostsStore: SshHosts;
+  // Keep only IDs seen in the sidebar catalog, including after a disconnect.
+  private labelTargets = new Map<string, Map<string, Set<string>>>();
   private attached = new Map<string, Attachment>();
   private opening = new Map<string, { rpc?: RpcConnection }>();
   private editing = new Set<string>();
@@ -171,6 +174,9 @@ export class SshWorkspaceClient {
   }
 
   hosts() { return this.hostsStore.hosts(); }
+  hasLabelTarget({ hostId, projectId, sessionId }: SshLabelTarget) {
+    return this.labelTargets.get(hostId)?.get(projectId)?.has(sessionId) ?? false;
+  }
   inspectHost(input: SshHostInput) { return this.hostsStore.inspectHost(input); }
   async testHost(probeId: string, expectedFingerprint: string) {
     if (this.testing) throw new Error('SSH_HOST_PROBE_BUSY');
@@ -183,11 +189,14 @@ export class SshWorkspaceClient {
   }
   async saveHost(probeId: string, expectedFingerprint: string, replaceId?: string) {
     if (!replaceId) return this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId);
-    return this.edit(replaceId, () => this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId));
+    const saved = await this.edit(replaceId, () => this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId));
+    if (saved.id !== replaceId) this.labelTargets.delete(replaceId);
+    return saved;
   }
 
   async removeHost(hostId: string) {
-    return this.edit(hostId, () => this.hostsStore.removeHost(hostId));
+    await this.edit(hostId, () => this.hostsStore.removeHost(hostId));
+    this.labelTargets.delete(hostId);
   }
 
   private async edit<T>(id: string, operation: () => Promise<T>) {
@@ -311,6 +320,7 @@ export class SshWorkspaceClient {
   }
   detachAll() {
     this.generation++;
+    this.labelTargets.clear();
     for (const transfer of this.transfers) transfer.kill();
     for (const opening of this.opening.values()) opening.rpc?.close();
     this.opening.clear();
@@ -327,6 +337,14 @@ export class SshWorkspaceClient {
     if (this.attached.get(connection.host.id) !== connection) throw new Error('SSH_DISCONNECTED');
     if (op === 'file.read' && !safePreviewText((value as { text?: unknown } | null)?.text))
       throw new Error('SSH_INVALID_REPLY');
+    if (op === 'project.catalog' || op === 'session.list') {
+      const hostId = connection.info.hostId;
+      const projects = op === 'project.catalog' ? new Map<string, Set<string>>() : this.labelTargets.get(hostId) ?? new Map<string, Set<string>>();
+      const catalog = op === 'project.catalog' ? value as SshValue<'project.catalog'>
+        : [{ id: (args as SshArgs<'session.list'>).projectId, sessions: value as SshValue<'session.list'> }];
+      for (const project of catalog) projects.set(project.id, new Set(project.sessions.map(item => item.id)));
+      this.labelTargets.set(hostId, projects);
+    }
     return value as SshValue<Op>;
   }
 

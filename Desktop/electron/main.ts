@@ -238,7 +238,7 @@ import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, so
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
 import { prepareSessionMove, recoverSessionMove } from './session-move-files';
 import { QuickCommandStore } from './quick-commands';
-import { allSessionLabels, changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
+import { allSessionLabels, changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, isSshLabelTarget, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
 import { imageBatchTooLarge, MAX_CLIPBOARD_TEXT_LENGTH } from '../src/attachment-limits';
@@ -437,6 +437,7 @@ let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
+  githubAllowed?: boolean;
   playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
   goal?: { ref: string; tabId?: string };
@@ -3219,7 +3220,17 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker));
+  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker), async (worker, data, authorized, signal) => {
+    const sessionId = worker.state?.sessionId, workspace = workerProject(worker), cwd = worker.cwd;
+    const turn = localPreviewRuns.get(worker);
+    const current = () => Boolean(turn?.githubAllowed && localPreviewRuns.get(worker) === turn && authorized() && !sessionDraft
+      && !worker.stopping && !worker.mutating && worker.runActive && worker.status === 'connected'
+      && !worker.remoteAttached && !externallyOwned(worker) && !worker.cronGated && !hasScheduledCron(worker.cron)
+      && !desktopHookBridge.localGoalPreviewRun(worker) && !frontendAgent.fromFrontend(worker)
+      && workerProject(worker) === workspace && worker.cwd === cwd);
+    if (!sessionId || !workspace || !resolveGitIdentity || !current()) return { error: 'LOCAL_CONVERSATION_REQUIRED' };
+    return resolveGitIdentity.agent({ workspace, sessionId }, data, current, () => worker.permissionPreset === 'full-access', signal);
+  });
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -6065,10 +6076,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'changeSessionLabel': {
       const [id, action] = args;
       const write = sessionLabelWrites.catch(() => {}).then(async () => {
-        if (transition || deletingArchived || quitting || quitPending || updateInstalling || typeof id !== 'string' ||
-          isChildSession(id) || preferences.archivedSessionIds?.includes(id) ||
-          !(sessionCatalog.some(session => session.id === id) || [...runtimes.workers.values()].some(worker => worker.state?.sessionId === id)))
+        if (transition || deletingArchived || quitting || quitPending || updateInstalling)
           throw new Error('session-label:unavailable');
+        const available = typeof id === 'string'
+          ? !isChildSession(id) && !preferences.archivedSessionIds?.includes(id) &&
+            (sessionCatalog.some(session => session.id === id) || [...runtimes.workers.values()].some(worker => worker.state?.sessionId === id))
+          : surface === 'main' && isSshLabelTarget(id) && sshWorkspace.hasLabelTarget(id);
+        if (!available) throw new Error('session-label:unavailable');
         const previous = preferences.sessionLabels;
         const change = changeSessionLabel(previous ?? EMPTY_SESSION_LABELS, id, action, randomUUID);
         preferences.sessionLabels = change.state;
@@ -6258,6 +6272,30 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (surface === 'mini' && runtimeId !== miniView.runtimeId) throw new Error('MiniChat conversation changed');
       const worker = ['queue_edit', 'queue_remove'].includes(type) ? runtimes.workers.get(runtimeId!) : runtimes.require(runtimeId);
       if (!worker) throw new Error('This session runtime is unavailable');
+      if (type === 'ignore_guard' || type === 'resume_guard') {
+        const sessionId = text(data.sessionId, 200), id = text(data.stopId, 200);
+        const owner = readingOwner();
+        const selected = () => surface === 'main' && readingOwner() === owner && !readingSelections.has(owner)
+          && !selectedDraft(surface) && selectedRuntime(surface) === worker.id && worker.state?.sessionId === sessionId
+          && !transition && !sessionNavigation.selecting && !quitting && !quitPending && !updateInstalling;
+        if (!selected()) throw new Error('Session selection changed');
+        if (type === 'ignore_guard') return runtimes.ignoreGuard(worker, id);
+        const current = () => selected() && !settingsMutation && !undoBusy && !deletingArchived && !coldSubmissions.state(sessionId)
+          && !externallyOwned(worker) && !pendingMessages.list(worker).length;
+        let dispatched = false;
+        try {
+          const result = await runtimes.resumeGuard(worker, id, preferences.language === 'zh', current, () => {
+            pendingMessages.resumed(worker);
+            localPreviewRuns.set(worker, { playwrightRevealed: false,
+              githubAllowed: !worker.launch?.plan && !worker.launch?.ultracode
+                && (!worker.launch?.goal || worker.launch.goal.status === 'complete'),
+              handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
+            dispatched = true;
+          }, !worker.launch?.ultracode && declarativeHookWorkspace(worker));
+          if (result?.unconfirmed && !worker.runActive) localPreviewRuns.delete(worker);
+          return result;
+        } finally { if (dispatched) void pendingMessages.drain(worker); }
+      }
       if (type === 'prompt' && worker.state?.sessionId && coldSubmissions.state(worker.state.sessionId) && !cold)
         throw new Error('Resolve the pending submission first');
       if (worker.modelUnavailable && ['prompt', 'queue_steer', 'queue_steer_first', 'queue_recover', 'compact',
@@ -6511,6 +6549,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             if (type === 'prompt' && surface === 'main' && !projectRules
               && !(payload.message as string).trimStart().startsWith('/'))
               localPreviewRuns.set(worker, { playwrightRevealed: false,
+                githubAllowed: !promptLaunch?.plan && !promptLaunch?.planArmed && !promptLaunch?.ultracode && !promptLaunch?.ultracodeArmed
+                  && !promptLaunch?.goalArmed && (!promptLaunch?.goal || promptLaunch.goal.status === 'complete'),
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
@@ -7965,7 +8005,7 @@ else app.whenReady().then(async () => {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
-  const hosting: Omit<Parameters<typeof registerGitHubIpc>[0], 'installation'> = {
+  const hosting: Omit<Parameters<typeof registerGitHubIpc>[0], 'installation' | 'colors'> = {
     window, root: dataRoot, language: () => preferences.language,
     generation: () => rendererGenerations.get(window.webContents.id),
     available: () => !quitting && !quitPending && !updateInstalling,
@@ -7987,7 +8027,7 @@ else app.whenReady().then(async () => {
       samePath,
     }),
   };
-  resolveGitIdentity = registerGitHubIpc({ ...hosting, installation: () => capabilityService.githubInstallation() });
+  resolveGitIdentity = registerGitHubIpc({ ...hosting, colors: resolvedColors, installation: () => capabilityService.githubInstallation() });
   registerGitLabIpc(hosting);
   const watchBackgroundVisibility = (view: BrowserWindow) => {
     const publish = () => {

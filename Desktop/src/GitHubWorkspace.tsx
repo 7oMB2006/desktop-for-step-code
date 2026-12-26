@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { CircleDot, GitPullRequest, History, RotateCw, Tag } from 'lucide-react';
+import { CircleDot, GitPullRequest, History, RotateCw, Tag, Upload, Link2 } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import { CollaborationWorkspace, RepositoryTabs } from './CollaborationWorkspace';
 import type { GitHubBridge, GitHubConnection, GitHubMutation, GitHubOutcome, GitHubPreview, GitHubScope, GitHubStatus } from './github-contract';
@@ -35,6 +35,8 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
   const [changing, setChanging] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [identityOpen, setIdentityOpen] = useState(false);
+  const [destination, setDestination] = useState('');
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState<unknown>();
   const scope = { ...target.scope, remote: remote || undefined };
   const key = JSON.stringify(scope);
@@ -71,7 +73,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
             {t('项目默认账户', 'Project default account')}
             <DisclosureSelect value={status.projectConnectionId ?? ''} disabled={disabled || status.storageUnavailable} onChange={event =>
               void selectConnection({ workspace: scope.workspace }, event.currentTarget.value)}>
-              <option value="">{t('未选账户', 'No account selected')}</option>
+              <option value="">{t('沿用全局设置', 'Use global settings')}</option>
               {disconnected(status.projectConnectionId) && <option value={status.projectConnectionId} disabled>{t('已断开的账户', 'Disconnected account')}</option>}
               {status.connections.map(connection => <option key={connection.id} value={connection.id}>{connection.label} — @{connection.login}</option>)}
             </DisclosureSelect>
@@ -109,9 +111,29 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
         </div>
         {!account && <p className="github-muted" role="status">{t('请添加并选择 GitHub API 账户。', 'Add and select a GitHub API account.')}</p>}
         {!status.remotes.length && <p className="github-muted" role="status">{t('当前项目未发现 GitHub.com 远端。', 'This project has no GitHub.com remote.')}</p>}
-        {!status.remotes.length && account && !status.storageUnavailable && <CreateGitHubRepository
+        {account && account.mode === 'read' && <p className="github-muted">{t('只读连接，写入已禁用。', 'Read-only connection. Writes are blocked.')}</p>}
+        {!status.remotes.length && account && account.mode !== 'read' && !status.storageUnavailable && <CreateGitHubRepository
+          onCreated={setDestination}
           key={`${key}:${account.id}:${account.revision}`} bridge={bridge} scope={scope} account={account} t={t} disabled={disabled}
           onBusy={busy => { locks.current.mutation = busy; setMutating(busy); }}/>}
+        {account && account.mode !== 'read' && status.branch && status.headSha && (status.repository || !status.remotes.length) && <div className="github-row">
+          {!status.repository && <label className="github-field github-grow">{t('已有仓库', 'Existing repository')}
+            <input placeholder="owner/repository" value={destination} disabled={disabled} onChange={e => setDestination(e.target.value)}/></label>}
+          <button className="github-button" type="button" disabled={disabled || (!status.repository && !destination.trim())}
+            onClick={async () => {
+              if (locks.current.mutation || !status.headSha || !status.branch) return;
+              locks.current.mutation = true; setMutating(true); setError(undefined); setNotice('');
+              try {
+                const result = await bridge.githubPublish({ scope, connectionId: account.id, revision: account.revision,
+                  branch: status.branch, headSha: status.headSha, repository: status.repository ?? destination.trim(),
+                  action: status.repository ? 'push' : 'add-origin' });
+                if (result === 'unknown') setNotice(t('结果未确认，请先核对远端。', 'Unconfirmed. Check the remote first.'));
+                if (result === 'succeeded') setNotice(status.repository ? t(`已推送 ${status.branch}`, `Pushed ${status.branch}`) : t('已添加 origin', 'Added origin'));
+              } catch (cause) { setError(cause); }
+              finally { locks.current.mutation = false; setMutating(false); repository.reload(); }
+            }}>{status.repository ? <><Upload size={14}/>{t('推送分支', 'Push branch')}</> : <><Link2 size={14}/>{t('添加 origin', 'Add origin')}</>} · @{account.login}</button>
+          {notice && <span role="status">{notice}</span>}
+        </div>}
         {status.repository && account && <GitHubRepository key={`${key}:${status.repository}:${account.id}:${account.revision}`} bridge={bridge}
           scope={scope} status={status} language={language} initialPull={target.pull} resolvePullTemplate={resolvePullTemplate}
           onBusy={busy => { locks.current.mutation = busy; setMutating(busy); }}/>}
@@ -119,7 +141,8 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
   </CollaborationWorkspace>;
 }
 
-function CreateGitHubRepository({ bridge, scope, account, t, disabled, onBusy }: {
+function CreateGitHubRepository({ bridge, scope, account, t, disabled, onBusy, onCreated }: {
+  onCreated(repository: string): void;
   bridge: GitHubBridge; scope: GitHubScope; account: GitHubConnection; t: GitHubTranslate;
   disabled: boolean; onBusy(value: boolean): void;
 }) {
@@ -137,6 +160,7 @@ function CreateGitHubRepository({ bridge, scope, account, t, disabled, onBusy }:
     try {
       const outcome = await bridge.githubCreateRepository({ scope, connectionId: account.id, revision: account.revision, name, visibility });
       if (outcome.status !== 'cancelled') setResult(outcome);
+      if (outcome.status === 'succeeded') onCreated(outcome.repository);
     } catch (cause) { setError(cause); }
     finally { lock.current = false; onBusy(false); }
   };

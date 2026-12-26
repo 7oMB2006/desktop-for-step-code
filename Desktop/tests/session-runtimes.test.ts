@@ -810,6 +810,147 @@ for (const final of ['recovered', 'exhausted', 'cancelled', 'exit'] as const) {
   });
 }
 
+test('a guard stop on a tool result survives late background delivery without becoming an approval or success', async () => {
+  const { pool, open, transports, events } = fixture();
+  try {
+    const host = await open();
+    const receive = transports[0].receive;
+    const notify = (lanes: unknown[]) => receive({ type: 'extension_ui_request', method: 'setStatus',
+      statusKey: 'desktop-subagents', statusText: JSON.stringify({ version: 1, lanes }) });
+    receive({ type: 'agent_start' });
+    notify([{ id: 'lane_12345678', status: 'running' }]);
+    receive({ type: 'task_stop', reason: 'repeated_tool_calls' });
+    receive({ type: 'message_end', message: { role: 'toolResult', toolName: 'run_command', content: 'private', isError: true } });
+    receive({ type: 'agent_end' });
+    const stop = pool.summaries()[0].guardStop;
+    assert.equal(stop?.reason, 'repeated_tool_calls');
+    receive({ type: 'agent_settled', failure: { kind: 'guard_stop', reason: 'repeated_tool_calls', message: 'private' } });
+    notify([{ id: 'lane_12345678', status: 'settling' }]);
+    assert.equal(pool.summaries()[0].status, 'running');
+    assert.deepEqual(pool.summaries()[0].guardStop, stop);
+    assert.equal(pool.isBusy(host), false);
+    notify([]);
+    assert.equal(pool.summaries()[0].status, 'interrupted');
+    assert.equal(pool.running, false);
+    assert.ok(!events.some(event => event.type === 'desktop_task_completed'));
+    receive({ type: 'agent_start' });
+    assert.equal(pool.summaries()[0].guardStop, undefined);
+    receive({ type: 'agent_end' });
+    receive({ type: 'agent_settled', failure: { kind: 'guard_stop', reason: 'single_turn_loop' } });
+    assert.equal(pool.summaries()[0].guardStop?.reason, 'single_turn_loop');
+    assert.notEqual(pool.summaries()[0].guardStop?.id, stop?.id);
+  } finally { await pool.stopAll(); }
+});
+
+test('restore guard stops only from versioned markers on the active branch until resume', async () => {
+  const { pool, open, transports } = fixture();
+  try {
+    const host = await open();
+    const original = transports[0].request.bind(transports[0]);
+    const entries = [
+      { type: 'custom', id: 'stop', parentId: null, customType: 'step-task-stop', data: { version: 1, reason: 'repeated_tool_calls' } },
+      { type: 'custom', id: 'late', parentId: 'stop', customType: 'step-subagent-response', data: { output: 'private' } },
+      { type: 'custom', id: 'resume', parentId: 'late', customType: 'step-task-resume', data: { version: 1 } },
+      { type: 'custom', id: 'bad', parentId: null, customType: 'step-task-stop', data: { version: 1, reason: 'private' } },
+      { type: 'custom', id: 'future', parentId: 'bad', customType: 'step-task-stop', data: { version: 2, reason: 'single_turn_loop' } },
+    ];
+    let leafId = 'late';
+    transports[0].request = async (type, args) => type === 'get_entries' ? { entries, leafId } : original(type, args);
+    await pool.read(host);
+    assert.deepEqual(pool.summaries()[0].guardStop, { id: 'stop', reason: 'repeated_tool_calls' });
+    assert.equal(pool.summaries()[0].status, 'interrupted');
+    assert.equal(pool.activityStatus(host), 'idle', 'Display metadata does not change remote admission');
+    for (leafId of ['resume', 'future']) {
+      await pool.read(host);
+      assert.equal(pool.summaries()[0].guardStop, undefined);
+      assert.equal(pool.summaries()[0].status, 'idle');
+    }
+  } finally { await pool.stopAll(); }
+});
+
+test('dismissing a live guard follows its persisted marker, not a later stop with the same reason', async () => {
+  const { pool, open, transports } = fixture();
+  try {
+    const host = await open(), rpc = transports[0];
+    rpc.receive({ type: 'task_stop', reason: 'repeated_tool_calls' });
+    const id = pool.summaries()[0].guardStop!.id;
+    pool.ignoreGuard(host, id);
+    assert.equal(pool.summaries()[0].status, 'idle');
+    host.pendingUI.set('approval', { id: 'approval', type: 'extension_ui_request', method: 'confirm' });
+    assert.equal(pool.summaries()[0].status, 'waiting');
+    host.pendingUI.clear();
+    host.backgroundActive = true;
+    assert.equal(pool.summaries()[0].status, 'running');
+    host.backgroundActive = false;
+    const original = rpc.request.bind(rpc);
+    const entries = [
+      { type: 'message', id: 'call', parentId: null, message: { role: 'assistant', content: [{ type: 'toolCall', name: 'read' }] } },
+      { type: 'custom', id: 'saved', parentId: 'call', customType: 'step-task-stop', data: { version: 1, reason: 'repeated_tool_calls' } },
+      { type: 'custom', id: 'resume', parentId: 'saved', customType: 'step-task-resume', data: { version: 1 } },
+      { type: 'custom', id: 'again', parentId: 'resume', customType: 'step-task-stop', data: { version: 1, reason: 'repeated_tool_calls' } },
+    ];
+    let leafId = 'saved';
+    rpc.request = async (type, args) => type === 'get_entries' ? { entries, leafId } : original(type, args);
+    await pool.read(host);
+    await pool.read(host);
+    assert.equal(pool.summaries()[0].guardStop, undefined);
+    assert.equal(pool.summaries()[0].status, 'idle');
+    leafId = 'again';
+    await pool.read(host);
+    assert.deepEqual(pool.summaries()[0].guardStop, { id: 'again', reason: 'repeated_tool_calls', toolIndex: 0 });
+    assert.throws(() => pool.ignoreGuard(host, id), /Stop changed/);
+  } finally { await pool.stopAll(); }
+});
+
+test('guard recovery verifies selection and local idle state through dispatch, never queues or retries an uncertain send', async () => {
+  let selected = true;
+  const { pool, open, transports } = fixture();
+  try {
+    const host = await open(), rpc = transports[0];
+    const original = rpc.request.bind(rpc);
+    const prompts: Record<string, unknown>[] = [];
+    rpc.request = async (type, args) => {
+      if (type === 'get_state') return { ...await original(type), isCompacting: false, pendingMessageCount: 0 };
+      if (type === 'prompt') { prompts.push(args!); throw new Error('lost acknowledgement'); }
+      return original(type, args);
+    };
+    rpc.receive({ type: 'task_stop', reason: 'repeated_reasoning_no_progress' });
+    const id = host.guardStop!.id;
+    let dispatched = 0;
+    const resume = (token = id) => pool.resumeGuard(host, token, true, () => selected, () => { dispatched++; }, false);
+    await assert.rejects(resume('wrong'));
+    for (const flag of ['queued', 'busy', 'runActive', 'remoteAttached', 'stopping', 'backgroundActive', 'btwActive'] as const) {
+      host[flag] = true;
+      await assert.rejects(resume());
+      host[flag] = false;
+    }
+    host.pendingUI.set('approval', { id: 'approval', type: 'extension_ui_request', method: 'confirm' });
+    await assert.rejects(resume());
+    host.pendingUI.clear();
+    host.launch!.reviewArmed = true;
+    await assert.rejects(resume());
+    host.launch!.reviewArmed = false;
+    const stale = resume();
+    selected = false;
+    await assert.rejects(stale);
+    selected = true;
+    assert.equal(prompts.length, 0);
+    const first = resume();
+    await assert.rejects(resume());
+    assert.deepEqual(await first, { unconfirmed: true });
+    await assert.rejects(resume());
+    assert.equal(dispatched, 1);
+    assert.equal(prompts.length, 1);
+    assert.match(String(prompts[0].message), /反复推理.*保留已完成的工作.*授权范围/);
+    assert.deepEqual(Object.keys(prompts[0]), ['message']);
+    assert.equal(pool.summaries()[0].guardStop?.unconfirmed, true);
+    assert.equal(host.mutating, false);
+    assert.equal(host.submissions, 0);
+    pool.ignoreGuard(host, id);
+    assert.equal(pool.summaries()[0].guardStop, undefined);
+  } finally { await pool.stopAll(); }
+});
+
 test('live background lanes retain their host without blocking foreground messages', async () => {
   const { pool, open, transports, events } = fixture({ idleLimit: () => 0 });
   try {

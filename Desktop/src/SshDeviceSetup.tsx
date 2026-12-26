@@ -4,6 +4,7 @@ import type { SshDeployment, SshHost, SshValue, SshWorkspaceBridge } from './ssh
 import { errorText, type useSshWorkspace } from './ssh-workspace-state';
 import { SshModelServices } from './SshModelServices';
 import { IconButton } from './IconButton';
+import { sshProjectKey } from './ssh-sidebar';
 
 export function SshDeviceSetup({ bridge, workspace, host, zh, browseOnOpen }: {
   bridge: SshWorkspaceBridge; workspace: ReturnType<typeof useSshWorkspace>; host: SshHost; zh: boolean; browseOnOpen: boolean;
@@ -82,6 +83,7 @@ export function SshDeviceSetup({ bridge, workspace, host, zh, browseOnOpen }: {
           if (path !== folder.cwd) return browse(path);
           void task(async () => {
             const project = await bridge.call(connection.id, 'project.register', { epoch: connection.epoch, path, actionId: crypto.randomUUID() });
+            workspace.sidebar.change(sshProjectKey(host.id, project.id), { hidden: false });
             setFolder(undefined); setRegistered(project.cwd); await workspace.refreshCatalog(connection);
           });
         }}>{path !== folder.cwd ? t('前往', 'Go') : t('登记此目录', 'Register folder')}</button>

@@ -32,7 +32,9 @@ function Preview() {
     { role: 'assistant', content: [{ type: 'toolCall', id: 'check', name: 'run_command', arguments: { command: 'adb devices' } }], timestamp: time + 2000 },
     { role: 'toolResult', toolCallId: 'check', toolName: 'run_command', content: 'List of devices attached\nexample-device\toffline', timestamp: time + 3000 },
     { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Example transport error', timestamp: time + 10000 },
-    state === 'user' ? { role: 'user', content: prompt, timestamp: time + 15000 }
+    state === 'manual' ? { role: 'user', content: prompt, timestamp: time + 15000,
+      desktopGuardRequest: { version: 1, source: 'local-guard-action' } }
+      : state === 'user' ? { role: 'user', content: prompt, timestamp: time + 15000 }
       : state === 'hidden' ? { ...notice, display: false } : notice,
     { role: 'assistant', content: state === 'failed'
       ? zh ? '本次续跑仍未获得有效响应。' : 'No valid response was received on this attempt.'
@@ -47,6 +49,7 @@ function Preview() {
       <img src="/StepCode.svg" alt="Step Code" width="22" height="22"/>
       <select aria-label={zh ? '场景' : 'Scenario'} value={state} onChange={event => setState(event.target.value)}>
         <option value="continued">{zh ? '正常续跑' : 'Continued'}</option>
+        <option value="manual">{zh ? '换个思路继续' : 'Try a different approach'}</option>
         <option value="failed">{zh ? '再次中断' : 'Interrupted again'}</option>
         <option value="stopped">{zh ? '手动停止' : 'Stopped'}</option>
         <option value="user">{zh ? '用户发送同文' : 'User sends same text'}</option>
@@ -64,6 +67,9 @@ function Preview() {
     </header>
     <main className="recovery-transcript">
       <ConversationMessages messages={messages} language={language} busy={false} canEdit={false}
+        modelChanges={state === 'manual' ? [{ id: 'test-switch', userTimestamp: time,
+          from: { provider: 'fixture', id: 'a', name: 'Example-Long-Model-Name-Reasoning-Preview' },
+          to: { provider: 'fixture', id: 'b', name: 'Example-Extended-Context-2026-10' } }] : undefined}
         interfaceSettings={selectInterfacePreset(preset)} openImage={() => {}} edit={async () => {}}
         branch={() => {}} onError={console.error} onOpenSubagent={() => {}}/>
     </main>

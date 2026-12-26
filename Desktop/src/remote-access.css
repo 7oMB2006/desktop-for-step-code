@@ -48,7 +48,6 @@
 .remote-live .remote-stage-error { color: var(--danger); font-size: 12px; padding: 12px 4px; overflow-wrap: anywhere; }
 .sidebar-remote-utilities { display: flex; align-items: center; gap: 4px; padding: 4px; }
 .sidebar-bottom .sidebar-remote-utilities > button { width: 34px; height: 34px; min-height: 34px; padding: 7px; justify-content: center; }
-.sidebar-remote-utilities .update-dot { position: absolute; right: 3px; top: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--primary); }
 .sidebar-remote-utilities > button { position: relative; }
 .sidebar-bottom .connection.remote-footer-status { justify-content: space-between; gap: 8px; }
 .remote-footer-status > span { display: flex; align-items: center; gap: 7px; }

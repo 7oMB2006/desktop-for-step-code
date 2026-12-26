@@ -19,7 +19,8 @@ import { mountTranscriptMessage } from './transcript-window';
 import { sshSessionTitle, unsavedTranscript, type SshDraftAttachment } from './ssh-workspace';
 import { messageText } from './conversation-presentation';
 import { attachmentPresentation } from './attachment-references';
-import { Archive, ArchiveRestore, MoreHorizontal, RotateCcw, ShieldAlert } from 'lucide-react';
+import { Archive, Copy, EyeOff, MoreHorizontal, Pin, PinOff, RotateCcw, ShieldAlert } from 'lucide-react';
+import { sshProjectKey, type SidebarProject } from './ssh-sidebar';
 import { AppMenu } from './AppMenu';
 import { ConversationScrollThumb } from './ConversationScrollThumb';
 import { ScrollToBottomButton } from './ScrollToBottomButton';
@@ -46,6 +47,8 @@ import { QuestionReview } from './QuestionReview';
 import { SessionReferenceTitles } from './SessionReferenceLabel';
 import { SessionSearchText } from './SessionSearchText';
 import { sessionMatcher } from './session-search';
+import { sessionLabelPresentation, type SidebarContextMenu } from './SidebarTree';
+import { allSessionLabels, sessionLabelIds, sshLabelKey, type SessionLabelState, type SessionLabel } from './session-labels';
 import { initialRows, pageSize, sessionPage } from './session-page';
 import { WorkingIndicator } from './WorkingIndicator';
 import { PerformanceBar } from './PerformanceBar';
@@ -710,49 +713,99 @@ export function SshSettingsIcon({ size }: { size: number }) {
   return <RemoteFolderIcon size={size} expanded/>;
 }
 
-function RemoteProject({ workbench, host, project, active, query, show, language, status }: {
+type SshRowLabels = {
+  state: SessionLabelState; labels: ReadonlyMap<string, SessionLabel>; filter: string;
+  context: (menu: SidebarContextMenu) => void;
+};
+export function sshSidebarRows(workbench: SshWorkbench, active: boolean, language: Language, search: string,
+  state: SessionLabelState, filter: string, context: SshRowLabels['context'],
+  show: () => void, manage: (target: SshSettingsTarget) => void) {
+  const { workspace } = workbench;
+  const tags = { state, filter, context, labels: new Map(allSessionLabels(state).map(label => [label.id, label])) };
+  const query = search.trim().toLowerCase();
+  const matches = sessionMatcher(query);
+  const lang = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const rows = new Map<string, { host: SshHost; row: SidebarProject; project: SshCatalog[number]; status: string; phase: string }>();
+  const devices = workspace.hosts.map(host => {
+    const device = workspace.devices.get(host.id);
+    const phase = device?.connecting || device?.retry ? 'connecting' : device?.error ? 'error'
+      : device?.connection ? device.stale ? 'connecting' : 'online' : 'offline';
+    const status = phase === 'connecting' ? lang('连接中', 'Connecting') : phase === 'error' ? lang('需检查', 'Check connection')
+      : phase === 'online' ? lang('已连接', 'Connected') : lang('离线', 'Offline');
+    const projects = workspace.sidebar.projects.filter(row => row.hostId === host.id);
+    for (const row of projects) {
+      if (row.hidden) continue;
+      const catalog = device?.catalog?.find(project => project.id === row.id)?.sessions ?? [];
+      const name = row.alias ?? row.name;
+      const fields = [host.label, name, row.cwd];
+      const sessions = query || filter ? catalog.filter(item => !item.archived &&
+        (!filter || sessionLabelIds(state, sshLabelKey({ hostId: host.id, projectId: row.id, sessionId: item.id }))?.includes(filter)) &&
+        matches([...fields, sshSessionTitle(item, language)])) : catalog;
+      if (!sessions.length && (filter || query && !matches(fields))) continue;
+      rows.set(row.key, { host, row, project: { id: row.id, cwd: row.cwd, name, sessions }, status, phase });
+    }
+    if (filter || projects.length || query && !matches([host.label])) return null;
+    return <div key={host.id} className="ssh-device" data-ssh-device={host.id} data-connection={phase}>
+      <div className="workspace-heading">
+        <button className="workspace-toggle" type="button" data-tooltip={`${host.username}@${host.hostname}:${host.port}`} onClick={() => manage({ hostId: host.id })}>
+          <Globe size={15}/><span>{host.label}</span><small>{status}</small>
+        </button>
+      </div>
+    </div>;
+  });
+  return { devices, render(id: string, onKeyDown: (event: React.KeyboardEvent) => void, classes: string) {
+    const entry = rows.get(id);
+    return entry && <div key={id} className="ssh-device" data-ssh-device={entry.host.id} data-connection={entry.phase}>
+      <RemoteProject {...entry} workbench={workbench} active={active} query={query} tags={tags} show={show}
+        language={language} onKeyDown={onKeyDown} classes={classes}/>
+    </div>;
+  } };
+}
+
+function RemoteProject({ workbench, host, project, active, query, tags, show, language, status, row, onKeyDown, classes }: {
   workbench: SshWorkbench; host: SshHost; project: SshCatalog[number]; active: boolean; query: string; show: () => void; language: Language;
-  status: string;
+  status: string; row: SidebarProject; tags: SshRowLabels; onKeyDown: (event: React.KeyboardEvent) => void; classes: string;
 }) {
   const { workspace, projectMenu, setProjectMenu } = workbench;
-  const [closed, close] = useState(false);
+  const closed = row.collapsed;
+  const close = (collapsed: boolean) => workspace.sidebar.change(row.key, { collapsed });
   const [limit, setLimit] = useState(initialRows);
   const [archived, setArchived] = useState(false);
-  const [menu, setMenu] = useState('');
   const [editing, setEditing] = useState('');
-  const anchor = useRef<HTMLButtonElement>(null);
   const current = active && workspace.route.hostId === host.id && workspace.route.projectId === project.id;
   const device = workspace.devices.get(host.id);
   const route = { hostId: host.id, projectId: project.id };
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
-  const expanded = !closed || Boolean(query);
-  const matches = sessionMatcher(query);
-  const fields = [host.label, project.name, project.cwd];
-  const filtered = project.sessions.filter(item => (!item.archived || archived && !query) && matches([...fields, sshSessionTitle(item, language)]));
-  if (query && !filtered.length && !matches(fields)) return null;
+  const searching = Boolean(query || tags.filter);
+  const expanded = !closed || searching;
+  const filtered = archived || searching ? project.sessions : project.sessions.filter(item => !item.archived);
   const online = device?.connection && !device.stale && !device.error;
-  const { items, hidden, firstHidden, nextLimit, canCollapse } = sessionPage(filtered, limit, !!query,
+  const { items, hidden, firstHidden, nextLimit, canCollapse } = sessionPage(filtered, limit, searching,
     item => current && workspace.route.sessionId === item.id || !!(online && item.activity));
   const count = project.sessions.length;
-  const description = `${host.label} · ${t(`${count} 个会话`, `${count} ${count === 1 ? 'session' : 'sessions'}`)}\n${status}\n${project.cwd}`;
+  const countLabel = device?.catalog ? ` · ${t(`${count} 个会话`, `${count} ${count === 1 ? 'session' : 'sessions'}`)}` : '';
+  const description = `${host.label}${countLabel}\n${status}\n${project.cwd}`;
   const menuOpen = projectMenu?.target?.hostId === host.id && projectMenu.target.projectId === project.id;
   const openMenu = (trigger: HTMLButtonElement) => setProjectMenu({ trigger, target: { ...route, connectionId: device?.connection?.id } });
-  return <section className="workspace-group" data-ssh-project={project.id} aria-label={`${host.label}: ${project.cwd}`}>
+  return <section className={classes} data-ssh-project={project.id} aria-label={`${host.label}: ${project.cwd}`}
+    data-reorder-id={row.key} data-reorder-kind="workspace" data-reorder-title={project.name}
+    data-reorder-group={row.pin !== undefined ? '__pinned__' : '__projects__'}>
     <div className={`workspace-heading${current ? ' current' : ''}`} onContextMenu={event => {
       event.preventDefault(); event.stopPropagation();
       const trigger = event.currentTarget.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]');
       if (trigger) openMenu(trigger);
     }}>
       <button className="workspace-toggle" type="button" aria-expanded={expanded} aria-description={description}
+        onKeyDown={onKeyDown} aria-keyshortcuts={searching ? undefined : 'Alt+ArrowUp Alt+ArrowDown'}
         data-tooltip={`${project.name}\n${description}\n${host.username}@${host.hostname}:${host.port}`} data-tooltip-side="right"
-        aria-disabled={!!query || undefined} onClick={() => { if (!query) close(!closed); }}>
+        aria-disabled={searching || undefined} onClick={() => { if (!searching) close(!closed); }}>
         <RemoteFolderIcon expanded={expanded}/><span><SessionSearchText text={project.name} query={query}/></span>
       </button>
       <span className="ssh-project-host">
         <span><SessionSearchText text={host.label} query={query}/></span><i role="img" aria-label={status}/>
       </span>
       <ToolButton label={t(`在 ${host.label} 的 ${project.name} 新建会话`, `New session in ${host.label}: ${project.name}`)}
-        disabled={!device?.connection || device.stale || workspace.opening} onClick={() => { close(false); show(); void workspace.open(undefined, route); }}>
+        disabled={!online || workspace.opening} onClick={() => { close(false); show(); void workspace.open(undefined, route); }}>
         <Plus size={15}/></ToolButton>
       <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" aria-expanded={menuOpen}
         onClick={event => openMenu(event.currentTarget)}><MoreHorizontal size={15}/></IconButton>
@@ -764,25 +817,26 @@ function RemoteProject({ workbench, host, project, active, query, show, language
         const activity = online && item.activity;
         const status = activity === 'waiting' ? t('等待审批', 'Waiting for approval') : t('运行中', 'Running');
         const target = { ...route, sessionId: item.id };
-        const toggle = (button: HTMLButtonElement) => { anchor.current = button; setMenu(menu === item.id ? '' : item.id); };
+        const id = sshLabelKey(target);
+        const { description, gutter } = sessionLabelPresentation(sessionLabelIds(tags.state, id), tags.labels, language,
+          activity && <i className={`session-activity ${activity}`} role="img" aria-label={status} title={status}/>);
+        const context = (trigger: HTMLButtonElement, x?: number, y?: number) => {
+          const rect = trigger.getBoundingClientRect();
+          tags.context({ type: 'ssh-session', id, target, trigger, x: x || rect.right, y: y || rect.bottom,
+            rename: () => setEditing(item.id) });
+        };
         return <div key={item.id} className={`session-row${selected ? ' selected' : ''}`} data-ssh-session={item.id}
           onContextMenu={event => {
-            const button = event.currentTarget.querySelector<HTMLButtonElement>('.icon-button');
-            if (button && !button.disabled) { event.preventDefault(); event.stopPropagation(); toggle(button); }
+            event.preventDefault(); event.stopPropagation();
+            context(event.currentTarget.querySelector<HTMLButtonElement>('button')!, event.clientX, event.clientY);
           }}>
-          <button aria-current={selected ? 'page' : undefined} type="button" onClick={() => { show(); workspace.selectSession(target); }}>
-            {activity && <i className={`session-activity ${activity}`} role="img" aria-label={status} title={status}/>}
+          <button aria-current={selected ? 'page' : undefined} aria-description={description} type="button" onClick={() => { show(); workspace.selectSession(target); }}>
+            {gutter}
             {item.archived && <Archive size={13}/>}
             <span title={query ? `${title}\n${host.label}\n${project.cwd}` : undefined}><SessionSearchText text={title} query={query}/></span>
           </button>
-          <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" disabled={!device?.connection?.organize || device.stale}
-            onClick={event => toggle(event.currentTarget)}><MoreHorizontal size={15}/></IconButton>
-          {menu === item.id && <AppMenu open commands anchor={anchor} label={t('会话操作', 'Session actions')} onClose={() => setMenu('')}
-            items={[{ id: 'name', label: t('重命名', 'Rename'), icon: <Pencil size={15}/> },
-              { id: 'archive', label: item.archived ? t('取消归档', 'Unarchive') : t('归档', 'Archive'),
-                icon: item.archived ? <ArchiveRestore size={15}/> : <Archive size={15}/>, disabled: Boolean(activity) }]}
-            onSelect={id => { setMenu(''); if (id === 'name') setEditing(item.id);
-              else void workspace.organize(target, { archived: !item.archived }); }}/>}
+          <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu"
+            onClick={event => context(event.currentTarget)}><MoreHorizontal size={15}/></IconButton>
           {editing === item.id && createPortal(<dialog className="small-dialog ssh-rename" aria-label={t('重命名会话', 'Rename session')}
             onCancel={() => setEditing('')} ref={el => { if (el && !el.open) { el.showModal(); el.querySelector('input')?.select(); } }}>
             <form onSubmit={event => {
@@ -797,7 +851,7 @@ function RemoteProject({ workbench, host, project, active, query, show, language
             </form></dialog>, document.body)}
         </div>;
       })}
-      {!items.length && <span className="workspace-empty">{t('暂无会话', 'No sessions yet')}</span>}
+      {!items.length && <span className="workspace-empty">{!device?.catalog ? t('连接后查看会话', 'Connect to view sessions') : t('暂无会话', 'No sessions yet')}</span>}
       {(hidden > 0 || canCollapse) && <button type="button" className="session-page" data-more={hidden > 0}
         aria-description={hidden ? t(`再显示 ${Math.min(hidden, pageSize)} 条会话`, `Show ${Math.min(hidden, pageSize)} more sessions`) : undefined}
         onClick={event => {
@@ -808,19 +862,19 @@ function RemoteProject({ workbench, host, project, active, query, show, language
               `[data-ssh-session="${CSS.escape(firstHidden)}"] > button`)?.focus({ preventScroll: true });
           });
         }}>{hidden ? t('展开显示', 'Show more') : t('收起显示', 'Show less')}</button>}
-      {!query && project.sessions.some(item => item.archived) && <button className="session-page" aria-expanded={archived}
+      {!searching && project.sessions.some(item => item.archived) && <button className="session-page" aria-expanded={archived}
         onClick={() => { setArchived(!archived); if (!archived) setLimit(count); }}>
         <Archive size={13}/>{archived ? t('隐藏已归档', 'Hide archived') : t('显示已归档', 'Show archived')}</button>}
     </div></div>
   </section>;
 }
 
-export function SshWorkspace({ onManage, workbench, active, language, interfaceSettings, onBack, sidebar, onShow, query, newSession, openImage }: {
+export function SshWorkspace({ onManage, workbench, active, language, interfaceSettings, onBack, onPin, onShow, onCopy, newSession, openImage }: {
   workbench: SshWorkbench;
   openImage: OpenConversationImage;
   newSession: React.ReactNode;
   onManage: (target: SshSettingsTarget) => void; active: boolean; language: Language; interfaceSettings: InterfacePreferences; onBack: () => void;
-  sidebar: HTMLDivElement | null; onShow: () => void; query: string;
+  onPin: (key: string) => void; onShow: () => void; onCopy: (path: string) => void;
 }) {
   const { workspace } = workbench;
   const { host, route, projects, project, state, connection, connecting, pending, opening } = workspace;
@@ -830,7 +884,15 @@ export function SshWorkspace({ onManage, workbench, active, language, interfaceS
   const connected = Boolean(connection);
   const { projectMenu, editTarget, setEditTarget } = workbench;
   const target = projectMenu?.target;
-  const device = target && workspace.devices.get(target.hostId);
+  const device = target && (workspace.devices.get(target.hostId) ?? {});
+  const projectKey = target?.projectId && sshProjectKey(target.hostId, target.projectId);
+  const selectedProject = workspace.sidebar.projects.find(row => row.key === projectKey && !row.hidden);
+  const { projectDialog: dialog, setProjectDialog: setDialog } = workbench;
+  const editing = dialog && workspace.sidebar.projects.find(row => row.key === dialog.key && !row.hidden);
+  useLayoutEffect(() => {
+    if (dialog && !editing) setDialog(undefined);
+  }, [dialog, editing, setDialog]);
+  const canCreate = device?.connection && !device.stale && !device.error && !opening;
   const editHost = editTarget && workspace.hosts.find(item => item.id === editTarget.hostId);
   const [disconnecting, setDisconnecting] = useState(false);
   useLayoutEffect(() => {
@@ -841,12 +903,27 @@ export function SshWorkspace({ onManage, workbench, active, language, interfaceS
     if (!target || !device || device.connection?.id !== target.connectionId) return;
     const { hostId } = target;
     if (action === 'local') { onBack(); return; }
-    if (action === 'disconnect') { void workspace.disconnect(hostId, target.connectionId); return; }
+    if (action === 'disconnect') {
+      if (device.connection) setEditTarget({ ...target, disconnectOnly: true });
+      else void workspace.disconnect(hostId, target.connectionId);
+      return;
+    }
     if (action === 'connect') { void workspace.connect(hostId); return; }
     if (action === 'edit' && device.connection) { setEditTarget(target); return; }
-    onManage({ hostId, edit: action === 'edit', browseConnection: action === 'add' ? target.connectionId : undefined });
+    if (action === 'settings' || action === 'add' || action === 'edit') {
+      onManage({ hostId, edit: action === 'edit', browseConnection: action === 'add' ? target.connectionId : undefined });
+      return;
+    }
+    if (!selectedProject) return;
+    const { key, id, cwd } = selectedProject;
+    if (action === 'new' && canCreate) {
+      workspace.sidebar.change(key, { collapsed: false });
+      onShow();
+      void workspace.open(undefined, { hostId, projectId: id });
+    } else if (action === 'pin') onPin(key);
+    else if (action === 'copy') onCopy(cwd);
+    else if (action === 'rename' || action === 'hide') setDialog({ action, key });
   };
-  const filter = query.trim().toLowerCase();
   const turnPending = workspace.acknowledgementAvailable
     ? lang('无法确认上次操作的结果。它可能已执行，系统不会自动重发。', 'The previous action may have run, but its outcome is unknown. Nothing will be replayed.')
     : pending?.epoch === connection?.epoch ?
@@ -855,47 +932,61 @@ export function SshWorkspace({ onManage, workbench, active, language, interfaceS
     lang('上次操作未确认，未自动重发。', 'The last action was not confirmed or replayed.');
   return <FileOpeningContext.Provider value={workbench.files}><CommandCatalog.Provider value={state?.controls?.commands ?? emptyCommands}>
     <CommandContextUsage.Provider value={{ language, usage: state?.contextUsage }}><SessionReferenceTitles.Provider value={undefined}>
-    {sidebar && createPortal(workspace.hosts.map(item => {
-      const device = workspace.devices.get(item.id);
-      const phase = device?.connecting || device?.retry ? 'connecting' : device?.error ? 'error'
-        : device?.connection ? device.stale ? 'connecting' : 'online' : 'offline';
-      const deviceStatus = phase === 'connecting' ? lang('连接中', 'Connecting') : phase === 'error' ? lang('需检查', 'Check connection')
-        : phase === 'online' ? lang('已连接', 'Connected') : lang('离线', 'Offline');
-      if (filter && !device?.catalog?.length && !sessionMatcher(filter)([item.label])) return null;
-      return <div key={item.id} className="ssh-device" data-ssh-device={item.id} data-connection={phase}>
-        {!device?.catalog?.length && <div className="workspace-heading">
-          <button className="workspace-toggle" type="button" data-tooltip={`${item.username}@${item.hostname}:${item.port}`} onClick={() => onManage({ hostId: item.id })}>
-            <Globe size={15}/><span>{item.label}</span><small>{deviceStatus}</small>
-          </button>
-        </div>}
-        {device?.catalog?.map(row => <RemoteProject key={row.id} workbench={workbench} host={item} active={active}
-          project={row} query={filter} show={onShow} language={language} status={deviceStatus}/>)}
-      </div>;
-    }), sidebar)}
     {target && device && <AppMenu open commands anchor={workbench.menuAnchor} onClose={workbench.closeProjectMenu}
       label={target.projectId ? lang('远端项目操作', 'Remote project actions') : lang('SSH 连接操作', 'SSH connection actions')} onSelect={projectAction}
-      items={[...(target.projectId && device.connection?.managed ? [{ id: 'add', label: lang('添加远端项目', 'Add remote project'), icon: <FolderPlus size={15}/> }] : []),
-        { id: 'settings', label: lang('管理设备', 'Manage device'), icon: <Settings2 size={15}/> },
+      items={[...(selectedProject ? [
+        { id: 'new', label: lang('新建会话', 'New session'), icon: <Plus size={15}/>, disabled: !canCreate },
+        { id: 'pin', label: selectedProject.pin === undefined ? lang('置顶项目', 'Pin project') : lang('取消置顶', 'Unpin project'),
+          icon: selectedProject.pin === undefined ? <Pin size={15}/> : <PinOff size={15}/> },
+        { id: 'rename', label: lang('重命名项目', 'Rename project'), icon: <Pencil size={15}/> },
+        { id: 'copy', label: lang('复制远端路径', 'Copy remote path'), icon: <Copy size={15}/> },
+      ] : []),
+        ...(target.projectId && device.connection?.managed ? [{ id: 'add', label: lang('添加远端项目', 'Add remote project'), icon: <FolderPlus size={15}/>, separatorBefore: true }] : []),
+        { id: 'settings', label: lang('管理设备', 'Manage device'), icon: <Settings2 size={15}/>, separatorBefore: !!selectedProject && !device.connection?.managed },
         ...(target.projectId ? [{ id: 'edit', label: lang('编辑连接…', 'Edit connection...'), icon: <Pencil size={15}/>, disabled: device.connecting || !!device.retry }] :
           [{ id: 'local', label: lang('返回本机工作区', 'Return to local workspace'), icon: <ArrowLeft size={15}/> }]),
         device.connection || device.retry || device.connecting
           ? { id: 'disconnect', label: device.connection ? lang('断开主机', 'Disconnect host') :
             device.retry || device.lost ? lang('取消重连', 'Cancel reconnect') : lang('取消连接', 'Cancel connection'), icon: <Unplug size={15}/> }
-          : { id: 'connect', label: needsHostStart(device) ? lang('启动并连接', 'Start and connect') : lang('重新连接', 'Reconnect host'), icon: <Plug size={15}/> }]}/>}
-    {editTarget && editHost && createPortal(<dialog className="small-dialog ssh-risk" role="dialog" aria-label={lang('编辑连接', 'Edit connection')}
+          : { id: 'connect', label: needsHostStart(device) ? lang('启动并连接', 'Start and connect') : lang('重新连接', 'Reconnect host'), icon: <Plug size={15}/> },
+        ...(selectedProject ? [{ id: 'hide', label: lang('从侧栏移除', 'Remove from sidebar'), icon: <EyeOff size={15}/>, separatorBefore: true }] : [])]}/>}
+    {dialog && editing && createPortal(<dialog className="small-dialog ssh-rename" role="dialog" aria-labelledby="ssh-project-title"
+      onCancel={() => setDialog(undefined)} ref={el => { if (el && !el.open) { el.showModal(); el.querySelector('input')?.select(); } }}>
+      <form onSubmit={event => {
+        event.preventDefault();
+        if (dialog.action === 'hide') workspace.sidebar.change(editing.key, { hidden: true });
+        else {
+          const alias = String(new FormData(event.currentTarget).get('name')).trim();
+          workspace.sidebar.change(editing.key, { alias: !alias || alias === editing.name ? undefined : alias });
+        }
+        setDialog(undefined);
+      }}>
+        <h2 id="ssh-project-title">{dialog.action === 'hide' ? lang('从侧栏移除项目？', 'Remove project from sidebar?') : lang('重命名项目', 'Rename project')}</h2>
+        <span className="ssh-project-location">{workspace.hosts.find(item => item.id === editing.hostId)?.label} · {editing.cwd}</span>
+        {dialog.action === 'hide' ? <p>{lang('只隐藏本机侧栏中的项目，不会断开主机或删除远端文件和会话。可从「项目」旁的 + 恢复。',
+          'Only hides this project here. The host, files and sessions are unchanged. Restore it from + beside Projects.')}</p> : <>
+          <input name="name" aria-label={lang('项目显示名称', 'Project display name')} defaultValue={editing.alias ?? editing.name} placeholder={editing.name} maxLength={100}/>
+          <small className="muted">{lang('仅更改本机显示名称，留空恢复原名。', 'Local display name only. Leave blank to reset.')}</small>
+        </>}
+        <div className="button-row"><button type="button" onClick={() => setDialog(undefined)}>{lang('取消', 'Cancel')}</button>
+          <button className="primary" type="submit">{dialog.action === 'hide' ? lang('移除', 'Remove') : lang('保存', 'Save')}</button></div>
+      </form>
+    </dialog>, document.body)}
+    {editTarget && editHost && createPortal(<dialog className="small-dialog ssh-risk" role="dialog" aria-label={editTarget.disconnectOnly ? lang('断开主机', 'Disconnect host') : lang('编辑连接', 'Edit connection')}
       ref={el => { if (el && !el.open) el.showModal(); }}
       onCancel={event => { event.preventDefault(); if (!disconnecting) setEditTarget(undefined); }}>
-      <h2>{lang(`断开 ${editHost.label} 并编辑连接？`, `Disconnect ${editHost.label} to edit the connection?`)}</h2>
-      <p>{lang('这会关闭该主机的端口转发。远端宿主会继续运行，其他主机的连接不受影响。',
-        'Port forwards for this host will close. The remote host will keep running and other connections will stay open.')}</p>
+      <h2>{editTarget.disconnectOnly ? lang(`断开 ${editHost.label}？`, `Disconnect ${editHost.label}?`)
+        : lang(`断开 ${editHost.label} 并编辑连接？`, `Disconnect ${editHost.label} to edit the connection?`)}</h2>
+      <p>{lang('该主机下的所有项目都会断开，端口转发将关闭。远端宿主继续运行，其他主机不受影响。',
+        'All projects on this host will disconnect and its port forwards will close. The host keeps running. Other hosts stay connected.')}</p>
       <div className="button-row">
         <button disabled={disconnecting} onClick={() => setEditTarget(undefined)}>{lang('取消', 'Cancel')}</button>
         <button disabled={disconnecting} onClick={async () => {
           setDisconnecting(true);
           const detached = await workspace.disconnect(editTarget.hostId, editTarget.connectionId);
           setDisconnecting(false); setEditTarget(undefined);
-          if (detached) onManage({ hostId: editTarget.hostId, edit: true });
-        }}>{lang('断开并编辑', 'Disconnect and edit')}</button>
+          if (detached && !editTarget.disconnectOnly) onManage({ hostId: editTarget.hostId, edit: true });
+        }}>{editTarget.disconnectOnly ? lang('断开主机', 'Disconnect host') : lang('断开并编辑', 'Disconnect and edit')}</button>
       </div>
     </dialog>, document.body)}
     <section className="ssh-workspace" id="ssh-workspace" aria-label={lang('SSH 工作区', 'SSH workspace')}>

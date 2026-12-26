@@ -246,8 +246,8 @@ test('Agent follows host approval mode and pins local branch, commit, account an
   const service = createGitHubWorkspace({ ...f.options, local: githubLocal,
     resolveScope: async () => ({ project: scope.workspace, worktree: path, sessionId: sessionScope.sessionId }),
     confirmPublish: async () => confirm(),
-    push: async (_dir, _common, slug, branch, commit, token, check) => {
-      await check();
+    push: async (_dir, _common, slug, branch, commit, check) => {
+      const token = await check();
       assert.deepEqual([slug, branch, commit, token], ['octo/test', 'main', sha, alpha]);
       sent++;
       return 'succeeded';
@@ -285,6 +285,40 @@ test('Agent follows host approval mode and pins local branch, commit, account an
   assert.equal(f.requests.some(r => r.method !== 'GET'), false);
 });
 
+test('publish approval can rotate credentials before both repository verification and push', async t => {
+  const f = await fixture(t);
+  const clientId = 'fixtureClientID';
+  let now = Date.now(), approvedAt = -1;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    access_token: alphaNew, refresh_token: 'fixture-refresh-token-new', expires_in: 3600, token_type: 'bearer',
+  }));
+  f.controls.request = async url => url.pathname === prefix
+    ? Response.json({ id: 765, full_name: 'octo/test', private: true }) : undefined;
+  const service = createGitHubWorkspace({ ...f.options,
+    authorize: async () => ({ token: alpha, renewal: { clientId, refreshToken: 'fixture-refresh-token', expiresAt: now + 90_000 } }),
+    local: async (...args) => {
+      const info = await f.options.local!(...args);
+      assert(info?.current);
+      return { ...info, current: { ...info.current, pushRepository: 'octo/test' } };
+    },
+    confirmPublish: async () => { approvedAt = f.requests.length; now += 40_000; return true; },
+    push: async (_dir, _common, _slug, _branch, _commit, check) => {
+      assert.equal(await check(), alphaNew);
+      return 'succeeded';
+    },
+  });
+  const connection = await service.githubConnect({ source: { method: 'browser', clientId } });
+  assert(connection);
+  await service.githubSelect({ scope, connectionId: connection.id });
+  assert.equal(await service.githubPublish({ scope, connectionId: connection.id, revision: connection.revision,
+    action: 'push', repository: 'octo/test', branch: 'feature', headSha: head }, checkOwner), 'succeeded');
+  assert(approvedAt > 0);
+  const verified = f.requests.slice(approvedAt);
+  assert(verified.some(r => r.path === prefix));
+  assert(verified.every(r => r.token === alphaNew));
+});
+
 test('isolated Git can resolve the confirmed commit and only receives auth at dispatch; errors stay private', async t => {
   const f = await fixture(t);
   await git(f.root, ['init', '--template=', '--initial-branch=main']);
@@ -307,8 +341,8 @@ test('isolated Git can resolve the confirmed commit and only receives auth at di
     dispatched = true;
     throw Object.assign(new Error(alpha), { stderr: `403 ${alpha}` });
   };
-  await assert.rejects(pushGitHub(f.root, join(f.root, '.git'), 'octo/test', 'main', sha, alpha,
-    async () => { approved = true; }, execute as typeof run), { message: 'github:PUSH_FORBIDDEN' });
+  await assert.rejects(pushGitHub(f.root, join(f.root, '.git'), 'octo/test', 'main', sha,
+    async () => { approved = true; return alpha; }, execute as typeof run), { message: 'github:PUSH_FORBIDDEN' });
   assert(dispatched);
 });
 

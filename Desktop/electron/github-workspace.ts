@@ -328,6 +328,7 @@ export function createGitHubWorkspace(options: {
       || pin.accountId !== account.accountId || pin.revision !== account.revision
       || (trackHead && (pin.branch !== info.branch || pin.headSha !== info.headSha))
       || (trackSource && (pin.headSource || info.headSource) && !sameGitHubHeadSource(pin.headSource, info.headSource))) return fail('STALE');
+    return account;
   }
   async function headContext(ctx: Awaited<ReturnType<typeof context>>, mutation: GitHubMutation) {
     if (mutation.kind !== 'pull-create' || !mutation.headRemote || mutation.headRemote === ctx.pin.remote) return undefined;
@@ -414,14 +415,16 @@ export function createGitHubWorkspace(options: {
         checkOwner();
         if (!autoApprove && !await approval(signal, now() + approvalWindow,
           async stop => await options.confirmAgentRead?.(account.login, repository, detail, stop) ?? false)) return { status: 'cancelled' };
-        await unchanged(ctx.pin);
+        const approved = await unchanged(ctx.pin);
         checkOwner();
-        const result = await ctx.access.client.read(query);
+        const client = approved.token === ctx.account.token ? ctx.access.client
+          : transport.repository(approved.token, ctx.access.client.slug, ctx.access.privateRepo === true);
+        const result = await client.read(query);
         await unchanged(ctx.pin);
         checkOwner();
         const json = JSON.stringify(result);
         if (json.length > 100000) return fail('REVIEW_TOO_LARGE');
-        return JSON.parse(redact(json, ctx.account.token)) as unknown;
+        return JSON.parse(redact(redact(json, ctx.account.token), approved.token)) as unknown;
       }
       if (data.operation !== 'write') return fail('BAD_INPUT');
       const owner = `agent:${randomUUID()}`;
@@ -469,19 +472,22 @@ export function createGitHubWorkspace(options: {
       if (inFlight.has(lock)) return fail('BUSY');
       inFlight.add(lock);
       try {
-        const verify = async () => {
-          const access = await api(repository, initial.account);
+        const verify = async (account: Account) => {
+          const access = await api(repository, account);
           if (typeof access.privateRepo !== 'boolean') return fail('BAD_RESPONSE');
           return { account: access.actor, repository: access.client.slug, privateRepo: access.privateRepo, id: access.repositoryId };
         };
-        const target = await verify();
+        const target = await verify(initial.account);
         checkOwner();
         if (!autoApprove && !await approval(signal, expires,
           stop => options.confirmPublish!({ ...target, branch, sha, root: initial.info.root, add }, stop))) return 'cancelled';
         const check = async () => {
-          if ((await inspect()).pin !== initial.pin || hash(await verify()) !== hash(target)
-            || (await inspect()).pin !== initial.pin) return fail('STALE');
+          const approved = await inspect();
+          if (approved.pin !== initial.pin || hash(await verify(approved.account)) !== hash(target)) return fail('STALE');
+          const latest = await inspect();
+          if (latest.pin !== initial.pin) return fail('STALE');
           checkOwner();
+          return latest.account.token;
         };
         if (add) {
           await check();
@@ -490,7 +496,7 @@ export function createGitHubWorkspace(options: {
           return sameRepository(after?.current?.repository, target.repository) && sameRepository(after?.current?.pushRepository, target.repository) ? 'succeeded' : 'unknown';
         }
         return await (options.push ?? pushGitHub)(options.credentialsDirectory, initial.info.commonDir,
-          target.repository, branch, sha, initial.account.token, check);
+          target.repository, branch, sha, check);
       } finally { inFlight.delete(lock); }
     },
     async githubCreateRepository(value: unknown, checkOwner: () => void, autoApprove = false, signal?: AbortSignal): ReturnType<GitHubBridge['githubCreateRepository']> {

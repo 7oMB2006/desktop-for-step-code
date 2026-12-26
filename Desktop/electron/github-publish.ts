@@ -9,7 +9,7 @@ const run = promisify(execFile);
 // Only the temporary bare repository ever runs authenticated Git. Do not load
 // user/project config, hooks, credential helpers, URL rewrites or trace settings.
 export async function pushGitHub(parent: string, commonDir: string, repository: string, branch: string,
-  sha: string, token: string, check: () => Promise<void>, execute = run) {
+  sha: string, check: () => Promise<string>, execute = run) {
   if (!validRepo(repository) || !githubSha.test(sha) || !branch || /[\s\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(branch))
     return fail('BAD_INPUT');
   const cwd = await mkdtemp(join(parent, 'push-'));
@@ -24,7 +24,7 @@ export async function pushGitHub(parent: string, commonDir: string, repository: 
     await git(['init', '--bare', '--template=', '.']);
     env.GIT_ALTERNATE_OBJECT_DIRECTORIES = join(commonDir, 'objects');
     await git(['cat-file', '-e', `${sha}^{commit}`]);
-    await check();
+    const token = await check();
     env.GIT_CONFIG_COUNT = '1';
     env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
     env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;

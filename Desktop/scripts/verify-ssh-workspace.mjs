@@ -244,9 +244,17 @@ try {
     await project.locator('.workspace-toggle').hover();
     await project.getByRole('button', { name: /^New session in / }).click();
   };
+  const chooseSshAction = async action => {
+    await menuItem(action).click();
+    if (action === 'Disconnect host') {
+      const dialog = page.getByRole('dialog', { name: action, exact: true });
+      await dialog.getByText(/All projects on this host/).waitFor();
+      await dialog.getByRole('button', { name: action, exact: true }).click();
+    }
+  };
   const footerAction = async action => {
     await page.locator('button.ssh-footer-status').click();
-    await menuItem(action).click();
+    await chooseSshAction(action);
   };
   const button = name => workspace().getByRole('button', { name, exact: true });
   const menuItem = name => page.getByRole('menuitem', { name, exact: true });
@@ -260,7 +268,7 @@ try {
       await folder.hover();
       await folder.locator('..').locator('[aria-haspopup="menu"]').click();
     } else await folder.click({ button: 'right' });
-    await menuItem(action).click();
+    await chooseSshAction(action);
   };
   const selectMenu = name => workspace().getByRole('combobox', { name, exact: true });
   const edit = name => workspace().getByRole('textbox', { name, exact: true });
@@ -548,7 +556,7 @@ try {
   await page.keyboard.press('Control+o');
   await editDialog.getByRole('button', { name: 'Cancel' }).click();
   assert.equal(await page.locator('.ssh-settings').count(), 0);
-  assert.equal(await deviceRow().getAttribute('data-connection'), 'online');
+  assert.equal(await deviceRow().first().getAttribute('data-connection'), 'online');
   assert.equal(await selectedSession(), sessionId);
   await app.evaluate(({ dialog }) => {
     globalThis.sshFolderPicker = 0;
@@ -1027,6 +1035,34 @@ try {
   await row(a).click();
   await until(() => input().isEnabled(), 'endpoint A active before disconnecting B');
   const secondFolder = page.locator(`[data-ssh-device="${b}"] [data-ssh-project="${projects[0].id}"] .workspace-toggle`);
+  await row(b).click({ button: 'right' });
+  await page.locator('.session-label-quick [data-label-id="resume"]').click();
+  await row(b).locator('.session-label-gutter').waitFor();
+  assert.equal(await row(a).locator('.session-label-gutter').count(), 0);
+  await page.keyboard.press('Escape');
+  assert.equal(await input().textContent(), 'draft on endpoint A');
+  checked('SSH session labels isolate identical session IDs without selecting or writing the other session');
+  const firstName = await folder().textContent();
+  const renameRemote = async name => {
+    await projectAction(secondFolder, 'Rename project');
+    const dialog = page.getByRole('dialog', { name: 'Rename project', exact: true });
+    await dialog.getByRole('textbox').fill(name);
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  };
+  await renameRemote('Endpoint B alias');
+  await projectAction(secondFolder, 'Pin project', true);
+  await page.locator(`.pinned-projects [data-ssh-device="${b}"] [data-ssh-project="${projects[0].id}"]`).waitFor();
+  assert.equal(await folder().textContent(), firstName);
+  await projectAction(secondFolder, 'Remove from sidebar');
+  await page.getByRole('dialog', { name: 'Remove project from sidebar?' }).getByRole('button', { name: 'Remove', exact: true }).click();
+  await secondFolder.waitFor({ state: 'detached' });
+  await addWorkspace();
+  await page.getByRole('menuitem', { name: /^Restore Endpoint B alias/ }).click();
+  await projectAction(secondFolder, 'Unpin project');
+  await renameRemote('');
+  assert.equal(await secondFolder.textContent(), firstName);
+  assert.equal(await input().textContent(), 'draft on endpoint A');
+  checked('Remote project aliases, pins and hide/restore stay scoped to the host without switching chats');
   await projectAction(secondFolder, 'Manage device');
   assert.equal(await selectMenu('SSH host').inputValue(), b);
   await closeSettings();
@@ -1034,7 +1070,7 @@ try {
   await projectAction(secondFolder, 'Disconnect host', true);
   await page.mouse.move(290, 240);
   await page.locator(`[data-ssh-device="${b}"][data-connection="offline"] .ssh-project-host`).first().waitFor();
-  assert.equal(await deviceRow().getAttribute('data-connection'), 'online');
+  assert.equal(await deviceRow().first().getAttribute('data-connection'), 'online');
   assert.equal(await (await fetch(url, { signal: AbortSignal.timeout(10000) })).text(), ready.previewBody);
   assert.equal(await input().textContent(), 'draft on endpoint A');
   assert.equal(await deviceRow().locator('.session-row.selected').count(), 1);

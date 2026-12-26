@@ -1,9 +1,32 @@
+import { sshId } from './ssh-workspace';
+
 export type SessionLabel = { id: string; zh: string; en: string; emoji: string };
 export type SessionLabelState = {
   custom: SessionLabel[];
   bySession: Record<string, string[]>;
+  bySshSession?: Record<string, string[]>;
   recent: string[];
 };
+export type SshLabelTarget = { hostId: string; projectId: string; sessionId: string };
+export const sshLabelKey = ({ hostId, projectId, sessionId }: SshLabelTarget) => JSON.stringify([hostId, projectId, sessionId]);
+export function isSshLabelTarget(value: unknown): value is SshLabelTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { hostId, projectId, sessionId } = value as Partial<SshLabelTarget>;
+  return typeof hostId === 'string' && sshId.test(hostId)
+    && typeof projectId === 'string' && /^[a-f0-9]{32}$/.test(projectId)
+    && validId(sessionId) && sessionId.length <= 128;
+}
+function validSshKey(key: string) {
+  if (key.length > 1024) return false;
+  try {
+    const [hostId, projectId, sessionId] = JSON.parse(key);
+    const target = { hostId, projectId, sessionId };
+    return isSshLabelTarget(target) && sshLabelKey(target) === key;
+  } catch { return false; }
+}
+export const sshLabelState = (state: SessionLabelState): SessionLabelState => ({
+  custom: state.custom, recent: state.recent, bySession: state.bySshSession ?? {},
+});
 export type SessionLabelAction = { type: 'toggle'; id: string } | { type: 'create'; name: string; emoji: string };
 
 export const QUICK_SESSION_LABELS = 5;
@@ -76,7 +99,7 @@ function knownIds(value: unknown, allowed: ReadonlySet<string>): string[] {
 }
 export function normalizeSessionLabels(value: unknown): SessionLabelState {
   if (!value || typeof value !== 'object') return EMPTY_SESSION_LABELS;
-  const { custom: rawCustom, recent, bySession } = value as Partial<SessionLabelState>;
+  const { custom: rawCustom, recent, bySession, bySshSession } = value as Partial<SessionLabelState>;
   const state: SessionLabelState = { custom: [], bySession: Object.create(null), recent: [] };
   const names = knownNames(state);
   const customIds = new Set<string>();
@@ -91,20 +114,28 @@ export function normalizeSessionLabels(value: unknown): SessionLabelState {
   }
   const allowed = new Set(allSessionLabels(state).map(label => label.id));
   state.recent = [...new Set([...knownIds(recent, allowed), ...defaultRecent])].slice(0, QUICK_SESSION_LABELS);
-  if (bySession && typeof bySession === 'object' && !Array.isArray(bySession)) {
-    for (const [sessionId, labels] of Object.entries(bySession).slice(0, SESSION_LIMIT)) {
-      if (!validId(sessionId)) continue;
+  function assignments(raw: unknown, valid: (id: string) => boolean) {
+    const result: Record<string, string[]> = Object.create(null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+    for (const [sessionId, labels] of Object.entries(raw).slice(0, SESSION_LIMIT)) {
+      if (!valid(sessionId)) continue;
       const ids = knownIds(labels, allowed);
       const status = ids.find(id => statusIds.has(id));
       const usable = ids.filter(id => !statusIds.has(id) || id === status);
-      if (usable.length) state.bySession[sessionId] = usable;
+      if (usable.length) result[sessionId] = usable;
     }
+    return result;
   }
+  state.bySession = assignments(bySession, validId);
+  if (bySshSession) state.bySshSession = assignments(bySshSession, validSshKey);
   return state;
 }
 
-export function changeSessionLabel(state: SessionLabelState, sessionId: string, input: unknown, newId: () => string) {
-  if (!validId(sessionId) || !input || typeof input !== 'object') throw new Error('session-label:invalid');
+export function changeSessionLabel(state: SessionLabelState, target: string | SshLabelTarget, input: unknown, newId: () => string) {
+  if (!(validId(target) || isSshLabelTarget(target)) || !input || typeof input !== 'object') throw new Error('session-label:invalid');
+  const field = typeof target === 'string' ? 'bySession' : 'bySshSession';
+  const sessionId = typeof target === 'string' ? target : sshLabelKey(target);
+  const assignments = state[field] ?? {};
   const action = input as Partial<SessionLabelAction>;
   let id: string;
   let custom = state.custom;
@@ -119,14 +150,14 @@ export function changeSessionLabel(state: SessionLabelState, sessionId: string, 
     if (action.type !== 'toggle' || !allSessionLabels(state).some(label => label.id === action.id)) throw new Error('session-label:invalid');
     id = action.id!;
   }
-  const previous = sessionLabelIds(state, sessionId) ?? [];
-  if (!previous.length && Object.keys(state.bySession).length >= SESSION_LIMIT) throw new Error('session-label:limit');
+  const previous = own(assignments, sessionId) ?? [];
+  if (!previous.length && Object.keys(assignments).length >= SESSION_LIMIT) throw new Error('session-label:limit');
   const selected = !previous.includes(id);
   const ids = selected ? [...previous.filter(item => !statusIds.has(id) || !statusIds.has(item)), id] : previous.filter(item => item !== id);
-  const bySession = { ...state.bySession, [sessionId]: ids };
+  const bySession = { ...assignments, [sessionId]: ids };
   if (!ids.length) delete bySession[sessionId];
   const recent = selected ? [id, ...state.recent.filter(item => item !== id)].slice(0, QUICK_SESSION_LABELS) : state.recent;
-  return { id, state: { custom, bySession, recent } };
+  return { id, state: { ...state, custom, [field]: bySession, recent } };
 }
 
 export function forgetSessionLabels(state: SessionLabelState | undefined, sessionId: string) {

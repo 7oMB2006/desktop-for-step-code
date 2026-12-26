@@ -95,7 +95,14 @@ export type RuntimeEvent = { type: string; [key: string]: any };
 export interface Preferences { interfaceSettings?: import('./interface-presets').InterfacePreferences; appearance?: import('./appearance').Appearance; theme: import('./theme').ThemePreference; accentColor?: string | null; language: 'zh' | 'en'; workspaces: string[]; workspace?: string; workspaceNames?: Record<string, string>; workspaceSessionRedirects?: Record<string, string>; archivedSessionIds?: string[]; sessionSort?: 'manual' | 'updated'; sessionOrder?: string[]; pinnedWorkspaces?: string[]; collapsedWorkspaces?: string[]; fileOpeningApps?: Record<string, string>; filePreviewWidth?: 'standard' | 'wide'; updateChannel?: UpdateChannel; autoCheckUpdates?: boolean }
 export type BackgroundLaneSummary = { id: string; status: 'running' | 'settling' };
 export type BackgroundLaneActivity = { status: 'known'; lanes: BackgroundLaneSummary[] } | { status: 'unavailable' };
-export interface RuntimeSummary { runtimeId: string; sessionId: string; cwd: string; name?: string; automaticTitle?: string; firstMessage?: string; backgroundCount?: number; background?: BackgroundLaneActivity; status: 'idle' | 'running' | 'waiting' | 'failed' | 'completed' | 'interrupted' }
+export type GuardStopReason = 'single_turn_loop' | 'repeated_reasoning_no_progress' | 'repeated_tool_calls';
+export interface Message { desktopGuardRequest?: { version: 1; source: 'local-guard-action' } }
+export interface RuntimeSummary {
+  runtimeId: string; sessionId: string; cwd: string; name?: string; automaticTitle?: string; firstMessage?: string;
+  backgroundCount?: number; background?: BackgroundLaneActivity;
+  guardStop?: { id: string; reason: GuardStopReason; toolIndex?: number; unconfirmed?: boolean };
+  status: 'idle' | 'running' | 'waiting' | 'failed' | 'completed' | 'interrupted';
+}
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
 export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
@@ -400,7 +407,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelSessionSearch(id: string): Promise<void>;
   switchSession(id: string): Promise<Snapshot>;
   renameSession(id: string, name: string): Promise<void>;
-  changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
+  changeSessionLabel(id: string | import('./session-labels').SshLabelTarget, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
   sessionSelectionPreview(id: string, revision: number): Promise<SessionSelectionPreview>;
   coldComposerTake(owner: import('./window-conversation').ComposerOwner, revision: number, navigation: number): Promise<{ snapshot: import('./window-conversation').ComposerSnapshot }>;

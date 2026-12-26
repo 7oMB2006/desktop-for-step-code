@@ -4,6 +4,7 @@ export interface GitHubScope {
   remote?: string;
 }
 export interface GitHubConnection {
+  mode?: GitHubMode;
   id: string;
   accountId: number;
   login: string;
@@ -12,7 +13,11 @@ export interface GitHubConnection {
   author?: GitHubAuthor;
 }
 export interface GitHubAuthor { name: string; email: string }
-export type GitHubLogin = { method: 'gh'; login: string } | { method: 'browser'; clientId: string };
+export type GitHubMode = 'read' | 'development' | 'custom';
+export type GitHubLogin = { method: 'gh'; login: string } | { method: 'browser'; clientId: string; mode?: GitHubMode };
+export type GitHubAccess = { login: string; mode: GitHubMode; scopes?: string[]; fineGrained: boolean };
+export type GitHubPublish = { scope: GitHubScope; connectionId: string; revision: string; repository: string;
+  branch: string; headSha: string; action: 'add-origin' | 'push' };
 export interface GitIdentitySelection {
   scope: GitHubScope;
   id: string;
@@ -32,6 +37,7 @@ export interface GitHubStatus {
   enabled: boolean;
   connections: GitHubConnection[];
   selectedId?: string;
+  globalConnectionId?: string;
   projectConnectionId?: string;
   sessionConnectionId?: string;
   repository?: string;
@@ -49,6 +55,15 @@ export interface GitHubIssue {
   state: 'open' | 'closed';
   author: string;
   url: string;
+}
+export interface GitHubIssueComment {
+  id: number;
+  author: string;
+  body: string;
+  truncated: boolean;
+  url: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
 export interface GitHubPull extends GitHubIssue {
   draft: boolean;
@@ -86,6 +101,9 @@ export interface GitHubRequiredChecks {
   headSha: string;
   evaluatedSha?: string;
   reason?: string;
+  unavailableAt?: 'base-branch' | 'branch-rules' | 'classic-protection' | 'required-rollup' | 'pull-recheck' | 'unprotected-branches';
+  rulesUnavailable?: 'RULES_PLAN_RESTRICTED';
+  source?: 'unprotected-branches';
   checks: { name: string; integrationId?: number; state: 'passing' | 'pending' | 'failed' | 'unverified' }[];
 }
 export interface GitHubPullDetails {
@@ -106,6 +124,7 @@ export interface GitHubPRLabel {
 }
 export type GitHubQuery =
   | { kind: 'issues'; page?: number }
+  | { kind: 'issue-comments'; number: number; page?: number; commentId?: number }
   | { kind: 'pulls'; page?: number; state?: 'all' | 'open' | 'closed' }
   | { kind: 'pull'; number: number; headSha?: string; headSource?: GitHubHeadSource }
   | { kind: 'jobs'; number: number; headSha: string; runId: number; attempt: number }
@@ -115,6 +134,7 @@ export type GitHubQuery =
   | { kind: 'branch-related'; sha: string; branch: string | null };
 export type GitHubReadResult<Q extends GitHubQuery> =
   Q extends { kind: 'issues' } ? GitHubPage<GitHubIssue> :
+  Q extends { kind: 'issue-comments' } ? GitHubPage<GitHubIssueComment> :
   Q extends { kind: 'pulls' } ? GitHubPage<GitHubPull> :
   Q extends { kind: 'pull' } ? GitHubPullDetails :
   Q extends { kind: 'jobs' } ? GitHubPage<GitHubJob> :
@@ -158,14 +178,16 @@ export interface GitHubOutcome {
   code?: string;
 }
 export interface GitHubBridge {
+  githubAccess(input: Pick<GitHubConnection, 'id' | 'revision'>): Promise<GitHubAccess>;
+  githubPublish(input: GitHubPublish): Promise<'cancelled' | 'succeeded' | 'unknown'>;
   githubCreateRepository(input: { scope: GitHubScope; connectionId: string; revision: string;
     name: string; visibility: 'private' | 'public' }): Promise<{ status: 'succeeded' | 'cancelled' | 'unknown'; repository: string; url?: string }>;
   githubStatus(scope?: GitHubScope): Promise<GitHubStatus>;
   githubSetEnabled(enabled: boolean): Promise<void>;
-  githubConnect(input: { id?: string; revision?: string; label?: string; source?: GitHubLogin }): Promise<GitHubConnection | null>;
+  githubConnect(input: { id?: string; revision?: string; label?: string; source?: GitHubLogin; mode?: GitHubMode }): Promise<GitHubConnection | null>;
   githubAuthor(input: { id: string; revision: string; author: GitHubAuthor | null }): Promise<void>;
   githubDisconnect(input: Pick<GitHubConnection, 'id' | 'revision'>): Promise<boolean>;
-  githubSelect(input: { scope: GitHubScope; connectionId: string | null }): Promise<void>;
+  githubSelect(input: { scope: GitHubScope | 'global'; connectionId: string | null }): Promise<void>;
   githubRead<Q extends GitHubQuery>(input: { scope: GitHubScope; query: Q }): Promise<GitHubReadResult<Q>>;
   githubChooseAsset(scope: GitHubScope): Promise<GitHubFileGrant | null>;
   githubPrepare(input: { scope: GitHubScope; mutation: GitHubMutation }): Promise<GitHubPreview>;

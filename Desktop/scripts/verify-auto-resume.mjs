@@ -50,6 +50,18 @@ try {
       }
     }
   }
+  for (const lang of ['zh', 'en']) {
+    await page.setViewportSize({ width: 345, height: 800 });
+    await page.goto(`${url}?state=manual&lang=${lang}`);
+    await page.locator('.client-model-change').waitFor();
+    const notes = page.locator('.timeline-note');
+    assert.equal(await notes.count(), 2);
+    assert.equal(await notes.locator('button,details').count(), 0);
+    assert.equal(await page.locator('.message.user').count(), 1);
+    assert.match(await page.locator('.auto-resume-message').innerText(), lang === 'zh' ? /已请求换个思路继续/ : /Requested a different approach/);
+    assert.ok(await notes.evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth)));
+    assert.equal(await page.getByText('The previous turn was interrupted', { exact: false }).count(), 0);
+  }
   for (const state of ['failed', 'stopped']) {
     await page.goto(`${url}?state=${state}`);
     await page.locator('.auto-resume-message').waitFor();

@@ -180,7 +180,7 @@ try {
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n' + mcp);
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
-    apiKey: 'local-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 2048, input: ['text', 'image'] }],
+    apiKey: 'local-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 100000, maxTokens: 2048, input: ['text', 'image'] }],
   } } }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture)$/i.test(key)));

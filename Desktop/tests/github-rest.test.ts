@@ -23,7 +23,7 @@ function pull(overrides: GitHubRow = {}) {
   };
 }
 
-function fixtureRequest(resolve: (url: URL) => unknown | Response) {
+function fixtureRequest(resolve: (url: URL) => unknown | Response, privateRepo = false) {
   const requests: URL[] = [];
   const request: typeof fetch = async (target, init) => {
     const url = new URL(String(target));
@@ -36,7 +36,7 @@ function fixtureRequest(resolve: (url: URL) => unknown | Response) {
     const value = resolve(url);
     return value instanceof Response ? value : Response.json(value);
   };
-  return { client: githubTransport(request).repository(token, slug), requests };
+  return { client: githubTransport(request).repository(token, slug, privateRepo), requests };
 }
 
 function route(url: URL) { return url.pathname.replace(`/repos/${slug}`, ''); }
@@ -46,6 +46,84 @@ function check(headSha: string, id = 100) {
 function currentRun() {
   return { id: 51, head_sha: head, run_attempt: 2, name: 'CI', status: 'completed', conclusion: 'failure', repository: repo };
 }
+
+test('Issue comments are paged, redacted and bound to the issue even for direct lookups', async () => {
+  const comment = { id: 8092387459, user: author, issue_url: `${api}/repos/${slug}/issues/2`, body: `${token} ${'a'.repeat(9000)}`,
+    created_at: '2026-12-26T11:58:22Z', html_url: 'https://untrusted.invalid/' };
+  const { client } = fixtureRequest(url => {
+    if (route(url) === '/issues/2') return { number: 2 };
+    if (route(url) === '/issues/2/comments') {
+      assert.equal(url.searchParams.get('page'), '2');
+      assert.equal(url.searchParams.get('per_page'), '5');
+      return Response.json([comment], { headers: { link: '<https://untrusted.invalid/>; rel="next"' } });
+    }
+    assert.equal(route(url), `/issues/comments/${comment.id}`);
+    return comment;
+  });
+  const query = { kind: 'issue-comments', number: 2 } as const;
+  const list = await client.read({ ...query, page: 2 });
+  assert.ok('items' in list && list.items && !list.complete);
+  const first = list.items[0];
+  assert.ok('truncated' in first && first.truncated);
+  assert.equal(first.author, author.login);
+  assert.equal(first.createdAt, Date.parse(comment.created_at));
+  assert.equal(first.url, `https://github.com/${slug}/issues/2#issuecomment-${comment.id}`);
+  assert(!JSON.stringify(list).includes(token));
+  const single = await client.read({ ...query, commentId: comment.id });
+  assert.ok('items' in single && single.complete);
+  assert.deepEqual(single.items, [{ ...first, truncated: false, body: `[redacted] ${'a'.repeat(9000)}` }]);
+  const wrongId = fixtureRequest(url => route(url) === '/issues/2' ? { number: 2 } : { ...comment, id: comment.id + 1 });
+  await assert.rejects(wrongId.client.read({ ...query, commentId: comment.id }), { code: 'STALE' });
+  comment.issue_url = `${api}/repos/${slug}/issues/3`;
+  await assert.rejects(client.read({ ...query, commentId: comment.id }), { code: 'STALE' });
+  const pr = fixtureRequest(() => ({ number: 2, pull_request: {} }));
+  await assert.rejects(pr.client.read(query), { code: 'STALE' });
+  assert.equal(pr.requests.length, 1);
+});
+
+test('Plan-limited private rules require independent exact unprotected-branch evidence; generic denials stay blocked', async () => {
+  const plan = 'Upgrade to GitHub Pro or make this repository public to enable this feature.';
+  const branch = { name: 'main', commit: { sha: base }, protected: false,
+    protection: { enabled: false, required_status_checks: { enforcement_level: 'off', contexts: [], checks: [] } } };
+  const listed = { name: 'main', commit: { sha: base }, protected: false };
+  const run = async (options: { message?: string; matches?: GitHubRow[]; private?: boolean; protected?: boolean;
+    changed?: boolean; rateLimited?: boolean; denyList?: boolean } = {}) => {
+    const { client, requests } = fixtureRequest(url => {
+      switch (route(url)) {
+        case '/branches/main': return { ...branch, protected: options.protected ?? false };
+        case '/rules/branches/main': return Response.json({ message: options.message ?? plan }, {
+          status: 403, headers: options.rateLimited ? { 'x-ratelimit-remaining': '0' } : {},
+        });
+        case '/branches':
+          assert.equal(url.searchParams.get('protected'), 'false');
+          return options.denyList ? new Response(null, { status: 403 }) : options.matches ?? [listed];
+        case '/pulls/7': return pull({ draft: !options.changed });
+        default: assert.fail(`Unexpected endpoint ${route(url)}`);
+      }
+    }, options.private ?? true);
+    const result = await client.requiredChecks(pull({ draft: true }));
+    return { ...result, routes: requests.map(route) };
+  };
+  const verified = await run();
+  assert.equal(verified.summary.state, 'none');
+  assert.ok(verified.evidence);
+  assert.deepEqual(verified.routes, ['/branches/main', '/rules/branches/main', '/branches', '/pulls/7']);
+  assert.equal('source' in verified.summary && verified.summary.source, 'unprotected-branches');
+  for (const option of [{ message: `Resource not accessible ${token}` }, { private: false }, { protected: true }, { rateLimited: true }]) {
+    const denied = await run(option);
+    assert.equal(denied.summary.state, 'unverified');
+    assert.equal(denied.evidence, undefined);
+    assert.equal('unavailableAt' in denied.summary && denied.summary.unavailableAt, 'branch-rules');
+    assert(!denied.routes.includes('/branches'));
+    assert(!JSON.stringify(denied).includes(token));
+  }
+  for (const option of [{ matches: [] }, { matches: [listed, listed] }, { matches: [{ ...listed, protected: true }] },
+    { matches: [{ ...listed, commit: { sha: oldHead } }] }, { changed: true }, { denyList: true }]) {
+    const blocked = await run(option);
+    assert.equal(blocked.summary.state, 'unverified');
+    assert.equal(blocked.evidence, undefined);
+  }
+});
 
 test('pull filters apply on the server before pagination', async () => {
   const { client, requests } = fixtureRequest(() => []);

@@ -34,7 +34,7 @@ function SubagentTranscript({ task, ...props }: { task: SubagentDisplayTask } & 
     {nested.content.map(item => item.type === 'tool'
       ? <Tool key={item.key} item={item} active={false} {...props}/>
       : item.type === 'cron' ? <CronMessage key={item.key} notice={item.notice} index={item.index} language={props.language}/>
-      : item.type === 'auto-resume' ? <AutoResumeMessage key={item.key} index={item.index} language={props.language}/>
+      : item.type === 'auto-resume' ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review' ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
       : item.type === 'image' ? null
         : <div className="lane-text" key={item.key}><Text text={item.block.text ?? ''} {...props}/></div>)}

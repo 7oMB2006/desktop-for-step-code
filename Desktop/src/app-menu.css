@@ -8,6 +8,8 @@
 .app-menu-icon, .app-menu-check { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: 0 0 16px; }
 .app-menu-icon > :is(svg,img) { width: 16px; height: 16px; object-fit: contain; }
 .app-menu-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.app-menu button[data-separator-before] { margin-top: 9px; position: relative; }
+.app-menu button[data-separator-before]::before { content: ''; position: absolute; inset: -5px 4px auto; height: 1px; background: var(--border); }
 .app-menu-bounded > button, .app-menu-bounded .app-menu-items > button { height: 33px; min-height: 33px; padding-top: 0; padding-bottom: 0; }
 .app-menu-bounded .app-menu-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .app-menu-bounded::-webkit-scrollbar { width: 4px; height: 4px; }

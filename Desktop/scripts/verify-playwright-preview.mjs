@@ -163,20 +163,21 @@ verification: try {
   const index = await fetch(origin, { headers: { Accept: 'text/html' } });
   assert.equal(index.status, 200, 'Vite must serve the isolated frontend index');
   assert.match(await index.text(), /<title>Playwright preview fixture<\/title>/);
+  const padded = () => ({ childId: '', key: '', level: 'error', ref: '', text: '', url: '', values: [''] });
   const stoppedOperations = [
-    ['start', () => ({ url: origin })],
-    ['snapshot'],
+    ['start', () => ({ ...padded(), url: origin })],
+    ['snapshot', padded],
     ['type', () => ({ ref: ref(resultByOperation.get('snapshot'), 'textbox "Name"'), text: 'Right sidebar' })],
     ['snapshot'],
     ['click', () => ({ ref: ref(resultByOperation.get('snapshot'), 'button "Apply example"') })],
-    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot'], ['network'],
+    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot', padded], ['network'],
     ['show'], ['show'], ['snapshot'], ['start', () => ({ url: origin })],
   ];
   const normalOperations = [['start', () => ({ url: origin })], ['snapshot']];
   const deniedOperations = [['start', () => ({ url: origin })], ['start', () => ({ url: 'https://127.0.0.1/' })]];
   const backgroundOperations = [['start', () => ({ url: `${origin}/?background-connect` })]];
   let ownedOrigin;
-  const ownedOperations = [['command'], ['start', () => ({ url: ownedOrigin })], ['snapshot'], ['start', () => ({ url: ownedOrigin })]];
+  const ownedOperations = [['command'], ['start', () => ({ ...padded(), url: ownedOrigin })], ['snapshot', padded], ['start', () => ({ url: ownedOrigin })]];
   const unrelatedOperations = [['start', () => ({ url: origin })]];
   const publicDeniedOperations = [['start', () => ({ url: publicHome })]];
   const publicOperations = browserPermissions ? [
@@ -258,13 +259,13 @@ verification: try {
           }
           if (stage === 2) {
             await waitFor(() => childSteps.get('D') === 2, 'background preview');
-            return invoke(tool, { operation: 'list_children' });
+            return invoke(tool, { operation: 'list_children', ...padded() });
           }
           if (stage === 3) {
             const ids = JSON.parse(last);
             assert.equal(ids.length, 1);
             inspectedChild = ids[0];
-            return invoke(tool, { operation: 'snapshot', childId: inspectedChild });
+            return invoke(tool, { operation: 'snapshot', ...padded(), childId: inspectedChild });
           }
           if (stage === 4) {
             assert.match(last, /Apply example/);

@@ -585,7 +585,7 @@ export function GitWorkbenchPanel({
                       if (mode === 'once') setOnce(value ? { key: identityKey, id: value } : undefined);
                       else void selectIdentity(mode === 'project' ? { workspace: identityScope.workspace } : identityScope, value);
                     }}>
-                      <option value="">{mode === 'once' ? t('沿用当前身份', 'Use current identity') : mode === 'session' ? t('使用项目默认账户', 'Use project default') : t('未选账户', 'No account selected')}</option>
+                      <option value="">{mode === 'once' ? t('沿用当前身份', 'Use current identity') : mode === 'session' ? t('使用项目默认账户', 'Use project default') : t('沿用全局设置', 'Use global settings')}</option>
                       {id && !identities.connections.some(item => item.id === id) && <option disabled value={id}>{t('账户已断开', 'Disconnected account')}</option>}
                       {identities.connections.map(item => <option key={item.id} value={item.id} disabled={mode === 'once' && !item.author}>
                         {item.label} @{item.login}{mode === 'once' && !item.author ? t('（未设署名）', ' (no author)') : ''}

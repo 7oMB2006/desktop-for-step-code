@@ -988,8 +988,10 @@ running Desktop version and bundled Step Code source baseline in separate
 columns. Baseline labels come from the packaged source pin, not the release
 feed; an unknown pin keeps its commit without a guessed version. Copy sends the
 full source commit. The existing update controls sit below the identity block
-and retain the existing check, download and installation behavior. The settings
-update badge and search still lead to this page.
+and retain the existing check, download and installation behavior. When an update
+is available, a compact accent-colored Update button at the right end of the
+sidebar utility row opens About. Otherwise omit it. Settings keeps its normal
+destination without an update dot. Update search still leads to About.
 
 Settings search fills the header span from the category rail to the close
 button, without resizing the dialog or clipping the shared focus outline.
@@ -1063,6 +1065,8 @@ outside the picker.
 
 Automatic continuation shares that timeline-event styling, with a 14px RotateCcw icon, an accent semibold upright label and a muted interruption reason. It records a requested attempt, never confirmed recovery or a specific network diagnosis. The Windows runtime preserves the original input/start pipeline and model instruction but stores a structured `step-auto-resume` custom message, not a human-authored turn. Rendering and replay require its versioned source metadata; no English-text matching rewrites old history. The note has no user bubble, editing controls, disclosure or activity animation, and its internal instruction is excluded from copied assistant prose.
 
+Loop protection is a task decision above the main composer, not a generic error or approval. Show the recorded reason, an explicit one-shot request to try a different approach, details and dismissal. Real approvals take precedence. Dismissal acknowledges just this stop without changing saved history or stopping background work. A locally requested attempt uses the same quiet timeline styling with a Route icon and a versioned Desktop receipt, distinct from automatic continuation. Never infer a request from prompt text alone or imply successful recovery.
+
 Session selection uses a latest-target queue in the main process. Preparing cold history does not activate it or clear unread state; only the newest prepared target may commit. The sidebar and title identify the pending target immediately, while an uncached target shows neutral transcript placeholders. Recently viewed histories may appear from a bounded, disposable, inert reading cache during reconnection. That cache never restores runtime controls or approval requests. Once painted, the same target transcript takes the live snapshot in place with no second entrance animation. Retain the visible message at its pixel offset across bind and reflow, or follow the tail if it was already followed. Reading position uses a persisted message anchor plus relative offset, with scroll-top fallback and user-scroll override. Background task output invalidates cached history rather than presenting cached runtime state as live.
 
 Saved model and effort are per-target, independently resolved from explicit
@@ -1096,6 +1100,9 @@ fallback. The same panel hosts custom label creation with four pages of icons.
 Opening the panel, changing its view, and applying or removing a label use
 cubic motion with a reduced-motion path. Labels are local Desktop preferences
 keyed by session ID; renaming, moving and archiving do not remove them.
+SSH sessions use the same label picker, recent choices, custom labels and
+search filter. Assignments are local to the host, project and session tuple,
+separate from local IDs. Labeling a listed session needs no remote write.
 
 Session workers append shared-workspace collaboration guidance through the runtime's existing system-prompt option. This preserves product and project instructions and does not alter visible user prompts. Agents are instructed to inspect Git state, re-read before narrow edits, preserve others' changes, stage only their task's paths or hunks, and ask about specific ambiguous overlaps rather than treating concurrent activity as a blocker. This is behavioral guidance, not file locking, an ownership registry, worktree isolation or automatic shared access to other conversations. Existing tool permission approvals remain unchanged.
 
@@ -1194,7 +1201,7 @@ Inspection-oriented right panels share a header expand/restore control. Context 
 
 Reference: https://github.com/openchamber/openchamber (MIT), README chat screenshot and workspace organization. No OpenChamber branding or runtime copied.
 
-Layout refinement: sidebar 244px (224px compact, 260px wide), matched 62px navigation/header rhythm. Workspace and session groups form a continuous navigation stack. Transcript and composer share a 920px outer column with identical 32px gutters (1000px/36px on wide windows). User messages are right-aligned and content-sized; assistant output uses the reading column. Composer starts compact and grows to 180px with text. Runtime connection status appears only in the sidebar. Asset redesign is intentionally deferred.
+Layout refinement: sidebar 244px (224px compact, 260px wide), matched 62px navigation/header rhythm. Workspace and session groups form a continuous navigation stack. Transcript and composer share a 920px outer column with identical 32px gutters (1000px/36px on wide windows). User messages are right-aligned and content-sized; assistant output uses the reading column. The main conversation editor starts at 58px and grows with the draft up to 36% of the window height, capped at 320px, then scrolls internally. Compact composers retain their own limits. Runtime connection status appears only in the sidebar. Asset redesign is intentionally deferred.
 Transcript auto-follow yields immediately to upward wheel/touch gestures,
 backward scroll keys, scroll-handle manipulation and turn navigation. Reading
 does not resume merely because the transcript is less than 100 pixels from its
@@ -1203,6 +1210,13 @@ Downward scrolling to the actual bottom or the explicit return-to-bottom action
 resumes following. The explicit action also follows output arriving during its
 smooth transition. Normal disclosure reflows retain automatic following when
 the reader has not paused it, and nested tool-output scrolling stays native.
+
+SSH projects share the pinned and ordinary sections and the same reorder gestures
+as local projects. Keep the globe, host label and connection status visible at
+rest. Group project actions separately from host actions in the context menu.
+Aliases, positions, disclosure and visibility are local to each host/project
+pair. Removing a row never deletes a remote directory or disconnects the host;
+restore it from the Projects add menu. Confirm host-wide disconnects.
 
 Sidebar session lists start with five rows per independent, pinned or ordinary
 group. Show more reveals up to ten additional hidden rows without scrolling to

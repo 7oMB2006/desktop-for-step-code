@@ -23,6 +23,15 @@ function unusedPlaceholder(key: string, value: unknown) {
   return ['url', 'ref', 'text', 'key'].includes(key) && value === '';
 }
 
+export function previewRequest(raw: Record<string, unknown>) {
+  const { lane, previewRun, childId, ...request } = raw;
+  const target = childId === '' ? undefined : childId;
+  if (request.operation === 'list_children' && (lane !== undefined || previewRun !== undefined || target !== undefined
+    || Object.entries(request).some(([key, value]) => key !== 'action' && key !== 'operation' && !unusedPlaceholder(key, value))))
+    throw new Error('Unexpected Playwright arguments for list_children. Send only operation.');
+  return { lane, previewRun, childId: target, request };
+}
+
 export function previewInput(raw: Record<string, unknown>): PreviewInput {
   const action = raw.operation;
   const keys = typeof action === 'string' ? operations.get(action) : undefined;

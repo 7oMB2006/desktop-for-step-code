@@ -163,7 +163,7 @@ verification: try {
   const index = await fetch(origin, { headers: { Accept: 'text/html' } });
   assert.equal(index.status, 200, 'Vite must serve the isolated frontend index');
   assert.match(await index.text(), /<title>Playwright preview fixture<\/title>/);
-  const padded = () => ({ key: '', level: 'error', ref: '', text: '', url: '', values: [''] });
+  const padded = () => ({ childId: '', key: '', level: 'error', ref: '', text: '', url: '', values: [''] });
   const stoppedOperations = [
     ['start', () => ({ ...padded(), url: origin })],
     ['snapshot', padded],
@@ -259,13 +259,13 @@ verification: try {
           }
           if (stage === 2) {
             await waitFor(() => childSteps.get('D') === 2, 'background preview');
-            return invoke(tool, { operation: 'list_children' });
+            return invoke(tool, { operation: 'list_children', ...padded() });
           }
           if (stage === 3) {
             const ids = JSON.parse(last);
             assert.equal(ids.length, 1);
             inspectedChild = ids[0];
-            return invoke(tool, { operation: 'snapshot', childId: inspectedChild });
+            return invoke(tool, { operation: 'snapshot', ...padded(), childId: inspectedChild });
           }
           if (stage === 4) {
             assert.match(last, /Apply example/);

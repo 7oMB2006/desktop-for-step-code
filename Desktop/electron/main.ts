@@ -197,7 +197,7 @@ import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
 import { browserProfile, partitions, profileSite } from './browser-profiles';
 import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
-import { previewInput } from './playwright-preview';
+import { previewInput, previewRequest } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
 import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPreview } from './file-previews';
@@ -3160,11 +3160,11 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       return browser;
     };
     const tabs = requireLocalRun();
-    const { lane, previewRun, childId, ...request } = raw;
+    const { lane, previewRun, childId, request } = previewRequest(raw);
     if (!run) throw new Error('Preview turn expired');
     const children = run.children ??= new Map<string, { tabId?: string; released?: boolean }>();
     const childKey = (id: string) => `${worker.id}:preview:${id}`;
-    if (lane === undefined && previewRun === undefined && raw.operation === 'list_children' && Object.keys(raw).length === 2)
+    if (request.operation === 'list_children')
       return { content: [{ type: 'text', text: JSON.stringify([...children].filter(([id, child]) =>
         child.tabId && !child.released && tabs.hasPreview(childKey(id), child.tabId)).map(([id]) => id)) }] };
     if (childId !== undefined) {
@@ -6321,17 +6321,20 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (type === 'ignore_guard') return runtimes.ignoreGuard(worker, id);
         const current = () => selected() && !settingsMutation && !undoBusy && !deletingArchived && !coldSubmissions.state(sessionId)
           && !externallyOwned(worker) && !pendingMessages.list(worker).length;
-        let dispatched = false;
+        let dispatched: LocalPreviewRun | undefined;
         try {
           const result = await runtimes.resumeGuard(worker, id, preferences.language === 'zh', current, () => {
             pendingMessages.resumed(worker);
-            localPreviewRuns.set(worker, { playwrightRevealed: false,
+            dispatched = { playwrightRevealed: false,
               githubAllowed: !worker.launch?.plan && !worker.launch?.ultracode
                 && (!worker.launch?.goal || worker.launch.goal.status === 'complete'),
-              handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
-            dispatched = true;
+              handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') };
+            localPreviewRuns.set(worker, dispatched);
           }, !worker.launch?.ultracode && declarativeHookWorkspace(worker));
-          if (result?.unconfirmed && !worker.runActive) localPreviewRuns.delete(worker);
+          if (result?.unconfirmed && !worker.runActive && dispatched && localPreviewRuns.get(worker) === dispatched) {
+            localPreviewRuns.delete(worker);
+            browser?.stopPlaywright(worker.id, worker.permissionPreset === 'full-access');
+          }
           return result;
         } finally { if (dispatched) void pendingMessages.drain(worker); }
       }

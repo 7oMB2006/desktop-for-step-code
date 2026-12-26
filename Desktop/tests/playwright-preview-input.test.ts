@@ -3,11 +3,23 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 // Node's Electron package has no named ESM exports outside the desktop process.
-const { previewInput }: typeof import('../electron/playwright-preview') =
+const { previewInput, previewRequest }: typeof import('../electron/playwright-preview') =
   createRequire(import.meta.url)('../electron/playwright-preview.ts');
 
 const padded = { key: '', level: 'error', ref: '', text: '', url: '', values: [''] };
 const parse = (operation: string, args = {}) => previewInput({ action: 'playwright-preview', operation, ...args });
+
+test('preview routing ignores only an empty child target and keeps child authority separate', () => {
+  const route = (operation: string, args = {}) =>
+    previewRequest({ action: 'playwright-preview', operation, ...padded, childId: '', ...args });
+  const parent = route('snapshot');
+  assert.equal(parent.childId, undefined);
+  assert.deepEqual(previewInput(parent.request), { action: 'snapshot' });
+  assert.equal(route('snapshot', { childId: 'child' }).childId, 'child');
+  assert.equal(route('list_children').request.operation, 'list_children');
+  for (const extra of [{ childId: 'child' }, { childId: null }, { lane: '' }, { previewRun: '' }, { unknown: '' }, { url: 'private' }])
+    assert.throws(() => route('list_children', extra), /Unexpected Playwright arguments/);
+});
 
 test('built-in browser discards only unused model placeholders', () => {
   for (const action of ['attach', 'snapshot', 'screenshot', 'show', 'network', 'stop'])

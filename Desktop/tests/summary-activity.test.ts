@@ -26,6 +26,7 @@ test('summary presents the recorded display name while navigation retains the ro
   ])];
   const [named, legacy] = summaryAgents(JSON.parse(JSON.stringify(messages)), false);
   assert.equal(named.agent, '代码审查员');
+  assert.equal(named.agentType, 'custom:reviewer');
   assert.equal(named.target.type, 'subagent');
   if (named.target.type === 'subagent') assert.equal(named.target.task.agent, 'custom:reviewer');
   assert.equal(legacy.agent, 'legacy');
@@ -87,12 +88,13 @@ test('workflow records retain structured states and navigate to the existing orc
   const messages: Message[] = [{ role: 'assistant', content: [{ type: 'toolCall', id: 'flow', name: 'workflow', arguments: {} }] },
     { role: 'toolResult', toolName: 'workflow', toolCallId: 'flow', content: '', details: {
       schemaVersion: 1, runId: 'wf_test', status: 'partial_failed',
-      agents: [{ id: 'a', label: 'worker', task: 'Read', status: 'cached' }, { id: 'b', label: 'worker', task: 'Write', status: 'failed' }],
+      agents: [{ id: 'a', label: 'worker', agentType: 'review', task: 'Read', status: 'cached' }, { id: 'b', label: 'worker', task: 'Write', status: 'failed' }],
       taskFailures: [{ primitive: 'parallel', index: 0, message: 'callback failed' }],
     } }];
   const records = summaryAgents(messages, false);
   assert.equal(records.length, 2, 'callbacks are not agents and repeated labels remain distinct');
   assert.deepEqual(records.map(record => record.status), ['cached', 'failed']);
+  assert.deepEqual(records.map(record => record.agentType), ['review', undefined]);
   assert.deepEqual(records[0].target, { type: 'workflow', id: 'wf_test' });
   assert.notEqual(records[0].key, records[1].key);
 });

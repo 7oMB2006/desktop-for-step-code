@@ -3,7 +3,7 @@ import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:
 import { join } from 'node:path';
 
 type Outcome = 'pending' | 'completed' | 'skipped' | 'existing';
-interface Record { version: 1; outcome: Outcome }
+interface Record { version: 1; outcome: Outcome; runtimeDefault?: 'resident' }
 
 async function exists(path: string) {
   try { await stat(path); return true; }
@@ -17,8 +17,9 @@ export class FirstRun {
   constructor(private readonly root: string) { this.file = join(root, 'first-run.json'); }
 
   get required() { return this.record?.outcome === 'pending'; }
+  get residentDefault() { return this.record?.outcome !== 'existing' && this.record?.runtimeDefault === 'resident'; }
 
-  async initialize() {
+  async initialize(residentForNewProfiles = false) {
     try {
       const value = JSON.parse(await readFile(this.file, 'utf8'));
       if (value?.version !== 1 || !['pending', 'completed', 'skipped', 'existing'].includes(value.outcome))
@@ -41,14 +42,19 @@ export class FirstRun {
     let history = false;
     try { history = (await readdir(join(runtime, 'sessions'))).length > 0; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    await this.save({ version: 1, outcome: existing || history ? 'existing' : 'pending' });
+    // A prior pending marker is not a new install. Assign the cohort only
+    // when creating the onboarding record, never from absent mode settings alone.
+    const fresh = !existing && !history;
+    const resident = fresh && residentForNewProfiles &&
+      !await exists(join(this.root, 'runtime-execution.json')).catch(() => true);
+    await this.save({ version: 1, outcome: fresh ? 'pending' : 'existing', ...(resident && { runtimeDefault: 'resident' }) });
   }
 
   async finish(outcome: 'completed' | 'skipped') {
     if (!['completed', 'skipped'].includes(outcome)) throw new Error('Invalid first-run outcome');
     if (!this.record) throw new Error('First-run state is not ready');
     if (!this.required) return;
-    await this.save({ version: 1, outcome });
+    await this.save({ version: 1, outcome, ...(this.residentDefault && { runtimeDefault: 'resident' }) });
   }
 
   private async save(record: Record) {

@@ -12,7 +12,7 @@
 .sb-agents { padding: 13px 12px; border-top: 1px solid var(--border); }
 .sb-agents ul { list-style: none; margin: 0; padding: 0; }
 .sb-agent-row { display: flex; width: 100%; gap: 7px; padding: 7px 4px; border: 0; border-radius: 4px; background: transparent; text-align: left; }
-.sb-agent-row > svg, .sb-agent-chevron { flex-shrink: 0; color: var(--muted); }
+.sb-agent-row > .agent-role-icon, .sb-agent-chevron { flex-shrink: 0; color: var(--muted); }
 .sb-agent-text { flex: 1; min-width: 0; }
 .sb-agent-text > span { display: flex; gap: 6px; align-items: baseline; }
 .sb-agent-text strong { font-size: 11px; font-weight: 550; min-width: 0; overflow-wrap: anywhere; }

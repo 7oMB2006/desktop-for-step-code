@@ -205,8 +205,10 @@ export const localOnly = [
   // session ownership and verifies the old records are preserved but not run.
   'verify-cron-runtime.mjs',
   'verify-cron-management.mjs',
-  // Requires an unpacked Windows installer build, not the Windows source runner.
+  // The Windows sessions workflow invokes these directly for BOTH package routes,
+  // outside the generic source runner. scripts/ci-docs.mjs guards those calls.
   'verify-v018-process-electron.mjs',
+  'verify-resident-plugin-host-electron.mjs',
   // Require the separately replayed task overlays, not the standard v018 payload.
   // See docs/RUNTIME_TASK_SETTINGS.md for the Windows Job and native Mac inputs.
   'verify-macos-task-candidate.mjs',
@@ -219,7 +221,6 @@ export const localOnly = [
   'verify-resident-daily-opt-in.mjs',
   'verify-resident-desktop-update.mjs',
   'verify-resident-launcher.mjs',
-  'verify-resident-plugin-host-electron.mjs',
   'verify-resident-profile-guard.mjs',
   // Exact published payloads and BVR's separately pinned Node project are local inputs.
   'verify-resident-published-marketplace.mjs',

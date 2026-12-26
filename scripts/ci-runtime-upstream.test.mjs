@@ -32,7 +32,7 @@ test('public runtimes replace legacy Ultra and only the Windows release adds com
   assert.equal(candidate.flatMap(group => group.files).length, 55);
   assert.deepEqual(candidate.at(-1), { name: 'providers', pkg: 'providers', files: ['test/max-thinking.test.ts'] });
   const groups = windowsUpstreamGroups('v030');
-  assert.equal(groups.flatMap(group => group.files).length, 60);
+  assert.equal(groups.flatMap(group => group.files).length, 62);
   assert.deepEqual(groups.find(group => group.name === 'native').files,
     ['test/desktop-plugin-host.test.ts', 'src/step/mcp.test.ts', 'test/max-thinking.test.ts']);
   assert.deepEqual(groups.at(-1), { name: 'providers', pkg: 'providers', files: [
@@ -42,7 +42,8 @@ test('public runtimes replace legacy Ultra and only the Windows release adds com
     if (group.name === 'native') assert.deepEqual(selected, [groups.find(g => g.name === 'native'), groups.at(-1)]);
     else if (group.name === 'upstream_compatibility') assert.deepEqual(selected, [{ ...group, files: [
       ...group.files, 'test/desktop-subagent-display-names.test.ts', 'test/resident-desktop-hooks.test.ts',
-      'test/step-subagent-description.test.ts'] }]);
+      'test/step-subagent-description.test.ts', 'test/step-runtime-context.test.ts',
+      'test/step-runtime-git-observation.test.ts'] }]);
     else assert.deepEqual(selected, [group]);
     if (group.name !== 'native') assert.deepEqual(windowsUpstreamGroups('v030-candidate', group.name), [group]);
     assert.deepEqual(windowsUpstreamGroups('v018', group.name), [group]);

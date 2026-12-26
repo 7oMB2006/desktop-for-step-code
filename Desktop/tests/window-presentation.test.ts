@@ -19,6 +19,9 @@ test('expected startup refusal is localized without concealing unrelated submiss
   }
   assert.equal(composerErrorText(new Error('RPC request timed out'), 'en'), 'RPC request timed out');
   assert.equal(composerErrorText(new Error('RPC request timed out'), 'zh'), 'RPC request timed out');
+  assert.match(composerErrorText('Error: RESIDENT_ADMISSION:launcher', 'zh'), /工具启动命令/);
+  assert.match(composerErrorText('Error: RESIDENT_ADMISSION:plugin', 'en'), /plugin installation/);
+  assert.doesNotMatch(composerErrorText('RESIDENT_ADMISSION:unconfirmed', 'zh'), /消息未发送|独立 CLI/);
 });
 
 async function declarations(path: string, names: string[]) {

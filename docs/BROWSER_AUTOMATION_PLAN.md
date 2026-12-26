@@ -24,6 +24,12 @@ Desktop 主进程把授权绑定到会话、标签、来源及文档；持续共
 
 ## 本地预览与系统浏览器
 
+Windows v030 的本地交互轮次中，内置 `general` 子代理默认使用 `desktop_playwright` 验收本地前端。独立 CLI 通过父子 IPC、常驻模式通过会话内代理转发，子代理不接收父会话的浏览器服务地址或令牌。`review`、`explore`、自定义角色、工作流和嵌套代理不因此增加权限。已共享现有标签的轮次不发放此能力。
+
+每次子代理连接只新建回环 HTTP 匿名测试标签，即使网址相同也不复用其他标签的登录态。不能接管、使用公网资料或转用外部浏览器。用户在原会话浏览器面板中查看和停止；父代理用 `list_children` 获取活动连接标识，仅能附带 `childId` 请求 `snapshot` 或 `screenshot`。父轮次结束后后台任务不再有原轮次的浏览器权限。断开不关闭页面，也不撤回已提交给本地服务的操作。
+
+回归：在 `Desktop` 下将 `DESKTOP_VERIFY_EXE` 指向本地验证包，分别运行 `node scripts/verify-playwright-preview.mjs --child-resident` 和 `node scripts/verify-playwright-preview.mjs --child-legacy`。使用临时配置、回环模型和真实内置浏览器，检查并行表单隔离、工具保留、只读检查及断开；不衡量真实模型自主选用工具的概率。
+
 - 本地预览走独立的测试策略：在隔离的测试页可操作和提交测试表单，不等同于共享真实网页时的权限。
 - `desktop_playwright` 的 `console` 默认只返回错误。用 `level: "warning"` 查看警告和错误，或用 `level: "info"` 同时查看信息日志。控制台和网络摘要仍只供本地预览使用。
 - 同一内置标签的测试操作按接收顺序执行，最多接收四个未完成操作。停止接管或权限失效后，未执行的操作不会继续。

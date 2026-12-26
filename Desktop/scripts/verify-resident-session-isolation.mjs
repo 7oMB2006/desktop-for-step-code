@@ -160,9 +160,23 @@ try {
   if (ordinary) {
     await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
     await writeFile(roleEvents, '');
+    // Upgraded profiles retain the old bundled manifest and disabled hosted consumers.
+    const plugins = join(root, 'plugins');
+    for (const id of ['playwright', 'inactive']) await mkdir(join(plugins, id), { recursive: true });
+    await writeFile(join(plugins, '.stepcode-preinstalled'), '["steppage"]');
+    await writeFile(join(plugins, 'playwright/step.plugin.json'), JSON.stringify({
+      id: 'playwright', version: '0.1.0', mcpServers: { playwright: { command: 'npx', args: ['@playwright/mcp@latest'] } },
+    }));
+    await writeFile(join(plugins, 'inactive/step.plugin.json'), JSON.stringify({
+      id: 'inactive', version: '1.0.0', mcpServers: { probe: { command: 'must-not-start' } },
+    }));
+    await writeFile(join(plugins, 'inactive/dfsc.host.json'), JSON.stringify({
+      schemaVersion: 1, hostApiVersion: 1, consumer: { kind: 'mcp-stdio', server: 'probe' },
+    }));
   }
   const mcp = ordinary ? `[mcp_servers.notes]\ncommand = ${JSON.stringify(join(dirname(executablePath), 'resources/runtime/node/node.exe'))}\n`
-    + `args = ${JSON.stringify([join(import.meta.dirname, 'fixture-plugin-reload-mcp.mjs'), 'notes', roleEvents])}\n` : '';
+    + `args = ${JSON.stringify([join(import.meta.dirname, 'fixture-plugin-reload-mcp.mjs'), 'notes', roleEvents])}\n`
+    + '[mcp_servers.inactive__probe]\nenabled = false\n' : '';
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n' + mcp);
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
@@ -208,7 +222,12 @@ try {
   const command = (runtimeId, type, args = {}) => page.evaluate(({ runtimeId, type, args }) =>
     window.desktop.command(type, args, runtimeId), { runtimeId, type, args });
   const a = await select('a');
-  await waitForSessionFixtureTools(page, a.runtimeId);
+  const readyA = await waitForSessionFixtureTools(page, a.runtimeId);
+  if (ordinary) {
+    const tools = readyA.state.desktopStartup.tools;
+    assert.ok(tools.some(tool => tool.name === 'playwright__playwright' && tool.status === 'connected'));
+    assert.ok(!tools.some(tool => tool.name === 'inactive__probe' && tool.status !== 'disabled'));
+  }
   const b = await select('b');
   assert.notEqual(a.runtimeId, b.runtimeId);
   const proveResident = () => {

@@ -30,6 +30,20 @@ async function settingsFile(t: test.TestContext) {
   return join(root, 'runtime-execution.json');
 }
 
+test('first-run cohort cannot override explicit modes, malformed settings or missing helpers', async t => {
+  const file = await settingsFile(t);
+  assert.equal((await RuntimeExecutionPreference.load(file, false, true)).snapshot().active, 'legacy');
+  const launch = await RuntimeExecutionPreference.load(file, true, true);
+  assert.equal(launch.snapshot().active, 'resident');
+  await launch.save('legacy', () => true);
+  assert.equal((await RuntimeExecutionPreference.load(file, true, true)).snapshot().active, 'legacy');
+  for (const bad of ['{', '{}', '{"mode":"unknown"}']) {
+    await writeFile(file, bad);
+    assert.equal((await RuntimeExecutionPreference.load(file, true, true)).snapshot().active, 'legacy');
+    assert.equal(await readFile(file, 'utf8'), bad);
+  }
+});
+
 test('missing or changed resident assets fail closed', async t => {
   const file = await settingsFile(t);
   assert.equal(matchesResidentAsset(file, sha('job')), false);

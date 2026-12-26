@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-12-25T14:23:58.414Z",
+  "generatedAt": "2026-12-26T09:21:36.769Z",
   "channels": {
     "stable": {
       "version": "1.0.5",
@@ -19,17 +19,17 @@
       }
     },
     "preview": {
-      "version": "2.0.0-preview.4",
-      "tag": "v2.0.0-preview.4",
-      "name": "v2.0.0-preview.4 (Windows x64)",
+      "version": "2.0.0-preview.5",
+      "tag": "v2.0.0-preview.5",
+      "name": "v2.0.0-preview.5 (Windows x64)",
       "prerelease": true,
-      "notes": "**2.0.0 Preview 4，Windows x64 预览版。** 相比 [Preview 3](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.3)，国内 Step Plan 可选用套餐已开放的 DeepSeek V4.1 Flash，GitHub 工作区可直接新建个人仓库。\r\n\r\n## 新功能\r\n\r\n- **Step Plan 模型**：官方国内套餐目录返回 DeepSeek V4.1 Flash 时，模型选择器会显示它和可用的推理档位。国内 Step Plan 和 API 的用量估算支持该模型；这是本地估算，不是官方独立额度余额，也不代表套餐一定开放该模型。\r\n- **创建 GitHub 仓库**：在 GitHub 工作区使用 DFSC 中已连接并选定的账号新建空的个人仓库，默认私有。不会自动添加 Git 远端或推送。DFSC 内置操作不回退到本机 `gh`；终端里的 `gh` 登录和 Git 推送凭据不变。\r\n\r\n## 体验优化\r\n\r\n- **回看输入**：在主输入框用方向键回看当前会话发过的消息，退回最新位置时可以恢复原草稿。\r\n- **协作平台设置**：GitHub 和 GitLab 的启用控件统一为右对齐开关。\r\n\r\n## 问题修复\r\n\r\n- **Goal 浏览器**：修复部分本地 Goal 无法打开隔离预览的问题，沿用现有浏览器授权。\r\n- **子代理**：查询角色不会启动子代理；混合查询与启动参数时会明确报错，避免因猜测角色或范围而误派。\r\n\r\n**从 Windows 正式版 1.0.5 升级**：还会获得此前预览发布的天工·百工、账号与模型路由、Git 工作台、SSH 工作区、托管插件、文件预览和局域网访问。请先收尾在途任务并备份会话和设置。首次打开新版百工账本会升级其格式，旧版无法读取新版账本。首次迁移到新的 Windows 固定启动入口时，需要在派工端重新复制启动配置，无需重新配对。仍绑定 `step-5-preview` 的 Step Plan 会话或插件需要重新选择可用模型。迁移约束见 [Preview 3](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.3)。\r\n\r\n---\r\n\r\n**安装与反馈**：仅提供 Windows x64 预览包，稳定通道不变，本版不提供 macOS 或 Android 安装包。安装器为 `Desktop.for.Step.Code.Setup.2.0.0-preview.4.exe`，未签名，可用 `SHA256SUMS.txt` 校验。已核对安装器载荷和更新清单，解包后的程序通过隔离后台及本版功能回归。未验证覆盖升级、卸载、真实账号或实际扣费。\r\n\r\n[反馈问题](https://github.com/7oMB2006/desktop-for-step-code/issues) · [相对 Preview 3 的全部改动](https://github.com/7oMB2006/desktop-for-step-code/compare/v2.0.0-preview.3...v2.0.0-preview.4)\r\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.4",
-      "publishedAt": "2026-12-25T14:23:07Z",
+      "notes": "**2.0.0 Preview 5，面向 Windows x64 的预览版。** 相比 [Preview 4](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.4)，全新用户首次启动时默认使用常驻 Runtime。已有用户保留原来的执行模式，无需迁移会话。\r\n\r\n## 新功能\r\n\r\n- **常驻 Runtime 转正**：普通会话共用一个常驻进程，各自管理任务和审批。可在「设置 → 通用 → 会话」开启或关闭。需要改用每会话独立 CLI 时，先结束在途任务、保存草稿，关闭常驻开关，从托盘完全退出后重开。定时任务等仍独立运行。\r\n- **子代理验收前端**：本地普通会话中的内置 `general` 子代理可以用内置浏览器测试回环 HTTP 页面。并行任务各用独立的匿名标签页，不继承你的登录状态或已共享页面。你可以在浏览器面板查看和停止测试，主代理可以读取活动标签的快照和截图。本地表单仍可能写入服务，请使用测试数据。\r\n\r\n## 性能优化\r\n\r\n- **切换会话**：常驻模式减少首次打开其他会话时重复启动 CLI 的等待。优化 Git 工作树的分支检查，无法快速确认时仍调用 Git 核实。\r\n\r\n## 体验优化\r\n\r\n- **代理图标**：摘要面板里的子代理和工作流代理沿用会话中的角色图标，执行状态单独显示。\r\n\r\n## 问题修复\r\n\r\n- **常驻会话启动**：修复部分托管插件声明和旧版内置 Playwright 配置导致普通会话无法启动的问题。仍不兼容时会说明原因，不会自动改用独立 CLI 或重发消息。\r\n\r\n**从 Windows 正式版 1.0.5 升级**：还可获得此前预览版的天工·百工、账号与模型路由、Git 工作台、SSH 工作区、托管插件、文件预览和局域网访问。请先结束在途任务并备份会话和设置。新版百工账本升级后旧版无法读取；迁移到新的 Windows 固定启动入口后需要在派工端重新复制启动配置，无需重新配对。仍绑定 `step-5-preview` 的 Step Plan 会话或插件需要重选可用模型。详见 [Preview 3 的迁移说明](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.3)。\r\n\r\n---\r\n\r\n**安装与反馈**：仅提供 Windows x64 预览版，稳定通道不变。请下载 `Desktop.for.Step.Code.Setup.2.0.0-preview.5.exe`，用 `SHA256SUMS.txt` 核对文件。安装器未签名，Windows SmartScreen 可能提示未知发布者。\r\n\r\n安装器内容和更新清单已核对。本版未实测从 1.0.5 原地覆盖升级。本地模拟服务验收不代表真实账号或付费服务验收。\r\n\r\n[反馈问题](https://github.com/7oMB2006/desktop-for-step-code/issues) · [相对 Preview 4 的全部改动](https://github.com/7oMB2006/desktop-for-step-code/compare/v2.0.0-preview.4...v2.0.0-preview.5)\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.5",
+      "publishedAt": "2026-12-26T09:20:59Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.2.0.0-preview.4.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v2.0.0-preview.4/Desktop.for.Step.Code.Setup.2.0.0-preview.4.exe",
-        "size": 163511111,
+        "name": "Desktop.for.Step.Code.Setup.2.0.0-preview.5.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v2.0.0-preview.5/Desktop.for.Step.Code.Setup.2.0.0-preview.5.exe",
+        "size": 163553364,
         "inApp": true
       }
     }

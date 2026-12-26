@@ -6,6 +6,41 @@ import registerDesktopSessions from '../electron/desktop-sessions.mjs';
 const embedded = 'desktop_playwright';
 const external = 'playwright__playwright__browser_console_messages';
 
+test('preview grants stay private to one child and expire with the parent turn', async t => {
+  const requests: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    requests.push(body);
+    return Response.json(body.operation === 'shared-context' ? { previewRun: 'fixture-turn' } : { content: [] });
+  });
+  let tool: any;
+  const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+  registerDesktopSessions({
+    registerCommand() {},
+    registerTool(value: any) { if (value.name === embedded) tool = value; },
+    on(name: string, handler: (...args: any[]) => Promise<any>) { handlers.set(name, handler); },
+  }, { url: 'http://127.0.0.1', token: 'private-parent-token', playwrightPreview: true });
+  const start = () => handlers.get('before_agent_start')!({ systemPrompt: '' });
+  await start();
+  const grant = () => tool[Symbol.for('dfsc.preview.delegate')]();
+  const a = grant(), b = grant();
+  const first = new AbortController().signal, second = new AbortController().signal;
+  a.bind(first);
+  b.bind(second);
+  assert.throws(() => tool.execute('a', { operation: 'attach' }, first));
+  assert.throws(() => tool.execute('b', { operation: 'snapshot', childId: 'other' }, second));
+  await tool.execute('a', { operation: 'snapshot' }, first);
+  await tool.execute('b', { operation: 'snapshot' }, second);
+  assert.notEqual(requests[1].lane, requests[2].lane);
+  assert.doesNotMatch(JSON.stringify([a, b, tool, requests]), /private-parent-token/);
+  a.release();
+  assert.equal(requests[3].lane, requests[1].lane);
+  await start();
+  assert.throws(() => b.bind(new AbortController().signal), /expired/);
+  await handlers.get('tool_call')!({ toolName: external }, { hasUI: true, ui: { confirm: async () => true } });
+  assert.equal(grant(), undefined);
+});
+
 function fixture(t: TestContext) {
   t.mock.method(globalThis, 'fetch', async () => Response.json(null));
   const previous = { ...process.env };

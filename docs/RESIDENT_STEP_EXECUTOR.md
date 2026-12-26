@@ -1,5 +1,34 @@
 # Resident Step Code executor
 
+## Windows v030
+
+Ordinary Windows x64 packages default to **Resident runtime** for new profiles
+with verified helpers. Existing profiles retain their policy. The switch in
+Settings > General > Sessions applies on restart. The untouched global built-in
+StepPage 1.1.0 reports setup required at MCP connection instead of running an
+installer in the shared host. Prepare it in Desktop to register the bundle.
+This exception does not cover custom launchers or project declarations.
+
+Ordinary conversations in the shipping Resident mode must either bind to the
+shared host or surface a refusal. Scheduled jobs and other dedicated operations
+retain their own route. A refusal does not authorize replay. `RESIDENT_ADMISSION`
+exposes a fixed category only; a missing or stale Job receipt cannot authorize
+another process. The saved mode and new-install default are independent of this policy.
+
+Desktop-bound owners can defer a unique hosted stdio consumer to the existing
+broker. Discovery pins the sidecar per owner and launch verifies the installation
+and session. A disabled consumer does not start. The old global built-in
+Playwright 0.1.0 declaration maps to packaged Node and the bundled MCP with
+`--isolated`; this is not general permission to run `npx` or project launchers.
+Run `node --import tsx scripts/resident-admission-guards.mjs <patched-checkout>`
+from `Desktop` to check negative cases before [package acceptance](CI.md).
+
+## Historical v018 preview
+
+> The v018 preview and daily candidate below are historical. Their automatic
+> fallback rules are not a guarantee for later packages. For current upgrades,
+> follow the [CLI baseline upgrade checklist](CLI_BASELINE_UPGRADE.md).
+
 The Windows x64 overlay supports an isolated preview and a separate opt-in
 daily candidate for verification. The regular `v018` runtime and its
 default per-session CLI path are unchanged. The only upstream is Step Code at
@@ -169,7 +198,7 @@ Do not reuse a daily Desktop or personal Step Code profile. This is an
 unpacked, unsigned preview, not installation, release, macOS, or account
 verification.
 
-## Windows daily candidate
+## Historical v018 Windows daily candidate
 
 Build a committed Desktop checkout, use the same verified staged overlay,
 and pass `--dir --resident-candidate` to `package-verification.mjs` instead.

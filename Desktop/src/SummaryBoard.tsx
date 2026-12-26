@@ -9,6 +9,7 @@ import { summaryActivity, summaryAgents } from './summary-activity';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DiffCount } from './DiffCount';
 import { SubagentStatusIcon } from './SubagentStatusIcon';
+import { AgentRoleIcon } from './AgentRole';
 import { TaskProgress } from './TaskProgress';
 import { summaryTasks } from './summary-tasks';
 import { StellarTaskRoute } from './StellarTaskRoute';
@@ -224,7 +225,9 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
           disabled={agent.target.type === 'subagent' ? !onOpenSubagent : !onOpenWorkflow}
           aria-label={`${t('查看代理记录', 'Open agent record')}: ${label}, ${agent.task || agent.agent}`}
           onClick={() => agent.target.type === 'subagent' ? onOpenSubagent?.(agent.target.task) : onOpenWorkflow?.(agent.target.id)}>
-          <Bot size={14}/><SubagentStatusIcon state={state} language={language}/>
+          <AgentRoleIcon agent={agent.agentType} language={language}
+            displayName={agent.target.type === 'subagent' ? agent.target.task.displayName : undefined}/>
+          <SubagentStatusIcon state={state} language={language}/>
           <span className="sb-agent-text"><span><strong>{agent.agent || t('子代理', 'Subagent')}</strong><small>{label}</small></span>
             <span>{agent.task || t('无任务描述', 'No task description')}</span></span>
           <span className="sb-agent-chevron"><DisclosureChevron/></span>

@@ -122,8 +122,8 @@ package requires a matching compiled default and no rehearsal markers.
 The packager generates the ASAR proof from the validated manifest and CLI;
 it never takes a proof from the source package metadata.
 
-The ordinary Windows package keeps independent execution as the default
-and honors the stored Resident selection. The Windows sessions gate uses
+The ordinary Windows x64 package defaults fresh profiles to Resident when
+available and preserves existing selections. The Windows sessions gate uses
 that exact package for native Resident Job and selected-tool checks. The
 release rehearsal still exercises independent execution. Neither a candidate
 receipt nor a rehearsal proves shipping startup, macOS behavior, or installation safety.

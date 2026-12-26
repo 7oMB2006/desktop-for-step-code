@@ -387,7 +387,7 @@ function RuntimeExecutionSetting({ state, phase, language, onSave }: {
         {t(`下次启动：${name(state.desired)}。`, `Next launch: ${name(state.desired)}.`)}
       </>}
       <br/>{state.available
-        ? t('常驻模式下，不兼容的会话仍使用各自的 CLI。', 'In resident mode, sessions that cannot share the host keep their own CLI.')
+        ? t('常驻模式下，普通会话不兼容时会提示原因，不会自动改用独立 CLI。定时任务等仍独立运行。', 'In resident mode, incompatible conversations show an error instead of automatically switching to a separate CLI. Scheduled tasks still run separately.')
         : t('当前安装无法使用常驻 Runtime。', 'Resident runtime is unavailable in this installation.')}
       {phase === 'saving' && <><br/>{t('正在保存…', 'Saving…')}</>}
     </p>

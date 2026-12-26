@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -16,7 +17,8 @@ import { outsideSite, publicBrowserFixture, publicHome } from './public-browser-
 const tool = 'desktop_playwright';
 const handoffHost = 'handoff.dfsc-fixture.test';
 const browserPermissions = process.argv.includes('--browser-permissions-only');
-const permissionsOnly = browserPermissions || process.argv.includes('--local-permissions-only');
+const childMode = process.argv.includes('--child-resident') ? 'resident' : process.argv.includes('--child-legacy') ? 'legacy' : undefined;
+const permissionsOnly = childMode || browserPermissions || process.argv.includes('--local-permissions-only');
 const handoffOnly = process.argv.includes('--handoff-only');
 assert.ok(!permissionsOnly || !handoffOnly);
 const html = `<!doctype html><title>Playwright preview fixture</title><body style="margin:0">
@@ -93,7 +95,7 @@ const close = async server => {
   await new Promise(resolve => server.close(resolve));
 };
 const waitFor = async (read, description) => {
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < (childMode ? 1200 : 300); i++) {
     if (failure) throw failure;
     const output = await read();
     if (output) return output;
@@ -226,6 +228,8 @@ verification: try {
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
+  const childSteps = new Map();
+  let inspectedChild;
   let goalStep;
   backend = createServer(async (request, response) => {
     try {
@@ -233,6 +237,73 @@ verification: try {
       for await (const body of request) data += body;
       const payload = JSON.parse(data);
       const playwright = payload.tools?.find(entry => entry.function.name === tool);
+      if (childMode) {
+        const task = payload.messages.filter(m => m.role === 'user').map(m => contentText(m.content)).join('\n');
+        const id = task.match(/PREVIEW-CHECK-([ABCD])/)?.[1] ?? 'parent';
+        const stage = childSteps.get(id) ?? 0;
+        childSteps.set(id, stage + 1);
+        const last = contentText(payload.messages.findLast(message => message.role === 'tool')?.content);
+        providerSteps.push([id, stage, last.slice(0, 160)]);
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const invoke = (name, args) => response.end(chunk({ tool_calls: [{ index: 0, id: `preview-${id}-${stage}`,
+          type: 'function', function: { name, arguments: JSON.stringify(args) } }] }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+        const done = () => response.end(chunk({ role: 'assistant', content: `Verified preview ${id}.` }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+        if (id === 'parent') {
+          assert.ok(playwright);
+          if (!stage) return invoke('subagent', { tasks: ['A', 'B', 'C'].map(key =>
+            ({ agent: key === 'C' ? 'explore' : 'general', task: `PREVIEW-CHECK-${key}` })), run_in_background: false });
+          if (stage === 1) {
+            for (const key of ['A', 'B', 'C']) assert.ok(last.includes(`Verified preview ${key}`));
+            return invoke('subagent', { agent: 'general', task: 'PREVIEW-CHECK-D', run_in_background: true });
+          }
+          if (stage === 2) {
+            await waitFor(() => childSteps.get('D') === 2, 'background preview');
+            return invoke(tool, { operation: 'list_children' });
+          }
+          if (stage === 3) {
+            const ids = JSON.parse(last);
+            assert.equal(ids.length, 1);
+            inspectedChild = ids[0];
+            return invoke(tool, { operation: 'snapshot', childId: inspectedChild });
+          }
+          if (stage === 4) {
+            assert.match(last, /Apply example/);
+            return invoke(tool, { operation: 'press', key: 'Enter', childId: inspectedChild });
+          }
+          if (stage === 5) assert.match(last, /read-only/);
+          return done();
+        }
+        if (id === 'C') {
+          assert.equal(playwright, undefined);
+          return done();
+        }
+        assert.ok(playwright, `Missing child preview: ${payload.tools?.map(t => t.function.name)}`);
+        for (const name of ['read_file', 'write_file']) assert.ok(payload.tools.some(t => t.function.name === name), name);
+        assert.ok(!playwright.function.parameters.properties.childId);
+        assert.match(JSON.stringify(payload.messages), /use desktop_playwright by default/);
+        if (!stage) return invoke(tool, { operation: 'start', url: origin });
+        if (stage === 1) {
+          assert.match(last, /original preview tab/);
+          if (id === 'D') {
+            await waitFor(() => childSteps.get('parent') >= 6, 'parent inspection');
+            return done();
+          }
+          await waitFor(() => childSteps.get(id === 'A' ? 'B' : 'A') >= 2, 'parallel child connections');
+          return invoke(tool, { operation: 'snapshot' });
+        }
+        if (stage === 2) {
+          assert.match(last, /Apply example/);
+          return invoke(tool, { operation: 'type', ref: ref(last, 'Name'), text: `sample-${id}` });
+        }
+        if (stage === 3) return invoke(tool, { operation: 'snapshot' });
+        if (stage === 4) {
+          assert.match(last, new RegExp(`sample-${id}`));
+          assert.doesNotMatch(last, new RegExp(`sample-${id === 'A' ? 'B' : 'A'}`));
+          return invoke(tool, { operation: 'screenshot' });
+        }
+        assert.doesNotMatch(last, /error|failed|oversized|unavailable/i);
+        return done();
+      }
       assert.match(playwright?.function.description ?? '', /Default tool for local frontend verification/);
       const user = payload.messages.findLast(message => message.role === 'user' && (
         contentText(message.content).startsWith('Run browser scenario ')
@@ -376,6 +447,7 @@ verification: try {
   const root = join(profile, 'step-runtime');
   await mkdir(join(root, 'sessions'), { recursive: true });
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [] }));
+  if (childMode) await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: childMode }));
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   // Keep the long browser history and native tool results in context; this fixture does not model compaction.
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: { baseUrl: `${model}/v1`, api: 'openai-completions',
@@ -389,6 +461,17 @@ verification: try {
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
   }
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
+  if (childMode) {
+    for (const key of Object.keys(env))
+      if (!/^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture|processor_architew6432|DESKTOP_TEST_USER_DATA|DESKTOP_TEST_NO_FOCUS)$/i.test(key)) delete env[key];
+    const home = join(profile, 'home');
+    Object.assign(env, { HOME: home, DESKTOP_ACCEPTANCE_MODE: 'background',
+      DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-personal-steppage.mjs'),
+      HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1',
+      APPDATA: join(home, 'AppData/Roaming'), LOCALAPPDATA: join(home, 'AppData/Local'),
+      TEMP: join(profile, 'temp'), TMP: join(profile, 'temp') });
+    for (const dir of [env.APPDATA, env.LOCALAPPDATA, env.TEMP]) await mkdir(dir, { recursive: true });
+  }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
   const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
@@ -454,6 +537,21 @@ verification: try {
   const rail = page.locator('button[aria-controls="browser-panel"]');
   const activity = panel.locator('.browser-tab-activity');
   let verifyGoalPreview;
+  if (childMode) {
+    assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeExecution.active, childMode);
+    await fullAccess();
+    await input.fill('Use parallel subagents to verify the local frontend.');
+    await submitSessionFixture(page, () => input.press('Enter'));
+    await waitFor(() => failure || childSteps.get('parent') >= 6, 'parallel preview results');
+    if (failure) throw failure;
+    await page.getByText('Verified preview parent.', { exact: true }).first().waitFor();
+    const tabs = (await page.evaluate(() => window.desktop.browserList())).tabs;
+    assert.equal(tabs.filter(tab => tab.url.startsWith(origin)).length, 3);
+    assert.ok(tabs.every(tab => !tab.testing));
+    assert.deepEqual(await app.evaluate(() => globalThis.previewFixtureFocus), []);
+    console.log(`Closing parallel preview fixture: ${childMode}`);
+    break verification;
+  }
   if (!handoffOnly) {
   const reveals = () => page.evaluate(() => window.previewFixture.reveals);
   const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
@@ -1080,6 +1178,10 @@ verification: try {
   throw error;
 } finally {
   if (backend?.listening) backend.closeAllConnections();
-  try { await app?.close(); }
+  try {
+    if (childMode && app && app.process().exitCode === null) await closeDesktopFixtureAndWait(app);
+    else await app?.close();
+  }
   finally { await Promise.all([frontend?.close(), publicFixture?.close(), close(backend)]); }
 }
+if (childMode) console.log(`Parallel general preview and explore exclusion passed: ${childMode}`);

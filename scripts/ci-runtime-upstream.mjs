@@ -31,7 +31,8 @@ export function windowsUpstreamGroups(baseline, stage, suites = inventory) {
   if (baseline === windowsReleaseBaseline) {
     groups.find(group => group.name === 'upstream_compatibility').files.push(
       'test/desktop-subagent-display-names.test.ts', 'test/resident-desktop-hooks.test.ts',
-      'test/step-subagent-description.test.ts');
+      'test/step-subagent-description.test.ts', 'test/step-runtime-context.test.ts',
+      'test/step-runtime-git-observation.test.ts');
     groups.find(group => group.name === 'providers').files.push('test/step-model-catalog.test.ts',
       'test/step-plan-deepseek.test.ts');
   }
@@ -116,9 +117,19 @@ export async function runWindowsUpstream(source, output, baseline, stage) {
     for (const file of group.files) assert.ok((await stat(join(cwd, file))).isFile(), `Missing ${file}`);
     const path = join(output, `${group.name}.json`);
     console.log(`${group.name}: ${group.files.length} files`);
+    const testEnv = { ...env };
+    if (group.files.includes('test/step-runtime-git-observation.test.ts')) {
+      // Hosted PATH can select Git\bin before the supported Git\cmd launcher.
+      const key = Object.keys(testEnv).find(name => name.toLowerCase() === 'path');
+      const cmd = join(process.env.ProgramFiles, 'Git', 'cmd');
+      if (key && (await stat(join(cmd, 'git.exe')).catch(() => undefined))?.isFile())
+        testEnv[key] = `${cmd};${testEnv[key]}`;
+      console.log('Git observation launcher:', execFileSync('where.exe', ['git.exe'],
+        { cwd, env: testEnv, windowsHide: true, encoding: 'utf8' }).split(/\r?\n/)[0]);
+    }
     execFileSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=3',
       '--reporter=default', '--reporter=json', `--outputFile.json=${path}`, ...group.files],
-      { cwd, env, windowsHide: true, stdio: 'inherit' });
+      { cwd, env: testEnv, windowsHide: true, stdio: 'inherit' });
     const result = checkReport(group, cwd, JSON.parse(await readFile(path, 'utf8')), baseline);
     results.push({ ...group, ...result });
   }

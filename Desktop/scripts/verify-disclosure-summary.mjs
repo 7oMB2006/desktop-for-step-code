@@ -105,6 +105,9 @@ try {
   assert.equal(await progress.getAttribute('aria-valuemax'), '3');
   assert.equal(await page.locator('.sb-activity').getAttribute('data-state'), 'running');
   await page.getByRole('button', { name: '组合过程', exact: true }).click();
+  for (const row of ['.lane-row', '.sb-agent-row']) {
+    await page.locator(`${row} [data-agent-role="review"] .lucide-shield-check`).waitFor();
+  }
   await page.locator('.sb-agent-row').click();
   await page.getByRole('status').getByText('核对交互边界', { exact: true }).waitFor();
   assert.equal(await page.locator('.sb-header-metrics [aria-label="1 条代理记录"]').count(), 1);

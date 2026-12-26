@@ -38,6 +38,12 @@ async function fixture(t: test.TestContext, requireResident = false) {
     const { createInterface } = require('node:readline');
     createInterface({ input: process.stdin }).on('line', line => {
       const { op, id, job, key, generation, command } = JSON.parse(line);
+      if (op === 'open' && key.startsWith('refuse')) {
+        process.stdout.write(JSON.stringify({ op: 'result', id, ok: false, code: 'legacy_required',
+          message: key === 'refuse-plugin' ? 'Desktop plugin hosting requires a dedicated CLI' : 'private-fixture',
+          data: { job: key === 'refuse-stale' ? 'other' : job, closed: true } }) + '\\n');
+        return;
+      }
       if (op === 'rpc' && command.type === 'hold') return;
       if (op === 'rpc' && command.type === 'stale') {
         process.stdout.write(JSON.stringify({ op: 'rpc', key, generation: generation - 1,
@@ -64,6 +70,16 @@ async function fixture(t: test.TestContext, requireResident = false) {
   };
   return { profile, config, attempt, prepare };
 }
+
+test('shipping admission exposes only safe categories and never replays a refusal', async t => {
+  const { prepare } = await fixture(t, true);
+  for (const [key, reason] of [['plugin', 'plugin'], ['unknown', 'unknown'], ['stale', 'unconfirmed']]) {
+    const transport = prepare(`refuse-${key}`);
+    await assert.rejects(transport.bind(), error =>
+      String(error).includes(`RESIDENT_ADMISSION:${reason}`) && !String(error).includes('private-fixture'));
+    assert.throws(transport.start, /Resident execution host disconnected/);
+  }
+});
 
 test('a transport reserves its execution route before checking async resident eligibility', async t => {
   const { prepare } = await fixture(t);

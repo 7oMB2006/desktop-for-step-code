@@ -117,7 +117,7 @@ Windows 默认基线：`v030` (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`)。
 检查宿主退出及当前用户的生产快捷方式、通知应用标识和关联 Toast 注册项，成功才记录 `processIsolation`。
 删除场景仅在测试目录内模拟回收站。演练报告 `process-isolation.json` 不能替代正式包记录。
 另用 `node --import tsx scripts/check-update-package.mjs <输出目录>` 复核更新清单。以上不执行安装器，也不替代升级验收。
-正式 `v030` 恢复常驻执行选择，保留已有选择，新配置仍默认独立执行。Windows `sessions` 用普通发行解包目录校验常驻 PID、独立 Job 和个人角色按父会话选择工具。
+正式 `v030` 保留已有选择；Windows x64 全新档案在常驻助手可用时默认使用常驻模式。Windows `sessions` 用普通发行解包目录校验常驻 PID、独立 Job 和个人角色按父会话选择工具。
 评估版、独立的 Resident 预览版、任务预览版和独立候选均不可作为安装器输入。不要直接运行 electron-builder 绕过检查。
 本机[双基线演练](../patches/v030-candidate/README.md)不替代正式安装器升级和回退验收。
 `--rollback-v018` 只重建外置对照运行时，不降级安装或恢复资料。关于页的 `v0.3.0-candidate`

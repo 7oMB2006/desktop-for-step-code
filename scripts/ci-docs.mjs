@@ -54,6 +54,19 @@ export function validateDocumentation(load = read) {
   for (const operation of ['fetch', 'patch']) assert.ok(windows.includes(`node scripts/ci-step-code.mjs ${operation}`));
   assert.match(windows, /^ +corepack pnpm build --ci-source\r?$[\s\S]*?^ +node scripts\/package-verification\.mjs \$package --dir\r?$[\s\S]*?^ +node scripts\/verify-v018-process-electron\.mjs --resident\r?$[\s\S]*?CI_COLD_SUBMISSION_EXE: \$\{\{ steps\.cold_submission_package\.outputs\.exe \}\}/m,
     'Windows sessions must check the ordinary package and its Resident Jobs before Electron acceptance');
+  assert.match(windows, /^ +node scripts\/verify-v018-process-electron\.mjs --resident\r?\n +if \(\$LASTEXITCODE -ne 0\).*?\r?\n +node scripts\/verify-v018-process-electron\.mjs --legacy\r?\n +if \(\$LASTEXITCODE -ne 0\) \{ throw/m,
+    'Both packaged execution routes must block Windows acceptance on failure');
+  assert.match(windows, /^ +node scripts\/verify-first-run\.mjs --resident-default\r?\n +if \(\$LASTEXITCODE -ne 0\) \{ throw/m,
+    'The ordinary package must verify new and existing profile defaults');
+  for (const command of [
+    'node scripts/verify-resident-plugin-host-electron.mjs',
+    'node scripts/verify-resident-plugin-host-electron.mjs --legacy-control',
+    'node scripts/verify-playwright-preview.mjs --child-resident',
+    'node scripts/verify-playwright-preview.mjs --child-legacy',
+  ]) {
+    assert.match(windows, new RegExp(`^ +${command.replace('.mjs', '\\.mjs')}\\r?\\n +if \\(\\$LASTEXITCODE -ne 0\\) \\{ throw`, 'm'),
+      'Packaged plugins and child previews must pass in both execution modes');
+  }
   assert.doesNotMatch(windows, /all v018-resident|--resident-candidate|DESKTOP_VERIFY_RUNTIME\s*=/,
     'Windows sessions must not substitute a preview runtime');
   const legacy = load('.github/workflows/public-step-code-candidate.yml');

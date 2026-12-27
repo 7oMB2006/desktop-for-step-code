@@ -541,8 +541,16 @@ verification: try {
   if (childMode) {
     assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeExecution.active, childMode);
     await fullAccess();
-    await input.fill('Use parallel subagents to verify the local frontend.');
-    await submitSessionFixture(page, () => input.press('Enter'));
+    const prompt = 'Use parallel subagents to verify the local frontend.';
+    await input.fill(prompt);
+    await submitSessionFixture(page, async () => {
+      // Runtime readiness can precede the editor's committed draft after session selection.
+      await page.waitForFunction(text => document.querySelector('.composer > .composer-input')?.value === text
+        && document.querySelector('.composer-action-button[data-action="send"]')?.disabled === false, prompt);
+      await input.press('Enter');
+    });
+    await page.locator('.messages').getByText(prompt, { exact: true }).first().waitFor({ state: 'attached' });
+    assert.equal((await page.evaluate(() => window.desktop.snapshot())).state.sessionId, 'playwright-a');
     await waitFor(() => failure || childSteps.get('parent') >= 6, 'parallel preview results');
     if (failure) throw failure;
     await page.getByText('Verified preview parent.', { exact: true }).first().waitFor();

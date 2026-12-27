@@ -46,7 +46,8 @@ export class SessionCollaboration {
     private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
       authorized: () => boolean) => Promise<unknown>,
     private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined,
-    private github?: (worker: SessionRuntime, data: Record<string, unknown>, authorized: () => boolean, signal?: AbortSignal) => Promise<unknown>) {}
+    private github?: (worker: SessionRuntime, data: Record<string, unknown>, authorized: () => boolean, signal?: AbortSignal) => Promise<unknown>,
+    private memory?: (worker: SessionRuntime, request: Record<string, unknown>, current: () => boolean) => Promise<unknown>) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -150,6 +151,17 @@ export class SessionCollaboration {
         && this.pool.workers.get(source.id) === source && this.pool.active === source;
       if (!current()) throw new Error('GitHub requires the active conversation');
       return this.github(source, data, current, signal);
+    }
+    if (data.action === 'memory-project') {
+      const fields = ['action', 'sessionId', 'nonce', 'timestamp', 'digest', 'provider', 'model', 'api', 'destination', 'proof'];
+      const sessionId = source.state?.sessionId, rpc = source.rpc;
+      const current = () => !signal?.aborted && isAuthorized() && this.pool.workers.get(source.id) === source
+        && source.status === 'connected' && !source.stopping && source.stopRevision === revision
+        && source.rpc === rpc && source.state?.sessionId === sessionId;
+      if (!this.memory || !sessionId || data.sessionId !== sessionId || !current()
+        || Object.keys(data).length !== fields.length || !fields.every(field => Object.hasOwn(data, field))) return null;
+      const result = await this.memory(source, data, current).catch(() => null);
+      return current() ? result : null;
     }
     if (data.action === 'plugin-frontend' && this.frontend)
       return this.frontend(source, data, signal, isAuthorized);

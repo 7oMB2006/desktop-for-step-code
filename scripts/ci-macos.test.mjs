@@ -15,13 +15,15 @@ const files = readdirSync(new URL('../Desktop/scripts/', import.meta.url)).filte
 test('macOS inherits shared feature coverage with only explicit native exclusions', () => {
   validateMacosInventory(files);
   assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-resident-session-isolation.mjs',
-    'verify-worker-package.mjs', 'verify-windows-commands.mjs',
+    'verify-resident-project-memory.mjs', 'verify-worker-package.mjs', 'verify-windows-commands.mjs',
     'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs', 'verify-workers-electron.mjs']);
   assert.ok(acceptanceGroups.runtime.includes('verify-workers-electron.mjs'));
   assert.match(macosExclusions['verify-workers-electron.mjs'], /Windows DPAPI/);
   assert.ok(acceptanceGroups.sessions.includes('verify-cold-submission-electron.mjs'));
   assert.match(macosExclusions['verify-cold-submission-electron.mjs'], /Windows x64 resident-runtime package/);
   assert.ok(acceptanceGroups.sessions.includes('verify-resident-session-isolation.mjs'));
+  assert.ok(macosAcceptanceGroups.sessions.includes('verify-project-memory.mjs'));
+  assert.ok(!macosGroupScripts('all').includes('verify-resident-project-memory.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-worker-package.mjs'));
   assert.match(macosExclusions['verify-worker-package.mjs'], /Windows x64 unpacked Desktop/);
   assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /ordinary Windows x64 package/);

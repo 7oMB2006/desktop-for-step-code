@@ -319,6 +319,8 @@ export class SessionRuntimes {
       desktopHookQueueRejected?: (worker: SessionRuntime, receipt: string) => void;
       desktopHookOpened?: (worker: SessionRuntime) => void;
       desktopHookBeforeSubmit?: (worker: SessionRuntime, origin: HookOrigin) => Promise<void>;
+      memoryBind?: (worker: SessionRuntime) => Promise<void>;
+      memorySubmit?: (worker: SessionRuntime, input?: string) => { probe?: string; cancel(): void } | undefined;
       desktopHookExternalApproval?: (worker: SessionRuntime) => boolean;
       desktopHookLocalGoalApproval?: (worker: SessionRuntime, rpc: WorkerTransport) => string | undefined;
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
@@ -436,7 +438,7 @@ export class SessionRuntimes {
   }
   async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, interactive = false, timeout = 600000,
     valid: () => boolean = () => true, dispatched: () => void = () => {}, desktopHookLocal = false,
-    source: HookOrigin = 'local', queueAttempt?: string) {
+    source: HookOrigin = 'local', queueAttempt?: string, localInput = false) {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const state = await this.readStartup(worker);
     this.assertModelAvailable(worker);
@@ -466,8 +468,8 @@ export class SessionRuntimes {
       && !worker.busy && !worker.runActive && !worker.queued && !worker.state?.pendingMessageCount
       && this.hookWorkerAllowed(worker)
       ? this.hookOrigin(worker, rpc, sessionId, payload.message) : undefined;
-    // Never accept receipt IDs from the general RPC payload.
-    const { desktopHookQueueReceipt: _payloadReceipt, ...input } = payload;
+    // Never accept receipt IDs or memory permits from the general RPC payload.
+    const { desktopHookQueueReceipt: _payloadReceipt, desktopMemoryProbe: _payloadProbe, ...input } = payload;
     const request = this.hooks.desktopHookPacket ? { ...input, desktopHookOrigin: source,
       ...(sessionId && queueAttempt && { desktopHookQueueReceipt: queueAttempt }),
       desktopHookUnattended: source === 'cron' || source === 'goal' || source === 'external' ? true : undefined,
@@ -475,15 +477,25 @@ export class SessionRuntimes {
       desktopHookGoalApproval: interactive && source === 'local' && startsGoal ? this.localGoalApproval(worker, rpc) : undefined,
       desktopHookParent: undefined,
     } : input;
-    if (!origin) return rpc.request('prompt', request, timeout);
-    this.hookSubmissions.set(worker, origin);
+    let memory;
     try {
-      const result = await rpc.request('prompt', request, timeout);
+      const eligible = localInput && (source === 'local' && interactive || source === 'queue' && queueAttempt)
+        && !worker.busy && !worker.runActive && !payload.streamingBehavior && !payload.completionReview
+        && typeof payload.message === 'string' && !isUltracodeInput(payload.message)
+        && !(Array.isArray(payload.images) && payload.images.length);
+      memory = this.hooks.memorySubmit?.(worker, eligible ? payload.message as string : undefined);
+    } catch { /* Memory is optional; never prevent a prompt from running. */ }
+    if (origin) this.hookSubmissions.set(worker, origin);
+    try {
+      const result = await rpc.request('prompt', memory?.probe ? { ...request, desktopMemoryProbe: memory.probe } : request, timeout);
+      if (!origin) return result;
       origin.acceptedAt = performance.now();
       const run = this.hookRuns.get(worker);
       if (run?.submission === origin) this.flushHookSignals(worker, run);
       return result;
     } catch (error) {
+      memory?.cancel();
+      if (!origin) throw error;
       if (this.hookSubmissions.get(worker) === origin) this.hookSubmissions.delete(worker);
       const run = this.hookRuns.get(worker);
       if (run?.submission === origin) this.hookRuns.delete(worker);
@@ -796,8 +808,9 @@ export class SessionRuntimes {
     finally { if (this.openingEmpty.get(key) === opening) this.openingEmpty.delete(key); }
   }
   prepare(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
-    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task, mobileProposal);
+    recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true, beforeConnect?: (sessionId: string) => void) {
+    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task, mobileProposal,
+      undefined, beforeConnect);
   }
   prepareSaved(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, target: { id: string; path: string },
     recoverModel = false, mobileProposal?: true) {
@@ -809,7 +822,7 @@ export class SessionRuntimes {
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
     activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true,
-    savedSessionId?: string) {
+    savedSessionId?: string, beforeConnect?: (sessionId: string) => void) {
     const copy = branch?.kind === 'open-copy' ? branch : undefined;
     const expectedSavedId = savedSessionId ?? copy?.sessionId;
     const targetSessionId = expectedSavedId ?? task?.sessionId ?? existing?.state?.sessionId;
@@ -1148,6 +1161,7 @@ export class SessionRuntimes {
       const modules = this.hooks.instructions && await this.hooks.instructions(branch && !copy ? undefined : targetSessionId);
       this.assertStartupOwner(worker, transport);
       const systemPolicy = desktopSystemPolicy(cwd) + (modules?.prompt ? `\n\n# Local instructions\n${modules.prompt}` : '');
+      void this.hooks.memoryBind?.(worker).catch(() => {});
       assertTargetReleased();
       // A prepared copy has its own saved identity. A branch operation on the
       // source must not open a second resident writer for that source.
@@ -1204,14 +1218,21 @@ export class SessionRuntimes {
       this.assertStartupOwner(worker, transport);
       const sessionRestoredAt = performance.now();
       progress('snapshot');
-      if (expectedSavedId === undefined) worker.status = 'connected';
+      if (expectedSavedId === undefined && !beforeConnect) worker.status = 'connected';
       const state = await request('get_state');
       assertSavedSession(state);
+      // A restricted draft must never publish a permissive empty runtime.
+      if (beforeConnect) {
+        this.assertStartupOwner(worker, transport);
+        if (!state.sessionId) throw new Error('Could not establish the new session identity');
+        beforeConnect(state.sessionId);
+      }
       worker.status = 'connected';
       worker.state = state;
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
       assertSavedSession(worker.state);
+      if (beforeConnect && worker.state?.sessionId !== state.sessionId) throw new Error('Session changed during startup');
       worker.instructionNames = modules?.names;
       if (verifiedTask) {
         const sessionId = worker.state?.sessionId;

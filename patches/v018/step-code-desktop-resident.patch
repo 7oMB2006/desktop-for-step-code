@@ -276,7 +276,7 @@ index 0aa378f895d06b0b3675137fc47e5d9d9ab0c973..c8b7646664ffa50559bee200a0e9ef29
  		const permissionPreset = feedbackSettingsManager.getStepPermissionPreset();
  		const exitCode = await runFeedbackCommand(process.argv.slice(3), {
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index e399bbb3ebb1364e8c1e82852662c94c4cbe170e..98dfadfc6605619d4b812f6a7d06a0a9d4131e10 100644
+index 4f3aed2ee5240c49e085b07e16dbea763cdf2771..167ffcb5a22abf26ef6643d861896ffca8af78a1 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -103,10 +103,12 @@ import {
@@ -2954,7 +2954,7 @@ index 0166e766032cf06271f452a01cab5280536b7c96..e1b35b5a31552b256297af5ee8116d99
  		const timeout = setTimeout(() => controller.abort(), 15_000);
  		void modelRuntime
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index a07b0b495e223a9885abed8765ade967f96af280..61ec6301cc137c39c96cfbe32f02e7d1bfbaed51 100644
+index 3daf4cbebffa33237b8b00da6548a285c3ab385c..1882eeb392468eab5be326b3411766f7648fdd96 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -54,6 +54,7 @@ import { revokePluginRoles } from "../../features/subagent/plugin-role-authority
@@ -3406,7 +3406,7 @@ index a07b0b495e223a9885abed8765ade967f96af280..61ec6301cc137c39c96cfbe32f02e7d1
  		return () => {
  			detachJsonl();
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-index cad34d289939969479ad466eac477d32c08b2d1c..c977bdd7c1109b3fb46eac77b1bd6d01900430eb 100644
+index b37e0ff7a6caffcd0841800e99c395620840c939..403a89f8f3f510809b2a8ac9112daadeb5f8a531 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
 @@ -153,6 +153,7 @@ export type RpcCommand =

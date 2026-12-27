@@ -51,6 +51,7 @@ try {
   const resize = width => app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 760), width);
   await home.waitFor();
   await resize(1180);
+  await home.locator('[draggable=true]').first().waitFor();
   assert.equal(await home.locator('[draggable=true]').count(), 3);
   assert.doesNotMatch(await page.locator('.new-session').innerText(), /账户设置|独立工作区/);
   await page.locator('.composer-workspace button[aria-haspopup="menu"]').filter({ hasText: '当前工作区' }).waitFor();
@@ -74,6 +75,8 @@ try {
   const favorite = page.getByRole('button', { name: '收藏 /skill:fixture-review', exact: true });
   await favorite.click();
   await favorite.and(page.locator('[aria-pressed=true]')).waitFor();
+  // The star updates optimistically; quick actions remain busy until the save settles.
+  await home.locator('button[title="/skill:fixture-review"]:enabled').waitFor({ state: 'attached' });
   await input.press('Tab');
   await page.waitForFunction(() => document.querySelector('main .composer-input').value === '/skill:fixture-review 检查 ');
   await input.press('ControlOrMeta+a');
@@ -81,6 +84,7 @@ try {
   await favorite.and(page.locator('[aria-pressed=true]')).waitFor();
   await favorite.click();
   await favorite.and(page.locator('[aria-pressed=false]')).waitFor();
+  await more.and(page.locator(':enabled')).waitFor({ state: 'attached' });
   await input.press('Escape');
   await input.press('ControlOrMeta+a');
   await input.press('Backspace');

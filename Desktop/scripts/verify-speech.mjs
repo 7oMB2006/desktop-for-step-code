@@ -657,7 +657,7 @@ try {
 
   console.log('Speech acceptance: independent settings and layouts');
   await configure();
-  const settings = page.locator('.speech-settings');
+  const settings = page.locator('section[aria-labelledby="speech-settings-title"]');
   assert.match(await settings.innerText(), /Step Plan.*国内/);
   await settings.getByLabel('识别服务', { exact: true }).selectOption('custom');
   await settings.getByLabel('完整转写接口地址', { exact: true }).fill(`${base}/v1/audio/transcriptions`);

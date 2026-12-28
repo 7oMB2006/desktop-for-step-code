@@ -570,6 +570,9 @@ verification: try {
     await waitFor(() => failure || childSteps.get('parent') >= 6, 'parallel preview results');
     if (failure) throw failure;
     await page.getByText('Verified preview parent.', { exact: true }).first().waitFor();
+    // The final message can render before agent_end releases the background child's tab.
+    await waitFor(() => page.evaluate(async () => (await window.desktop.browserList()).tabs.every(tab => !tab.testing)),
+      'parallel child preview release');
     const tabs = (await page.evaluate(() => window.desktop.browserList())).tabs;
     assert.equal(tabs.filter(tab => tab.url.startsWith(origin)).length, 3);
     assert.ok(tabs.every(tab => !tab.testing));

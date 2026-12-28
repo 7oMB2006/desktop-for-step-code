@@ -32,6 +32,22 @@ test('one desktop entry is shown per installed plugin and unavailable packages d
   assert.deepEqual(entries.map(entry => entry.id), ['bridge']);
 });
 
+test('window shortcuts use recorded entries without pinning sidebar-only or unsupported floating surfaces', () => {
+  const item = plugin('sample');
+  item.package!.frontends = [
+    { id: 'work', title: 'Work', entry: 'frontend/a.html', surfaces: ['sidebar', 'window'] },
+    { id: 'side', title: 'Side', entry: 'frontend/b.html', surfaces: ['sidebar'] },
+    { id: 'float', title: 'Float', entry: 'frontend/c.html', surfaces: ['floating'],
+      floating: { width: 200, height: 200, movable: true, shaped: false, alwaysOnTop: false } },
+  ];
+  assert.deepEqual(getPluginDesktopEntries(catalog([item]), 'win32').map(x => x.frontend), [
+    undefined, { entry: 'work', surface: 'window' }, { entry: 'float', surface: 'floating' },
+  ]);
+  assert.equal(getPluginDesktopEntries(catalog([item]), 'darwin').length, 2);
+  item.package!.provenance = 'conflict';
+  assert.deepEqual(getPluginDesktopEntries(catalog([item]), 'win32'), []);
+});
+
 test('a changing opaque package reference does not change shortcut identity', () => {
   const first = plugin('bridge');
   const second = { ...first, package: { ...first.package!, ref: 'new-opaque-reference' } };

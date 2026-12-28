@@ -881,7 +881,7 @@ function App() {
       const request = ++generation;
       void bridge.pluginDesktopCatalog().then(catalog => {
         if (!alive || request !== generation) return;
-        const entries = getPluginDesktopEntries(catalog);
+        const entries = getPluginDesktopEntries(catalog, bridge.pluginFrontend ? bridge.platform : undefined);
         setPluginEntries(entries);
         setRailPlugins(bridge.pluginSidebarList && bridge.pluginFrontend ? rightRailPluginEntries(catalog, !!bridge.pluginWebuiOpen) : []);
         setDesktopMainId(id => entries.some(entry => entry.id === id && entry.desktop.surface === 'main-view') ? id : undefined);
@@ -2477,6 +2477,11 @@ function App() {
     if (!bridge) return;
     pluginOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     openedPluginId.current = entry.id;
+    if (entry.frontend && bridge.pluginFrontend) {
+      const target = entry.frontend;
+      void run(() => bridge.pluginFrontend!({ action: 'open', ref: entry.plugin.package!.ref, ...target }));
+      return;
+    }
     if (entry.desktop.surface === 'window') {
       void run(() => bridge.pluginWindowOpen({ ref: entry.plugin.package!.ref }));
       return;

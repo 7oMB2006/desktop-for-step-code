@@ -100,7 +100,7 @@ test('copy text excludes reasoning, tool arguments and images; tool subjects are
   assert.equal(toolSubject({ type: 'toolCall', arguments: null }), '');
 });
 
-test('trusted historical notification bodies share safe render and copy text while retaining wrappers', () => {
+test('trusted historical notification bodies retain safe history and render only as disclosures', () => {
   // Bypassing the display projection leaks content; filtering the whole wrapper loses its header/footer.
   const header = '<agent-notification agentId="lane-a" alias="general" event="background_done" status="completed">';
   const footer = '</agent-notification>';
@@ -126,8 +126,9 @@ test('trusted historical notification bodies share safe render and copy text whi
       const presented = responsePresentation(indexed([message]));
       assert.deepEqual(messageBlocks(message), [{ type: 'text', text: want }]);
       assert.equal(messageText(message), want);
-      assert.equal(presented.text, want, 'response copy uses the same safe text as render');
-      assert.equal(presented.content[0].type === 'text' && presented.content[0].block.text, want);
+      assert.equal(presented.text, '', 'notification payloads do not enter parent response copy');
+      assert.equal(presented.content[0].type === 'agent-notification' && presented.content[0].report,
+        want.startsWith('<agent-notification ') ? want.slice(want.indexOf('>') + 1, -footer.length) : want);
       assert.deepEqual(message, original, 'source history, structured detail and lifecycle must remain unchanged');
     }
   }

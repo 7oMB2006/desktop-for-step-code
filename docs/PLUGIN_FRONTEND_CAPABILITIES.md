@@ -13,6 +13,8 @@ MCP grants and independent API settings do not carry over to frontend grants.
 | `agent.message`, `agent.task` | Explicitly submit bounded data to the bound conversation | Reading transcripts, invoking tools directly |
 | `agent.files`, `agent.context` | Explicit host-mediated selection | Arbitrary filesystem paths or prior messages |
 | `agent.frontend` | Authorize opening and updating the bound frontend | Dispatch to a different conversation |
+| `agent.activity` | Observe new activity in one local conversation after confirmation | History, text, paths or tool arguments |
+| `frontend.open` | Request another declared window of the same installation | URLs, sidebar, cross-plugin targets or automatic launch |
 
 The security principal is the installed package and exact fingerprint, the
 host-created page instance and top-level origin, the current account revision,
@@ -21,6 +23,22 @@ permission to ask. The trusted host owns approval and revocation. Closing or
 navigating the page, replacing the package or transport, and switching
 conversations destroys the old page authority. A live page is not proof of a
 user gesture. Agent writes always require separate confirmation.
+
+## Window and activity candidate (2.0.0-preview.6)
+
+Declare each permission separately in the calling entry's `host.permissions`.
+From a user gesture, call `dfscHost.invoke(id, 'frontend.open', {entry: 'companion', surface: 'floating'})`.
+The host confirms each request, verifies the installation and opens or finds the target.
+Use `window` for an ordinary window. Floating windows require Windows.
+The titlebar can also launch installed package windows directly without granting page permissions.
+
+Register `dfscHost.subscribe(listener)` before `dfscHost.invoke(id, 'agent.activity', {})`.
+After approval the result is `{ok:true,value:{subscribed:true}}`. Filter for the same
+`id` and `status:'activity'`; `state` is `idle`, `thinking`, `working`, `waiting`,
+`success` or `error`. No initial history is sent. Use `dfscHost.cancel(id)` to stop;
+removing a listener alone does not cancel the subscription. Only one subscription
+per page is allowed. Switching conversations, revocation or page teardown ends access.
+No model account or microphone permission is required.
 
 ## Model Services candidate (not released)
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Message } from '../src/contracts';
-import { backgroundSubagentStates, findSubagentTask, subagentTasks } from '../src/conversation-presentation';
+import { backgroundSubagentStates, findSubagentTask, responsePresentation, subagentTasks } from '../src/conversation-presentation';
 import { applyMessageEvent } from '../src/message-events';
 
 const call = (id: string) => ({
@@ -14,6 +14,17 @@ const dispatch = (id: string, agentId: string): Message => ({
 const notice = (agentId: string, event = 'background_done', status = 'completed'): Message => ({
   role: 'custom', customType: 'agent-notification', content: 'Background notification',
   details: { agentId, event, status },
+});
+
+test('custom agent reports are redacted disclosures, never copied as parent prose', () => {
+  const message = { ...notice('lane'), display: true,
+    content: '<agent-notification lane="lane">Output:\nreport\npassword=private\n</agent-notification>' };
+  const text = '<agent-notification>literal example</agent-notification>';
+  const result = responsePresentation([{ message, index: 1 }, { message: { role: 'assistant', content: text }, index: 2 }]);
+  assert.equal(result.text, text);
+  assert.equal(result.lastTextIndex, 1);
+  assert.deepEqual(result.content[0], { type: 'agent-notification', index: 1, key: '1:notification', report: 'Output:\nreport\n[redacted]' });
+  assert.match(message.content, /private/);
 });
 
 test('background lifecycle updates the original task across turns and restored history without mutation', () => {

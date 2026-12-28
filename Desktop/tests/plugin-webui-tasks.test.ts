@@ -59,8 +59,10 @@ test('managed tasks are owned, generation-bound and preserve the configured port
     assert.equal(first.port, port);
     assert.throws(() => service.assertUnused(target.id), /webui-in-use/);
     assert.throws(() => service.assertTask(first.taskId, { ...target, fingerprint: 'b'.repeat(64) }), /stale/);
-    await service.control(target, { ref: 'ref', action: 'restart', port }, first.taskId);
+    const icon = { kind: 'png' as const, dataUrl: 'data:image/png;base64,AA==' };
+    await service.control({ ...target, icon }, { ref: 'ref', action: 'restart', port }, first.taskId);
     const [second] = service.managedTasks();
+    assert.deepEqual(second.icon, icon);
     assert.notEqual(second.taskId, first.taskId);
     assert.throws(() => service.taskIdentity(first.taskId), /stale/);
     await assert.rejects(service.control(target, { ref: 'ref', action: 'stop' }, first.taskId), /stale/);

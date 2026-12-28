@@ -16,7 +16,9 @@ if (process.isMainFrame && process.argv.includes('--dfsc-frontend-host-v1')) {
     requestPermission: (permission: FrontendPermission, model = '') =>
       ipcRenderer.invoke('dfsc-frontend-host-v1', 'permission', { permission, model }),
     invoke: (id: string, permission: FrontendPermission, input: unknown) =>
-      ipcRenderer.invoke('dfsc-frontend-host-v1', 'invoke', { version: 1, id, permission, input }),
+      permission === 'frontend.open' && !navigator.userActivation.isActive
+        ? Promise.resolve({ ok: false, error: 'DENIED' })
+        : ipcRenderer.invoke('dfsc-frontend-host-v1', 'invoke', { version: 1, id, permission, input }),
     cancel: (id: string) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'cancel', id),
     subscribe: (listener: (event: FrontendEvent) => void) => {
       if (typeof listener !== 'function' || listeners.size >= 8) return () => {};

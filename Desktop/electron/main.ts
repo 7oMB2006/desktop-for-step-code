@@ -189,6 +189,7 @@ import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
 import { sshBrowserKey } from '../src/ssh-workspace';
 import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
 import { FrontendFailure, PluginFrontendBroker, type FrontendBinding } from './plugin-frontend-broker';
+import { pluginActivity } from './plugin-activity';
 import { PluginFrontendIpc, type FrontendAttachment } from './plugin-frontend-ipc';
 import { frontendAccountOperation } from './plugin-frontend-account';
 import { frontendFields, frontendRecord, frontendResult, PluginFrontendAgent } from './plugin-frontend-agent';
@@ -1449,6 +1450,10 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   }
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
   if (queueWorker) frontendAgent.event(queueWorker, event);
+  if (queueWorker && queueWorker === runtimes.active && !sessionDraft && !queueWorker.remoteAttached) {
+    const state = pluginActivity(queueWorker, event);
+    if (state) frontendBroker.activity(state);
+  }
   notifications.handle(event);
   if (event.desktopHookRunId) {
     const { desktopHookRunId: _runId, ...publicEvent } = event;
@@ -1938,6 +1943,41 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       },
     };
   }
+  if (request.permission === 'agent.activity') {
+    if (!frontendRecord(request.input) || Object.keys(request.input).length) throw new FrontendFailure('INVALID_REQUEST');
+    return {
+      description: preferences.language === 'zh'
+        ? '共享当前本地会话的运行状态，直到取消、切换会话或关闭页面。不包含正文、参数和路径。'
+        : 'Share activity until cancelled, switched or closed. No conversation text, arguments or paths.',
+      invoke: async () => ({ subscribed: true }),
+    };
+  }
+  if (request.permission === 'frontend.open') {
+    const input = request.input, ref = binding.ref;
+    if (!frontendRecord(input) || Object.keys(input).length !== 2 || typeof input.entry !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,64}$/u.test(input.entry) || `static:${input.entry}` === binding.entry
+      || input.surface !== 'window' && input.surface !== 'floating') throw new FrontendFailure('INVALID_REQUEST');
+    const { entry, surface } = input;
+    const fronts = pluginFrontends, parent = window;
+    if (!ref || !fronts) throw new FrontendFailure('UNAVAILABLE');
+    const revision = fronts.revision;
+    return {
+      description: preferences.language === 'zh' ? `打开此插件的${surface === 'floating' ? '浮窗' : '窗口'}：${entry}`
+        : `Open this plugin's ${surface}: ${entry}`,
+      invoke: async signal => {
+        const current = () => !signal.aborted && binding.current() && !settingsMutation && !updateInstalling
+          && !capabilityGate.active && !parent.isDestroyed() && fronts.revision === revision;
+        if (!current()) throw new FrontendFailure('STALE_CONTEXT');
+        const target = await capabilityService.frontendTarget(ref, entry);
+        if (!current() || target.instance !== binding.instance || target.fingerprint !== binding.fingerprint
+          || target.pluginId !== binding.pluginId) throw new FrontendFailure('STALE_CONTEXT');
+        if (!target.entry.surfaces.includes(surface)) throw new FrontendFailure('UNDECLARED');
+        await fronts.open(target, surface, parent, current, undefined,
+          frontendAttachment(ref, target, `static:${entry}`, `${target.plugin} · ${target.entry.title}`, target.entry.host));
+        return { opened: true };
+      },
+    };
+  }
   if (request.permission === 'agent.frontend') {
     const result = frontendResult(request.input);
     const respond = frontendBroker.response(binding.viewId, result.job, result.artifact);
@@ -2038,6 +2078,8 @@ function frontendAttachment(ref: string, target: { pluginId: string; instance: s
   return (id, contents, address) => {
     if (!current()) throw new Error('capability:stale');
     const binding: FrontendBinding = { pluginId: target.pluginId, instance: target.instance, fingerprint: target.fingerprint,
+      activityCurrent: () => current() && !!worker && !!rpc && !!sessionId && !!cwd && !sessionDraft
+        && !worker.remoteAttached && !worker.mutating && worker.cwd === cwd,
       backgroundSource: target.backgroundSource, ref, viewId: id, entry, label, declaration, current, emit: () => {},
       textChoices: () => textChoices(appliedAuthData),
       workspace: cwd ? pathKey(cwd) : undefined,

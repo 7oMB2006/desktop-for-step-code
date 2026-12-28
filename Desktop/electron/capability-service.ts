@@ -500,6 +500,7 @@ export class CapabilityService {
           : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
         const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          icon: plugin.icon, desktopIcon: plugin.package?.desktop?.icon,
           storage: webui.storage,
           background: webui.host?.permissions.includes(backgroundPermission),
           settings: identity && protocol ? { protocol,

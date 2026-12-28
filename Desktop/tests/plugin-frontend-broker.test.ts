@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { PluginFrontendBroker, type FrontendBinding } from '../electron/plugin-frontend-broker';
+import { pluginActivity } from '../electron/plugin-activity';
 import { parseFrontendCapabilities, type FrontendEvent, type FrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
 function defer<T>() {
@@ -13,6 +14,51 @@ const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 const request = (permission: FrontendPermission, id = randomUUID(), input: unknown = {}) =>
   ({ version: 1, permission, id, input });
 const permissions = ['account.voices', 'model.tts', 'agent.message', 'agent.frontend'] as const;
+
+test('activity is local, prompt-bound, deduplicated and cancellable without account access', async () => {
+  let prompts = 0, current = false;
+  const broker = new PluginFrontendBroker(async () => { prompts++; return true; },
+    () => ({ description: 'activity', invoke: async () => ({ subscribed: true }) }));
+  const events: FrontendEvent[] = [], id = randomUUID();
+  broker.bind(id, { viewId: id, pluginId: 'example', instance: 'one', fingerprint: 'a', entry: 'static:pet', label: 'pet',
+    declaration: { version: 1, permissions: ['agent.activity'] }, current: () => true,
+    activityCurrent: () => current, emit: event => events.push(event) });
+  assert.deepEqual(await broker.invoke(id, request('agent.activity')), { ok: false, error: 'UNAVAILABLE' });
+  current = true;
+  const first = request('agent.activity');
+  assert.equal((await broker.invoke(id, first)).ok, true);
+  assert.deepEqual(await broker.invoke(id, request('agent.activity')), { ok: false, error: 'BUSY' });
+  broker.activity('waiting'); broker.activity('waiting');
+  assert.deepEqual(broker.cancel(id, first.id), { ok: true, value: true });
+  broker.activity('success');
+  assert.equal((await broker.invoke(id, request('agent.activity'))).ok, true);
+  assert.equal(prompts, 2);
+  current = false;
+  broker.activity('working');
+  assert.equal(broker.lookup(id), undefined);
+  assert.deepEqual(events.filter(e => e.status === 'activity'), [{ id: first.id, status: 'activity', state: 'waiting' }]);
+});
+
+test('parallel tools and approvals settle only on the bound completion event', () => {
+  const worker = { runActive: true, pendingUI: new Map(), state: { sessionId: 'local' } } as Parameters<typeof pluginActivity>[0];
+  const event = (type: string, toolCallId?: string) => pluginActivity(worker, { type, toolCallId });
+  assert.equal(event('agent_start'), 'thinking');
+  assert.equal(event('tool_execution_start', 'one'), 'working');
+  assert.equal(event('tool_execution_start', 'two'), 'working');
+  assert.equal(event('tool_execution_end', 'one'), 'working');
+  worker.pendingUI.set('approval', {} as never);
+  assert.equal(event('extension_ui_request'), 'waiting');
+  worker.pendingUI.clear();
+  assert.equal(event('tool_execution_end', 'two'), 'thinking');
+  worker.runActive = false;
+  assert.equal(pluginActivity(worker, { type: 'desktop_task_completed', sessionId: 'other' }), undefined);
+  assert.equal(pluginActivity(worker, { type: 'desktop_task_completed', sessionId: 'local' }), 'success');
+  assert.equal(event('agent_end'), undefined);
+  worker.failed = true;
+  assert.equal(event('agent_end'), 'error');
+  worker.interrupted = true;
+  assert.equal(event('agent_end'), 'idle');
+});
 
 function view(broker: PluginFrontendBroker, entry = 'package', instance = 'original', account = 'account-a', pluginId = 'real-plugin') {
   const events: FrontendEvent[] = [], id = randomUUID();

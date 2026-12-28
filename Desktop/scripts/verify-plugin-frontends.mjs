@@ -20,10 +20,11 @@ const marketName = 'frontend-fixture-market';
 const withUpdate = process.argv.includes('--with-update');
 const withTextWorkbench = process.argv.includes('--text-workbench');
 const withFloating = process.argv.includes('--floating');
+const withActivity = new URL(import.meta.url).searchParams.has('activity');
 const withRightRail = process.argv.includes('--right-rail');
 const withRightRailUpdate = process.argv.includes('--right-rail-update');
 const windows = process.platform === 'win32';
-assert.ok([withUpdate, withTextWorkbench, withFloating, withRightRail, withRightRailUpdate].filter(Boolean).length <= 1,
+assert.ok([withUpdate, withTextWorkbench, withFloating, withActivity, withRightRail, withRightRailUpdate].filter(Boolean).length <= 1,
   'Run --with-update, --text-workbench, --floating, --right-rail, and --right-rail-update separately.');
 assert.ok(!withFloating || windows, '--floating requires an interactive Windows desktop.');
 const checkFloating = windows && (withFloating || withUpdate);
@@ -42,7 +43,7 @@ const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? join(desktopRoot,
   withRightRail ? 'output/playwright/right-rail-customization'
     : withRightRailUpdate ? 'output/playwright/right-rail-update'
     : withTextWorkbench ? 'output/playwright/text-workbench-frontend'
-    : withFloating ? 'output/playwright/plugin-frontends-floating' : 'output/playwright/plugin-frontends'));
+    : withFloating ? 'output/playwright/plugin-frontends-floating' : withActivity ? 'output/playwright/plugin-activity' : 'output/playwright/plugin-frontends'));
 const manifest = {
   id, name, version: '1.0.0', description: 'Frontend-only test plugin. No MCP or network service.',
   skills: [], agents: [], commands: [], mcpServers: {},
@@ -52,7 +53,9 @@ const notes = { id: 'notes', title: 'Task notes', entry: 'frontend/notes.html', 
 const fixture = {
   schemaVersion: 1,
   frontends: [
-    { id: 'tasks', title: 'Task workbench', entry: 'frontend/a.html', surfaces: ['sidebar', 'window'] },
+    { id: 'tasks', title: 'Task workbench', entry: 'frontend/a.html', surfaces: ['sidebar', 'window'],
+      ...(withActivity && { host: { version: 1, permissions: ['agent.activity', 'frontend.open'] } }) },
+    ...(withActivity ? [{ id: 'details', title: 'Details', entry: 'frontend/b.html', surfaces: ['window'] }] : []),
     { id: 'progress', title: 'Task progress', entry: 'frontend/b.html', surfaces: ['floating'],
       floating: { width: 180, height: 128, movable: true, alwaysOnTop: true, shaped: true } },
     ...(withRightRailUpdate ? [notes] : []),
@@ -719,6 +722,46 @@ async function verifyRightRailUpdate() {
   };
 }
 
+async function verifyActivity() {
+  ref = await install({ location: market, marketplace: marketName, pluginId: id, pluginName: name });
+  await selectSession(sessionIds[0]);
+  await desktop.evaluate(({ dialog }) => {
+    globalThis.fixturePrompts = [];
+    dialog.showMessageBox = async (_parent, options) => {
+      if (options.title !== 'Plugin frontend permission') return { response: 0 };
+      globalThis.fixturePrompts.push(options.message.split(' · ').at(-1));
+      return { response: 1 };
+    };
+  });
+  const shortcut = main.locator(`[data-plugin-action="${id}:tasks"]`);
+  await shortcut.click();
+  const guest = observe(await until('titlebar frontend', () => desktop.windows().find(p => isEntry(p, 'a.html'))));
+  await guest.locator('#advance').waitFor();
+  const subscribed = await guest.evaluate(async () => {
+    const id = crypto.randomUUID();
+    const answer = await window.dfscHost.invoke(id, 'agent.activity', {});
+    const cancelled = await window.dfscHost.cancel(id);
+    return { answer, cancelled };
+  });
+  assert.deepEqual(subscribed, { answer: { ok: true, value: { subscribed: true } }, cancelled: { ok: true, value: true } });
+  for (let i = 0; i < 2; i++) {
+    await guest.evaluate(() => {
+      window.openResult = undefined;
+      document.querySelector('#advance').addEventListener('click', () => {
+        window.openResult = window.dfscHost.invoke(crypto.randomUUID(), 'frontend.open', { entry: 'details', surface: 'window' });
+      }, { once: true });
+    });
+    await guest.locator('#advance').click();
+    assert.deepEqual(await guest.evaluate(() => window.openResult), { ok: true, value: { opened: true } });
+  }
+  assert.deepEqual((await list()).map(run => run.entry).sort(), ['details', 'tasks']);
+  assert.deepEqual(await desktop.evaluate(() => globalThis.fixturePrompts), ['agent.activity', 'frontend.open', 'frontend.open']);
+  await selectSession(sessionIds[1]);
+  await until('subscription page retired on session change', () => guest.isClosed());
+  await control({ action: 'close-all' });
+  console.log('Verified installed package shortcuts, activity consent/cancel, sibling window reuse and session invalidation.');
+}
+
 async function verifyFixture() {
   ref = await install({ location: withUpdate ? pathToFileURL(market).href : market,
     marketplace: marketName, pluginId: id, pluginName: name });
@@ -826,7 +869,9 @@ try {
   await prepareProfile();
   if (!withTextWorkbench && !withRightRail) await prepareFixture();
   await boot();
-  if (withTextWorkbench) {
+  if (withActivity) {
+    await verifyActivity();
+  } else if (withTextWorkbench) {
     await selectSession(sessionIds[0]);
     await verifyWorkbench();
   } else if (withRightRail) {

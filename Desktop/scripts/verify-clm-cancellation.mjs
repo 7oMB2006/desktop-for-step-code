@@ -54,10 +54,12 @@ const profile = await mkdtemp(join(tmpdir(), 'desktop-clm-cancel-ui-'));
 const workspace = join(profile, 'workspace'), root = join(profile, 'step-runtime');
 await mkdir(workspace); await mkdir(join(root, 'sessions'), { recursive: true });
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark', workspaces: [workspace] }));
-await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[compaction]\ncontextProjection = "clm-v1"\nreserveTokens = 8192\nkeepRecentTokens = 20000\n[compaction.autoClm]\nsoftThresholdRatio = 0.6\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+// Keep recovery pressure near the previous 51,712-token trigger while leaving
+// space for desktop tool schemas. CLM skips requests at the hard window limit.
+await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[compaction]\ncontextProjection = "clm-v1"\ntriggerRatio = 0.65\nreserveTokens = 8192\nkeepRecentTokens = 20000\n[compaction.autoClm]\nsoftThresholdRatio = 0.6\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
   api: 'openai-completions', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'isolated-test',
-  models: [{ id: 'fixture', name: 'CLM fixture', contextWindow: 64000, maxTokens: 8192 }],
+  models: [{ id: 'fixture', name: 'CLM fixture', contextWindow: 80000, maxTokens: 8192 }],
 } } }));
 const sessionId = randomUUID(), timestamp = new Date().toISOString();
 const entries = [{ type: 'session', version: 3, id: sessionId, cwd: workspace, timestamp }];

@@ -4,7 +4,7 @@ export const FRONTEND_PERMISSIONS: readonly [
   'model.text', 'model.asr', 'model.tts', 'model.image',
   'model.audio', 'model.music', 'model.transcription', 'model.realtime', 'model.audiochat',
   'agent.message', 'agent.task', 'agent.files', 'agent.context', 'agent.frontend',
-  'appearance.background.apply',
+  'agent.activity', 'frontend.open', 'appearance.background.apply',
 ];
 export type FrontendPermission = typeof FRONTEND_PERMISSIONS[number];
 export type StorageScope = 'plugin' | 'workspace' | 'account';
@@ -26,6 +26,8 @@ export type FrontendInstruction = {
   id: string; status: 'open' | 'update' | 'request';
   fields: Record<string, string | number | boolean>;
 };
+export type ActivityState = 'idle' | 'thinking' | 'working' | 'waiting' | 'success' | 'error';
 export type FrontendEvent = FrontendProgressEvent | FrontendInstruction
+  | { id: string; status: 'activity'; state: ActivityState }
   | { id: string; status: 'storage-changed'; scope: StorageScope; revision: string }
   | { id: string; status: 'bindings-changed' | 'permissions-changed' };

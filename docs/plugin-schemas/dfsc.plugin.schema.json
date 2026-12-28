@@ -104,12 +104,12 @@
           "items": { "enum": ["plugin", "workspace", "account"] }
         },
         "permissions": {
-          "type": "array", "maxItems": 18, "uniqueItems": true,
+          "type": "array", "maxItems": 20, "uniqueItems": true,
           "items": { "enum": [
             "account.voices", "account.models", "account.usage",
             "model.text", "model.asr", "model.tts", "model.image",
             "model.audio", "model.music", "model.transcription", "model.realtime", "model.audiochat",
-            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend", "appearance.background.apply"
+            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend", "agent.activity", "frontend.open", "appearance.background.apply"
           ] }
         }
       }

@@ -37,6 +37,7 @@ const sharedAcceptanceGroups = {
     'verify-plugin-shell.mjs',
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
+    'verify-plugin-activity.mjs',
     'verify-external-connectors.mjs',
     'verify-provider-review.mjs',
     // Both source and package rounds exercise their own built browser assets.

@@ -11,6 +11,8 @@ import { capabilityFailureCode } from './capability-failure.mjs';
 import type { BackgroundSource } from './plugin-background';
 
 type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
+  icon?: import('../src/capabilities').CapabilityPluginIcon;
+  desktopIcon?: import('../src/capabilities').PluginDesktop['icon'];
   background?: boolean;
   storage?: 'directories-v1';
   settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
@@ -69,7 +71,8 @@ export class PluginWebuiServices {
   managedTasks() {
     return [...this.active.values()].filter(service =>
       service.child.exitCode === null && service.child.signalCode === null)
-      .map(({ taskId, target, startedAt, port }) => ({ taskId, pluginId: target.id, startedAt, port }));
+      .map(({ taskId, target, startedAt, port }) => ({ taskId, pluginId: target.id, startedAt, port,
+        ...(target.icon && { icon: target.icon }), ...(target.desktopIcon && { desktopIcon: target.desktopIcon }) }));
   }
 
   taskIdentity(taskId: string) {

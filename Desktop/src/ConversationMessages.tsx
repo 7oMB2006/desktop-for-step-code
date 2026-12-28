@@ -470,6 +470,16 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
   </details>;
 }
 
+export function AgentNotification({ report, language, stateKey, index }: {
+  report: string; language: string; stateKey?: string; index: number;
+}) {
+  return <div className="process-tool" data-message-index={index}>
+    <ToolDetails className="tool-output" stateKey={stateKey} label={language === 'zh' ? '子代理通知' : 'Subagent notification'}>
+      <pre>{report}</pre>
+    </ToolDetails>
+  </div>;
+}
+
 function ToolDetails({ className, stateKey, label, defaultExpanded = false, children }: {
   className: string; stateKey?: string; label: string; defaultExpanded?: boolean; children: ReactNode;
 }) {
@@ -726,6 +736,8 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
       ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review'
       ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
+      : item.type === 'agent-notification'
+      ? <AgentNotification key={item.key} index={item.index} report={item.report} language={props.language} stateKey={disclosureKey(item)}/>
       : item.type === 'cron'
       ? <CronMessage key={item.key} notice={item.notice} index={item.index} language={props.language} onLayoutChange={props.onLayoutChange}/>
       : item.type === 'tool'

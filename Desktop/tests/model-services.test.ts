@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, suggestAfterReply } from '../electron/model-services';
-import { mergeRuntimeAuth, runtimeAuth, saveProviderAuth } from '../electron/custom-providers';
+import { createHmac } from 'node:crypto';
+import { memoryCredentialMatches, memoryLearningRoute, memoryModels, modelServicesSettings, predictionScope, purposeRoute, resolveTextResource, saveModelServices, sharedStepAccount, suggestAfterReply } from '../electron/model-services';
+import { deleteProviderAuth, mergeRuntimeAuth, runtimeAuth, saveProviderAuth } from '../electron/custom-providers';
 import { pluginHostAccount, withPluginHostAccount } from '../electron/plugin-host-account';
 import { MODEL_SERVICES_FIELD, defaultModelPolicy, type LegacyModelPolicy } from '../src/model-services';
 import { invokeText, textBindingChanges, textChoices, serviceBinding } from '../electron/plugin-text-resources';
@@ -19,6 +20,74 @@ const provider = {
 const login = { step: { type: 'oauth', access: 'fixture', profile: 'step_plan', uid: 'test', expires: Date.now() + 180000 } };
 const exchange = { user: 'Review this patch', assistant: 'The patch is ready for a test.' };
 const signal = new AbortController().signal;
+test('memory verifies the final SDK credential, even at the same URL with the same model', () => {
+  const auth = saveProviderAuth(withPluginHostAccount(login), provider, 'key-one');
+  const [step, chat] = memoryModels(auth);
+  const proof = (key: string) => createHmac('sha256', key).update('dfsc-memory-v1:turn').digest('hex');
+  assert.ok(memoryCredentialMatches(auth, step, 'turn', proof('fixture')));
+  assert.ok(memoryCredentialMatches(auth, chat, 'turn', proof('key-one')));
+  assert.equal(memoryCredentialMatches(auth, chat, 'turn', proof('key-two')), false);
+  assert.equal(memoryCredentialMatches(auth, chat, 'next-turn', proof('key-one')), false);
+  assert.equal(memoryCredentialMatches(auth, chat, 'turn', undefined), false);
+  const keyless = saveProviderAuth(auth, { ...provider, keyless: true });
+  assert.equal(memoryCredentialMatches(keyless, chat, 'turn', proof('key-one')), false);
+  assert.ok(memoryCredentialMatches(keyless, chat, 'turn', proof(`desktop-no-auth-${chat.provider}`)));
+});
+test('project memory cannot follow a replaced key before the routing editor has ever saved', () => {
+  const initial = saveProviderAuth(withPluginHostAccount(login), provider, 'first-key');
+  const settings = modelServicesSettings(initial);
+  const [official, custom] = settings.resources;
+  assert.equal(settings.revision, 0);
+  assert.deepEqual(settings.policy.share, [official.source]);
+  assert.equal(resolveTextResource(initial, custom.ref, 128)?.key, 'first-key');
+  const renamed = saveProviderAuth(initial, { ...provider, name: 'New label' });
+  assert.equal(resolveTextResource(renamed, custom.ref, 128)?.key, 'first-key');
+  for (const auth of [saveProviderAuth(initial, provider, 'second-key'),
+    saveProviderAuth(initial, { ...provider, keyless: true }),
+    saveProviderAuth(saveProviderAuth(initial, { ...provider, keyless: true }), provider),
+    saveProviderAuth(deleteProviderAuth(initial, provider.id), provider, 'first-key')]) {
+    assert.equal(resolveTextResource(auth, custom.ref, 128), undefined);
+    assert.equal(modelServicesSettings(auth).revision, 0);
+    assert.deepEqual(modelServicesSettings(auth).policy, settings.policy);
+  }
+});
+
+test('memory binds the complete chat operation and never offers an interactive-only plan for extraction', () => {
+  for (const [api, suffix] of [['openai-completions', '/chat/completions'], ['openai-responses', '/responses'],
+    ['anthropic-messages', '/messages']]) {
+    const auth = saveProviderAuth({}, { ...provider, api, baseUrl: 'https://example.test/acme/v1' }, 'key');
+    const [service] = memoryModels(auth);
+    assert.equal(service.destination, `https://example.test/acme/v1${suffix}`);
+    assert.equal(service.learningDestination, service.destination);
+    assert.equal(memoryLearningRoute(auth, service.ref)?.api, api);
+    const full = saveProviderAuth({}, { ...provider, api, baseUrl: service.destination }, 'key');
+    const [resource] = memoryModels(full);
+    assert.equal(resource.learningDestination, service.destination);
+    assert.equal(memoryLearningRoute(full, resource.ref)?.endpoint, 'https://example.test/acme/v1');
+    const other = saveProviderAuth(auth, { ...provider, api, baseUrl: 'https://example.test/other/v1' }, 'key');
+    assert.notEqual(memoryModels(other)[0].destination, service.destination);
+    assert.equal(memoryLearningRoute(other, service.ref), undefined);
+  }
+  const plan = saveProviderAuth({}, { ...provider, presetId: 'bailian-token-plan-cn',
+    baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' }, 'sk-sp-fixture');
+  const [chat] = memoryModels(plan);
+  assert.ok(chat.destination.endsWith('/compatible-mode/v1/chat/completions'));
+  assert.equal(chat.learningDestination, undefined);
+  assert.equal(memoryLearningRoute(plan, chat.ref), undefined);
+  for (const [api, path] of [['openai-responses', '/compatible-mode/v1'], ['anthropic-messages', '/compatible-mode/v1'],
+    ['openai-completions', '/compatible-mode/v1/chat/completions'], ['openai-completions', './compatible-mode/v1'],
+    ['openai-completions', '/compatible-mode//v1']]) {
+    const auth = saveProviderAuth({}, { ...provider, api,
+      baseUrl: `https://token-plan.cn-beijing.maas.aliyuncs.com${path}` }, 'sk-sp-fixture');
+    const [manual] = memoryModels(auth);
+    assert.equal(manual.learningDestination, undefined, `${api} ${path}`);
+    assert.equal(memoryLearningRoute(auth, manual.ref), undefined);
+  }
+  const usage = saveProviderAuth({}, { ...provider, presetId: 'bailian-api-cn',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' }, 'sk-fixture');
+  assert.ok(memoryLearningRoute(usage, memoryModels(usage)[0].ref));
+});
+
 test('official routing uses the chat catalog, keeps exact selections across restart and isolates accounts', async () => {
   const auth = withPluginHostAccount(login);
   const catalog = [

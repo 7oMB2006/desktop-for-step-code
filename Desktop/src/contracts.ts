@@ -18,6 +18,7 @@ import type { PluginRemovalBridge, PluginUpdateBridge } from './plugin-update';
 import type { PluginReloadBridge } from './plugin-reload';
 import type { HooksBridge } from './hooks-contract';
 import type { HookRuntimeBridge } from './hook-runtime-contract';
+import type { ProjectMemoryBridge } from './project-memory';
 export interface Snapshot { windowPresentation?: WindowPresentation; windowPresentationRevision?: number }
 export interface Message { desktopWorkflow?: WorkflowState; desktopToolPending?: boolean }
 export interface Message { desktopImported?: boolean }
@@ -168,7 +169,7 @@ export interface DesktopBridge {
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
   testNetwork(url: string): Promise<NetworkProbe>;
 }
-export interface DesktopBridge extends HooksBridge, HookRuntimeBridge {}
+export interface DesktopBridge extends HooksBridge, HookRuntimeBridge, ProjectMemoryBridge {}
 export interface ProviderThinkingControl { source: 'upstream' | 'official' | 'catalog' | 'manual'; levels: string[]; mapping?: Record<string, string>; adaptive?: boolean; defaultLevel?: string }
 export interface CatalogMetadata { provider: import('./provider-catalog').CatalogProvider; modelId: string; retrievedAt: string; stale: boolean; thinkingMapping?: Record<string, string> }
 export interface ProviderModel { id: string; name: string; reasoning: boolean; vision: boolean; contextWindow: number; maxTokens: number; thinkingLevels?: string[]; thinkingControl?: ProviderThinkingControl; declaredThinkingLevels?: string[]; declaredThinkingSource?: 'upstream' | 'official' | 'catalog'; declaredInput?: string[]; declaredOutput?: string[]; capabilitySources?: CapabilitySources; officialDocumentation?: { url: string; verifiedAt: string }; catalogMetadata?: CatalogMetadata; metadataSource?: 'upstream' | 'manual' }

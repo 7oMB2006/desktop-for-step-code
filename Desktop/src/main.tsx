@@ -22,7 +22,7 @@ import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { WorkerHubIcon, WorkerNavigationEntry, WorkerWorkbench } from './WorkerWorkbench';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, Blocks, GitPullRequest, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
+import { BarChart3, Blocks, Brain, GitPullRequest, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
 import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNativePanelOverlap } from './native-viewport';
@@ -187,6 +187,7 @@ import { NotificationSettings } from './NotificationSettings';
 import { HooksSettings } from './HooksSettings';
 import { SessionTitleSetting } from './SessionTitleSetting';
 import { GlobalInstructionsSettings, useGlobalInstructionsEditor } from './GlobalInstructionsSettings';
+import { ProjectMemorySettings } from './ProjectMemorySettings';
 import { InterfaceSettings } from './InterfaceSettings';
 import { normalizeInterfaceSettings } from './interface-presets';
 import { applyAppearance } from './appearance';
@@ -2448,7 +2449,9 @@ function App() {
     ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
     ...(workersAvailable ? [['workers', WorkerHubIcon, '天工·百工', 'Workers'] as const] : []),
-    ['instructions', FileText, '全局指令', 'Global instructions'], ['git', GitBranch, 'Git', 'Git'], ['general', SettingsIcon, '通用', 'General'],
+    ['instructions', FileText, '全局指令', 'Global instructions'],
+    ...(!isMini ? [['memory', Brain, '记忆', 'Memory'] as const] : []),
+    ['git', GitBranch, 'Git', 'Git'], ['general', SettingsIcon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Palette, '外观', 'Appearance'],
     ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
     ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
@@ -4879,6 +4882,9 @@ function App() {
             ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName,
               model: data.modelSelection || data.state.modelAvailabilityIssue ? undefined : data.state.model } : undefined}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={sshOpen ? undefined : openBrowserProfile}/>
+        : tab === 'memory' && bridge && !isMini ? <ProjectMemorySettings bridge={bridge} language={data.preferences.language}
+          location={settingsLocation} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
+          key={JSON.stringify([data.runtimeId, data.state?.sessionId, data.draftId, data.statusAccount])} onReady={setRouteReady}/>
         : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} quickCommands={quick.visibility} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
         <ThemeSettings preferences={data.preferences} systemDark={systemDark} language={data.preferences.language} packs={data.themePacks}
           loadScene={bridge?.themeScene} loadPoster={bridge?.themePoster} onChange={patch => void setPreference(patch)}/>

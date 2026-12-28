@@ -244,20 +244,12 @@ export class TaskWorkspaces {
     return gitIn(root);
   }
 
-  private async choiceRepository(project: string) {
+  private async choiceIdentity(project: string) {
     const projectIdentity = await directoryIdentity(project);
     const common = join(project, '.git');
     const commonIdentity = await directoryIdentity(common);
     if (await existingPath(join(common, 'commondir'))) throw new Error('Select a repository with its own local .git directory');
     await this.root(false, project);
-    // Unlike create(), this never initializes the task-worktree controls.
-    const root = await realpath(this.profile);
-    if (await existingPath(join(root, disabledOptions))) await regularFile(join(root, disabledOptions), 0);
-    const localGit = gitIn(root, limit, 10_000);
-    const git: Git = (cwd, ...args) => localGit(cwd, '--no-replace-objects', ...args);
-    await assertLocalConfig(git, root, common);
-    await assertLocalGitData(project, common);
-    await this.verifyCheckoutPath(git, project, common, common);
     const registrations = join(common, 'worktrees');
     const registrationIdentity = await existingPath(registrations) ? await directoryIdentity(registrations) : undefined;
     const verifyProject = async () => {
@@ -266,7 +258,22 @@ export class TaskWorkspaces {
         || registrationIdentity !== undefined && await directoryIdentity(registrations) !== registrationIdentity)
         throw new Error('Project repository changed');
     };
-    return { root, git, common, registrations, registrationIdentity, projectIdentity, commonIdentity, verifyProject };
+    return { common, registrations, registrationIdentity, projectIdentity, commonIdentity, verifyProject };
+  }
+
+  private async choiceRepository(project: string) {
+    const identity = await this.choiceIdentity(project);
+    const { common } = identity;
+    // Unlike create(), this never initializes the task-worktree controls.
+    const root = await realpath(this.profile);
+    if (await existingPath(join(root, disabledOptions))) await regularFile(join(root, disabledOptions), 0);
+    const localGit = gitIn(root, limit, 10_000);
+    const git: Git = (cwd, ...args) => localGit(cwd, '--no-replace-objects', ...args);
+    await assertLocalConfig(git, root, common);
+    await assertLocalGitData(project, common);
+    await this.verifyCheckoutPath(git, project, common, common);
+    await identity.verifyProject();
+    return { root, git, ...identity };
   }
 
   private async verifyCheckoutPath(git: Git, path: string, directory: string, common: string) {
@@ -285,7 +292,7 @@ export class TaskWorkspaces {
       || !same(await realpath(actualCommon), common)) throw new Error('Select the root of a local Git repository');
   }
 
-  private async choiceRegistration(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceRepository']>>,
+  private async choiceRegistration(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceIdentity']>>,
     directory: string, expectedPath?: string) {
     const { common, registrations } = repo;
     if (!repo.registrationIdentity || !same(dirname(directory), registrations)) throw new Error('Invalid worktree registration');
@@ -330,8 +337,7 @@ export class TaskWorkspaces {
     return { ...result, branch };
   }
 
-  async choices(project: string): Promise<TaskWorkspaceChoices> {
-    const repo = await this.choiceRepository(project);
+  private async localHeads(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceRepository']>>) {
     const heads = await repo.git(project, 'for-each-ref', '--sort=refname',
       '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)', 'refs/heads');
     const branches: TaskWorkspaceBaseBranch[] = [];
@@ -344,6 +350,21 @@ export class TaskWorkspaces {
         branchRefs.set(ref, symref || ref);
       }
     }
+    return { branches, branchRefs };
+  }
+
+  // Used only to disambiguate names in local searches. Do not pass a user's
+  // chat text to Git, enumerate other checkouts or authorize an operation.
+  async hasLocalBranch(project: string, name: string) {
+    const repo = await this.choiceRepository(project);
+    const { branches } = await this.localHeads(project, repo);
+    await repo.verifyProject();
+    return branches.some(branch => branch.name === name);
+  }
+
+  async choices(project: string): Promise<TaskWorkspaceChoices> {
+    const repo = await this.choiceRepository(project);
+    const { branches, branchRefs } = await this.localHeads(project, repo);
     const worktrees: TaskWorkspaceChoice[] = [];
     if (repo.registrationIdentity) {
       const entries = await readdir(repo.registrations, { withFileTypes: true });
@@ -390,6 +411,17 @@ export class TaskWorkspaces {
     } catch {
       throw new Error('The selected worktree changed or is no longer available');
     }
+  }
+
+  // Read-only recheck for an already admitted session. This proves physical
+  // membership only; starting a worker or operating on Git still requires verifyChoice.
+  async verifyChoiceBinding(project: string, choice: Pick<TaskWorkspaceChoice, 'path' | 'identity'>) {
+    const repo = await this.choiceIdentity(project);
+    await directoryIdentity(choice.path);
+    const directory = await linkedGitDirectory(choice.path);
+    const actual = await this.choiceRegistration(project, repo, directory, choice.path);
+    if (actual.identity !== choice.identity) throw new Error('Worktree registration changed');
+    await repo.verifyProject();
   }
 
   async initializeWorkerProject(project: string, authorize: () => Promise<void>) {

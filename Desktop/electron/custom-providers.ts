@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { SPEECH_FIELD } from './speech';
 import { PLUGIN_HOST_ACCOUNT_FIELD } from './plugin-host-account';
 import { WEB_SEARCH_FIELD } from './web-search-config';
-import { MODEL_SERVICES_FIELD } from '../src/model-services';
+import { defaultModelPolicy, MODEL_SERVICES_FIELD } from '../src/model-services';
 import { enrichDiscoveredModel, officialModelCapabilities, officialResponsesRequired } from '../src/official-model-capabilities';
 import type { CustomProvider, ProviderInfo, Model, ProviderApi, DiscoveredProviderModel } from '../src/contracts';
 import { catalogProviders, resolveCatalogProvider } from '../src/provider-catalog';
@@ -157,8 +157,10 @@ export function providerInfos(auth: AuthData): ProviderInfo[] {
 }
 function rotateResourceBinding(auth: AuthData, id: string) {
   const config = auth[MODEL_SERVICES_FIELD] as { revision: number; bindings?: Record<string, string> } | undefined;
-  if (config) auth[MODEL_SERVICES_FIELD] = { ...config, revision: config.revision + 1,
-    bindings: { ...config.bindings, [id]: randomUUID() } };
+  // Project memory can authorize a text resource before the routing editor
+  // has ever saved a policy. Revision zero retains the pre-editor defaults.
+  auth[MODEL_SERVICES_FIELD] = { ...config ?? { policy: defaultModelPolicy() },
+    revision: config?.revision ? config.revision + 1 : 0, bindings: { ...config?.bindings, [id]: randomUUID() } };
 }
 export function saveProviderAuth(auth: AuthData, raw: unknown, key?: unknown): AuthData {
   const provider = validateProvider(raw);
@@ -175,7 +177,9 @@ export function saveProviderAuth(auth: AuthData, raw: unknown, key?: unknown): A
   }
   if (!provider.keyless && !(next[provider.id] as { key?: string } | undefined)?.key) throw new Error('API key is required');
   validateProviderCredential(provider, (next[provider.id] as { key?: string } | undefined)?.key);
-  if (!previous || !sameProviderCredentialScope(previous, provider) || next[provider.id] !== auth[provider.id])
+  // Keeping a saved key is not permission to reuse grants under another identity.
+  if (!previous || previous.keyless !== provider.keyless || previous.api !== provider.api
+    || !sameProviderCredentialScope(previous, provider) || next[provider.id] !== auth[provider.id])
     rotateResourceBinding(next, provider.id);
   next[FIELD] = previous
     ? providers.map(p => p.id === provider.id ? provider : p) : [...providers, provider];
@@ -189,7 +193,7 @@ export function deleteProviderAuth(auth: AuthData, id: unknown): AuthData {
   rotateResourceBinding(next, id);
   return next;
 }
-const keylessToken = (id: string) => `desktop-no-auth-${id}`;
+export const keylessToken = (id: string) => `desktop-no-auth-${id}`;
 export function keylessEndpoints(auth: AuthData) {
   return providerList(auth).filter(p => p.enabled && p.keyless).map(p => ({ baseUrl: p.baseUrl, token: keylessToken(p.id) }));
 }

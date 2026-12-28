@@ -55,6 +55,29 @@ function hookFinish(transport: Transport) {
   transport.receive({ type: 'agent_settled' });
 }
 
+test('a restricted draft binds while the runtime is still unavailable; failed persistence never exposes it', async () => {
+  const { pool, transports } = fixture();
+  const seen: string[] = [];
+  const create = (fail = false) => pool.prepare('node', 'step', 'project', {}, undefined, undefined, true,
+    undefined, undefined, sessionId => {
+      seen.push(sessionId);
+      const starting = [...pool.workers.values()].find(worker => worker.rpc === transports.at(-1));
+      assert.ok(starting);
+      assert.notEqual(starting.status, 'connected');
+      assert.throws(() => pool.require(starting.id), /not connected/);
+      if (fail) throw new Error('could not bind');
+    });
+  try {
+    await assert.rejects(create(true), /could not bind/);
+    assert.ok(transports[0].stopped);
+    assert.equal(pool.workers.size, 0);
+    const worker = await create();
+    assert.equal(pool.require(worker.id), worker);
+    assert.equal(worker.state?.sessionId, 'session-1');
+    assert.deepEqual(seen, ['session-0', 'session-1']);
+  } finally { await pool.stopAll(); }
+});
+
 test('a failed unbound start keeps blocking writes until its resident generation is proven retired', async () => {
   const sessionFile = resolve('resident-recovery.jsonl');
   let retired!: () => void;
@@ -170,6 +193,45 @@ for (const bound of [false, true]) {
     });
   }
 }
+
+test('only an eligible Desktop submission can attach a private memory probe to a prompt', async () => {
+  const inputs: (string | undefined)[] = [], sent: Record<string, unknown>[] = [];
+  let cancelled = 0;
+  const { pool, transports, open } = fixture({
+    memorySubmit: (_worker, input) => {
+      inputs.push(input);
+      if (input === 'unavailable') throw new Error('storage unavailable');
+      return input ? { probe: 'private-probe', cancel: () => { cancelled++; } } : undefined;
+    },
+  });
+  try {
+    const worker = await open();
+    const transport = transports[0], request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type !== 'prompt') return request(type, args);
+      sent.push(args!);
+      if (args?.message === 'rejected') throw new Error('rejected');
+      return {};
+    };
+    const submit = (message: string, source: 'local' | 'queue' | 'remote' = 'local', extra = {}) =>
+      pool.submitPrompt(worker, { message, desktopMemoryProbe: 'forged', ...extra }, source === 'local', 1000,
+        undefined, undefined, false, source, source === 'queue' ? 'receipt' : undefined, true);
+    await pool.submitPrompt(worker, { message: 'not stamped', desktopMemoryProbe: 'forged' }, true);
+    await submit('remote', 'remote');
+    await submit('with image', 'local', { images: [{}] });
+    await submit('steer', 'local', { streamingBehavior: 'steer' });
+    await submit('review', 'local', { completionReview: true });
+    await submit('unavailable');
+    assert.deepEqual(inputs, [undefined, undefined, undefined, undefined, undefined, 'unavailable']);
+    assert.ok(sent.every(packet => !Object.hasOwn(packet, 'desktopMemoryProbe')));
+    await submit('local');
+    await submit('queued', 'queue');
+    await assert.rejects(submit('rejected'), /rejected/);
+    assert.equal(cancelled, 1);
+    assert.deepEqual(inputs.slice(-3), ['local', 'queued', 'rejected']);
+    assert.ok(sent.slice(-3).every(packet => packet.desktopMemoryProbe === 'private-probe'));
+  } finally { await pool.stopAll(); }
+});
 
 test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {
   const signals: DesktopHookRuntimeEvent[] = [];

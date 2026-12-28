@@ -44,7 +44,7 @@ async function declarations(path: string, names: string[]) {
 
 async function fixture(draft = false) {
   const names = ['presentations', 'presentationRevisions', 'savePresentation', 'residentSelection',
-    'residentPermissionPresets', 'commitSessionNavigation', 'handle'];
+    'residentPermissionPresets', 'sidebarRuntimes', 'commitSessionNavigation', 'handle'];
   const source = await declarations('../electron/main.ts', names);
   const owner = draft ? { draftId: 'draft' } : { sessionId: 'one' };
   const worker = { id: 'worker', status: 'connected', state: { sessionId: 'one' },
@@ -63,6 +63,7 @@ async function fixture(draft = false) {
     runtimes: {
       workers: new Map([[worker.id, worker]]), require: () => worker, summaries: () => [], unreadSessionIds: new Set(),
     },
+    workerSessions: { sidebarSender: () => undefined, awaitingInput: () => false },
     snapshot: async () => { if (pause) { entered(); await gate; } return {}; },
     selectDraft: () => {}, selectRuntime: () => {}, preferences: {}, savePreferences: async () => {}, emit: () => {},
     window: { webContents: { id: 17, send: () => {} } }, showMainWindow: () => {}, miniChat: { hide: () => {} },

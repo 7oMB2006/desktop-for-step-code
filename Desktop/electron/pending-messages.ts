@@ -40,6 +40,7 @@ export class PendingMessages {
     private submit: (worker: SessionRuntime, payload: Record<string, unknown>, valid: () => boolean,
       dispatched: () => void, source: Source, attempt: string, localInput: boolean) => Promise<unknown>
       = (worker, payload, _valid, dispatched) => { dispatched(); return worker.rpc.request('prompt', payload, 600000); },
+    private awaitingInput: (worker: SessionRuntime) => boolean = () => false,
   ) {}
   list(worker: SessionRuntime): PendingMessage[] {
     return (this.entries.get(worker) ?? []).map(({ id, message, attachmentCount, version, sending, steered, retry }) =>
@@ -172,7 +173,7 @@ export class PendingMessages {
   }
   async steer(worker: SessionRuntime, id: string, version: number) {
     const entry = this.require(worker, id, version);
-    if (worker.mutating || worker.stopping || worker.state?.isCompacting || worker.status !== 'connected') throw new Error('This session cannot send right now');
+    if (worker.mutating || worker.stopping || this.awaitingInput(worker) || worker.state?.isCompacting || worker.status !== 'connected') throw new Error('This session cannot send right now');
     if (entry.payload.completionReview && worker.busy) throw new Error('Tasks with completion review must be sent in order');
     this.resumed(worker);
     return this.dispatch(worker, entry, true);
@@ -190,7 +191,8 @@ export class PendingMessages {
   resumed(worker: SessionRuntime) { this.paused.delete(worker); }
   async drain(worker: SessionRuntime) {
     if (this.draining.has(worker) || this.paused.has(worker) || !worker.queued || worker.busy || worker.failed || worker.interrupted || worker.stopping || worker.submissions || worker.mutating || worker.modelUnavailable || worker.state?.isCompacting || worker.pendingUI?.size || worker.status !== 'connected') return;
-    if (this.entries.get(worker)?.some(item => item.sending)) return;
+    // RPC acknowledgement is not proof that the native agent has started.
+    if (this.awaitingInput(worker) || this.entries.get(worker)?.some(item => item.sending)) return;
     this.draining.add(worker);
     try {
       const entry = this.entries.get(worker)?.find(item => !item.sending && !item.retry);

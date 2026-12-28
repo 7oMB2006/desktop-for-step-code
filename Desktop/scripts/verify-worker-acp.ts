@@ -57,7 +57,8 @@ async function verifyMcp(path: string, requestDirectory?: string) {
     });
     const names = (await client.listTools()).tools.map(t => t.name);
     const expected = ['accept', 'cancel', 'discover', 'dispatch', 'dispose', 'propose', 'result', 'send', 'status', 'wait'];
-    if (requestDirectory) expected.push('request_access');
+    // WorkerHost advertises batch status; the bare WorkerTasks test server does not.
+    if (requestDirectory) expected.push('request_access', 'batch_status');
     assert.deepEqual(names.sort(), expected.sort().map(n => `dfsc_${n}`));
     const call = async (name: string, args: object) => {
       const reply = await client.callTool({ name: `dfsc_${name}`, arguments: { ...args } });
@@ -65,6 +66,11 @@ async function verifyMcp(path: string, requestDirectory?: string) {
       return JSON.parse(reply.content[0].text);
     };
     if (requestDirectory) {
+      const brief = await call('discover', { view: 'brief' });
+      assert.equal(brief.batchStatus, 16);
+      assert.equal(brief.profiles, undefined);
+      assert.deepEqual(await call('batch_status', { items: [{ taskId: 'missing' }] }),
+        { items: [{ taskId: 'missing', phase: 'unavailable' }] });
       const request = { key: 'request', reason: 'Inspect fixture', cwd: requestDirectory };
       const result = await call('request_access', request);
       assert.equal(result.state, 'pending');

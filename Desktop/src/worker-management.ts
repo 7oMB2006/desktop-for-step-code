@@ -23,7 +23,13 @@ export interface WorkerTemplate {
   id: string; revision: string; name: string; instructions: string; affected: WorkerAuthorizationRef[];
 }
 export type WorkerProjectAuthorization = { path: string; alias: string; isolated?: boolean; repairs?: boolean };
+export type WorkerProjectAccess = 'read' | 'isolated' | 'repair';
+export type SessionGrant = {
+  projects: string[]; sessions: string[]; send: boolean; history: boolean; results: boolean; native: boolean; control: boolean;
+  attachments?: true;
+};
 export type WorkerAuthorization = {
+  existing?: SessionGrant;
   model: string; routes?: string[]; poolDefault?: string; builtins?: WorkerBuiltin[];
   customTemplates?: string[]; templateRevisions?: Record<string, string>; disabledProposals?: string[];
   projects: WorkerProjectAuthorization[]; requestLimit?: number; dailyLimit?: number;
@@ -34,11 +40,16 @@ export interface WorkerCleanup { days: number; caller: boolean }
 export interface CleanupSchedule { trashAt: number; purgeAt?: number; requested: boolean }
 export interface WorkerInventoryFilter { caller?: string; trash?: boolean }
 export type WorkerPolicy = { preset: import('./contracts').PermissionPreset; reviewer: 'local' | 'caller' };
+export type WorkerLocation = { workspace: 'direct' | 'isolated' | 'caller'; readOnly: boolean };
+export type ExecutionSettings = WorkerLocation & WorkerPolicy & { createProjects: boolean };
+export function projectAccessFor({ workspace, readOnly }: WorkerLocation): WorkerProjectAccess {
+  return workspace === 'direct' ? 'read' : readOnly ? 'isolated' : 'repair';
+}
 export function repairDescriptions(zh: boolean, reviewer: string) {
   return {
     ask: zh ? `每次修复交给${reviewer}审批` : `Each repair is reviewed by ${reviewer}`,
     'approve-for-me': zh ? `常规小改动自动写入，其余交给${reviewer}审批` : `Small routine edits run automatically; ${reviewer} reviews the rest`,
-    'full-access': zh ? '隔离工作树内修复免审，不增加工具权限' : 'No review for isolated repairs. No extra tools',
+    'full-access': zh ? '授权范围内修复免审，不增加工具权限' : 'No review for authorized repairs. No extra tools',
   };
 }
 export type SessionPolicy = WorkerPolicy & { version: string };
@@ -52,6 +63,7 @@ export function validWorkerPolicy(value: unknown): value is WorkerPolicy {
     && (reviewer === 'caller' || reviewer === 'local');
 }
 export type WorkerAction =
+  | { type: 'daily-notice'; taskId: string; attemptId: string; binding: string; dismissed: boolean }
   | { type: 'worker-policy'; taskId: string; attemptId: string; version: string; policy: WorkerPolicy; binding: string }
   | { type: 'retention-trust'; id: string; revision: string; binding: string; publicKey: string }
   | { type: 'convert'; binding: string; taskId: string; attemptId: string; generation: string; selected: string[] }
@@ -71,9 +83,12 @@ export type WorkerAction =
   | { type: 'profile'; id: string; proposal: string; approve: boolean }
   | { type: 'enable' | 'disable' }
   | { type: 'revoke-other-bindings'; confirmation: string }
-  | ({ type: 'authorization'; binding: string } & WorkerAuthorizationRef & WorkerAuthorization)
+  | ({ type: 'authorization'; binding: string; manual?: true; execution?: ExecutionSettings } & WorkerAuthorizationRef & WorkerAuthorization)
+  | ({ type: 'session-grant'; binding: string; existing?: SessionGrant; follow?: true } & WorkerAuthorizationRef)
+  | ({ type: 'project-scope'; binding: string; mode: 'current' | 'trusted'; access: WorkerProjectAccess;
+    paths: string[]; follow: boolean; execution?: ExecutionSettings } & WorkerAuthorizationRef)
   | { type: 'template'; binding: string; id?: string; revision?: string; name: string; instructions: string; affected?: WorkerAuthorizationRef[] }
-  | ({ type: 'pair'; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
+  | ({ type: 'pair'; trustedAccess?: WorkerProjectAccess; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
   | { type: 'protect-reply'; taskId: string; attemptId: string }
   | { type: 'revoke' | 'rotate' | 'test'; id: string };
 export interface WorkerManagementState {
@@ -92,6 +107,10 @@ export interface WorkerManagementState {
   entry: string;
   launchFallback?: boolean;
   clients: {
+    execution?: ExecutionSettings;
+    trustedAccess?: WorkerProjectAccess;
+    follow?: boolean;
+    existing?: SessionGrant;
     id: string; name: string; preset: WorkerPreset; model: string; connection: string;
     routes?: WorkerRoute[];
     routeIds?: string[];
@@ -101,7 +120,7 @@ export interface WorkerManagementState {
     disabledProposals?: string[];
     createProjects?: boolean;
     retentionKey?: string;
-    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean; created?: boolean }[];
+    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean; directRepairs?: true; created?: boolean }[];
     listening: boolean; connected: boolean; dispatched: boolean; background: boolean;
     scratch: boolean;
     expireReplies: boolean;
@@ -116,6 +135,8 @@ export interface WorkerManagementState {
 }
 export type WorkerSource = 'daily' | 'external' | 'all';
 export interface WorkerRow {
+  dailyNotice?: 'shown' | 'dismissed';
+  directRepair?: true;
   authorizationStale?: true;
   connectionId?: string;
   avatarKey?: string;
@@ -162,6 +183,7 @@ export interface WorkerTimelinePage {
   recorded: boolean; cleared: boolean; incomplete: boolean; recycled: boolean; events: WorkerTimelineEvent[];
 }
 export interface WorkerDetail extends WorkerRow {
+  callerReview?: true;
   canClearTimeline?: boolean;
   history: { position: number; total: number; previous?: string; next?: string };
   patch?: string;
@@ -185,6 +207,7 @@ export interface WorkerCheck {
   path: string; sha256: string; command: `node --check --input-type=${'module' | 'commonjs'} -`;
   exitCode: 0 | 1; line?: number;
 }
+export type WorkerUsageGap = 'missing' | 'zero' | 'invalid' | 'ambiguous' | 'unsettled';
 export interface WorkerEvidence {
   budget?: {
     contextWindow: number; maxTokens: number; source: 'catalog' | 'fallback' | 'mixed' | 'configured';
@@ -196,6 +219,7 @@ export interface WorkerEvidence {
   checks?: WorkerCheck[];
   requests: number;
   reported: number;
+  usageGaps?: Partial<Record<WorkerUsageGap, number>>;
   inputTokens?: number;
   outputTokens?: number;
   reads: number;

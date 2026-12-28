@@ -377,8 +377,11 @@ async function verify(mode) {
     if (!app) return;
     const closing = app;
     app = undefined;
+    console.error(mode, 'memory cleanup: metrics');
     const parents = await closing.evaluate(({ app }) => [process.pid, ...app.getAppMetrics().map(item => item.pid)]);
+    console.error(mode, 'memory cleanup: desktop');
     await closeDesktopFixtureAndWait(closing);
+    console.error(mode, 'memory cleanup: input helper');
     await closeFixtureInputHelper(root, parents);
     if (hostPid) assert.throws(() => process.kill(hostPid, 0), { code: 'ESRCH' });
     launched = false;
@@ -665,11 +668,17 @@ async function verify(mode) {
   } catch (error) {
     console.error(mode, 'memory fixture failure', traffic.map(({ tag, tool, notes, trailing, source }) =>
       ({ tag, tool, notes: notes.length, trailing, source })), errors);
+    const name = error instanceof Error && /^(?:Error|AssertionError|TimeoutError|TypeError)$/u.test(error.name)
+      ? error.name : 'UnknownError';
+    const lines = error instanceof Error ? [...(error.stack ?? '').matchAll(/project-memory-fixture\.mjs:(\d+):\d+/gu)]
+      .map(match => Number(match[1])) : [];
+    console.error(mode, 'memory fixture diagnostic', { name, lines });
     throw providerError ?? error;
   } finally {
     held?.(); held = undefined;
-    try { await close(); }
+    try { console.error(mode, 'memory cleanup: close'); await close(); console.error(mode, 'memory cleanup: closed'); }
     finally {
+      console.error(mode, 'memory cleanup: profile');
       if (launched) retainTestProfile(root);
       else await removeTestProfile(root);
     }

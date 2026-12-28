@@ -86,7 +86,8 @@ export function startWorkerRuntime(runtime: string, home: string, model: Model, 
     execution.progress({ id: event.id, action, status: 'in_progress' });
     const run = async () => {
       if (action === 'propose') {
-        if (!execution.propose || execution.project.mode !== 'isolated') return;
+        if (!execution.propose || execution.worker !== 'repair'
+          || !(execution.project.mode === 'isolated' || execution.project.mode === 'direct' && execution.directRepair)) return;
         const edit = await proposeWorkerEdit(join(runtime, 'windows-worker-read.exe'), execution.project.directory!,
           event.path, event.find, event.replacement, current, signal, execution.projected);
         if (!current() || !execution.propose(edit)) return;

@@ -74,6 +74,7 @@ try {
     window.showInactive();
   });
   await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.waitForURL(!executablePath && process.env.DESKTOP_DEV_URL || '**/renderer/index.html', { timeout: 60000 });
   await page.waitForFunction(() => Boolean(window.desktop), undefined, { timeout: 60000 });
   const original = await page.evaluate(() => window.desktop.snapshot());
   const fixture = {

@@ -16,6 +16,14 @@ export interface WorkerProject {
   access: 'read' | 'write';
   isolated: boolean;
   repairs?: boolean;
+  direct?: boolean;
+  directRepairs?: true;
+}
+
+export function allowsRepair(p: WorkerProject, mode: WorkerWorkspace['mode']) {
+  if (p.scope) return false;
+  return mode === 'direct' ? !p.created && p.direct !== false && p.directRepairs === true
+    : mode === 'isolated' && p.isolated && !!p.repairs;
 }
 
 export interface ProjectGrant {
@@ -189,7 +197,8 @@ export async function resolveWorkerProject(grant: ProjectGrant, request: WorkerW
     : project.directory.path === request.cwd);
   if (matches.length !== 1) return denied();
   const project = matches[0];
-  if (access === 'write' && project.access !== 'write' || request.mode === 'isolated' && !project.isolated) return denied();
+  if (access === 'write' && project.access !== 'write' || request.mode === 'isolated' && !project.isolated
+    || request.mode === 'direct' && project.direct === false) return denied();
   const directory = { ...project.directory };
   await assertDirectory(directory).catch(denied);
   if (!grant.current()) return denied();

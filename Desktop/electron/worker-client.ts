@@ -80,9 +80,10 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
     const catalog = await requestWorker(connection, { method: 'discover' });
     if (!record(catalog) || !Array.isArray(catalog.projects) || !Array.isArray(catalog.workers)) return invalid();
     const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd
-      && (!isolated || p.isolated === true && (p.isolation === undefined || p.isolation === 'candidate')));
+      && (isolated ? p.isolated === true && (p.isolation === undefined || p.isolation === 'candidate') : p.direct !== false));
     if (projects.length !== 1 || typeof projects[0].id !== 'string' || isolated && catalog.nativeHandoff !== 1
-      || repair && (!isolated || catalog.repairReview !== 1 || projects[0].repairs !== true || !catalog.workers.includes('repair')))
+      || repair && (catalog.repairReview !== 1 || (isolated ? projects[0].repairs : projects[0].directRepairs) !== true
+        || !catalog.workers.includes('repair')))
       throw new Error('worker:scope');
     const allowed = catalog.workers;
     const worker = repair ? 'repair' : workerBuiltins.find(id => allowed.includes(id))
@@ -97,6 +98,8 @@ export function acpChannel(connection: WorkerConnection): AcpHost {
       return Array.isArray(catalog.routes) ? catalog.routes : [];
     },
     createProject: (op, signal) => requestWorker(connection, op, signal),
+    existing: (op, signal) => requestWorker(connection, op, signal),
+    batchStatus: (op, signal) => requestWorker(connection, op, signal),
     retention: (op, signal) => requestWorker(connection, op, signal),
     async handoff(taskId, attemptId, cwd) {
       const item = await requestWorker(connection, { method: 'handoff', taskId, attemptId, cwd });

@@ -190,6 +190,7 @@ async function submissionFixture(cwd: string, isResident = false) {
     launchControls: controls,
     hookWorkspace, hookWorkspaceSuspended: new WeakSet(), taskHookWorkspaces: { required: () => false },
     externallyOwned, externalTasks: { retains: externallyOwned },
+    workerSessions: { yieldToLocalInput: () => undefined, preparing: () => false, awaitingInput: () => false, locallyStopped() {} },
     externalSessionCommandAllowed,
   });
   return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, coldStates, externalWorkers, hookWorkspace, state, freshSession, freshOpenings,

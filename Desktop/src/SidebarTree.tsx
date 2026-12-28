@@ -27,7 +27,9 @@ type Actions = {
   createIndependent: () => void;
   openProject: (trigger?: HTMLButtonElement) => void;
 };
+type Caller = { name: string; live: boolean; mark: React.ReactNode };
 type Props = {
+  callers?: ReadonlyMap<string, Caller>;
   workerRows?: React.ReactNode;
   externalOnly?: boolean;
   sshEnabled?: boolean;
@@ -88,6 +90,7 @@ export function sessionLabelPresentation(labelIds: readonly string[] | undefined
 }
 
 type RowProps = {
+  caller?: Caller;
   session: Session; group: string; project: string; language: 'zh' | 'en'; activity: SidebarActivity;
   activityHint?: string;
   selected: boolean; slow: boolean; dragging: boolean; drop?: 'before' | 'after';
@@ -95,7 +98,7 @@ type RowProps = {
   labelIds?: readonly string[]; labels: ReadonlyMap<string, SessionLabel>;
   disabled: boolean; loading: boolean; actions: Actions;
 };
-const SessionRow = memo(function SessionRow({ session, group, project, language, activity, activityHint, selected, slow, dragging, drop,
+const SessionRow = memo(function SessionRow({ session, group, project, language, activity, activityHint, caller, selected, slow, dragging, drop,
   searching, highlightQuery, manual, previous, next, disabled, loading, actions, labelIds, labels }: RowProps) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const title = session.name || session.firstMessage || t('新会话', 'New session');
@@ -103,6 +106,8 @@ const SessionRow = memo(function SessionRow({ session, group, project, language,
   const activityDot = <i className={`session-activity ${activity}`} role={activity === 'idle' ? undefined : 'img'}
     aria-hidden={activity === 'idle' ? true : undefined} aria-label={activity === 'idle' ? undefined : label}/>;
   const { description: tagDescription, gutter } = sessionLabelPresentation(labelIds, labels, language, activityDot, activity === 'idle');
+  const live = caller?.live && activity === 'running' ? 'worker-live' : undefined;
+  const description = caller ? [t(`发送者：${caller.name}`, `Sender: ${caller.name}`), tagDescription].filter(Boolean).join(' · ') : tagDescription;
   const context = (event: MouseEvent) => {
     event.preventDefault();
     if (loading) return;
@@ -116,7 +121,7 @@ const SessionRow = memo(function SessionRow({ session, group, project, language,
     className={`session-row ${selected ? 'selected' : ''} ${dragging ? 'session-dragging' : ''} ${drop ? `drop-${drop}` : ''}`}
     onContextMenu={context}>
     <button aria-current={selected ? 'page' : undefined} disabled={disabled} onClick={() => actions.navigate(session.id)}
-      aria-description={tagDescription} data-tooltip={title} data-session-modified={session.modified}
+      aria-description={description} data-tooltip={title} data-session-modified={session.modified}
       data-session-language={language} data-session-count={session.messageCount} data-session-activity={label}
       data-session-project={searching ? session.cwd : project}
       data-session-preview={searching && session.firstMessage !== title ? session.firstMessage : undefined}
@@ -127,11 +132,15 @@ const SessionRow = memo(function SessionRow({ session, group, project, language,
         const target = event.key === 'ArrowUp' ? previous : next;
         if (target) actions.moveSession(session.id, target, event.key === 'ArrowDown');
       }}>
-      {gutter}
-      {searching || highlightQuery ? <span>
+      {caller && gutter === activityDot ? <i className="worker-caller-mark">
+        {caller.mark}
+        {activity !== 'idle' && activityDot}
+      </i> : gutter}
+      {searching || highlightQuery ? <span className={live}>
         <SessionSearchText text={title} query={highlightQuery}/>
         {searching && session.name && session.firstMessage && <small className="session-search-preview"><SessionSearchText text={session.firstMessage} query={highlightQuery}/></small>}
-      </span> : <SessionTitleText sessionId={session.id} title={title} automaticTitle={session.automaticTitle}/>}
+      </span> : <SessionTitleText className={live} sessionId={session.id} title={title} automaticTitle={session.automaticTitle}/>}
+      {gutter !== activityDot && caller && <i className="worker-caller-mark inline">{caller.mark}</i>}
       {slow && <span className="session-navigation-spinner" role="status" aria-label={t('正在打开会话', 'Opening conversation')}/>}
     </button>
     <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" disabled={loading} onClick={event => {
@@ -202,6 +211,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     return <>
       {items.map((session, index) => <SessionRow key={session.id}
         session={session} group={group} project={project} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
+        caller={props.callers?.get(session.id)}
         activityHint={props.activityHints?.get(session.id)}
         selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
         drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}

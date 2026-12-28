@@ -26,17 +26,28 @@ async function verifyRoutes(runtime: string, profile: string) {
   const host = new WorkerHost({
     root: join(profile, 'route-host'), keyHelper, runtime, available: () => true, allowed: () => false,
     encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
-    account: () => ({ id: 'fixture', channel: 'fixture', endpoint: 'https://fixture.invalid/v1', key: 'fake' }),
+    account: () => ({ id: 'fixture', channel: 'plan', endpoint: 'https://fixture.invalid/v1', key: 'fake',
+      limits: { source: 'configured', contextWindow: 65536, maxTokens: 8192 } }),
     sources: () => [{ route, mapping: { high: 'medium' }, account: {
       id: route.id, channel: 'custom', endpoint: 'https://custom.invalid/v1', key: 'other',
       limits: { source: 'configured', contextWindow: 65536, maxTokens: 8192 },
     } }],
     request: async (url, init) => {
       const body = JSON.parse(String(init.body));
+      assert.equal(body.stream_options?.include_usage, true);
       requests.push({ model: body.model, effort: body.reasoning_effort, text: JSON.stringify(body.messages), url });
+      const usage = { prompt_tokens: 21, completion_tokens: 3, total_tokens: 24 };
       const chunk = { id: 'answer', object: 'chat.completion.chunk', created: 1, model: body.model,
-        choices: [{ index: 0, delta: { role: 'assistant', content: `answer-${requests.length}` }, finish_reason: 'stop' }] };
-      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+        ...(requests.length === 1 && { usage }),
+        choices: [{ index: 0, delta: { role: 'assistant', content: `answer-${requests.length}` }, finish_reason: 'stop',
+          ...(requests.length === 2 && { usage }) }] };
+      const snapshots = requests.length === 1 ? [0, 1, 3].map(output => {
+        const input = output ? usage.prompt_tokens : 0;
+        return { ...chunk, choices: [{ index: 0, delta: { content: '' }, finish_reason: '' }],
+          usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output } };
+      }) : [];
+      const stream = [...snapshots, chunk].map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('');
+      return new Response(stream + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
     },
   });
   try {
@@ -62,14 +73,28 @@ async function verifyRoutes(runtime: string, profile: string) {
       return ref;
     };
     const one = await run({ method: 'dispatch', key: 'route1', workspace: { mode: 'scratch' }, worker: 'default', message: 'first-only' });
+    const first = await call({ method: 'result', ...one });
+    assert.equal(first.summary, 'answer-1');
+    assert.equal(first.evidence.requests, 1);
+    assert.equal(first.evidence.reported, 1);
+    assert.equal(first.evidence.inputTokens, 21);
+    assert.equal(first.evidence.outputTokens, 3);
+    assert.equal(first.evidence.usageGaps, undefined);
     const two = await run({ method: 'send', taskId: one.taskId, previousAttempt: one.attemptId, key: 'route2',
       message: 'second-only', route: route.id, effort: 'high' });
+    const second = await call({ method: 'result', ...two });
+    assert.equal(second.evidence.reported, 1);
+    assert.equal(second.evidence.outputTokens, 3);
     const three = await run({ method: 'send', taskId: one.taskId, previousAttempt: two.attemptId, key: 'route3', message: 'follow-up' });
     assert.deepEqual(requests.map(r => [r.model, r.effort]), [['step-5', undefined], [route.model, 'medium'], [route.model, undefined]]);
     assert.equal(requests[1].url, 'https://custom.invalid/v1/chat/completions');
     assert.doesNotMatch(requests[1].text, /first-only|answer-1/u);
     assert.match(requests[2].text, /answer-2/u);
     const result = await call({ method: 'result', ...three });
+    assert.equal(result.evidence.requests, 1);
+    assert.deepEqual(result.evidence.usageGaps, { missing: 1 });
+    assert.equal(result.evidence.reported, 0);
+    assert.equal(result.evidence.inputTokens, undefined);
     assert.equal(result.checkpoint.reason, 'requests');
     await assert.rejects(call({ method: 'accept', ...three }), /partial-result/);
     assert.ok((await call({ method: 'accept', ...three, acceptPartial: true })).accepted);

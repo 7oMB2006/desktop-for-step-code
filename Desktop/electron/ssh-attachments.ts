@@ -66,10 +66,11 @@ type Upload = {
   parts: Buffer[]; path?: string; image?: Buffer; busy: boolean; expire: () => void; timer: NodeJS.Timeout;
 };
 
-export class SshUploads {
+// Both native SSH and paired worker sessions stage caller-supplied bytes, never host paths.
+export class AttachmentUploads {
   private pending = new Map<string, Upload>();
   private reserved = 0;
-  constructor(private root: string) {}
+  constructor(private root: string, private partSize = chunkSize, private capacity = MAX_ATTACHMENTS * MAX_FILE_BYTES) {}
 
   private forget(id: string, file: Upload) {
     this.pending.delete(id);
@@ -83,19 +84,19 @@ export class SshUploads {
     return null;
   }
 
-  async write(scope: string, owner: AbortSignal | undefined, chunk: Chunk) {
+  async write(scope: string, owner: AbortSignal | undefined, chunk: Omit<Chunk, keyof Scope>) {
     const { upload, name, size, mime, offset, data } = chunk;
     if (owner?.aborted || typeof upload !== 'string' || !sshId.test(upload) || typeof name !== 'string'
       || !name.trim() || name === '.' || name === '..' || /[\\/\x00-\x1f\x7f]/.test(name) || Buffer.byteLength(name) > 255
       || !Number.isSafeInteger(size) || size < 0 || size > (mime ? MAX_IMAGE_BYTES : MAX_FILE_BYTES)
       || mime !== undefined && !['image/png', 'image/jpeg', 'image/webp'].includes(mime)
-      || typeof data !== 'string' || data.length > chunkSize * 4 / 3) return invalid();
+      || typeof data !== 'string' || data.length > this.partSize * 4 / 3) return invalid();
     const bytes = Buffer.from(data, 'base64');
     if (bytes.toString('base64') !== data || offset + bytes.length > size || !bytes.length && size) return invalid();
     let file = this.pending.get(upload);
     if (!file) {
       const occupied = [...this.pending.values()].reduce((sum, item) => sum + item.size, 0);
-      if (offset !== 0 || this.pending.size >= 32 || this.reserved + occupied + size > MAX_ATTACHMENTS * MAX_FILE_BYTES) return invalid();
+      if (offset !== 0 || this.pending.size >= 32 || this.reserved + occupied + size > this.capacity) return invalid();
       const expire = () => {
         if (!file || this.pending.get(upload) !== file) return;
         this.forget(upload, file);
@@ -110,7 +111,7 @@ export class SshUploads {
       owner?.addEventListener('abort', expire, { once: true });
     }
     if (file.owner !== owner || file.scope !== scope || file.busy || file.image || file.path || file.name !== name ||
-        file.mime !== mime || file.size !== size || file.bytes !== offset || bytes.length !== Math.min(chunkSize, size - offset)) return invalid();
+        file.mime !== mime || file.size !== size || file.bytes !== offset || bytes.length !== Math.min(this.partSize, size - offset)) return invalid();
     file.timer.refresh();
     file.parts.push(bytes);
     file.bytes += bytes.length;
@@ -171,3 +172,5 @@ export class SshUploads {
     };
   }
 }
+
+export { AttachmentUploads as SshUploads };

@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -350,9 +350,11 @@ async function verify(mode) {
   }
   async function launch() {
     const executablePath = process.env.DESKTOP_VERIFY_EXE;
+    // macOS safeStorage needs the login Keychain. Git and the Desktop profile stay isolated.
+    const desktopEnv = process.platform === 'darwin' ? { ...env, HOME: userInfo().homedir } : env;
     app = await launchDesktopAcceptance(electron, { executablePath, args: [...(executablePath ? [] : [resolve('.')]),
       '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-      '--disable-background-networking', '--proxy-server=http://127.0.0.1:9'], env, cwd: executablePath ? root : resolve('.'),
+      '--disable-background-networking', '--proxy-server=http://127.0.0.1:9'], env: desktopEnv, cwd: executablePath ? root : resolve('.'),
       timeout: 60000 }, { controller: {}, onLaunch: () => { launched = true; } });
     page = await app.firstWindow();
     page.on('pageerror', error => errors.push(error.message));
@@ -550,7 +552,14 @@ async function verify(mode) {
     assert.ok(brief.source, 'Project source folders still work');
     assert.ok((await prompt('TASK-DOWNLOAD 上个月的账单能下载吗？'))[0].notes[0]?.includes(report));
     assert.equal((await prompt('TASK-ICON 账单的下载图标能换一下吗？'))[0].notes.length, 0);
-    assert.ok((await prompt('文档导出'))[0].notes[0]?.includes('UTF-8'));
+    const priorActivity = (await memory()).last;
+    const [encoding] = await prompt('文档导出');
+    if (!encoding.notes[0]?.includes('UTF-8')) {
+      const { entries, last } = await memory();
+      console.error(mode, 'encoding recall diagnostic', { priorActivity, last, notes: encoding.notes.length,
+        stillApproved: entries.some(entry => entry.id === saved.id && entry.status === 'approved') });
+    }
+    assert.ok(encoding.notes[0]?.includes('UTF-8'), 'New session recalls the approved encoding on its first request');
     assert.equal((await prompt('TASK-UNRELATED 换一下导航栏颜色'))[0].notes.length, 0);
     const original = (await memory()).entries.find(e => e.title === fact.title);
     await change({ action: 'save', id: original.id, target: original.target, value: { ...fact, fact: next }, days: 0 });

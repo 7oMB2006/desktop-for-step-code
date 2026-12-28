@@ -54,10 +54,11 @@ try {
     writeFile(broken, 'Not a Word package'), writeFile(large, ''),
   ]);
   await truncate(large, 16 * 1024 * 1024 + 1);
+  const chatSvg = '<svg viewBox="0 0 1 1"/>';
   const messages = [
     { role: 'user', timestamp: Date.now() - 10000, content: '请交付报告。' },
     { role: 'assistant', timestamp: Date.now(), content: [
-      '可检查下面的交付文件。\n\n```svg\n<svg viewBox="0 0 1 1"/>\n```',
+      `可检查下面的交付文件。\n\n\`\`\`svg\n${chatSvg}\n\`\`\``,
       '[DOCX 交付](./report.docx)', '[损坏 DOCX](./broken.docx)', '[大文件 DOCX](./large.docx)', '[旧版 DOC](./legacy.doc)',
     ].join('\n\n') },
   ];
@@ -214,7 +215,12 @@ try {
     assert.deepEqual(lookups, [{ action: 'list', extension: '.docx' }, { action: 'list', extension: '.doc' }]);
   }
   assert.deepEqual(requests, [], 'DOCX must not request external relationships or SVG subresources');
-  assert.equal(await page.locator('.messages pre').filter({ hasText: '<svg' }).count(), 1, 'chat source stays a code block');
+  stage = 'chat-svg-source';
+  const diagram = page.locator('.messages [data-svg-source]');
+  await diagram.scrollIntoViewIfNeeded();
+  await diagram.locator('img').evaluate(image => image.decode());
+  await diagram.getByRole('button', { name: '查看源码', exact: true }).click();
+  assert.equal(await diagram.locator('pre code.language-svg').textContent(), chatSvg, 'file preview preserves the original SVG source');
   assert.deepEqual(errors, []);
   result = { platform: process.platform, electron: await app.evaluate(() => process.versions.electron),
     target: executablePath ? 'packaged' : 'source', requests, rendererErrors: errors,

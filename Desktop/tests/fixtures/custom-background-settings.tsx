@@ -15,6 +15,11 @@ import './custom-background-settings.css';
 
 const params = new URLSearchParams(location.search);
 let state: CustomBackgroundState = { options: { ...DEFAULT_BACKGROUND_OPTIONS }, available: true };
+if (params.has('sliders')) {
+  state.image = { revision: 'slider-preview', width: 480, height: 270 };
+  Object.assign(state.options, { enabled: true, brightness: 59, parallax: 12, contentTransparency: 79,
+    composerTransparency: 10, sidebarTransparency: 20, panelTransparency: 20, surfaceBlur: 0, blur: 0 });
+}
 let imageRevision = 0, failure: 'load' | 'save' | 'import' | 'image' | undefined, canceled = false;
 let held: Promise<void> | undefined, release: (() => void) | undefined;
 let deferredReads = params.has('defer');
@@ -138,5 +143,5 @@ declare global {
     };
   }
 }
-applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light', false);
+applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light', false, params.has('sliders') ? '#d6875d' : undefined);
 createRoot(document.getElementById('root')!).render(<Fixture/>);

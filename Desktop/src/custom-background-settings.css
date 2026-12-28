@@ -21,8 +21,36 @@
 .custom-background-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px 28px; }
 .custom-background-slider { min-width: 0; margin: 0; padding: 4px; font-size: 12px; }
 .custom-background-slider > span { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.custom-background-slider output { min-width: 52px; text-align: right; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.custom-background-slider input { display: block; width: 100%; min-width: 0; height: 24px; padding: 0; margin: 0; border: 0; accent-color: var(--primary); background: transparent; cursor: pointer; }
+.custom-background-slider output { min-width: 52px; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.custom-background-slider input {
+  display: block; width: 100%; min-width: 0; height: 24px; padding: 0; margin: 0; border: 0;
+  accent-color: var(--primary); background: transparent; cursor: pointer; scroll-margin: 8px;
+}
+.custom-background-slider input:disabled { cursor: default; }
+.custom-background-slider:has(input:enabled:is(:active, :focus-visible)) output { color: var(--primary); }
+@media (forced-colors: none) {
+  .custom-background-slider input { appearance: none; }
+  .custom-background-slider input::-webkit-slider-runnable-track {
+    height: 4px; border-radius: 2px;
+    background: linear-gradient(to right, var(--primary) var(--slider-fill), color-mix(in srgb, var(--muted) 30%, transparent) var(--slider-fill));
+  }
+  .custom-background-slider input::-webkit-slider-thumb {
+    appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 50%;
+    background: #fff; box-shadow: 0 0 0 1px #0002, 0 1px 3px #0004;
+  }
+  .custom-background-slider input:focus-visible::-webkit-slider-thumb {
+    outline: 2px solid var(--primary); outline-offset: 2px;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .custom-background-slider input:enabled:hover::-webkit-slider-thumb { transform: scale(1.16); }
+  }
+  .custom-background-slider input:enabled:active::-webkit-slider-thumb {
+    transform: scale(1); box-shadow: 0 0 0 5px color-mix(in srgb, var(--primary) 22%, transparent), 0 1px 3px #0004;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .custom-background-slider input::-webkit-slider-thumb { transition: transform 120ms ease-out; }
+  }
+}
 .custom-background-fields:disabled .custom-background-slider { opacity: .55; }
 .custom-background-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 22px; }
 .custom-background-actions > button:first-child { font-size: 11px; }

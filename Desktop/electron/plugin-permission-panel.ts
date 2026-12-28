@@ -50,7 +50,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     if (agentWorkspace && binding?.configurationCurrent && binding.account?.id === account.id
       && (binding.mode === 'follow' || binding.mode === 'routed')) {
       for (const [capability, model] of Object.entries(binding.models)) {
-        if (!model || stepHostUnavailable(capability as PluginHostCapability, account, model)) continue;
+        if (!model || stepHostUnavailable(capability as PluginHostCapability, account, model, owner.pluginId)) continue;
         for (const caller of ['agent', 'background'] as const)
           add({ ...base, caller, entry: `mcp:${binding.consumer}`, workspace: agentWorkspace, capability, model });
       }

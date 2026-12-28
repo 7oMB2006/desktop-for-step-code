@@ -157,6 +157,54 @@ test('failed replacement retains old decisions; unverified replacement and revok
   assert.equal((await open()).decision(b), undefined);
 });
 
+test('Catalyst standard ASR is manageable only for its bound MCP consumer', async t => {
+  const { policies } = await fixture(t);
+  const account = { id: scope.accountId, channel: 'plan' as const, region: 'cn' as const };
+  const pkg: PluginPackage = { ref: 'fixture', provenance: 'recorded', documentation: {}, tutorials: [], links: [],
+    frontends: [{ id: 'webui', title: 'Static', entry: 'index.html', surfaces: ['sidebar'],
+      host: { version: 1, permissions: ['model.asr'] } }], warnings: [] };
+  const model = 'stepaudio-3-asr';
+  const request = (pluginId: string, input: Parameters<typeof permissionPanel>[0]) =>
+    permissionPanel(input, { ...scope, pluginId }, pkg, {
+      account, configurationCurrent: true, mode: 'follow', consumer: 'video', models: { 'model.asr': model },
+    } as Parameters<typeof permissionPanel>[3], policies, {
+      account, workspace: scope.workspace, agentWorkspace: scope.workspace, shared: true, current: valid,
+      clear: async () => {}, clearBackground: async () => {}, invalidate() {},
+    });
+  const read = { ref: 'fixture', action: 'read' as const };
+  assert.equal((await request('other', read)).rows.some(r => r.model === model), false);
+  const panel = await request('catalyst', read);
+  const rows = panel.rows.filter(r => r.model === model);
+  assert.deepEqual(rows.map(r => [r.entry, r.caller]), [['mcp:video', 'agent'], ['mcp:video', 'background']]);
+  const changed = await request('catalyst', { ...read, action: 'change', id: rows[0].id, revision: panel.revision, decision: 'deny' });
+  assert.equal(changed.rows.find(r => r.id === rows[0].id)?.decision, 'deny');
+});
+
+test('frontend audio is released for the ending agent request, revoked capability or closed page', async t => {
+  const { policies } = await fixture(t);
+  const released: string[] = [];
+  const broker = new PluginFrontendBroker(async () => 'allow', (binding, req, agent) => {
+    const owner = `${binding.viewId}:${agent ?? 'page'}`;
+    return { description: 'audio', target: { model: 'stepaudio-3-realtime', reservation: {} },
+      audio: { owner, release: () => released.push(owner) }, invoke: async () => owner };
+  }, policies);
+  for (const id of ['a', 'b']) broker.bind(id, { ...scope, label: 'Audio', viewId: id, readScope: scope,
+    declaration: { version: 1, permissions: ['model.realtime', 'agent.frontend'] }, current: valid, emit() {} });
+  const invoke = (id: string) => broker.invoke(id, { version: 1, permission: 'model.realtime', input: {}, id: randomUUID() });
+  assert.deepEqual(await invoke('a'), { ok: true, value: 'a:page' });
+  assert.deepEqual(await invoke('b'), { ok: true, value: 'b:page' });
+  const id = randomUUID();
+  const pending = broker.present('a', { id, status: 'request', fields: {} }, new AbortController().signal);
+  assert.deepEqual(await invoke('a'), { ok: true, value: `a:${id}` });
+  broker.response('a', id)('done');
+  await pending;
+  assert.deepEqual(released, [`a:${id}`]);
+  broker.revoke('a');
+  assert.deepEqual(released, [`a:${id}`, 'a:page']);
+  await policies.revoke(scope.pluginId, { instance: scope.instance, capability: 'model.realtime' });
+  assert.deepEqual(released, [`a:${id}`, 'a:page', 'b:page']);
+});
+
 test('permission management only accepts current projected targets, separates preference reset and revocation', async t => {
   const { policies } = await fixture(t);
   const pkg: PluginPackage = { ref: 'fixture', provenance: 'recorded', documentation: {}, tutorials: [], links: [],

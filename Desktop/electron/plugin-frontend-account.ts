@@ -149,13 +149,15 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
   try { invocation = parseInvoke({ requestId: request.id, revision: '0'.repeat(64), capability: perm, input: input.parameters }); }
   catch { throw invalid(); }
   if (invocation.capability === 'model.asr' && invocation.input.audio.mimeType !== 'audio/wav') throw unavailable();
-  return { target: { model, reservation: usageReservation(invocation) },
+  const owner = pluginId && JSON.stringify(['frontend', pluginId, audioOwner, worker.id, worker.state?.sessionId, perm]);
+  const audio = owner && (perm === 'model.music' || perm === 'model.transcription' || perm === 'model.realtime')
+    ? { owner, release: () => provider.releaseAudio(owner, perm) } : undefined;
+  return { audio, target: { model, reservation: usageReservation(invocation) },
     description: `${description} · ${model}\n${modelSummary(invocation, language === 'zh')}`, invoke: async signal => {
     const snapshot = await provider.read(worker, { [perm]: model }, binding);
     signal.throwIfAborted();
     try {
-      const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal, undefined,
-        pluginId && JSON.stringify(['frontend', pluginId, audioOwner, worker.id, worker.state?.sessionId]));
+      const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal, undefined, owner);
       return parseResult({ version: 1, requestId: request.id, result }, invocation);
     } catch (error) {
       if (model !== STEP_5_MODEL || !(error instanceof HostClientError)) throw error;

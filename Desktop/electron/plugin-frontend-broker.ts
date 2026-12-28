@@ -46,6 +46,7 @@ function readGrantKey(binding: FrontendBinding) {
 }
 
 export type FrontendOperation = {
+  audio?: { owner: string; release(): void };
   invoke: (signal: AbortSignal, publish: (event: FrontendEvent) => void) => Promise<unknown>;
   description: string;
   target?: { model: string; reservation: PluginLimits };
@@ -62,6 +63,7 @@ export function frontendScope(binding: FrontendBinding, capability: FrontendPerm
 }
 type View = {
   binding: FrontendBinding;
+  audio: Map<string, { capability: FrontendPermission; exact?: string; agent?: string; release(): void }>;
   requests: Map<string, AbortController>;
   permissions: Map<string, { capability: FrontendPermission; exact?: string }>;
   seen: Set<string>;
@@ -76,7 +78,7 @@ type View = {
 };
 type Confirm = (binding: FrontendBinding, permission: FrontendPermission, description: string,
   signal: AbortSignal, scope?: PermissionScope, advance?: boolean) => Promise<boolean | PluginDecision | 'once' | 'cancel'>;
-type Prepare = (binding: FrontendBinding, request: FrontendRequest) => FrontendOperation;
+type Prepare = (binding: FrontendBinding, request: FrontendRequest, agentRequest?: string) => FrontendOperation;
 const reject = (error: FrontendError): FrontendReply<never> => ({ ok: false, error });
 const refusal = (error: unknown) => error instanceof FrontendFailure ? error.code : 'PROVIDER_FAILED';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -122,6 +124,11 @@ export class PluginFrontendBroker {
     policies?.onRevoke((pluginId, instance, capability, exact) => {
       for (const view of this.views.values()) {
         if (view.binding.pluginId !== pluginId || instance && view.binding.instance !== instance) continue;
+        for (const [key, audio] of view.audio) {
+          if (capability && audio.capability !== capability || exact && audio.exact !== exact) continue;
+          view.audio.delete(key);
+          audio.release();
+        }
         for (const [id, controller] of view.requests) {
           const target = view.permissions.get(id);
           if (!capability || target?.capability === capability && (!exact || target.exact === exact))
@@ -133,7 +140,7 @@ export class PluginFrontendBroker {
 
   bind(id: string, binding: FrontendBinding) {
     if (this.views.has(id)) throw new FrontendFailure('STALE_CONTEXT');
-    this.views.set(id, { binding, requests: new Map(), permissions: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
+    this.views.set(id, { binding, audio: new Map(), requests: new Map(), permissions: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
   }
   lookup(id: string) {
     const view = this.views.get(id);
@@ -261,6 +268,8 @@ export class PluginFrontendBroker {
     if (!view) return;
     this.views.delete(id);
     view.lifetime.abort(new FrontendFailure('STALE_CONTEXT'));
+    for (const audio of view.audio.values()) audio.release();
+    view.audio.clear();
     for (const request of view.requests.values()) request.abort(new FrontendFailure('STALE_CONTEXT'));
     emit(view, { id, status: 'invalidated' });
   }
@@ -286,6 +295,10 @@ export class PluginFrontendBroker {
       return await withAbort(() => completion, lifetime);
     } finally {
       view.response = undefined;
+      for (const [key, audio] of view.audio) if (audio.agent === waiter.id) {
+        view.audio.delete(key);
+        audio.release();
+      }
       if (view.instruction === instruction) view.instruction = undefined;
       if (lifetime.aborted && this.lookup(id) === view) emit(view, { id: instruction.id, status: 'cancelled' });
       finished.abort(new FrontendFailure('STALE_CONTEXT'));
@@ -344,7 +357,8 @@ export class PluginFrontendBroker {
     };
     let operation: FrontendOperation | undefined;
     try {
-      operation = this.prepare(view.binding, request);
+      const agent = view.response?.id;
+      operation = this.prepare(view.binding, request, agent);
       const prepared = operation;
       if (request.permission === 'model.text' && operation.target?.model.startsWith('dfsc-'))
         this.textRequests.set(controller, operation.target.model);
@@ -388,6 +402,9 @@ export class PluginFrontendBroker {
       emit(view, { id: request.id, status: 'running' });
       const result = await withAbort(() => {
         assertCurrent();
+        if (prepared.audio) view.audio.set(prepared.audio.owner, {
+          capability: request.permission, exact: scope && permissionId(scope), agent, release: prepared.audio.release,
+        });
         return prepared.invoke(signal, event => {
           if (!signal.aborted && this.lookup(id) === view) emit(view, event);
         });

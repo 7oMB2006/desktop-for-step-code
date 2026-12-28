@@ -7,10 +7,14 @@ const embedded = 'desktop_playwright';
 const external = 'playwright__playwright__browser_console_messages';
 
 test('audio discovery checks plugin tools independently of browser availability', () => {
-  const handlers = new Map<string, (event: { prompt: string; systemPrompt: string }) => { systemPrompt: string } | undefined>();
-  registerDesktopSessions({ registerCommand() {}, registerTool() {}, on: (name: string, handler: any) => handlers.set(name, handler) },
+  type Start = (event: { prompt: string; systemPrompt: string }) => { systemPrompt: string } | undefined;
+  const handlers: Start[] = [];
+  registerDesktopSessions({ registerCommand() {}, registerTool() {}, on(name: string, handler: Start) {
+    if (name === 'before_agent_start') handlers.push(handler);
+  } },
     { url: 'http://127.0.0.1', token: 'fixture' });
-  const start = handlers.get('before_agent_start')!;
+  const start: Start = event => handlers.reduce<ReturnType<Start>>((previous, handler) =>
+    handler({ ...event, ...previous }) ?? previous, undefined);
   for (const prompt of ['你能调用step3audio系列的模型吗', 'StepAudio 3', '语音合成']) {
     const result = start({ prompt, systemPrompt: 'base' });
     assert.match(result?.systemPrompt ?? '', /^base\n.*plugin tools.*Do not spend quota/u);

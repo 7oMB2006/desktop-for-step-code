@@ -1876,7 +1876,7 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
     if (scope) return (['cancel', 'once', 'session', 'allow', 'deny'] as const)[result.response] ?? 'cancel';
     return result.response === 1;
   } finally { frontendConsentPending = false; }
-}, (binding, request) => {
+}, (binding, request, agentRequest) => {
   if (request.permission === backgroundPermission) {
     const source = binding.backgroundSource;
     if (!source || source.pluginId !== binding.pluginId || source.instance !== binding.instance
@@ -1968,7 +1968,7 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
     });
   return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
     pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId, () => appliedAuthData,
-    JSON.stringify([binding.instance, binding.fingerprint, binding.entry, binding.workspace]));
+    JSON.stringify([binding.instance, binding.fingerprint, binding.entry, binding.workspace, binding.viewId, agentRequest]));
 }, pluginPolicies, () => emit({ type: 'desktop_plugin_permissions_changed' }));
 
 async function frontendBindings(binding: FrontendBinding, input: unknown, current: () => boolean):
@@ -2334,7 +2334,6 @@ async function submitMobileTurn(worker: SessionRuntime, id: string, cwd: string,
         const available = providerModelNames(models, appliedAuthData);
         const choice = mobileModelSelection(stepPlan() ? available.filter(model => !isStepPreview(model)) : available, options.model);
         if (!choice) return 'model-unavailable';
-        if (worker.state?.model?.provider !== choice.model.provider || worker.state.model.id !== choice.model.id)
         await modelSelections.applyForTurn(worker, choice, () => validate(options.expectedPlan));
       } catch {
         validate(options.expectedPlan);

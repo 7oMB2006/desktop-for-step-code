@@ -20,14 +20,20 @@ import { projectionSource } from './worker-projection';
 import { createWorkerIdentity, type WorkerIdentity } from './worker-transport';
 import { workerPresets, type WorkerAction, type WorkerAuthorization, type WorkerAuthorizationRef, type WorkerIndex,
   type WorkerManagementState, type WorkerPreset, type WorkerProposal, type WorkerTemplate } from '../src/worker-management';
-import { parseWorkerOperation, validProjectName, workerProtocol, type WorkerOperation } from './worker-protocol';
+import { parseWorkerOperation, sessionChunkBytes, sessionWaitMs, validProjectName, workerBatchLimit, workerProtocol, type WorkerOperation } from './worker-protocol';
 import { isUltracodeInput } from '../src/ultracode-input';
+import type { SessionGrant } from '../src/worker-management';
+import type { SessionAuthority } from './worker-session';
 import type { NativeOperation, NativeResult } from '../src/worker-management';
 import { decodeImageUrl, MAX_ATTACHMENTS } from './attachment-utils';
 import { imageBatchTooLarge } from '../src/attachment-limits';
 
-import { validWorkerPolicy, workerCreationLimit, workerProjectLimit, type WorkerPolicy } from '../src/worker-management';
+import { projectAccessFor, validWorkerPolicy, workerCreationLimit, workerProjectLimit, type ExecutionSettings, type WorkerLocation, type WorkerPolicy } from '../src/worker-management';
 type Client = {
+  location?: WorkerLocation;
+  trustedAccess?: import('../src/worker-management').WorkerProjectAccess;
+  follow?: boolean;
+  existing?: SessionGrant;
   createProjects?: boolean;
   policy?: WorkerPolicy;
   builtins?: WorkerBuiltin[];
@@ -49,12 +55,13 @@ type Client = {
 };
 type Access = Omit<WorkerAccess, 'check'> & { revision: string; directory?: DirectoryIdentity };
 type Template = Omit<WorkerTemplate, 'affected'> & { account: string; channel: WorkerAccount['channel'] };
-type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[]; templates?: Template[] };
+type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[]; templates?: Template[] };
 const validCleanup = (v: Client['cleanup']) => !!v && exact(v, 'days', 'caller') && typeof v.caller === 'boolean'
   && Number.isInteger(v.days) && v.days >= 1 && v.days <= 365;
 const validRoutes = (v: unknown) => Array.isArray(v) && v.length > 0 && v.length <= 16 && new Set(v).size === v.length
   && Array.from(v).every(id => typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id));
-const settingsVersion = ({ clients, templates }: Config) => templates?.length || clients.some(c =>
+const settingsVersion = ({ clients, templates }: Config) => clients.some(c => c?.existing?.attachments) ? 14
+  : clients.some(c => c?.location) ? 13 : clients.some(c => c?.trustedAccess) ? 12 : clients.some(c => c?.existing) ? 11 : templates?.length || clients.some(c =>
   c?.authorizationRevision || c?.customTemplates?.length || c?.disabledProposals?.length || c?.builtins?.length === 0) ? 10
   : clients.some(c => c?.poolDefault) ? 9
   : clients.some(c => c?.routes || c?.dailyLimit) ? 8 : clients.some(c => c?.cleanup) ? 7
@@ -73,6 +80,7 @@ type Runner = {
   releasing?: Promise<void>;
 };
 interface Options {
+  existing?(op: import('./worker-protocol').SessionOperation, authority: SessionAuthority): Promise<unknown>;
   instructions?(worker: string): Promise<{ names: string[]; prompt: string }>;
   native?: Omit<NativeLaunch, 'root'>;
   drainLocal?(taskId: string, generation: string, cwd: string): Promise<void>;
@@ -92,6 +100,7 @@ interface Options {
   allowed(path: string): boolean;
   eligible?(path: string): boolean;
   projects?(): readonly string[];
+  changingWorkspace?(): boolean;
   labelAllowed?(id: string): boolean;
   request(url: string, options: RequestInit): Promise<Response>;
   encrypt(text: string): Buffer;
@@ -108,6 +117,13 @@ const validLimit = (value: unknown) => typeof value === 'number' && Number.isInt
 const validBinding = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 const validIds = (value: unknown, limit: number) => Array.isArray(value) && value.length <= limit
   && new Set(value).size === value.length && Array.from(value).every(uuid);
+const validExisting = (g?: SessionGrant, follow = false) => !!g && exact(g, 'projects', 'sessions', 'send', 'history', 'results', 'control', 'native',
+  ...(g.attachments === true && g.send ? ['attachments'] : []))
+  && validIds(g.projects, workerProjectLimit) && (g.projects.length > 0 || follow)
+  && Array.isArray(g.sessions) && g.sessions.length <= 64 && new Set(g.sessions).size === g.sessions.length
+  && Array.from(g.sessions).every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id))
+  && [g.send, g.history, g.results, g.control, g.native].every(v => typeof v === 'boolean')
+  && (g.history || g.send) && (g.send || !(g.control || g.native || g.results));
 const validTemplateName = (value: unknown) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 48
   && value.length <= 64 && !/[\p{Cf}\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(value);
 const validInstructions = (value: unknown) => {
@@ -122,6 +138,22 @@ const validTemplateRevisions = (a: WorkerAuthorization) => !!a.templateRevisions
 const validAuthorizationRef = (r: WorkerAuthorizationRef) => exact(r, 'id', 'revision', 'authorizationRevision')
   && uuid(r.id) && uuid(r.revision) && uuid(r.authorizationRevision);
 const authorizationRevision = (c: Client) => c.authorizationRevision ?? c.revision;
+const validLocation = (v: WorkerLocation) => typeof v?.readOnly === 'boolean' && ['direct', 'isolated', 'caller'].includes(v.workspace);
+const validExecution = (v?: ExecutionSettings) => !!v && exact(v, 'workspace', 'readOnly', 'createProjects', 'preset', 'reviewer')
+  && validLocation(v) && typeof v.createProjects === 'boolean' && validWorkerPolicy({ preset: v.preset, reviewer: v.reviewer });
+function executionFields(v?: ExecutionSettings) {
+  if (!v) return {};
+  return { location: { workspace: v.workspace, readOnly: v.readOnly }, policy: { preset: v.preset, reviewer: v.reviewer },
+    createProjects: v.createProjects || undefined };
+}
+function effectiveProject(client: Client, p: WorkerProject): WorkerProject {
+  // An old isolated grant, a temporary grant or a creation right never implies source writes.
+  const location = client.location;
+  if (!location) return p;
+  if (p.created) return { ...p, repairs: !location.readOnly };
+  return { ...p, direct: location.workspace !== 'isolated',
+    directRepairs: location.workspace !== 'isolated' && !location.readOnly ? true : undefined };
+}
 const authorizationRef = (c: Client): WorkerAuthorizationRef => ({ id: c.id, revision: c.revision, authorizationRevision: authorizationRevision(c) });
 const authorizationOptions = (a: WorkerAuthorization) => [
   ...(validBuiltins(a.builtins) ? ['builtins'] : []),
@@ -157,6 +189,9 @@ function parseAction(value: unknown): WorkerAction {
   if (a.type === 'appearance' && exact(a, 'type', 'id', 'revision', 'binding', 'appearance')
     && uuid(a.id) && uuid(a.revision) && typeof a.binding === 'string' && /^[a-f0-9]{64}$/u.test(a.binding)
     && validAppearance(a.appearance)) return a;
+  if (a.type === 'daily-notice' && exact(a, 'type', 'taskId', 'attemptId', 'binding', 'dismissed')
+    && uuid(a.taskId) && uuid(a.attemptId) && typeof a.dismissed === 'boolean'
+    && typeof a.binding === 'string' && /^[a-f0-9]{64}$/u.test(a.binding)) return a;
   if (a.type === 'clear-timeline' && exact(a, 'type', 'taskId', 'attemptId', 'viewAttempt', 'binding')
     && uuid(a.taskId) && uuid(a.attemptId) && uuid(a.viewAttempt)
     && typeof a.binding === 'string' && /^[a-f0-9]{64}$/u.test(a.binding)) return a;
@@ -196,8 +231,19 @@ function parseAction(value: unknown): WorkerAction {
   if ((a.type === 'enable' || a.type === 'disable') && exact(a, 'type')) return a;
   if (a.type === 'protect-reply' && exact(a, 'type', 'taskId', 'attemptId') && uuid(a.taskId) && uuid(a.attemptId)) return a;
   if ((a.type === 'revoke' || a.type === 'rotate' || a.type === 'test') && exact(a, 'type', 'id') && uuid(a.id)) return a;
+  if (a.type === 'project-scope' && exact(a, 'type', 'id', 'revision', 'authorizationRevision', 'binding', 'mode', 'access', 'paths', 'follow',
+    ...(validExecution(a.execution) && projectAccessFor(a.execution!) === a.access ? ['execution'] : []))
+    && validBinding(a.binding) && uuid(a.id) && uuid(a.revision) && uuid(a.authorizationRevision)
+    && ['current', 'trusted'].includes(a.mode) && ['read', 'isolated', 'repair'].includes(a.access)
+    && typeof a.follow === 'boolean' && Array.isArray(a.paths) && a.paths.length <= workerProjectLimit
+    && a.paths.every(p => typeof p === 'string')) return a;
+  if (a.type === 'session-grant' && exact(a, 'type', 'id', 'revision', 'authorizationRevision', 'binding',
+    ...(validExisting(a.existing, a.follow) ? ['existing'] : []), ...(a.follow === true && a.existing ? ['follow'] : []))
+    && validBinding(a.binding) && uuid(a.id) && uuid(a.revision) && uuid(a.authorizationRevision)) return a;
   if (a.type === 'authorization' && validAuthorization(a) && exact(a, 'type', 'id', 'revision', 'authorizationRevision',
-    'binding', 'model', 'projects', ...authorizationOptions(a), ...(validIds(a.disabledProposals, 8) ? ['disabledProposals'] : []))
+    'binding', 'model', 'projects', ...authorizationOptions(a), ...(validExisting(a.existing) ? ['existing'] : []),
+    ...(a.manual === true ? ['manual'] : []), ...(a.manual && validExecution(a.execution) ? ['execution'] : []),
+    ...(validIds(a.disabledProposals, 8) ? ['disabledProposals'] : []))
     && validBinding(a.binding) && uuid(a.id) && uuid(a.revision) && uuid(a.authorizationRevision)) return a;
   if (a.type === 'template' && validBinding(a.binding) && validTemplateName(a.name) && validInstructions(a.instructions)
     && (exact(a, 'type', 'binding', 'name', 'instructions')
@@ -205,6 +251,7 @@ function parseAction(value: unknown): WorkerAction {
         && uuid(a.id) && uuid(a.revision) && Array.isArray(a.affected) && a.affected.length <= 16
         && Array.from(a.affected).every(validAuthorizationRef) && new Set(a.affected.map(c => c.id)).size === a.affected.length)) return a;
   if (a.type === 'pair' && exact(a, 'type', 'name', 'preset', 'projects', 'model', 'background', 'binding',
+    ...(a.trustedAccess && ['read', 'isolated', 'repair'].includes(a.trustedAccess) ? ['trustedAccess'] : []),
     ...(validWorkerPolicy(a.policy) ? ['policy'] : []),
     ...(a.createProjects === true && validWorkerPolicy(a.policy) ? ['createProjects'] : []),
     ...authorizationOptions(a),
@@ -217,7 +264,10 @@ function parseAction(value: unknown): WorkerAction {
     && typeof a.background === 'boolean' && validName(a.name)
     && workerPresets.includes(a.preset) && validAuthorization(a)
     && (a.builtins?.length !== 0 || !!a.customTemplates?.length)
-    && (a.projects.length || a.createProjects === true || a.scratch === true || a.onDemand === true)) return a;
+    && (!a.trustedAccess || (a.trustedAccess !== 'repair' || validWorkerPolicy(a.policy))
+      && a.projects.every((p: WorkerAuthorization['projects'][number]) => !!p.isolated === (a.trustedAccess !== 'read')
+        && !!p.repairs === (a.trustedAccess === 'repair')))
+    && (a.trustedAccess || a.projects.length || a.createProjects === true || a.scratch === true || a.onDemand === true)) return a;
   return fail('invalid-input');
 }
 
@@ -243,6 +293,11 @@ function validateConfig(config: Config) {
       || c.poolDefault !== undefined && !c.routes?.includes(c.poolDefault)
       || c.builtins !== undefined && !validBuiltins(c.builtins)
       || c.authorizationRevision !== undefined && !uuid(c.authorizationRevision)
+      || c.location !== undefined && (!exact(c.location, 'workspace', 'readOnly') || !validLocation(c.location)
+        || !c.authorizationRevision || !c.policy || c.trustedAccess && c.trustedAccess !== projectAccessFor(c.location))
+      || c.trustedAccess !== undefined && !['read', 'isolated', 'repair'].includes(c.trustedAccess)
+      || c.follow !== undefined && (c.follow !== true || !c.trustedAccess || !c.existing || c.existing.sessions.length)
+      || c.existing !== undefined && !validExisting(c.existing, c.follow)
       || c.customTemplates !== undefined && !validIds(c.customTemplates, 16)
       || c.disabledProposals !== undefined && !validIds(c.disabledProposals, 8)
       || c.policy !== undefined && !validWorkerPolicy(c.policy)
@@ -252,7 +307,10 @@ function validateConfig(config: Config) {
       || !c.projects.length && !c.scratch && !c.onDemand && !c.createProjects && !c.authorizationRevision
       || c.projects.filter(p => !p.created).length > workerProjectLimit || c.projects.filter(p => p.created).length > workerCreationLimit
       || c.projects.some(p => !alias(p.alias) || !uuid(p.id) || p.access !== 'read' || typeof p.isolated !== 'boolean'
-        || p.created !== undefined && (p.created !== true || !c.createProjects || !validProjectName(p.alias) || !p.repairs)
+        || p.direct !== undefined || p.directRepairs !== undefined
+        || p.created !== undefined && (p.created !== true || !c.createProjects && !c.location || !validProjectName(p.alias) || !p.repairs)
+        || c.location && !p.created && (p.isolated !== (c.location.workspace !== 'direct')
+          || !!p.repairs !== (p.isolated && !c.location.readOnly))
         || p.repairs !== undefined && (typeof p.repairs !== 'boolean' || p.repairs && !p.isolated)
         || typeof p.directory?.path !== 'string' || typeof p.directory.dev !== 'string' || typeof p.directory.ino !== 'string'))
       return fail('storage');
@@ -334,6 +392,7 @@ export class WorkerHost {
   private lastActive = Date.now();
   private requests = 0;
   private tail = Promise.resolve();
+  private testing?: Client;
   constructor(private options: Options) {
     this.store = new ConnectorJsonStore(options.root, 'settings.json');
   }
@@ -409,15 +468,17 @@ export class WorkerHost {
           ['validator', { name: 'Validator', instructions: 'Use dfsc_check_syntax for JavaScript. In isolated checkouts use dfsc_run_cases for standalone .mjs with adjacent .mjs.cases.json. Report failures and untested behavior. Neither verifies the project suite.' }],
         ]);
         for (const id of workerBuiltins) if (client.builtins && !client.builtins.includes(id)) profiles.delete(id);
-        if (client.projects.some(p => p.isolated && p.repairs)) profiles.set('repair', {
-          name: 'Repair', instructions: 'Inspect the isolated checkout. Use dfsc_propose_edit once per file, up to 8 distinct small files in one review. Report rejected calls. Never claim a proposal was applied or that tests passed without evidence.',
+        const projects = this.grants(client);
+        if (projects.some(p => p.directRepairs || p.isolated && p.repairs)) profiles.set('repair', {
+          name: 'Repair', instructions: (projects.some(p => p.directRepairs) ? 'Inspect the assigned workspace.' : 'Inspect the isolated checkout.')
+            + ' Use dfsc_propose_edit once per file, up to 8 distinct small files in one review. Report rejected calls. Never claim a proposal was applied or that tests passed without evidence.',
         });
         for (const p of this.proposals(client)) if (p.state === 'approved' && !client.disabledProposals?.includes(p.id))
           profiles.set(p.id, { name: p.name, instructions: p.instructions });
         for (const t of this.templates({ id: client.account, channel: client.channel })) if (client.customTemplates?.includes(t.id))
           profiles.set(t.id, { name: t.name, instructions: t.instructions });
         return { revision: client.revision, authorizationRevision: authorizationRevision(client),
-          projects: this.grants(client), scratch: !!client.scratch, current: () => this.current(client),
+          projects, scratch: !!client.scratch, current: () => this.current(client),
           ownerTag: this.ownerTag({ id: client.account, channel: client.channel }, client.id, client.revision),
           ownsReservation: (revision, tag) => tag === this.ownerTag(
             { id: client.account, channel: client.channel }, client.id, revision),
@@ -481,7 +542,7 @@ export class WorkerHost {
     return !!account && account.id === client.account && account.channel === client.channel;
   }
   private projectAllowed(client: Client, project: WorkerProject) {
-    return project.created ? client.createProjects && validProjectName(project.alias)
+    return project.created ? validProjectName(project.alias)
       && project.directory.path === join(this.options.root, 'projects', client.id, project.alias)
       : this.options.allowed(project.directory.path);
   }
@@ -565,11 +626,109 @@ export class WorkerHost {
     }
   }
 
-  private async editAuthorization(a: Extract<WorkerAction, { type: 'authorization' }>, ready: () => boolean) {
+  private workspacePaths() {
+    return (this.options.projects?.() ?? []).filter(path => this.options.allowed(path));
+  }
+
+  private async workspaceScope(client: Pick<Client, 'projects' | 'existing'>, access: NonNullable<Client['trustedAccess']>,
+    follow: boolean, initial?: WorkerAuthorization['projects']) {
+    const paths = this.workspacePaths();
+    if (paths.length > workerProjectLimit) return fail('limit');
+    const used = new Set(client.projects.map(p => p.alias!.toLowerCase()));
+    const projects: WorkerProject[] = [];
+    let serial = 1;
+    for (const path of paths) {
+      const project = await bindWorkerProject(path, { id: randomUUID(), access: 'read',
+        isolated: access !== 'read', repairs: access === 'repair' }).catch(() => undefined);
+      if (!project || !this.options.allowed(project.directory.path)) continue;
+      const { dev, ino } = project.directory;
+      const samePath = (p: WorkerProject) => p.directory.path.toLowerCase() === project.directory.path.toLowerCase();
+      const sameFile = (p: WorkerProject) => p.directory.dev === dev && p.directory.ino === ino;
+      if (projects.some(sameFile) || client.projects.some(p => p.created && (samePath(p) || sameFile(p)))) continue;
+      const old = client.projects.find(samePath);
+      const known = old && sameFile(old) ? old : this.config.clients.flatMap(c => c.projects)
+        .find(p => !p.created && sameFile(p) && samePath(p));
+      if (known) project.id = known.id;
+      while (used.has(`project-${serial}`)) serial++;
+      project.alias = initial?.find(p => p.path === path)?.alias ?? old?.alias ?? `project-${serial++}`;
+      projects.push(project);
+    }
+    if (!isDeepStrictEqual(paths, this.workspacePaths())) return fail('stale');
+    const ids = projects.map(p => p.id);
+    const selected = follow ? ids : client.existing?.projects.filter(id => ids.includes(id));
+    const existing = client.existing && selected && (follow || selected.length)
+      ? { ...client.existing, projects: selected } : undefined;
+    return { projects: [...projects, ...client.projects.filter(p => p.created)], existing };
+  }
+
+  // Resolve membership at admission, including after an offline re-clone. Keep
+  // the listener object stable and publish changes only after durable storage.
+  private async syncWorkspace(client: Client) {
+    if (!client.trustedAccess || !this.config.clients.includes(client) || !this.matchesAccount(client)
+      || this.stopped || this.upgrading || this.options.changingWorkspace?.()) return;
+    const scope = await this.workspaceScope(client, client.trustedAccess, !!client.follow);
+    if (isDeepStrictEqual(scope.projects, client.projects) && isDeepStrictEqual(scope.existing, client.existing)) return;
+    if (!this.matchesAccount(client) || this.stopped || this.upgrading || this.options.changingWorkspace?.()) return fail('revoked');
+    const next = { ...client, ...scope };
+    await this.save({ ...this.config, clients: this.config.clients.map(c => c === client ? next : c) });
+    Object.assign(client, scope);
+    this.config.clients = this.config.clients.map(c => c === next ? client : c);
+    this.cachedIndex = undefined;
+    this.options.invalidated?.();
+  }
+  managementState() {
+    return this.serialize(async () => {
+      if (this.workspacePaths().length <= workerProjectLimit)
+        for (const c of this.config.clients) if (c.trustedAccess) await this.syncWorkspace(c);
+      return this.snapshot();
+    });
+  }
+
+  private async editAuthorization(a: Extract<WorkerAction, { type: 'authorization' | 'session-grant' | 'project-scope' }>, ready: () => boolean) {
     const account = this.options.account();
     const client = this.config.clients.find(c => c.id === a.id);
     if (!account || !client || !this.matchesAccount(client, account) || a.binding !== this.binding(account)
       || client.revision !== a.revision || authorizationRevision(client) !== a.authorizationRevision) return fail('stale');
+    if (a.type === 'project-scope') {
+      if (client.location && !a.execution) return fail('invalid-input');
+      const current = () => ready() && a.binding === this.binding(this.options.account())
+        && isDeepStrictEqual(a.paths, this.workspacePaths());
+      if (!current() || a.follow && (!client.existing || client.existing.sessions.length)) return fail('stale');
+      const scope = await this.workspaceScope(client, a.access, a.follow);
+      const next = { ...client, ...scope, ...executionFields(a.execution), authorizationRevision: randomUUID(),
+        trustedAccess: a.mode === 'trusted' ? a.access : undefined, follow: a.mode === 'trusted' && a.follow || undefined };
+      if (!current()) return fail('stale');
+      if (client.trustedAccess === next.trustedAccess && client.follow === next.follow
+        && isDeepStrictEqual(client.location, next.location) && isDeepStrictEqual(client.policy, next.policy) && client.createProjects === next.createProjects
+        && isDeepStrictEqual(client.projects, next.projects) && isDeepStrictEqual(client.existing, next.existing)) return;
+      return this.replaceAuthorization([client], { ...this.config,
+        clients: this.config.clients.map(c => c === client ? next : c) }, current, async () => {
+        for (const p of scope.projects) if (!p.created) await assertDirectory(p.directory).catch(() => fail('scope'));
+      });
+    }
+    if (a.type === 'session-grant') {
+      if (a.follow && (!client.trustedAccess || !a.existing || a.existing.sessions.length
+        || !isDeepStrictEqual(a.existing.projects, client.projects.filter(p => !p.created).map(p => p.id)))) return fail('scope');
+      // A session grant references pinned projects. Never rebind a replaced directory by path.
+      const current = () => ready() && a.binding === this.binding(this.options.account());
+      const check = async () => {
+        if (!current()) return fail('stale');
+        const issues = await Promise.all((a.existing?.projects ?? []).map(async (id, index) => {
+          const project = client.projects.find(p => !p.created && p.id === id);
+          if (!project) return fail('stale');
+          if (!this.projectAllowed(client, project)) return `project-removed-${index}`;
+          return assertDirectory(project.directory).catch(() => `project-changed-${index}`);
+        }));
+        if (!current()) return fail('stale');
+        const issue = issues.find(Boolean);
+        if (issue) return fail(issue);
+      };
+      await check();
+      if (a.follow === client.follow && isDeepStrictEqual(a.existing, client.existing)) return;
+      const next = { ...client, existing: a.existing, follow: a.follow, authorizationRevision: randomUUID() };
+      return this.replaceAuthorization([client], { ...this.config,
+        clients: this.config.clients.map(c => c === client ? next : c) }, current, check);
+    }
     const validate = () => {
       if (a.binding !== this.binding(this.options.account()) || !ready()) return fail('stale');
       const routes = this.sources();
@@ -579,22 +738,33 @@ export class WorkerHost {
       if (a.disabledProposals?.some(id => !this.proposals(client).some(p => p.id === id && p.state === 'approved'))) return fail('stale');
     };
     validate();
+    if (client.location && a.manual && !a.execution) return fail('invalid-input');
     const projects = await this.bindProjects(a.projects, client);
+    if (client.location && !a.manual && !client.trustedAccess && !isDeepStrictEqual(projects, client.projects)) return fail('stale');
+    if (a.execution && projects.some(p => !p.created && (p.isolated !== (a.execution!.workspace !== 'direct')
+      || !!p.repairs !== (p.isolated && !a.execution!.readOnly)))) return fail('invalid-input');
     validate();
     if (projects.some(p => !this.projectAllowed(client, p))) return fail('scope');
     const builtins = a.builtins && workerBuiltins.filter(id => a.builtins!.includes(id));
-    const authFields = (value: Pick<Client, 'model' | 'routes' | 'poolDefault' | 'builtins' | 'customTemplates'
+    if (a.existing?.projects.some(id => !projects.some(p => !p.created && p.id === id))) return fail('scope');
+    const authFields = (value: Pick<Client, 'existing' | 'model' | 'routes' | 'poolDefault' | 'builtins' | 'customTemplates'
       | 'disabledProposals' | 'requestLimit' | 'dailyLimit' | 'projects'>) => ({
       model: value.model, routes: value.routes, poolDefault: value.poolDefault, builtins: value.builtins ?? workerBuiltins,
       customTemplates: [...value.customTemplates ?? []].sort(), disabledProposals: [...value.disabledProposals ?? []].sort(),
-      requestLimit: value.requestLimit, dailyLimit: value.dailyLimit,
+      requestLimit: value.requestLimit, dailyLimit: value.dailyLimit, existing: value.existing,
       projects: value.projects.map(p => ({ ...p, repairs: !!p.repairs })).sort((a, b) => a.id.localeCompare(b.id)),
     });
-    const next: Client = { ...client, model: a.model, routes: a.routes, poolDefault: a.poolDefault, builtins,
+    const next: Client = { ...client, ...executionFields(a.execution), existing: a.existing, model: a.model, routes: a.routes, poolDefault: a.poolDefault, builtins,
       customTemplates: a.customTemplates?.length ? a.customTemplates : undefined,
       disabledProposals: a.disabledProposals?.length ? a.disabledProposals : undefined,
       requestLimit: a.requestLimit, dailyLimit: a.dailyLimit, projects };
-    if (isDeepStrictEqual(authFields(next), authFields(client))) return;
+    if (a.manual) { next.trustedAccess = undefined; next.follow = undefined; }
+    else if (client.trustedAccess) {
+      next.projects = client.projects;
+      next.existing = client.existing;
+    }
+    if (next.trustedAccess === client.trustedAccess && isDeepStrictEqual(authFields(next), authFields(client))
+      && isDeepStrictEqual(client.location, next.location) && isDeepStrictEqual(client.policy, next.policy) && client.createProjects === next.createProjects) return;
     next.authorizationRevision = randomUUID();
     const config = { ...this.config, clients: this.config.clients.map(c => c === client ? next : c) };
     await this.replaceAuthorization([client], config, ready, async () => {
@@ -633,7 +803,7 @@ export class WorkerHost {
     return (this.config.access ?? []).filter(r => r.revision === client.revision);
   }
   private grants(client: Client): WorkerProject[] {
-    const projects = [...client.projects];
+    const projects = client.projects.map(p => effectiveProject(client, p));
     for (const r of this.requestsFor(client)) {
       if (r.directory && this.options.eligible?.(r.cwd)
         && !client.projects.some(p => p.directory.path.toLowerCase() === r.cwd.toLowerCase())
@@ -1008,6 +1178,7 @@ export class WorkerHost {
         customTemplates: c.customTemplates,
         disabledProposals: c.disabledProposals,
         policy: c.policy,
+        execution: c.location && { ...c.location, ...c.policy!, createProjects: !!c.createProjects },
         createProjects: c.createProjects,
         onDemand: !!c.onDemand,
         requests: this.requestsFor(c).map(({ id, key, cwd, reason, state }) => {
@@ -1018,13 +1189,14 @@ export class WorkerHost {
         expireReplies: !!c.expireReplies,
         cleanup: c.cleanup,
         recordConversation: !!c.recordConversation,
-        ...authorizationRef(c), appearance: this.config.appearances?.[c.id],
+        ...authorizationRef(c), appearance: this.config.appearances?.[c.id], existing: c.existing,
+        trustedAccess: c.trustedAccess, follow: c.follow,
         retentionKey: this.approvals.trusted(c.id, c.revision),
         ...(c.requestLimit && { requestLimit: c.requestLimit, remainingRequests: this.remainingRequests(c) }),
         ...(c.dailyLimit && { dailyLimit: c.dailyLimit, dailyRemaining: this.journal?.dailyRemaining(c.id, c.dailyLimit) }),
         model: c.model, preset: c.preset, name: c.name, connection: join(this.options.root, this.file(c)),
-        projects: c.projects.map(p => ({ id: p.id, alias: p.alias, path: p.directory.path,
-          isolated: p.isolated, repairs: p.repairs, created: p.created })),
+        projects: c.projects.map(p => effectiveProject(c, p)).map(p => ({ id: p.id, alias: p.alias, path: p.directory.path,
+          isolated: p.isolated, repairs: p.repairs, directRepairs: p.directRepairs, created: p.created })),
         background: c.background, listening: this.current(c), connected: this.connected.has(c.revision), dispatched: this.dispatched.has(c.revision),
       })) };
   }
@@ -1033,6 +1205,7 @@ export class WorkerHost {
     catch { return undefined; }
   }
   private async listen(client: Client) {
+    if (client.trustedAccess && this.workspacePaths().length <= workerProjectLimit) await this.syncWorkspace(client);
     if (this.options.packagedResources && !this.launchRoot) {
       this.launchRoot = await bindWorkerLaunch(dirname(this.options.root), this.options.packagedResources)
         .catch(() => undefined);
@@ -1041,9 +1214,45 @@ export class WorkerHost {
       || !client.projects.every(project => this.projectAllowed(client, project))) return;
     const server = await serveWorkerChannel(client.endpoint, client.host, new Map([[client.id, client.cert]]),
       async (caller, op, signal) => {
+        if (client.trustedAccess && this.options.changingWorkspace?.()) return fail('busy');
+        // Discover/admit against current membership. Chunk transfers and status
+        // reads only use an existing grant and revalidate the exact directory.
+        if (client.trustedAccess && caller === client.id && !(this.testing === client && op.method === 'discover')
+          && (op.method === 'discover' || op.method === 'dispatch' || op.method === 'session'
+            && ['inspect', 'send', 'model', 'history'].includes(op.action)))
+          await this.serialize(() => this.syncWorkspace(client));
         if (!this.current(client) || caller !== client.id || !this.tasks) return fail('revoked');
         this.requests++;
         try {
+          const existing = async (request: Extract<WorkerOperation, { method: 'session' }>) => {
+            const grant = client.existing;
+            if (!grant || !this.options.existing) return fail('scope');
+            const revision = authorizationRevision(client);
+            const authorized = () => this.current(client) && client.existing === grant && authorizationRevision(client) === revision;
+            const current = () => !signal.aborted && authorized();
+            const result = await this.options.existing(request, {
+              caller, revision, grant, current, authorized, signal,
+              projects: client.projects.filter(p => !p.created && grant.projects.includes(p.id)),
+              signature: { name: client.name, preset: client.preset, ...this.config.appearances?.[caller] },
+            });
+            if (!current()) return fail('revoked');
+            return result;
+          };
+          if (op.method === 'session') return await existing(op);
+          if (op.method === 'batch_status') {
+            const tasks = this.tasks;
+            const items = await Promise.all(op.items.map(async ref => {
+              try {
+                if ('session' in ref) return { ...ref, ...await existing({ method: 'session', action: 'wait', ...ref, timeoutMs: 0 }) as object };
+                const s = await tasks.handle(caller, { method: 'status', taskId: ref.taskId }, signal) as Record<string, unknown>;
+                return { ...ref, attemptId: s.attemptId, phase: s.phase, accepted: s.accepted, resultAvailable: s.resultAvailable,
+                  ...(typeof s.control === 'string' && { control: s.control }), ...(!!s.review && { reviewPending: true }),
+                  ...(typeof s.approval === 'string' && { approval: s.approval }) };
+              } catch { return { ...ref, phase: 'unavailable' }; }
+            }));
+            if (signal.aborted || !this.current(client) || tasks !== this.tasks) return fail('revoked');
+            return { items };
+          }
           if (op.method === 'retention_challenge' || op.method === 'retention_response') {
             const tasks = this.tasks;
             const target = tasks.retentionTarget(caller, op.taskId, op.attemptId);
@@ -1063,13 +1272,17 @@ export class WorkerHost {
           if (!this.current(client)) return fail('revoked');
           this.connected.add(client.revision);
           if (op.method === 'discover') return { ...result as object,
+            batchStatus: workerBatchLimit,
+            ...(client.existing && this.options.existing && { existing: { ...client.existing, billing: 'native-session',
+              versionRequired: true, ...(client.existing.results && { waitMs: sessionWaitMs, recent: 8 }),
+              ...(client.existing.attachments && { chunkBytes: sessionChunkBytes }) } }),
             ...(client.dailyLimit && { dailyLimit: client.dailyLimit, dailyRemaining: this.journal?.dailyRemaining(client.id, client.dailyLimit) }),
             ...(client.requestLimit && { requestLimit: client.requestLimit, remainingRequests: this.remainingRequests(client) }),
             ...(this.approvals.trusted(caller, client.revision) && { retentionApproval: 1 }),
             onDemand: !!client.onDemand,
             ...(client.createProjects && { createProjects: true }),
-            requests: this.requestsFor(client).map(({ id, state }) => ({ id, state })),
-            proposals: this.proposals(client).map(({ id, name, state }) => ({ id, name, state })) };
+            ...(op.view !== 'brief' && { requests: this.requestsFor(client).map(({ id, state }) => ({ id, state })),
+              proposals: this.proposals(client).map(({ id, name, state }) => ({ id, name, state })) }) };
           if (op.method === 'accept' || op.method === 'dispose' && result && typeof result === 'object' && 'release' in result
             && result.release === 'pending') {
             await this.release(op.taskId, op.attemptId);
@@ -1163,13 +1376,19 @@ export class WorkerHost {
         if (a.request === 'recycle' && a.approve) this.options.invalidated?.(a.taskId);
       } else if (a.type === 'protect-reply') {
         await this.tasks.protectReply(a.taskId, a.attemptId, ready);
+      } else if (a.type === 'daily-notice') {
+        const row = this.index().rows.find(r => r.taskId === a.taskId && r.attemptId === a.attemptId);
+        if (!row?.dailyNotice) return fail('stale');
+        await this.tasks.setDailyNotice(row, a.dismissed, () => ready() && !this.stopped && !this.upgrading
+          && a.binding === this.binding(this.options.account()));
+        this.options.invalidated?.(a.taskId);
       } else if (a.type === 'clear-timeline') {
         const row = this.index().rows.find(r => r.taskId === a.taskId && r.attemptId === a.attemptId);
         if (!row) return fail('stale');
         await this.tasks.clearTimeline(row, a.viewAttempt, () => ready() && !this.stopped && !this.upgrading
           && a.binding === this.binding(this.options.account()));
         this.options.invalidated?.(a.taskId);
-      } else if (a.type === 'authorization') {
+      } else if (a.type === 'authorization' || a.type === 'session-grant' || a.type === 'project-scope') {
         await this.editAuthorization(a, ready);
       } else if (a.type === 'template') {
         await this.editTemplate(a, ready);
@@ -1213,7 +1432,11 @@ export class WorkerHost {
         const connection = await unsealConnection(this.options.keyHelper, file).catch(() => fail('test-credentials'));
         if (connection?.endpoint !== client.endpoint || connection.hostCert !== client.host.cert
           || connection.identity?.cert !== client.cert || !this.current(client)) return fail('revoked');
-        await requestWorker(connection, { method: 'discover' }).catch(() => fail('test-discover'));
+        // The loopback discovery is already inside the management queue.
+        await this.syncWorkspace(client);
+        this.testing = client;
+        try { await requestWorker(connection, { method: 'discover' }).catch(() => fail('test-discover')); }
+        finally { this.testing = undefined; }
         if (!this.current(client)) return fail('revoked');
       } else if (a.type === 'pair' || a.type === 'rotate') {
         const account = this.options.account();
@@ -1224,7 +1447,12 @@ export class WorkerHost {
         const old = a.type === 'rotate' ? this.config.clients.find(c => c.id === a.id) : undefined;
         if (a.type === 'rotate' && (!old || !this.matchesAccount(old))) return fail('scope');
         if (!old && this.config.clients.length >= 16) return fail('limit');
-        const projects = a.type === 'pair' ? await this.bindProjects(a.projects) : old!.projects;
+        const scopeCurrent = () => a.type !== 'pair' || !a.trustedAccess || !this.options.changingWorkspace?.()
+          && isDeepStrictEqual(a.projects.map(p => p.path), this.workspacePaths());
+        if (!scopeCurrent()) return fail('stale');
+        const projects = a.type !== 'pair' ? old!.projects : a.trustedAccess
+          ? (await this.workspaceScope({ projects: [] }, a.trustedAccess, false, a.projects)).projects
+          : await this.bindProjects(a.projects);
         const [host, identity] = await Promise.all([createWorkerIdentity('host'), createWorkerIdentity('client')]);
         const client: Client = { id: old?.id ?? randomUUID(), revision: randomUUID(), account: account.id, channel: account.channel, projects,
           scratch: a.type === 'pair' ? !!a.scratch : !!old!.scratch,
@@ -1232,6 +1460,7 @@ export class WorkerHost {
           cleanup: a.type === 'pair' ? a.cleanup : old!.cleanup,
           recordConversation: a.type === 'pair' ? !!a.recordConversation : !!old!.recordConversation,
           policy: a.type === 'pair' ? a.policy : old!.policy,
+          location: old?.location,
           createProjects: a.type === 'pair' ? a.createProjects : old!.createProjects,
           requestLimit: a.type === 'pair' ? a.requestLimit : old!.requestLimit,
           dailyLimit: a.type === 'pair' ? a.dailyLimit : old!.dailyLimit,
@@ -1239,7 +1468,9 @@ export class WorkerHost {
           poolDefault: a.type === 'pair' ? a.poolDefault : old!.poolDefault,
           builtins: a.type === 'pair' ? a.builtins && workerBuiltins.filter(id => a.builtins!.includes(id)) : old!.builtins,
           customTemplates: a.type === 'pair' ? a.customTemplates?.length ? a.customTemplates : undefined : old!.customTemplates,
-          authorizationRevision: old?.authorizationRevision && randomUUID(),
+          authorizationRevision: old?.authorizationRevision || a.type === 'pair' && a.trustedAccess ? randomUUID() : undefined,
+          existing: old?.existing,
+          trustedAccess: a.type === 'pair' ? a.trustedAccess : old?.trustedAccess, follow: old?.follow,
           onDemand: a.type === 'pair' ? !!a.onDemand : !!old!.onDemand,
           endpoint: randomBytes(16).toString('hex'), host, cert: identity.cert,
           name: a.type === 'pair' ? a.name : old!.name, preset: a.type === 'pair' ? a.preset : old!.preset,
@@ -1247,9 +1478,10 @@ export class WorkerHost {
         const descriptor = await sealConnection(this.options.keyHelper, {
           endpoint: client.endpoint, hostCert: host.cert, identity, background: client.background,
         });
+        if (!scopeCurrent()) return fail('stale');
         await new ConnectorJsonStore(this.options.root, this.file(client)).save(descriptor);
         if (this.stopped || this.binding(this.options.account()) !== this.binding(account)
-          || projects.some(p => !this.projectAllowed(client, p))) return fail('revoked');
+          || !scopeCurrent() || projects.some(p => !this.projectAllowed(client, p))) return fail('revoked');
         if (old) await this.disconnect(old);
         else if (client.requestLimit) {
           if (!this.journal) return fail('storage');
@@ -1266,6 +1498,8 @@ export class WorkerHost {
     const client = this.config.clients.find(c => c.id === execution.caller);
     if (!client || !this.current(client) || !execution.project.directory
       || execution.project.mode === 'scratch' && !client.scratch
+      || execution.project.mode === 'direct' && !this.grants(client).some(p => p.id === execution.project.projectId
+        && p.direct !== false && (!execution.directRepair || p.directRepairs))
       || execution.project.mode === 'isolated' && !client.projects.some(p => p.id === execution.project.projectId && p.isolated))
       return fail('scope');
     const taskId = execution.taskId;
@@ -1360,7 +1594,10 @@ export class WorkerHost {
       if (!affected.length) return;
       for (const client of affected) await this.disconnect(client);
       const clients = this.config.clients.map(c => !affected.includes(c) ? c : {
-        ...c, projects: c.projects.filter(p => !removed.has(p.directory.path.toLowerCase())),
+        ...c, existing: c.follow && c.existing ? { ...c.existing, projects: c.existing.projects.filter(id =>
+          !c.projects.some(p => p.id === id && removed.has(p.directory.path.toLowerCase()))) }
+          : c.existing?.projects.some(id => c.projects.some(p => p.id === id && removed.has(p.directory.path.toLowerCase())))
+            ? undefined : c.existing, projects: c.projects.filter(p => !removed.has(p.directory.path.toLowerCase())),
       }).filter(c => c.projects.length || c.scratch || c.onDemand || c.createProjects || c.authorizationRevision);
       await this.save({ ...this.config, clients, access: this.config.access?.map(r => r.directory && removed.has(r.cwd.toLowerCase())
         ? { ...r, state: 'revoked', directory: undefined } : r) });

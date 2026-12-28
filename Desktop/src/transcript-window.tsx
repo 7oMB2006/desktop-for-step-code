@@ -194,9 +194,10 @@ export function useTranscriptWindow(viewportRef: RefObject<HTMLElement | null> |
   };
 }
 
-export const TranscriptArticle = memo(function TranscriptArticle({ index, entryId, ordinal, user, active, arriving,
+export const TranscriptArticle = memo(function TranscriptArticle({ index, entryId, ordinal, user, active, arriving, sender,
   estimatedHeight, visible, focusEdge, enterFrom, language, children }: {
   index: number; entryId?: string; ordinal: number; user?: boolean; active?: boolean; arriving?: boolean;
+  sender?: import('./contracts').SessionSignature;
   estimatedHeight?: number; visible: boolean; focusEdge?: FocusEdge; enterFrom?: FocusEdge;
   language: 'zh' | 'en'; children?: ReactNode;
 }) {
@@ -232,12 +233,13 @@ export const TranscriptArticle = memo(function TranscriptArticle({ index, entryI
   }, [arriving]);
   const edge = !visible ? focusEdge : undefined;
   const label = language === 'zh' ? '\u4f1a\u8bdd\u6d88\u606f' : 'Conversation message';
-  return <article ref={article} className={`message ${user ? 'user' : `assistant${active ? ' response-active' : ''}`}`}
+  return <article ref={article} className={`message ${user ? sender ? 'user worker-request' : 'user' : `assistant${active ? ' response-active' : ''}`}`}
+    data-border={sender?.border}
     data-message-index={index} data-message-entry-id={user ? entryId : undefined}
     data-transcript-slot={estimatedHeight === undefined ? undefined : ordinal}
     data-history-placeholder={!visible || undefined}
     data-transcript-edge={edge}
-    style={visible ? undefined : { height: height.current ?? estimatedHeight }}
+    style={visible ? sender?.color ? { '--worker-color': sender.color } as React.CSSProperties : undefined : { height: height.current ?? estimatedHeight }}
     tabIndex={edge ? 0 : enterFrom ? -1 : undefined} aria-label={edge ? label : undefined}
     aria-hidden={!visible && !edge || undefined}>
     {children}

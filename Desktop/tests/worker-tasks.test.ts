@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { WorkerTasks, type WorkerExecutor, type WorkerGrant } from '../electron/worker-tasks';
 import type { WorkerOperation } from '../electron/worker-protocol';
 
+const { readReplay } = await import(new URL('../../skills/dfsc-worker/scripts/replay.mjs', import.meta.url).href);
 const dispatch = { method: 'dispatch', key: 'first', worker: 'default', workspace: { mode: 'scratch' },
   message: 'private prompt' } as const;
 type Ref = { taskId: string; attemptId: string };
@@ -20,6 +22,89 @@ async function fixture(execute: WorkerExecutor, reserve?: Parameters<typeof Work
   return { ...await open(), open, store, grant };
 }
 
+test('clipped summaries advertise replay only for a complete, still available latest stream', async () => {
+  const full = 'a'.repeat(16000) + '完整输出';
+  const f = await fixture(async e => {
+    e.publish(full.slice(0, 16000));
+    e.progress({ id: 'tool', action: 'read', status: 'completed' });
+    e.publish(full.slice(16000));
+    return 'end_turn';
+  });
+  const ref = await f.call(dispatch) as Ref;
+  await f.tasks.flush();
+  const result = await f.call({ method: 'result', ...ref }) as any;
+  assert.equal(result.truncated, true);
+  assert.equal(result.summary.length, 16000);
+  assert.deepEqual(result.replay, { cursor: 0, end: 3, bytes: Buffer.byteLength(full),
+    sha256: createHash('sha256').update(full).digest('hex') });
+  const first = await f.call({ method: 'wait', ...ref, cursor: 0 }) as any;
+  const last = await f.call({ method: 'wait', ...ref, cursor: first.cursor }) as any;
+  assert.equal(last.cursor, result.replay.end);
+  assert.equal(last.stopReason, 'end_turn');
+  assert.equal([...first.chunks, ...last.chunks].filter(c => typeof c === 'string').join(''), full);
+  const read = (method: 'result' | 'wait', args: Ref & { cursor: number }) => f.call({ ...args, method });
+  assert.deepEqual(await readReplay(ref, read), { ...ref, bytes: Buffer.byteLength(full), sha256: result.replay.sha256,
+    streamVerified: true, text: full });
+  await f.call({ method: 'send', taskId: ref.taskId, previousAttempt: ref.attemptId, key: 'second', message: 'continue' });
+  await f.tasks.flush();
+  assert.equal((await f.call({ method: 'result', ...ref }) as any).replay, undefined);
+  await assert.rejects(readReplay(ref, read), /replay-unavailable/);
+});
+
+test('the portable replay helper rejects incomplete, foreign, partial and inconsistent receipts', async () => {
+  const ids = { taskId: 'task', attemptId: 'attempt' };
+  const full = 'a'.repeat(15999) + '\u{1F680}正文';
+  const summary = full.slice(0, 16000);
+  const replay = { cursor: 0, end: 2, bytes: Buffer.byteLength(full), sha256: createHash('sha256').update(full).digest('hex') };
+  const result = { ...ids, phase: 'end_turn', truncated: true, summary, replay };
+  const run = (overrides = {}, start = {}, end = {}) => readReplay(ids, async (method: string, args: Ref & { cursor?: number }) => {
+    if (method === 'result') {
+      assert.deepEqual(args, ids);
+      return { ...result, ...overrides };
+    }
+    assert.equal(method, 'wait');
+    if (!args.cursor) return { ...ids, chunks: [summary], cursor: 1, ...start };
+    assert.deepEqual(args, { ...ids, cursor: 1 });
+    return { ...ids, chunks: [full.slice(16000)], cursor: 2, stopReason: 'end_turn', ...end };
+  });
+  assert.equal((await run()).text, full);
+  await assert.rejects(run({ taskId: 'other' }), /receipt-mismatch/);
+  for (const invalid of [{ replay: undefined }, { phase: 'max_tokens' }, { checkpoint: {} }, { control: 'local' },
+    { replay: { ...replay, end: 65537 } }, { replay: { ...replay, bytes: 524289 } }]) {
+    await assert.rejects(run(invalid), /replay-unavailable/);
+  }
+  for (const invalid of [{ attemptId: 'changed' }, { chunks: [], cursor: 0 }, { cursor: 2 }, { stopReason: 'end_turn' }]) {
+    await assert.rejects(run({}, invalid), /incomplete-replay/);
+  }
+  for (const invalid of [{ taskId: 'changed' }, { stopReason: 'max_tokens' }, { checkpoint: {} }, { cursor: 1 }]) {
+    await assert.rejects(run({}, {}, invalid), /incomplete-replay/);
+  }
+  await assert.rejects(run({ summary: 'wrong' }), /replay-digest-mismatch/);
+  await assert.rejects(run({ replay: { ...replay, bytes: replay.bytes + 1 } }), /replay-digest-mismatch/);
+  await assert.rejects(run({ replay: { ...replay, sha256: '0'.repeat(64) } }), /replay-digest-mismatch/);
+});
+
+test('only reported requests contribute to token subtotals, retaining gap counts across restarts', async () => {
+  const f = await fixture(async e => {
+    e.modelRequest?.(); e.modelUsage?.(41, 8);
+    e.modelRequest?.(); e.modelUsageGap?.('missing');
+    e.modelRequest?.(); e.modelUsageGap?.('missing');
+    e.modelRequest?.(); e.modelUsageGap?.('zero');
+    e.modelRequest?.(); // No complete response before cancellation.
+    return 'cancelled';
+  });
+  const ref = await f.call(dispatch) as Ref;
+  await f.tasks.flush();
+  for (const { call } of [f, await f.open()]) {
+    const { evidence } = await call({ method: 'result', ...ref }) as any;
+    assert.equal(evidence.requests, 5);
+    assert.equal(evidence.reported, 1);
+    assert.deepEqual(evidence.usageGaps, { missing: 2, zero: 1, unsettled: 1 });
+    assert.equal(evidence.inputTokens, 41);
+    assert.equal(evidence.outputTokens, 8);
+  }
+});
+
 test('a checkpoint needs explicit acceptance and keeps the final report, not just the first 16K', async () => {
   const f = await fixture(async e => {
     e.modelLimits?.({ contextWindow: 65536, maxTokens: 8192, source: 'fallback' });
@@ -33,6 +118,7 @@ test('a checkpoint needs explicit acceptance and keeps the final report, not jus
   await f.tasks.flush();
   const result = await f.call({ method: 'result', ...ref }) as any;
   assert.deepEqual(result.checkpoint, { state: 'needs_decision', reason: 'time', reportTruncated: true });
+  assert.equal(result.replay, undefined);
   assert.ok(result.summary.endsWith('check remaining tests'));
   await assert.rejects(f.call({ method: 'accept', ...ref }), /partial-result/);
   await f.call({ method: 'accept', ...ref, acceptPartial: true });

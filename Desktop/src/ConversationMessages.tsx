@@ -1,5 +1,6 @@
 import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CommandCatalog, CommandReference } from './CommandReference';
+import { WorkerSignature } from './WorkerIdentity';
 import { remarkCommandReferences } from './command-references';
 import type { ComposerCommand } from './composer-commands';
 import type { ComponentProps, Dispatch, ReactNode, RefObject, SetStateAction } from 'react';
@@ -310,10 +311,21 @@ const MarkdownText = memo(function MarkdownText({ text, language, openImage, onE
   return <MarkdownSource.Provider value={mediaSource}><Markdown skipHtml urlTransform={(url, key) => localReference(url) || key === 'href' && sessionLinkId(url) ? url : defaultUrlTransform(url)} remarkPlugins={remarkPlugins} rehypePlugins={plugins}
     components={components}>{text}</Markdown></MarkdownSource.Provider>;
 });
-function Body({ blocks, ...props }: { blocks: Content[] } & BodyProps) {
-  return <div className="message-body">{blocks.map((block, index) =>
-    block.type === 'text' ? <UserText key={index} text={block.text ?? ''} {...props}/>
-      : block.type === 'image' ? <Image key={index} block={block} {...props}/> : null)}</div>;
+function Body({ blocks, sender, ...props }: { blocks: Content[]; sender?: Message['desktopSender'] } & BodyProps) {
+  const zh = props.language === 'zh';
+  const Prose = sender ? UserProse : UserText;
+  return <div className="message-body">
+    {sender && <div className="worker-signature"><WorkerSignature {...sender}/></div>}
+    {blocks.map((block, index) =>
+      block.type === 'text' ? <Prose key={index} text={block.text ?? ''} {...props}/>
+        : block.type === 'image' ? <Image key={index} block={block} {...props}/> : null)}
+    {sender?.temporaryFiles && <div className="sent-attachments" aria-label={zh ? '附件' : 'Attachments'}>
+      {sender.temporaryFiles.map((name, index) => <span className="sent-attachment" key={index} tabIndex={0}
+        data-tooltip={zh ? '外部 Agent 临时附件，仅本轮可用' : 'Temporary agent attachment for this turn only'}>
+        <FileText size={14} aria-hidden="true"/><span>{name}</span>
+      </span>)}
+    </div>}
+  </div>;
 }
 export function UserText({ text, ...props }: { text: string } & BodyProps) {
   const browser = useContext(BrowserConversation);
@@ -858,7 +870,7 @@ const UserMessage = memo(function UserMessage({ message, editState, setEditState
           onClick={() => void submit()}><ComposerActionIcon stop={false}/></button>
       </div>
     </div> : <>
-    <Body blocks={messageBlocks(message)} {...props} searchTarget={searchTarget?.entryId === message.entryId ? searchTarget : undefined}/>
+    <Body blocks={messageBlocks(message)} sender={message.desktopSender} {...props} searchTarget={searchTarget?.entryId === message.entryId ? searchTarget : undefined}/>
     <UserMessageActions text={messageText(message)} language={props.language} onError={props.onError}
       timestamp={message.timestamp} steered={message.desktopSteered}>
       <button ref={pencil} type="button" className="icon-button" aria-label={props.language === 'zh' ? '编辑并重做' : 'Edit and retry'}
@@ -919,7 +931,7 @@ export function ConversationMessages(props: Props) {
       const searchTarget = searchIndex === entry.item.index ? props.searchTarget : undefined;
       const show = visible.visible(index) || Boolean(editEntry || arriving || searchTarget);
       return <TranscriptArticle key={entry.item.index} {...shell} index={entry.item.index} entryId={entry.item.message.entryId}
-        user arriving={arriving} visible={show}>
+        user sender={entry.item.message.desktopSender} arriving={arriving} visible={show}>
         {show && <UserMessage message={entry.item.message} editState={editEntry} setEditState={setEditState}
           {...body} edit={callbacks.edit} searchTarget={searchTarget}
           canEdit={props.canEdit && entry.item.message.role === 'user' && entry.item.message === latestUser}/>}

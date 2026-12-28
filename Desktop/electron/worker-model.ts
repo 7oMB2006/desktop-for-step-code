@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import type { WorkerUsageGap } from '../src/worker-management';
 import type { WorkerExecution } from './worker-tasks';
 import { workerLimits, workerTools } from './worker-protocol';
 
@@ -50,32 +51,119 @@ export async function workerModelLimits(model: string, account: WorkerAccount, r
   } catch { return fallbackLimits; }
 }
 
-// Only a complete, unambiguous usage event counts. Never infer tokens from
+type TokenReport = { input: number; output: number };
+type UsageChunk = {
+  object?: string; id?: string; model?: string; error?: unknown;
+  choices?: { index?: number; finish_reason?: string | null }[];
+};
+
+// Step streams top-level cumulative snapshots (sometimes starting at 0/0).
+// Check every chunk, including those without usage, before trusting a final one.
+function stepSnapshots() {
+  let id: string | undefined, model: string | undefined;
+  let phase: 'stream' | 'awaiting-usage' | 'final' | 'summary' = 'stream';
+  let nested = false, multiple = false;
+  return {
+    push(event: UsageChunk, previous: TokenReport | undefined, next: TokenReport | undefined,
+      onChoice: boolean): WorkerUsageGap | undefined {
+      if (!event || event.error != null) return 'invalid';
+      if (phase === 'summary') return 'ambiguous';
+      // A sole, bare summary is not a sequence and cannot be combined with other frames.
+      if (!id && next && event.id === undefined && event.object === undefined && event.model === undefined
+        && (event.choices === undefined || (Array.isArray(event.choices) && !event.choices.length))) {
+        phase = 'summary';
+        return;
+      }
+      if (event.object !== 'chat.completion.chunk'
+        || typeof event.id !== 'string' || !event.id.trim() || typeof event.model !== 'string' || !event.model.trim()
+        || !Array.isArray(event.choices)) return 'invalid';
+      const first = id === undefined;
+      id ??= event.id;
+      model ??= event.model;
+      if (id !== event.id || model !== event.model) return 'ambiguous';
+      if (next && previous) {
+        multiple = true;
+        const leadingZero = phase !== 'final' && previous.input === 0 && previous.output === 0;
+        if (nested || onChoice || (!leadingZero && previous.input !== next.input)
+          || previous.output > next.output || (phase === 'final' && previous.output !== next.output)) return 'ambiguous';
+      }
+      nested ||= onChoice;
+      if (!event.choices.length) {
+        // A separate summary can supply a missing finish report, or confirm it.
+        if ((!first && phase === 'stream') || !next) return 'ambiguous';
+        phase = 'summary';
+        return;
+      }
+      const [choice] = event.choices;
+      if (phase !== 'stream' || event.choices.length !== 1 || choice?.index !== 0) return 'ambiguous';
+      const reason = choice.finish_reason;
+      if (reason == null || reason === '') return;
+      if (!['stop', 'length', 'tool_calls'].includes(reason)) return 'invalid';
+      phase = next ? 'final' : 'awaiting-usage';
+    },
+    complete: (done: boolean) => (phase === 'final' || phase === 'summary') && (!multiple || done),
+  };
+}
+
+// Other providers retain the single-report contract. Never infer usage from
 // text, SDK defaults, or a stream interrupted before its final usage event.
-export function observeUsage() {
+export function observeUsage(channel: WorkerAccount['channel'] = 'custom') {
   const decoder = new TextDecoder();
-  let buffer = '', invalid = false, reported: { input: number; output: number } | undefined;
+  const snapshots = channel === 'plan' || channel === 'api' ? stepSnapshots() : undefined;
+  let buffer = '', trailingCR = false, done = false, gap: WorkerUsageGap | undefined;
+  let reported: TokenReport | undefined;
+  const failure = (): WorkerUsageGap | undefined => {
+    if (gap) return gap;
+    // A trailing unframed sentinel contains no usage. Never parse a partial JSON frame at EOF.
+    if (buffer.trim() && !/^data:\s*\[DONE\]$/u.test(buffer.trim())) return 'invalid';
+    if (!reported) return 'missing';
+    if (!reported.input && !reported.output) return 'zero';
+    if (snapshots && !snapshots.complete(done)) return 'unsettled';
+  };
   return {
     push(chunk: Uint8Array) {
-      if (invalid) return;
-      const frames = (buffer + decoder.decode(chunk, { stream: true })).split(/\r?\n\r?\n/u);
+      if (gap || done) return;
+      const text = decoder.decode(chunk, { stream: true });
+      if (!text) return;
+      // SSE permits CR, LF and CRLF. A CR at the last byte of a chunk already
+      // ended its line; a following LF belongs to that same line ending.
+      const lines = trailingCR && text.startsWith('\n') ? text.slice(1) : text;
+      trailingCR = text.endsWith('\r');
+      const frames = (buffer + lines.replace(/\r\n?/gu, '\n')).split('\n\n');
       buffer = frames.pop()!;
-      if (buffer.length > 65536) { invalid = true; return; }
       for (const frame of frames) {
-        const data = frame.split(/\r?\n/u).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n').trim();
-        if (!data || data === '[DONE]') continue;
+        if (frame.length > 65536) { gap = 'invalid'; return; }
+        const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n').trim();
+        if (!data) continue;
+        if (data === '[DONE]') { done = true; buffer = ''; return; }
         try {
-          const usage = JSON.parse(data)?.usage;
-          if (usage == null) continue;
-          const input = usage.prompt_tokens, output = usage.completion_tokens;
-          if (reported || ![input, output].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000_000)) {
-            invalid = true; return;
+          const event = JSON.parse(data);
+          const choices = Array.isArray(event?.choices) ? event.choices : [];
+          // Some adapters put the sole report on the choice. Never sum alternatives
+          // or replace a malformed top-level report with a more convenient one.
+          const nested = choices.some((choice: any) => choice?.usage != null);
+          if (nested && (choices.length !== 1 || event.usage != null)) { gap = 'ambiguous'; return; }
+          const usage = event?.usage ?? choices[0]?.usage;
+          let next: TokenReport | undefined;
+          if (usage != null) {
+            if (reported && !snapshots) { gap = 'ambiguous'; return; }
+            const input = usage.prompt_tokens, output = usage.completion_tokens;
+            if (![input, output].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000_000)
+              || (snapshots && usage.total_tokens !== undefined && usage.total_tokens !== input + output)) {
+              gap = 'invalid'; return;
+            }
+            next = { input, output };
           }
-          reported = { input, output };
-        } catch { invalid = true; return; }
+          gap = snapshots?.push(event, reported, next, nested);
+          if (gap) return;
+          if (next) reported = next;
+        } catch { gap = 'invalid'; return; }
       }
+      if (buffer.length > 65536) gap = 'invalid';
     },
-    result: () => invalid || buffer.trim() ? undefined : reported,
+    get terminal() { return done || gap !== undefined; },
+    result: () => failure() ? undefined : reported,
+    failure,
   };
 }
 
@@ -161,19 +249,28 @@ export async function workerModelLease(model: string, account: () => WorkerAccou
       if (!response.ok || !response.body || !current()) throw new Error();
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       const reader = response.body.getReader();
-      const usage = observeUsage();
-      let total = 0;
+      const usage = observeUsage(bound.channel);
+      let total = 0, settled = false;
+      const settle = () => {
+        if (settled || !current()) return;
+        settled = true;
+        const reported = usage.result();
+        if (reported) turn.modelUsage?.(reported.input, reported.output);
+        else turn.modelUsageGap?.(usage.failure() ?? 'invalid');
+      };
       try {
         for (;;) {
           const chunk = await reader.read();
           if (chunk.done) break;
           if (!current() || (total += chunk.value.length) > 8 * 1024 * 1024) throw new Error();
           usage.push(chunk.value);
+          // The SDK can release the turn at [DONE] before transport EOF.
+          // A malformed or conflicting report is already irrecoverable.
+          if (usage.terminal) settle();
           if (!res.write(chunk.value)) await once(res, 'drain', { signal });
         }
       } finally { await reader.cancel(); }
-      const reported = usage.result();
-      if (reported && current()) turn.modelUsage?.(reported.input, reported.output);
+      settle();
       res.end();
     } catch {
       controller.abort();

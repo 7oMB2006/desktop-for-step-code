@@ -7,9 +7,22 @@ import openclaw from './assets/providers/openclaw-color.svg';
 // stablyai/orca v1.4.299, resources/build/icon.png (public/orca-icon-LICENSE.txt).
 import orca from './assets/providers/orca.png';
 import { DisclosureSelect } from './DisclosureSelect';
+import type { RuntimeSummary } from './contracts';
 import { workerColors, type WorkerAppearance, type WorkerManagementState, type WorkerPreset } from './worker-management';
 
 const marks = { Codex: codex, 'Claude Code': claudeCode, Hermes: hermes, OpenClaw: openclaw, Orca: orca };
+export function sidebarCallerMarks(runtimes: readonly RuntimeSummary[]) {
+  const marks = new Map<string, { name: string; live: boolean; mark: React.ReactNode }>();
+  for (const { sessionId, sidebarSender: sender } of runtimes) {
+    if (sender && !marks.has(sessionId)) marks.set(sessionId, {
+      name: sender.name, live: sender.live, mark: <WorkerMark preset={sender.preset} avatar={sender.avatar}/>,
+    });
+  }
+  return marks.size ? marks : undefined;
+}
+export function WorkerSignature({ name, preset, avatar }: { name: string; preset?: WorkerPreset; avatar?: string }) {
+  return <span className="worker-divider-caller"><WorkerMark preset={preset} avatar={avatar}/><bdi>{name}</bdi></span>;
+}
 export function WorkerMark({ preset = 'custom', avatar }: { preset?: WorkerPreset; avatar?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useLayoutEffect(() => {

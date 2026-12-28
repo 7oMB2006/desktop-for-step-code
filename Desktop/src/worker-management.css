@@ -30,6 +30,52 @@ dialog.worker-access-dialog { width: min(470px, 94vw); max-height: 90dvh; overfl
 .worker-access-line { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); }
 .worker-access-line > :is(.routing-trigger,.cap-switch) { margin-inline-start: auto; }
 .worker-access-line > :is(div,input,bdi) { min-width: 0; }
+.worker-model-access { font-size: 13px; min-width: 0; }
+.worker-model-access .worker-access-line { min-height: 46px; overflow-wrap: anywhere; }
+.worker-model-access .worker-access-line > strong { flex: none; }
+.worker-model-access .routing-trigger { min-width: 0; max-width: 60%; }
+.worker-model-access small { display: block; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.worker-model-access .worker-bulk, .worker-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.worker-model-options { margin: 6px 0 0 4px; padding-left: 14px; border-left: 1px solid var(--border); }
+.worker-model-options .worker-access-line:last-child { border: none; }
+.worker-model-footer { border-top: 1px solid var(--border); padding-top: 10px; }
+.worker-model-footer .remote-text-action { display: inline-flex; align-items: center; gap: 4px; }
+:is(.worker-access-dialog,.worker-projects) .worker-scope-tabs { display: flex; flex-wrap: wrap; margin-bottom: 12px; }
+:is(.worker-access-dialog,.worker-projects) .worker-scope-tabs button { flex: 1 0 auto; padding-inline: 5px; }
+.worker-panel .worker-projects .worker-scope-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; margin-bottom: 6px;
+}
+.worker-panel .worker-projects .worker-scope-tabs button {
+  display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 4px;
+  min-height: 60px; padding: 9px 6px; white-space: normal; font-size: 13px; line-height: 1.4;
+}
+.worker-projects .worker-scope-tabs small { font-size: 12px; font-weight: 400; }
+.worker-panel .worker-projects .worker-scope-tabs button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--primary) 10%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 42%, transparent);
+}
+.worker-projects .worker-project-list > bdi { display: block; padding: 4px 0 4px 21px; font-size: 12px; overflow-wrap: anywhere; }
+.worker-trust-summary { display: flex; gap: 10px; padding: 6px 0; }
+.worker-trust-summary svg { flex: none; color: var(--primary); }
+.worker-trust-summary small, .worker-access-dialog fieldset > small { margin-top: 6px; line-height: 1.55; }
+.worker-access-dialog .worker-project-list bdi { display: block; padding: 4px 0 4px 21px; font-size: 12px; overflow-wrap: anywhere; }
+.worker-access-dialog .worker-access-line > :last-child:not(:first-child) { margin-inline-start: auto; }
+.worker-access-dialog .worker-access-line > strong + .disclosure-select { width: min(52%, 154px); }
+.worker-access-dialog .worker-access-line > strong + .disclosure-select select { appearance: none; }
+.worker-access-dialog .worker-scope-note { padding-block: 10px; border-bottom: 1px solid var(--border); }
+.worker-access-dialog .worker-scope-note small { margin-top: 4px; line-height: 1.55; }
+.worker-access-dialog .worker-scope-note .worker-access-line { padding: 0; border: 0; }
+.worker-execution .worker-access-line { min-height: 36px; flex-wrap: wrap; }
+.worker-panel .worker-execution .worker-permission { display: flex; align-items: center; }
+.worker-execution .worker-permission .permission-menu { color: var(--ink); }
+.worker-execution-choice { width: min(56%, 174px); }
+.worker-execution-trigger { width: 100%; min-height: 36px; display: flex; justify-content: space-between; gap: 8px; text-align: start; }
+.worker-execution-trigger span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.worker-execution-trigger svg { flex: none; color: var(--muted); }
+.worker-execution-trigger[aria-expanded=true] svg { transform: rotate(180deg); }
+.worker-execution .worker-scope-note > .worker-access-line:not(:first-child) { margin: 5px 0 0 14px; color: var(--muted); }
+.worker-execution .permission-picker .permission-menu { left: auto; right: 0; }
+.worker-execution .workbench-segmented button { padding-inline: 9px; }
 .worker-access-dialog label { display: grid; gap: 6px; margin: 12px 0; }
 .worker-access-dialog :is(input,textarea) { width: 100%; resize: vertical; scroll-margin: 6px; }
 .worker-access-dialog .button-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }

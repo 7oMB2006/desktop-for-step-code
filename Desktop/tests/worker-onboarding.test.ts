@@ -66,6 +66,15 @@ test('chat prompts request only protocol-specific checks without local configura
   }
 });
 
+test('all connection guides distinguish native continuity from automatic replay', () => {
+  for (const mode of ['mcp', 'servers', 'run', 'acp'] as const) {
+    const guide = workerGuide(mode, '{}', 'default');
+    assert.match(guide, /previousKey.*contextSize.*reviewRequired.*new user instruction.*version.*reviewedKey/s);
+    assert.match(guide, /send-only continuation.*boolean reviewRequired.*Only with results access/s);
+    assert.match(guide, /busy reads briefly, never writes/);
+  }
+});
+
 test('a fresh MCP client gets operating guidance and can list tools without dispatch', async () => {
   const methods: string[] = [];
   const server = new WorkerMcp(async op => { methods.push(op.method); return { workers: ['default'] }; });

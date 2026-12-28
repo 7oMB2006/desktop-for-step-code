@@ -146,7 +146,7 @@
 .remote-scope { border: 0; margin: 20px 0 0; padding: 4px; min-width: 0; }
 .remote-scope legend { font-size: 12px; color: var(--muted); padding: 0; margin-bottom: 8px; }
 .remote-page .remote-scope label { display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 8px 0; }
-.remote-page .remote-scope input { flex: 0 0 16px; width: 16px; height: 16px; margin: 1px 0; accent-color: var(--primary); }
+.remote-page .remote-scope input:is([type=checkbox],[type=radio]) { flex: 0 0 16px; width: 16px; height: 16px; margin: 1px 0; accent-color: var(--primary); }
 .remote-scope label > span { min-width: 0; overflow-wrap: anywhere; }
 .remote-page label.checkbox { align-items: flex-start; padding: 5px 4px; margin: 16px 0; }
 .remote-page label.checkbox > input { flex: 0 0 16px; margin: 2px 0; accent-color: var(--primary); }

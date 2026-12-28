@@ -1,4 +1,7 @@
 import { isUltracodeInput } from '../src/ultracode-input';
+import { sessionIdFromReference } from '../src/session-reference';
+import { MAX_ATTACHMENTS, MAX_IMAGE_BYTES } from '../src/attachment-limits';
+import { IMAGE_MIMES, MAX_FILE_BYTES } from './attachment-utils';
 
 export function validProjectName(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,47}$/u.test(value)
@@ -30,7 +33,23 @@ export type WorkerWorkspace =
   | { mode: 'direct'; cwd: string }
   | { mode: 'direct' | 'isolated'; project: string };
 
+export const sessionChunkBytes = 60 * 1024;
+export const sessionWaitMs = 15000;
+export const workerBatchLimit = 16;
+export type StatusTarget = { taskId: string } | { session: string; key: string };
+export type SessionOperation = { method: 'session'; session: string } & (
+  | { action: 'history' | 'recent' }
+  | { action: 'inspect'; previousKey?: string }
+  | { action: 'upload'; key: string; upload: string; name: string; mime?: string; size: number; offset: number; data: string }
+  | { action: 'send'; key: string; message: string; version?: string; reviewedKey?: string; attachments?: string[] }
+  | { action: 'wait'; key: string; cursor?: string; timeoutMs?: number }
+  | { action: 'artifact'; key: string; artifact: string; offset: number }
+  | { action: 'result' | 'stop'; key: string }
+  | { action: 'model'; model: string; effort?: string; version?: string; reviewedKey?: string }
+);
 export type WorkerOperation =
+  | SessionOperation
+  | { method: 'batch_status'; items: StatusTarget[] }
   | { method: 'create_project'; name: string }
   | { method: 'review_edit'; taskId: string; attemptId: string; version: string; digest: string; fileCount?: number; decision: 'allow' | 'deny' | 'escalate' }
   | { method: 'retention_challenge'; taskId: string; attemptId: string }
@@ -38,7 +57,7 @@ export type WorkerOperation =
   | { method: 'handoff'; taskId: string; attemptId: string; cwd?: string }
   | { method: 'resume_check'; taskId: string; attemptId: string; cwd: string }
   | { method: 'request_access'; key: string; cwd: string; reason: string }
-  | { method: 'discover'; afterInstance?: string }
+  | { method: 'discover'; afterInstance?: string; view?: 'brief' }
   | { method: 'propose'; key: string; name: string; instructions: string }
   | { method: 'dispatch'; route?: string; effort?: string; key: string; worker: string; title?: string; profileRevision?: string; authorizationRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
   | { method: 'send'; route?: string; effort?: string; key: string; taskId: string; previousAttempt: string; authorizationRevision?: string; message: string; lease?: 'wait'; intent?: 'rework'; acknowledge?: string }
@@ -72,6 +91,22 @@ function id(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u.test(value)) invalid();
   return value;
 }
+function sessionId(value: unknown): string {
+  if (typeof value !== 'string') invalid();
+  try { return sessionIdFromReference(value); } catch { return invalid(); }
+}
+function digest(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/u.test(value)) invalid();
+  return value;
+}
+function integer(value: unknown, max: number) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) invalid();
+  return value;
+}
+function uploadId(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value)) invalid();
+  return value;
+}
 export function validWorkerTitle(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 80 && !!value.trim()
     && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value);
@@ -97,6 +132,70 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
   const { protocol, method, params } = object(value, 'protocol', 'method', 'params');
   if (protocol !== workerProtocol) throw new Error('worker:unsupported-version');
   switch (method) {
+    case 'batch_status': {
+      const { items } = object(params, 'items');
+      if (!Array.isArray(items) || !items.length || items.length > workerBatchLimit) invalid();
+      return { method, items: items.map(item => {
+        const ref = object(item, 'taskId', 'session', 'key');
+        if ('taskId' in ref) return { taskId: id(object(ref, 'taskId').taskId) };
+        return { session: sessionId(ref.session), key: id(ref.key) };
+      }) };
+    }
+    case 'session': {
+      const p = object(params, 'action', 'session', 'message', 'key', 'model', 'effort', 'version', 'previousKey', 'reviewedKey',
+        'cursor', 'timeoutMs', 'upload', 'name', 'mime', 'size', 'offset', 'data', 'attachments', 'artifact');
+      const session = sessionId(p.session);
+      const { action } = p;
+      const base = ['session', 'action'];
+      if (action === 'history' || action === 'recent') {
+        object(p, ...base);
+        return { method, session, action };
+      }
+      if (action === 'inspect') {
+        object(p, ...base, 'previousKey');
+        return { method, session, action, ...(p.previousKey !== undefined && { previousKey: id(p.previousKey) }) };
+      }
+      if (action === 'wait') {
+        object(p, ...base, 'key', 'cursor', 'timeoutMs');
+        return { method, session, action, key: id(p.key), ...(p.cursor !== undefined && { cursor: digest(p.cursor) }),
+          ...(p.timeoutMs !== undefined && { timeoutMs: integer(p.timeoutMs, sessionWaitMs) }) };
+      }
+      if (action === 'artifact') {
+        object(p, ...base, 'key', 'artifact', 'offset');
+        return { method, session, action, key: id(p.key), artifact: digest(p.artifact), offset: integer(p.offset, MAX_FILE_BYTES) };
+      }
+      if (action === 'upload') {
+        object(p, ...base, 'key', 'upload', 'name', 'mime', 'size', 'offset', 'data');
+        const { name, mime, data } = p;
+        if (typeof name !== 'string' || !name.trim() || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>:"/\\|?*]/u.test(name)
+          || /[. ]$/u.test(name) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/iu.test(name) || Buffer.byteLength(name) > 180
+          || mime !== undefined && (typeof mime !== 'string' || !IMAGE_MIMES.some(type => type === mime))
+          || typeof data !== 'string' || data.length > sessionChunkBytes * 4 / 3) invalid();
+        const size = integer(p.size, mime ? MAX_IMAGE_BYTES : MAX_FILE_BYTES);
+        const offset = integer(p.offset, size);
+        const bytes = Buffer.from(data, 'base64');
+        if (!size || offset >= size || offset % sessionChunkBytes || bytes.toString('base64') !== data
+          || bytes.length !== Math.min(sessionChunkBytes, size - offset)) invalid();
+        return { method, session, action, key: id(p.key), upload: uploadId(p.upload), name, size, offset, data,
+          ...(mime !== undefined && { mime }) };
+      }
+      const version = p.version === undefined ? {} : { version: digest(p.version) };
+      const review = p.reviewedKey === undefined ? {} : { reviewedKey: id(p.reviewedKey) };
+      if (action === 'model') {
+        object(p, ...base, 'model', 'effort', 'version', 'reviewedKey');
+        return { method, session, action, model: digest(p.model), ...version, ...review, ...(p.effort !== undefined && { effort: id(p.effort) }) };
+      }
+      if (action === 'result' || action === 'stop') {
+        object(p, ...base, 'key');
+        return { method, session, action, key: id(p.key) };
+      }
+      if (action !== 'send') invalid();
+      object(p, ...base, 'key', 'message', 'version', 'reviewedKey', 'attachments');
+      if (p.attachments !== undefined && (!Array.isArray(p.attachments) || !p.attachments.length
+        || p.attachments.length > MAX_ATTACHMENTS || new Set(p.attachments).size !== p.attachments.length)) invalid();
+      return { method, session, action, key: id(p.key), message: message(p.message), ...version, ...review,
+        ...(p.attachments !== undefined && { attachments: p.attachments.map(uploadId) }) };
+    }
     case 'create_project': {
       const { name } = object(params, 'name');
       if (!validProjectName(name)) invalid();
@@ -151,8 +250,9 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, key: id(p.key), name: p.name, instructions: message(p.instructions) };
     }
     case 'discover': {
-      const p = object(params, 'afterInstance');
-      return { method, ...(p.afterInstance !== undefined && { afterInstance: id(p.afterInstance) }) };
+      const p = object(params, 'afterInstance', 'view');
+      if (p.view !== undefined && (p.view !== 'brief' || p.afterInstance !== undefined)) invalid();
+      return { method, ...(p.view === 'brief' && { view: p.view }), ...(p.afterInstance !== undefined && { afterInstance: id(p.afterInstance) }) };
     }
     case 'dispatch': {
       const p = object(params, 'key', 'workspace', 'worker', 'message', 'lease', 'profileRevision', 'title', 'route', 'effort', 'authorizationRevision');

@@ -28,11 +28,21 @@ export function workerLaunch(state: Pick<WorkerManagementState, 'command' | 'ent
     ? { mcpServers: { [`dfsc-${client.id.slice(0, 8)}`]: { type: 'stdio', ...launch } } } : launch, null, 2);
 }
 
-export const workerInstructions = 'DFSC is a local Step coding worker. Use dfsc_discover first. '
+const existingSessionGuide = 'Native permissions, context and billing apply. Inspect first (latest own previousKey for continuation); contextSize is an estimate, not cost. '
+  + 'Check idle and canSend. For send-only continuation require an explicit boolean reviewRequired. Send once. '
+  + 'Only with results access, wait with the same key and returned cursor, then read result. Recent recovers own keys. '
+  + 'Stop on changedSince=true, reviewRequired=true, session-changed, queued input or uncertainty. Never refresh and replay. '
+  + 'Only after a new user instruction, inspect the settled previousKey again. Use that version for send/model and, only if reviewRequired, pass the same key as reviewedKey. '
+  + 'Retry only busy reads briefly, never writes. ';
+
+export const workerInstructions = 'DFSC is a local Step coding worker. Use dfsc_discover first (view: brief skips profiles and retained tasks). Use dfsc_batch_status for up to 16 own items when available. '
+  + 'Only for an explicitly requested existing session link and discover.existing, use dfsc_session (CLI session; ACP negotiate dfsc.dev/session:1 then _dfsc/session). '
+  + existingSessionGuide + 'Only upload explicitly chosen bytes when permitted, never a path. '
   + 'Match the exact authorized project root and worker. Only dispatch with approval for model use. '
-  + 'Keep taskId and attemptId. Poll dfsc_wait with the returned cursor until stopReason, then inspect dfsc_result. '
+  + 'Respect direct=false. For repair require directRepairs=true for original files or repairs=true for an isolated worktree. Never fall back from isolated to direct. '
+  + 'Keep taskId and attemptId. Poll dfsc_wait with the returned cursor until stopReason, then inspect dfsc_result. For a clipped summary with replay, verify all string chunks against replay.sha256. '
   + 'Only select authorized discover.routes IDs and efforts. A checkpoint is partial: continue with dfsc_send, close with dfsc_dispose, or explicitly acceptPartial after review. '
-  + 'Verify evidence independently before dfsc_accept. For corrections use dfsc_send before acceptance. '
+  + 'Verify evidence independently before dfsc_accept. Missing usage is unknown, not free. For corrections use dfsc_send before acceptance. '
   + 'If disconnected or the user takes control, check dfsc_status; never blindly resubmit.';
 
 export function workerGuide(format: WorkerLaunch, config: string, worker: string) {
@@ -40,7 +50,9 @@ export function workerGuide(format: WorkerLaunch, config: string, worker: string
     ? 'Use ACP stdio v1. initialize, then session/new with authorized absolute cwd and mcpServers: []. '
       + 'Only send a text session/prompt with model-use approval. end_turn is not acceptance. '
       + 'For optional models request initialize._meta["dfsc.dev/routes"]=1, then use dfsc.dev/route and dfsc.dev/effort in prompt _meta. Inspect dfsc.dev/checkpoint for partial work. '
-      + 'Only use resume and accept extensions if negotiated. Never recreate an uncertain session.'
+      + 'Only use resume and accept extensions if negotiated. Never recreate an uncertain session. '
+      + 'For an explicitly authorized existing session link only, negotiate dfsc.dev/session:1 and use _dfsc/session instead of session/new. '
+      + existingSessionGuide + 'Negotiate dfsc.dev/batch-status:1 for _dfsc/batch_status.'
     : (format === 'run'
       ? 'Spawn command with args directly. Send one UTF-8 JSON request on stdin per process. '
         + 'First request: {"protocol":"dfsc-workers-v1","method":"discover","params":{}}. '

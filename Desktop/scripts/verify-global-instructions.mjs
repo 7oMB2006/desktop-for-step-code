@@ -193,12 +193,17 @@ try {
   await send('OLD-EMPTY', oldEmpty.runtimeId); assertPrompt('OLD-EMPTY', undefined, 'a');
   await send('A-FIRST', a.runtimeId); assertPrompt('A-FIRST', 'alpha', 'a');
   await page.reload();
-  await page.getByRole('button', { name: '会话指令' }).click();
-  const choices = page.locator('.instruction-dialog');
-  await choices.getByText(/个人.*通用/u).waitFor();
-  await choices.getByRole('checkbox', { name: 'CI' }).click();
-  await choices.locator('input:checked:enabled').waitFor();
-  await choices.getByRole('button', { name: '关闭' }).click();
+  await page.locator('.composer-tools').first().waitFor();
+  assert.equal(await page.getByRole('button', { name: '会话指令' }).count(), 0);
+  // Preserve coverage for previously saved session overrides without a composer entry.
+  const target = { runtimeId: a.runtimeId, sessionId: a.state.sessionId };
+  const status = await page.evaluate(t => window.desktop.sessionInstructions(t), target);
+  assert.ok(status.loaded.includes('personal') && status.loaded.includes('common'));
+  const ci = status.choices.find(c => c.name === 'CI');
+  assert.ok(ci);
+  const updated = await page.evaluate(({ target, update }) => window.desktop.sessionInstructions(target, update),
+    { target, update: { ids: [ci.id], revision: status.revision } });
+  assert.ok(updated.choices.some(c => c.id === ci.id && c.selected));
   await send('HOLD-A', a.runtimeId);
   await page.reload();
   await openInstructions();

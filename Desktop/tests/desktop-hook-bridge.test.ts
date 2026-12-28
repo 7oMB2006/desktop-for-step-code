@@ -37,11 +37,12 @@ function fixture() {
   const pending: { localOnly: boolean; preformatted: boolean; signal: AbortSignal; resolve(value: boolean): void }[] = [];
   const requests: { type: string; owner: HookRuntimeOwner; payload: HookRuntimePayload }[] = [];
   let controller = new AbortController(), epoch = 0, ownership = 'local', interactive = true, externalOwner = false, supported = true;
-  let decision: Partial<HookPolicyTicket> | undefined = {}, explicitRejection = false;
+  let decision: Partial<HookPolicyTicket> | undefined = {}, explicitRejection = false, localSessionApproval: string | undefined;
   let project: string | undefined = projectRef, registered = true, required = false;
   let beforeWait: Promise<void> | undefined, beforeRevalidate: (() => Promise<void>) | undefined;
   let readWorkspace: (() => Promise<string | undefined>) | undefined;
   const config = {
+    set localSessionApproval(value: string | undefined) { localSessionApproval = value; },
     set policy(value: Partial<HookPolicyTicket> | undefined) { decision = value; },
     set explicitRejection(value: boolean) { explicitRejection = value; },
     set beforeWait(value: Promise<void> | undefined) { beforeWait = value; },
@@ -78,6 +79,7 @@ function fixture() {
     workspace: async () => readWorkspace ? readWorkspace() : project,
     registered: () => registered, requiredWorkspace: () => required, ownership: () => ownership, interactive: () => interactive,
     externalApprovalOwner: () => externalOwner,
+    localSessionApproval: () => localSessionApproval,
     category: () => 'write', approve: (_worker, value, signal) => new Promise(resolve =>
       pending.push({ localOnly: value.localOnly, preformatted: value.preformatted, signal, resolve })) });
   const receive = (event: RuntimeEvent, w: SessionRuntime = worker, rpc: WorkerTransport = transport) =>
@@ -453,6 +455,50 @@ test('an owned external task keeps its ordinary native approval but cannot appro
   const changed = ask((await propose())?.ticket);
   assert.equal(f.pending.length, 1);
   assert.deepEqual(f.nativeApprovalAnswers.at(-1), { id: changed, cancelled: true });
+});
+
+test('native paired calls require the original local receipt at prompt, approval and commit', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  const start = () => f.start({ ...rootScope(), source: 'external', unattended: true });
+  const tool = { callId, toolName: 'write_file', path: 'before.txt' };
+  const propose = async (scope: Scope, nativeApproval = true) => {
+    const { ticket } = (await f.request(scope, { phase: 'before-tool', ...tool }))!;
+    const id = randomUUID();
+    f.receive({ type: 'extension_ui_request', id, method: 'confirm', title: 'Approve write', message: 'Target: before.txt',
+      desktopHook: { ...scope, version: 1, ticket, callId, path: tool.path, candidateDigest: beforeDigest, nativeApproval } });
+    return { id, commit: () => f.request(scope, { phase: 'commit', ...tool, ticket }) };
+  };
+  const other = await start();
+  f.config.localSessionApproval = randomUUID();
+  const old = await propose(other);
+  assert.deepEqual(f.nativeApprovalAnswers.at(-1), { id: old.id, cancelled: true });
+  const scope = await start();
+  const missing = await propose(scope, false);
+  assert.deepEqual(f.nativeApprovalAnswers.at(-1), { id: missing.id, cancelled: true });
+  const valid = await propose(scope);
+  await until(() => f.pending.length === 1);
+  assert.equal(f.pending[0].localOnly, true);
+  f.pending[0].resolve(true);
+  await until(() => f.nativeApprovalAnswers.at(-1)?.id === valid.id);
+  assert.deepEqual(await valid.commit(), { kind: 'continue' });
+  f.config.policy = { requireConfirmation: true };
+  const amended = await propose(scope);
+  assert.deepEqual(f.nativeApprovalAnswers.at(-1), { id: amended.id, cancelled: true });
+  f.config.policy = {};
+  const rotated = await propose(scope);
+  await until(() => f.pending.length === 2);
+  f.pending[1].resolve(true);
+  await until(() => f.nativeApprovalAnswers.at(-1)?.id === rotated.id);
+  f.config.localSessionApproval = randomUUID();
+  assert.deepEqual(await rotated.commit(), { kind: 'block' });
+  const revoked = await propose(await start());
+  await until(() => f.pending.length === 3);
+  f.config.localSessionApproval = undefined;
+  f.pending[2].resolve(true);
+  await until(() => f.nativeApprovalAnswers.at(-1)?.id === revoked.id);
+  assert.deepEqual(f.nativeApprovalAnswers.at(-1), { id: revoked.id, cancelled: true });
+  assert.deepEqual(await revoked.commit(), { kind: 'block' });
 });
 
 test('an explicitly local Goal can only ask for the unchanged native call, with its current local owner', async () => {

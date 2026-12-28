@@ -1,14 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './worker-entrance.css';
 import './permission-approval.css';
-import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, FolderPlus, Folders, GitBranch, History, Info, KeyRound, Layers, Link2, MessageSquare, Minus, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
+import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, Folders, GitBranch, History, KeyRound, Layers, Link2, MessageSquare, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
 import './capability-settings.css';
-import { WorkerInspector } from './WorkerSidebar';
-import { WorkerLibrary, WorkerGrants, templateSelection } from './WorkerManagement';
+import { WorkerInspector, WorkerTip } from './WorkerSidebar';
+import { WorkerLibrary, WorkerGrants, WorkerModelAccess, ProjectScopeTabs, type ProjectScopeMode, Switch, templateSelection } from './WorkerManagement';
 import { WorkerAppearanceEditor, WorkerMark } from './WorkerIdentity';
 import type { DesktopBridge } from './contracts';
 import { DisclosureSelect } from './DisclosureSelect';
-import { RoutePicker } from './ModelRoutingSettings';
 import { DisclosureChevron } from './DisclosureChevron';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import { workerBuiltins, workerPresets, type WorkerBuiltin, type WorkerAction, type WorkerIndex, type WorkerInventory, type WorkerManagementState, type WorkerPreset, type WorkerScope } from './worker-management';
@@ -26,11 +25,6 @@ function ConnectionDetails({ open, label, children }: { open: boolean; label: st
   </details>;
 }
 
-function WorkerTip({ label, text }: { label: string; text: string }) {
-  return <button type="button" className="icon-button worker-tip" aria-label={label} aria-description={text}
-    data-tooltip={text}><Info size={13}/></button>;
-}
-
 function ActivityPreview({ enabled, zh }: { enabled: boolean; zh: boolean }) {
   return <div className="worker-activity-preview" aria-hidden="true" data-enabled={enabled}>
     <div><MessageSquare size={13}/>{zh ? '独立会话' : 'Independent chats'}</div>
@@ -46,8 +40,8 @@ function ActivityPreview({ enabled, zh }: { enabled: boolean; zh: boolean }) {
   </div>;
 }
 
-function LaunchDetails({ label, tip, children }: { label: string; tip?: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
+function LaunchDetails({ label, tip, children, initiallyOpen = false }: { label: string; tip?: string; children: React.ReactNode; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
   const disclosure = useAnimatedDisclosure(open);
   return <div className="worker-setting-group">
     <div className="worker-setting-title">
@@ -194,7 +188,8 @@ export function WorkerLedger({ bridge, binding, zh, index }: LedgerProps) {
   </div>;
 }
 
-export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: DesktopBridge; language: string; index?: WorkerIndex; onStorage?: () => void }) {
+export function WorkerPanel({ bridge, language, index, onStorage, onModels, settingsOpen, initialReview }: { bridge: DesktopBridge; language: string; index?: WorkerIndex; onStorage?: () => void; onModels?: () => void; settingsOpen?: boolean; initialReview?: 'access' | 'profiles' }) {
+  const [reviewKind, filterReview] = useState(initialReview);
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const [state, setState] = useState<WorkerManagementState>();
   const joint = useRef<HTMLSpanElement>(null);
@@ -239,7 +234,6 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const [model, setModel] = useState('step-5');
   const [routes, setRoutes] = useState<string[]>([]);
   const [poolDefault, setPoolDefault] = useState<string>();
-  const [allowSelection, setAllowSelection] = useState(false);
   const [builtins, setBuiltins] = useState<WorkerBuiltin[]>(['default']);
   const [custom, setCustom] = useState<string[]>([]);
   const [library, setLibrary] = useState(false);
@@ -248,6 +242,9 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const templates = (ids: readonly WorkerBuiltin[] = workerBuiltins) =>
     `${t('内置模板', 'Built-in workers')} · ${ids.join(', ') || t('无', 'None')} · ACP: ${ids[0] ?? selectedTemplates[0]?.name ?? '-'}`;
   const [projects, setProjects] = useState<Pair['projects']>([]);
+  const [scopeMode, setScopeMode] = useState<ProjectScopeMode>('manual');
+  const [bulkAliases, setBulkAliases] = useState<Record<string, string>>({});
+  const [bulkAccess, setBulkAccess] = useState<NonNullable<Pair['trustedAccess']>>('read');
   const [createProjects, setCreateProjects] = useState(false);
   const [background, setBackground] = useState(false);
   const [scratch, setScratch] = useState(false);
@@ -260,6 +257,8 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const [onDemand, setOnDemand] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const options = useAnimatedDisclosure(advanced);
+  const [showAliases, setShowAliases] = useState(false);
+  const aliases = useAnimatedDisclosure(showAliases);
   const [scopes, setScopes] = useState<Record<string, WorkerScope>>({});
   const scopeNames = { task: t('仅一轮', 'One turn'), session: t('仅一个会话', 'One session'),
     persistent: t('长期授权', 'Persistent'), pending: t('目录待审批', 'Directory pending'),
@@ -290,11 +289,15 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const resetDraft = (agent: WorkerPreset = 'custom', label = '', access: PairMode = 'read', preserveStorage = false) => {
     setPolicy({ preset: access === 'delegate' ? 'full-access' : access === 'collaborate' ? 'approve-for-me' : 'ask',
       reviewer: access === 'custom' ? 'local' : 'caller' });
-    setAdvanced(false); setModel('step-5'); setDailyLimit(''); setRequestLimit(''); setBuiltins(['default']);
+    const delegate = access === 'delegate';
+    setAdvanced(false); setShowAliases(false); setModel('step-5'); setDailyLimit(''); setRequestLimit('');
+    setBuiltins(delegate ? [...workerBuiltins] : ['default']);
     setCustom([]); setPoolDefault(undefined);
-    setAllowSelection(false);
-    setRoutes(state?.routes?.map(r => r.id) ?? []);
-    setProjects([]); setCreateProjects(false); setName(label); setBackground(false); setScratch(false); setOnDemand(false);
+    setRoutes([]);
+    setProjects([]); setCreateProjects(delegate); setName(label);
+    setScopeMode(delegate ? 'trusted' : 'manual'); setBulkAliases({});
+    setBulkAccess(delegate || access === 'collaborate' ? 'repair' : 'read');
+    setBackground(delegate); setScratch(delegate); setOnDemand(delegate);
     if (!preserveStorage) {
       setRetention('7'); setCustomDays('30'); setCallerCleanup(false); setRecordConversation(true);
     }
@@ -343,18 +346,28 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
       if (ticket !== generation.current) return;
       const stale = reason instanceof Error && /worker:(stale|revoked|scope)/u.test(reason.message);
       const code = reason instanceof Error ? reason.message : '';
+      const issue = /worker:project-(changed|removed)-(\d+)/u.exec(code);
+      const project = issue && action?.type === 'session-grant' && state?.clients.find(c => c.id === action.id)
+        ?.projects.find(p => p.id === action.existing?.projects[Number(issue[2])])?.path;
       const failed = action?.type === 'test' ? ['file', 'credentials', 'discover'].findIndex(stage => code.includes(`worker:test-${stage}`)) : -1;
       setFailedCheck(failed);
       setError(failed === 0 ? t('无法读取连接文件，请检查文件是否仍在原位置。', 'Cannot read the connection file. Check its location.')
         : failed === 1 ? t('无法解密连接凭据，请核对本机登录账户。', 'Cannot unlock the credentials. Check the local login.')
         : failed === 2 ? t('本机授权查询失败，请检查百工服务后重试。', 'The local access query failed. Check the worker service and retry.')
+        : project && issue?.[1] === 'removed' ? t(`项目已不在工作区：${project}。请先在「项目权限」中移除该项目。`,
+          `Project no longer in the workspace: ${project}. Remove it under Project access first.`)
+        : project ? t(`目录不可用或已被替换：${project}。请取消勾选后重试，或在「项目权限」中移除后重新添加。`,
+          `Directory unavailable or replaced: ${project}. Deselect it and retry, or remove and re-add it under Project access.`)
         : stale ? t('账号或项目授权发生变化，请刷新后重新核对。', 'Account or project access changed. Refresh and review.')
         : t('操作未确认，请刷新状态。', 'Operation unconfirmed. Refresh the status.'));
     } finally {
       if (ticket === generation.current) { setBusy(false); if (confirmation) close(); }
     }
   };
-  useEffect(() => { void act(); return () => { generation.current++; }; }, [bridge]);
+  useEffect(() => {
+    if (!settingsOpen) void act();
+    return () => { generation.current++; };
+  }, [bridge, settingsOpen]);
   useEffect(() => {
     if (confirmation?.type === 'pair') review.current?.focus();
     else if (confirmation) cancel.current?.focus();
@@ -373,14 +386,17 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const rotating = connection?.type === 'rotate';
   const affected = connection && index?.rows.filter(r => r.connectionId === connection.id &&
     (r.phase === 'running' || r.phase === 'unconfirmed' || r.stopping));
-  const selected = projects.filter(p => state?.projects.includes(p.path));
-  const repairs = createProjects || selected.some(p => p.repairs);
-  const allSelected = selected.length > 0 && selected.length === state?.projects.length;
+  const trusted = scopeMode === 'trusted';
+  const manual = scopeMode === 'manual';
+  const selected = manual ? projects.filter(p => state?.projects.includes(p.path))
+    : (state?.projects ?? []).map((path, i) => ({ path, alias: bulkAliases[path] ?? `project-${i + 1}`,
+      isolated: bulkAccess !== 'read', repairs: bulkAccess === 'repair' }));
+  const repairs = createProjects || selected.some(p => p.repairs) || trusted && bulkAccess === 'repair';
   const projectDraft = (path: string, i: number) => selected.find(p => p.path === path) ?? { path, alias: `project-${i + 1}`,
     ...((mode === 'collaborate' || mode === 'delegate') && { isolated: true, repairs: true }) };
   const aliasesValid = selected.length <= workerProjectLimit && new Set(selected.map(p => p.alias.toLowerCase())).size === selected.length
     && selected.every(p => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/u.test(p.alias));
-  const hasScope = createProjects || scratch || onDemand || selected.length > 0;
+  const hasScope = trusted || createProjects || scratch || onDemand || selected.length > 0;
   const limitValid = [requestLimit, dailyLimit].every(v => !v || (Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 1000000));
   const days = Number(retention === 'custom' ? customDays : retention);
   const daysValid = retention === 'keep' || retention === 'replies' || (Number.isInteger(days) && days >= 1 && days <= 365);
@@ -390,15 +406,10 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
     const item = state?.routes?.find(r => r.id === id);
     return item ? [item.provider, item.model, item.efforts.join(' / ')].filter(Boolean).join(' · ') : t('资源已失效', 'Unavailable');
   };
-  const models = (state?.routes ?? []).map(r => ({ ref: r.id, provider: r.id, providerName: r.provider,
-    name: r.model, model: r.model, billing: 'custom' as const }));
-  const authorized = !poolDefault ? [] : allowSelection ? routes : [poolDefault];
-  const primary = poolDefault ? routeLabel(poolDefault) : model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash';
   const selectedTemplates = state?.templates?.filter(item => custom.includes(item.id)) ?? [];
   const valid = builtins.length + selectedTemplates.length > 0 && hasScope && aliasesValid && limitValid && daysValid
-    && authorized.every(id => state?.routes?.some(r => r.id === id));
-  const summary = [primary, [...builtins.map(id => builtinNames[id]), ...selectedTemplates.map(item => item.name)].join(' / '),
-    authorized.length > 1 && t(`另授权 ${authorized.length - 1} 个模型`, `${authorized.length - 1} additional models`),
+    && routes.every(id => state?.routes?.some(r => r.id === id));
+  const summary = [[...builtins.map(id => builtinNames[id]), ...selectedTemplates.map(item => item.name)].join(' / '),
     dailyLimit && t(`24 小时 ${dailyLimit} 次`, `${dailyLimit} per 24h`),
     requestLimit ? t(`上限 ${requestLimit} 次请求`, `${requestLimit} requests`) : t('常规配额', 'Standard quotas'),
     background ? t('可后台启动', 'Background launch') : t('仅运行时', 'While open'),
@@ -413,7 +424,7 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
   const modes = [
     { id: 'read', Icon: FileSearch, title: t('只读探索', 'Read only'), detail: t('查代码、做审查。不能修改项目文件。', 'Explore and review code without editing project files.') },
     { id: 'collaborate', Icon: GitBranch, title: t('协作开发', 'Collaborate'), detail: t(`常规修复自动执行，其余交给 ${name} 审批。`, `Routine repairs run automatically. ${name} reviews the rest.`) },
-    { id: 'delegate', Icon: ShieldCheck, title: t('全权委派', 'Delegate fully'), detail: t(`由 ${name} 指挥修复，隔离工作树内免逐项确认。`, `${name} directs repairs in an isolated worktree without individual approvals.`) },
+    { id: 'delegate', Icon: ShieldCheck, title: t('全权委派', 'Delegate fully'), detail: t(`默认信任 ${name} 访问当前和未来的 DFSC 项目、创建项目和后台启动。隔离修复免逐项确认。`, `Trust ${name} with current and future DFSC projects, project creation and background launch. Isolated repairs need no individual approvals.`) },
     { id: 'custom', Icon: SlidersHorizontal, title: t('自定义权限', 'Custom access'), detail: t('分别为各项目设置只读、隔离接手或修复权限。', 'Set read, takeover or repair access per project.') },
   ] as const;
   const agentPicker = <div className="worker-agents">{workerPresets.map(p =>
@@ -442,13 +453,15 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
     </section>;
   }
   return <section className="external-connectors worker-panel" aria-label={t('百工接入', 'Worker access')} aria-busy={busy}>
-    {step === 'home' && state?.enabled && <div className="workbench-segmented worker-management-tabs">
+    {reviewKind && <div className="remote-section-heading"><h3>{reviewKind === 'access' ? t('目录待审批', 'Directory requests') : t('模板待审批', 'Profile requests')}</h3>
+      <button onClick={() => filterReview(undefined)}>{t('全部连接', 'All connections')}</button></div>}
+    {!reviewKind && step === 'home' && state?.enabled && <div className="workbench-segmented worker-management-tabs">
       <button aria-pressed={!library} onClick={() => { management.clear(); setLibrary(false); }}><Link2 size={14}/>{t('外部 Agent', 'External agents')}</button>
       <button aria-pressed={library} onClick={() => { management.clear(); setLibrary(true); }}><Layers size={14}/>{t('Worker 管理', 'Manage workers')}
         {state.clients.some(c => c.proposals.some(p => p.state === 'pending')) && <i aria-label={t('有待审核提案', 'Pending proposals')}/>}</button>
     </div>}
     {library && state && <WorkerLibrary key={state.binding} {...management} state={state}/>}
-    {home && <div className="remote-section-heading worker-heading">
+    {home && !reviewKind && <div className="remote-section-heading worker-heading">
       <h2 ref={heading} tabIndex={-1}>{t('本机服务', 'Local service')}</h2>
       <span className="external-connector-status">{!state ? t('读取中', 'Loading') : !state.available
         ? t('运行环境不可用', 'Runtime unavailable') : channel}</span>
@@ -459,7 +472,8 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           onClick={event => state?.enabled ? ask({ type: 'disable' }, event.currentTarget) : void act({ type: 'enable' })}><span/></button>
       </label>
     </div>}
-    {error && !connection && <p className="remote-stage-error" role="alert">{error}</p>}
+    {error && !connection && <p className="remote-stage-error" role="alert">{error}
+      {reviewKind && <button disabled={locked} onClick={() => void act()}>{t('刷新状态', 'Refresh status')}</button>}</p>}
     {state?.expiryFailure && <p className="remote-stage-error" role="alert">
       {t('到期回收未完成，请核对派工账本。', 'Reply expiry did not finish. Check the dispatch ledger.')}</p>}
     {notice && <p className="worker-status" role="status">{notice}</p>}
@@ -475,9 +489,11 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
       <h3 ref={stepHeading} tabIndex={-1}>{t('谁来派工？', 'Who will dispatch tasks?')}</h3>
       {agentPicker}
     </section>}
+    {reviewKind && state && !state.clients.some(c => (reviewKind === 'access' ? c.requests : c.proposals).some(r => r.state === 'pending')) &&
+      <p role="status">{t('没有待审批申请。', 'No requests awaiting approval.')}</p>}
     {home && state?.enabled && state.clients.length > 0 && <section className="external-connector-list">
-      <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
-        <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>
+      {!reviewKind && <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
+        <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>}
       {state.clients.map(c => {
         const protocol = protocols[c.id] ?? 'mcp';
         const format = protocol === 'mcp' && !singleServer[c.id] ? 'servers' : protocol;
@@ -485,25 +501,26 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
         const firstWorker = (c.builtins ?? workerBuiltins)[0] ?? state.templates?.find(item => c.customTemplates?.includes(item.id))?.id
           ?? c.proposals.find(p => p.state === 'approved' && !c.disabledProposals?.includes(p.id))?.id ?? 'authorized-worker-id';
         const pending = [...c.requests, ...c.proposals].filter(r => r.state === 'pending').length;
-        const open = expanded === c.id;
+        if (reviewKind && !(reviewKind === 'access' ? c.requests : c.proposals).some(r => r.state === 'pending')) return null;
+        const open = !!reviewKind || expanded === c.id;
         const status = !c.listening ? t('不可用', 'Offline') : c.dispatched ? t('已有派工完成', 'Task completed')
           : c.connected ? t('本机已连通', 'Local link ready') : t('已配置', 'Configured');
         return <article className="external-connector-row" key={c.id}>
-          <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
+          {reviewKind ? <strong>{c.name}</strong> : <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
             <WorkerMark preset={c.preset} avatar={c.appearance?.avatar}/><strong>{c.name}
               {state.clients.some(other => other.id !== c.id && other.name === c.name) && ` · ${c.id.slice(0, 8)}`}</strong>
             <span>{t(`${c.projects.length} 个项目`, `${c.projects.length} projects`)}</span>
             <span className={`remote-status ${pending ? 'is-pending' : !c.listening ? 'is-offline' : c.connected ? 'is-online' : ''}`}>
               <i/>{pending ? t(`${pending} 项待审批`, `${pending} pending`) : status}</span>
             <DisclosureChevron/>
-          </button>
+          </button>}
           <ConnectionDetails open={open} label={c.name}>
-          <div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
+          {!reviewKind && <><div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
             {button(t('测试连接', 'Test connection'), <Unplug size={15}/>, el => openConnection('test', c.id, el))}
             {button(t('轮换凭据', 'Rotate credentials'), <KeyRound size={15}/>, el => openConnection('rotate', c.id, el))}
             {button(t('撤销连接', 'Revoke connection'), <Unlink size={15}/>, el => openConnection('revoke', c.id, el))}
           </div>
-          <WorkerGrants key={`${state.binding}:${c.revision}:${c.authorizationRevision}`} {...management} state={state} client={c}/>
+          <WorkerGrants key={`${state.binding}:${c.revision}:${c.authorizationRevision}`} {...management} state={state} client={c} manageModels={onModels}/>
           <LaunchDetails label={t('运行与存储详情', 'Runtime and storage details')}>
           <p className="worker-status"><Monitor size={14}/> {c.background ? t('可后台启动', 'Background allowed') : t('仅应用运行时', 'While app is running')}</p>
           <p className="worker-status">{[
@@ -523,13 +540,15 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
             {c.createProjects && <p className="worker-status">{t('允许在专属目录新建 Git 项目', 'Can create Git projects in a dedicated directory')}</p>}
             {c.projects.map(p => <div key={p.id}>
               <strong>{p.alias}</strong>
-              <span>{p.repairs ? t('隔离修复', 'Isolated repairs')
+              <span>{p.directRepairs ? p.repairs ? t('原项目与隔离修复', 'Original and isolated repairs') : t('原项目修复', 'Original repairs')
+                : p.repairs ? t('隔离修复', 'Isolated repairs')
                 : p.isolated ? t('只读与隔离接手', 'Read and isolated takeover') : t('只读', 'Read only')}</span>
               <bdi dir="ltr">{p.path}</bdi>
             </div>)}
           </section>}
           </LaunchDetails>
-          {c.requests.map(r => <LaunchDetails key={r.id} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
+          </>}
+          {c.requests.filter(r => !reviewKind || reviewKind === 'access' && r.state === 'pending').map(r => <LaunchDetails key={`${reviewKind}:${r.id}`} initiallyOpen={!!reviewKind} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
             <p className="worker-answer"><bdi dir="ltr">{r.cwd}</bdi></p>
             <p className="worker-status">{t('调用方说明', 'Caller note')} · <bdi>{r.reason}</bdi></p>
             {r.state === 'pending' ? <>
@@ -549,7 +568,7 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
                 {t('撤销目录授权', 'Revoke directory')}</button>
             </div>}
           </LaunchDetails>)}
-          {c.proposals.map(p => <LaunchDetails key={p.id} label={`${p.name} · ${p.state === 'pending'
+          {c.proposals.filter(p => !reviewKind || reviewKind === 'profiles' && p.state === 'pending').map(p => <LaunchDetails key={`${reviewKind}:${p.id}`} initiallyOpen={!!reviewKind} label={`${p.name} · ${p.state === 'pending'
             ? t('模板待审批', 'Profile pending') : p.state === 'approved' ? t('已批准', 'Approved') : t('已拒绝', 'Rejected')}`}>
             <code>{p.id}</code>
             <p className="worker-answer">{p.instructions}</p>
@@ -559,7 +578,7 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
                 <Check size={14}/>{t('批准只读模板', 'Approve read-only profile')}</button>
             </div>}
           </LaunchDetails>)}
-          <LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
+          {!reviewKind && <><LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
           <div className="workbench-segmented worker-protocol" role="group" aria-label={t('接入方式', 'Connection method')}>
             {(['mcp', 'acp', 'run'] as const).map(id => <button type="button" key={id} aria-pressed={protocol === id}
               onClick={() => { setProtocols({ ...protocols, [c.id]: id }); setNotice(''); }}>
@@ -615,11 +634,12 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           {state.binding && c.listening && <RetentionTrust key={`${state.binding}:${c.revision}:${c.retentionKey ?? ''}`}
             zh={language === 'zh'} pinned={c.retentionKey} locked={locked}
             save={publicKey => void act({ type: 'retention-trust', id: c.id, revision: c.revision, binding: state.binding!, publicKey })}/>}
+          </>}
           </ConnectionDetails>
         </article>;
       })}
     </section>}
-    {home && <div className="worker-preferences">
+    {home && !reviewKind && <div className="worker-preferences">
       {onStorage && <button type="button" disabled={locked} onClick={onStorage}>
         <Layers size={15}/>{t('管理派工存储', 'Manage worker storage')}<ChevronRight size={14}/></button>}
       {state?.binding && <Inventory key={`${state.binding}:${generation.current}`} bridge={bridge} binding={state.binding} index={index} zh={language === 'zh'}/>}
@@ -662,39 +682,35 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
     {state?.enabled && <form hidden={step !== 'projects' || !!confirmation} className="external-connector-form" onSubmit={event => {
       event.preventDefault();
       if (step === 'projects' && allowPair && valid && name.trim() && state.binding) ask({ type: 'pair', preset, name: name.trim(), model,
+        ...(trusted && { trustedAccess: bulkAccess }),
         ...(repairs && { policy }),
         ...(createProjects && { createProjects }),
         ...(builtins.length !== workerBuiltins.length && { builtins }),
         ...templateSelection(custom, state),
         ...(requestLimit && { requestLimit: Number(requestLimit) }),
         ...(dailyLimit && { dailyLimit: Number(dailyLimit) }),
-        ...(poolDefault && { routes: authorized, poolDefault }),
+        ...(routes.length && { routes }), ...(poolDefault && { poolDefault }),
         projects: selected, background, scratch, onDemand, expireReplies, ...(cleanup && { cleanup }), recordConversation, binding: state.binding }, event.currentTarget.querySelector('button[type=submit]')!);
     }}>
       <fieldset className="remote-scope worker-projects" disabled={!allowPair}>
-        <legend>{t('允许访问哪些项目', 'Project access')}</legend>
-        <div className="worker-project-options">
-          {state.projects.length > 0 && <label>
-            <Folders size={20} aria-hidden="true"/>
-            <span><strong>{t('全选当前项目', 'Select all current projects')}</strong>
-              <small>{t(`已选 ${selected.length} / ${state.projects.length} · 不含以后添加的项目`, `${selected.length} / ${state.projects.length} selected · Excludes future projects`)}</small></span>
-            <input type="checkbox" checked={allSelected}
-              ref={node => { if (node) node.indeterminate = !!selected.length && !allSelected; }}
-              onChange={e => setProjects(e.target.checked ? state.projects.map(projectDraft) : [])}/>
-            {allSelected ? <Check size={18} aria-hidden="true"/> : selected.length > 0 && <Minus size={18} aria-hidden="true"/>}
-          </label>}
-          {mode !== 'read' && <label>
-            <FolderPlus size={20} aria-hidden="true"/>
-            <span><strong>{t('允许新建项目', 'Allow project creation')}</strong>
-              <small>{t(`${name} 专属目录 · 最多 ${workerCreationLimit} 个 Git 项目`, `${name} only · Up to ${workerCreationLimit} Git projects in a dedicated folder`)}</small></span>
-            <input type="checkbox" checked={createProjects} onChange={e => setCreateProjects(e.target.checked)}/>
-            {createProjects && <Check size={18} aria-hidden="true"/>}
-          </label>}
-        </div>
-        {!state.projects.length && <p>{t('暂无项目。可在高级设置中选择临时空间或按需申请目录。', 'No projects. Choose scratch space or directory requests in advanced settings.')}</p>}
-        {state.projects.length > 0 && <details className="worker-project-list" open={!allSelected || mode === 'custom' || !aliasesValid}>
-        <summary><DisclosureChevron/>{t('项目清单', 'Project list')}</summary>
+        <legend>{t('项目范围', 'Project scope')}<WorkerTip label={t('项目授权规则', 'Project access rules')}
+          text={t('完全信任会跟随 DFSC 项目清单：移除即撤权，同路径重建后自动恢复。其他范围需要重新授权。已有会话需另行授权。', 'Full trust follows DFSC projects. Removal revokes access, and rebuilding at the same path restores it. Other scopes require a new grant. Existing sessions need separate permission.')}/></legend>
+        <ProjectScopeTabs zh={language === 'zh'} value={scopeMode} change={setScopeMode} descriptions={{
+          manual: t('只授权手动选择的项目', 'Only projects you select'),
+          current: t(`仅限当前 ${state.projects.length} 个项目`, `Only the ${state.projects.length} current projects`),
+          trusted: t('自动包含未来新增项目', 'Include future projects automatically'),
+        }}/>
+        {!manual && mode === 'custom' && <DisclosureSelect aria-label={t('统一项目权限', 'Access for all projects')} value={bulkAccess}
+          onChange={e => setBulkAccess(e.target.value as typeof bulkAccess)}>
+          <option value="read">{t('只读分析', 'Read only')}</option>
+          <option value="isolated">{t('允许隔离接手', 'Allow isolated takeover')}</option>
+          <option value="repair">{t('隔离接手与修复提案', 'Takeover and repair proposals')}</option>
+        </DisclosureSelect>}
+        {!state.projects.length && !trusted && <p>{t('暂无项目。可在高级设置中选择临时空间或按需申请目录。', 'No projects. Choose scratch space or directory requests in advanced settings.')}</p>}
+        {state.projects.length > 0 && <details className="worker-project-list" open={manual}>
+        <summary><DisclosureChevron/>{t(`项目清单 · ${state.projects.length}`, `Project list · ${state.projects.length}`)}</summary>
         {state.projects.map((path, i) => {
+          if (!manual) return <bdi key={path}>{path}</bdi>;
           const project = selected.find(p => p.path === path);
           return <div className="worker-project" key={path}>
             <label><input type="checkbox" aria-label={path} checked={!!project} onChange={e =>
@@ -714,12 +730,18 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           </div>;
         })}
         </details>}
+        {mode !== 'read' && <div className="worker-access-line">
+          {t('允许新建项目', 'Allow project creation')}
+          <WorkerTip label={t('新建项目范围', 'Project creation limits')}
+            text={t(`${name} 可在专属目录中自行创建最多 ${workerCreationLimit} 个 Git 项目，不能指定任意路径。`, `${name} can create up to ${workerCreationLimit} Git projects in a dedicated folder, not at arbitrary paths.`)}/>
+          <Switch label={t('允许新建项目', 'Allow project creation')} active={createProjects} disabled={!allowPair} change={() => setCreateProjects(!createProjects)}/>
+        </div>}
       </fieldset>
       {(repairs || mode === 'collaborate' || mode === 'delegate') && <fieldset className="remote-scope worker-policy" disabled={!allowPair}>
-        <legend>{t('新会话审批', 'New session approvals')} <WorkerTip label={t('审批范围', 'Approval scope')}
-          text={t('仅适用于修复模板。会话内调整不改变此预设。', 'Only applies to Repair. Session changes do not change this preset.')}/></legend>
+        <legend>{t('执行权限', 'Permissions')} <WorkerTip label={t('审批范围', 'Approval scope')}
+          text={t('仅适用于新会话的修复模板。会话内调整不改变此预设。', 'Only applies to Repair in new sessions. Session changes do not change this preset.')}/></legend>
         <div className="worker-fields">
-          <div className="worker-permission"><span>{t('执行权限', 'Permissions')}</span>
+          <div className="worker-permission"><span>{t('新会话审批', 'New session approvals')}</span>
             <PermissionPicker preset={policy.preset} language={language === 'zh' ? 'zh' : 'en'} supported disabled={!allowPair}
               descriptions={repairDescriptions(language === 'zh', policy.reviewer === 'caller' ? name : t('你', 'you'))}
               onSelect={async preset => setPolicy({ ...policy, preset })}/></div>
@@ -730,15 +752,24 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
         </div>
         <p className="worker-status">{policyDetail(policy)}</p>
       </fieldset>}
+      <fieldset className="remote-scope" disabled={!allowPair}>
+        <legend>{t('模型授权', 'Model access')} <WorkerTip label={t('模型来源', 'Model sources')}
+          text={t('备选来自模型路由中的百工模型池。只授权选中的模型，切换时不转发历史对话。', 'Alternatives come from the worker pool. Switching starts fresh context.')}/></legend>
+        <WorkerModelAccess zh={language === 'zh'} available={state.routes} value={{ model, preferred: poolDefault, routes }}
+          manage={onModels} change={next => { setModel(next.model); setPoolDefault(next.preferred); setRoutes(next.routes); }}/>
+      </fieldset>
       <button type="button" className="permission-approval-disclosure" aria-expanded={advanced} disabled={locked}
         onClick={() => setAdvanced(!advanced)}><DisclosureChevron/>{t('高级设置', 'Advanced settings')}</button>
-      <p className="worker-status">{summary}</p>
+      {!advanced && <p className="worker-status">{summary}</p>}
       <details ref={options.details}><summary hidden>{t('高级设置', 'Advanced settings')}</summary>
-      <div ref={options.body} inert={!advanced}><div className="worker-launch">
+      <div ref={options.body} inert={!advanced}><div className="worker-launch worker-advanced">
+      <section>
+      <strong>{t('模型请求额度', 'Model request limits')}<WorkerTip label={t('额度如何计算', 'How requests count')}
+        text={t('此连接下所有模型合计，每次请求计一次，不按费用或 Token 计算。滚动上限看最近 24 小时，累计上限不会每天重置。留空仍受常规配额限制。', 'Counts requests across models on this connection, not cost or tokens. The rolling window covers the past 24 hours. Lifetime usage never resets daily. Standard quotas still apply.')}/></strong>
       <div className="worker-fields">
-        <label><span>{poolDefault ? t('本机私聊模型', 'Private chat model') : t('执行模型', 'Model')}</span><DisclosureSelect value={model} disabled={!allowPair} onChange={e => setModel(e.target.value)}>
+        {poolDefault && <label><span>{t('本机私聊模型', 'Private chat model')}</span><DisclosureSelect value={model} disabled={!allowPair} onChange={e => setModel(e.target.value)}>
           <option value="step-5">Step 5</option><option value="step-3.7-flash">Step 3.7 Flash</option>
-        </DisclosureSelect></label>
+        </DisclosureSelect></label>}
         <label><span>{t('滚动 24 小时请求上限', 'Rolling 24h request limit')}</span>
           <input type="number" min={1} max={1000000} step={1} disabled={!allowPair}
             placeholder={t('仅按常规配额', 'Standard quotas only')} value={dailyLimit}
@@ -748,50 +779,53 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
             placeholder={t('仅按常规配额', 'Standard quotas only')} value={requestLimit}
             onChange={e => setRequestLimit(e.target.value)}/></label>
       </div>
-      {!!state.routes?.length && <fieldset className="remote-scope worker-model-pool" disabled={!allowPair}>
-          <legend>{t('百工模型池', 'Worker model pool')} <WorkerTip label={t('模型授权', 'Model access')}
-            text={t('来自设置中的模型路由。仅授权本次选中的模型，切换模型不转发历史对话。', 'From Model routing. Only selected models are authorized. Switching starts fresh context.')}/></legend>
-          <div className="worker-switch"><span>{t('默认派工模型', 'Default worker model')}</span>
-            <RoutePicker language={language === 'zh' ? 'zh' : 'en'} label={t('默认派工模型', 'Default worker model')}
-              value={poolDefault ?? 'step'} choices={{ step: model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash' }}
-              resources={models} onChange={id => {
-                setPoolDefault(id === 'step' ? undefined : id);
-                if (id !== 'step' && !routes.includes(id)) setRoutes([...routes, id]);
-              }}/></div>
-          {poolDefault && <label className="worker-switch">{t('允许调用方切换模型', 'Allow caller to switch models')}
-            <button type="button" role="switch" aria-checked={allowSelection} className={`cap-switch${allowSelection ? ' on' : ''}`}
-              onClick={() => setAllowSelection(!allowSelection)}/></label>}
-          {authorized.filter(id => id !== poolDefault).map(id => <div key={id} className="worker-switch"><span>{routeLabel(id)}</span>
-            <button type="button" className="icon-button" aria-label={`${t('移除', 'Remove')} ${routeLabel(id)}`}
-              onClick={() => setRoutes(routes.filter(r => r !== id))}><Minus size={14}/></button></div>)}
-          {poolDefault && allowSelection && models.some(r => !routes.includes(r.ref)) && <RoutePicker add value="" choices={{}}
-            language={language === 'zh' ? 'zh' : 'en'} label={t('添加备选模型', 'Add alternative model')}
-            resources={models.filter(r => !routes.includes(r.ref))} onChange={id => setRoutes([...routes, id])}/>}
-      </fieldset>}
-      <fieldset className="remote-scope" disabled={!allowPair}>
-        <legend>{t('内置模板', 'Built-in workers')}</legend>
-        {workerBuiltins.map(id => <label key={id}><input type="checkbox" checked={builtins.includes(id)}
-          onChange={e => setBuiltins(workerBuiltins.filter(key => key === id ? e.target.checked : builtins.includes(key)))}/>
-          <span>{builtinNames[id]} · {id}</span></label>)}
-        {state.templates?.map(item => <label key={item.id} className="worker-switch">{item.name}
-          <button type="button" role="switch" aria-checked={custom.includes(item.id)}
-            className={`cap-switch${custom.includes(item.id) ? ' on' : ''}`} disabled={custom.length >= 16 && !custom.includes(item.id)}
-            onClick={() => setCustom(custom.includes(item.id) ? custom.filter(id => id !== item.id) : [...custom, item.id])}><span/></button></label>)}
-        <p className="worker-status">{builtins.length || custom.length ? `ACP: ${builtins[0] ?? selectedTemplates[0]?.name}` : t('至少选择一个模板', 'Select at least one worker')}</p>
-      </fieldset>
-      <label className="checkbox"><input type="checkbox" checked={scratch} disabled={!allowPair}
-        onChange={e => setScratch(e.target.checked)}/><span>{t('允许独立临时空间', 'Allow separate scratch spaces')}</span></label>
-      <label className="checkbox"><input type="checkbox" checked={onDemand} disabled={!allowPair}
-        onChange={e => setOnDemand(e.target.checked)}/><span>{t('允许申请其他目录', 'Allow requests for other directories')}</span></label>
+      </section>
+      <section>
+        <strong>{t('派工模板', 'Worker templates')}<WorkerTip label={t('模板用途', 'About templates')}
+          text={t('可多选，至少保留一个。通用处理日常任务，探索梳理项目，审查检查改动，验证核对结果。ACP 默认使用排在最前的已选模板。', 'Select one or more roles for general tasks, exploration, change review or validation. ACP defaults to the first enabled role in the list.')}/>
+          <small role="status">{builtins.length || selectedTemplates.length ? `${t('ACP 默认', 'ACP default')} · ${builtins.length ? builtinNames[builtins[0]] : selectedTemplates[0]?.name}` : t('至少选择一个模板', 'Select at least one worker')}</small></strong>
+        <div className="worker-role-grid">
+        {workerBuiltins.map(id => <button key={id} type="button" aria-pressed={builtins.includes(id)} disabled={!allowPair}
+          data-tooltip={id} onClick={() => setBuiltins(workerBuiltins.filter(key => builtins.includes(key) !== (key === id)))}>
+          {builtinNames[id]}<Check size={14} aria-hidden="true"/></button>)}
+        {state.templates?.map(item => <button key={item.id} type="button" aria-pressed={custom.includes(item.id)}
+          disabled={!allowPair || custom.length >= 16 && !custom.includes(item.id)}
+          onClick={() => setCustom(custom.includes(item.id) ? custom.filter(id => id !== item.id) : [...custom, item.id])}>
+          {item.name}<Check size={14} aria-hidden="true"/></button>)}
+        </div>
+      </section>
+      <section>
+      <strong>{t('工作空间', 'Workspaces')}</strong>
+      <div className="worker-access-line">{t('允许独立临时空间', 'Allow separate scratch spaces')}
+        <WorkerTip label={t('临时空间用途', 'About scratch spaces')} text={t('无需指定已有项目，在独立的空目录中执行任务。不会因此获得其他项目的访问权。', 'Run in an empty directory without selecting a project. This grants no access to other projects.')}/>
+        <Switch label={t('允许独立临时空间', 'Allow separate scratch spaces')} active={scratch} disabled={!allowPair} change={() => setScratch(!scratch)}/></div>
+      <div className="worker-access-line">{t('允许申请其他目录', 'Allow requests for other directories')}
+        <WorkerTip label={t('目录申请流程', 'Directory requests')} text={t('派工方只能提出申请。你批准后，它才能访问新目录。', 'The caller can request another directory. Access requires your approval.')}/>
+        <Switch label={t('允许申请其他目录', 'Allow requests for other directories')} active={onDemand} disabled={!allowPair} change={() => setOnDemand(!onDemand)}/></div>
+      {!!selected.length && <>
+      <div className="worker-access-line">
+        <button type="button" className="permission-approval-disclosure" aria-expanded={showAliases} onClick={() => setShowAliases(!showAliases)}>
+          <DisclosureChevron/>{t(`项目别名 · ${selected.length}`, `Project aliases · ${selected.length}`)}</button>
+        <WorkerTip label={t('别名有什么用', 'What are aliases?')} text={t('派工方可以用短名指定项目。例如将 project-3 改为 step-test，派工时就能用 step-test。不会修改文件夹、隐藏路径或改变权限。', 'Callers can target a project by a short name such as step-test. This does not rename folders, hide paths or change permissions.')}/>
+        {!showAliases && <small>{aliasesValid ? t('可直接使用默认值', 'Defaults work as is') : t('请检查别名', 'Check aliases')}</small>}
+      </div>
+      <details ref={aliases.details}><summary hidden>{t('项目别名', 'Project aliases')}</summary>
+      <div ref={aliases.body} inert={!showAliases}>
       {selected.map(p => <label className="worker-alias" key={p.path}>
-        <span title={p.path}>{t('项目别名', 'Project alias')} · {p.path.split(/[\\/]/u).pop()}</span>
+        <span title={p.path}>{p.path.split(/[\\/]/u).pop() || p.path}</span>
         <input disabled={!allowPair} maxLength={64} value={p.alias} onChange={e =>
-          setProjects(selected.map(item => item === p ? { ...p, alias: e.target.value } : item))}/></label>)}
-      <label className="checkbox"><input type="checkbox" checked={background} disabled={!allowPair}
-        onChange={e => setBackground(e.target.checked)}/><span>{t('允许无窗口后台启动', 'Allow windowless launch')}</span></label>
-      <label className="checkbox worker-history"><input type="checkbox" checked={recordConversation} disabled={!allowPair}
-        onChange={e => setRecordConversation(e.target.checked)}/><span>{t('保留协作会话', 'Keep collaboration history')}
-          <small>{t('在本机加密保存派工原文、公开回复和工具状态。', 'Encrypt requests, public replies and tool status on this device.')}</small></span></label>
+          manual ? setProjects(selected.map(item => item === p ? { ...p, alias: e.target.value } : item))
+            : setBulkAliases({ ...bulkAliases, [p.path]: e.target.value })}/></label>)}
+      </div></details></>}
+      </section>
+      <section>
+      <strong>{t('后台与会话记录', 'Background and history')}</strong>
+      <div className="worker-access-line">{t('允许无窗口后台启动', 'Allow windowless launch')}
+        <WorkerTip label={t('后台启动条件', 'Background launch')} text={t('DFSC 未运行时，允许派工方在后台启动它，不打开主窗口。', 'Allow the caller to start DFSC without opening its main window when the app is not running.')}/>
+        <Switch label={t('允许无窗口后台启动', 'Allow windowless launch')} active={background} disabled={!allowPair} change={() => setBackground(!background)}/></div>
+      <div className="worker-access-line">{t('保留协作会话', 'Keep collaboration history')}
+        <WorkerTip label={t('记录哪些内容', 'What gets recorded')} text={t('在本机加密保存派工原文、公开回复和工具状态。下方保留策略决定验收后何时回收。', 'Encrypt requests, public replies and tool status locally. Retention determines when to remove records after acceptance.')}/>
+        <Switch label={t('保留协作会话', 'Keep collaboration history')} active={recordConversation} disabled={!allowPair} change={() => setRecordConversation(!recordConversation)}/></div>
       <div className="worker-fields">
         <label><span>{t('会话保留策略', 'History retention')}</span>
           <DisclosureSelect disabled={!allowPair} value={retention} onChange={e => setRetention(e.target.value)}>
@@ -808,9 +842,10 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
       {cleanup && <>
         <p className="worker-status">{t('没有接管、标签或修复记录的已验收会话进入回收站，24 小时内可恢复。工程文件不受影响。',
           'Accepted tasks without takeovers, labels or edits go to Trash for 24 hours. Files are kept.')}</p>
-        <label className="checkbox"><input type="checkbox" checked={callerCleanup} disabled={!allowPair}
-          onChange={e => setCallerCleanup(e.target.checked)}/><span>{t(`允许 ${name} 在验收时提前移入回收站`, `Allow ${name} to move tasks to Trash at acceptance`)}</span></label>
+        <div className="worker-access-line"><span>{t(`允许 ${name} 在验收时提前移入回收站`, `Allow ${name} to move tasks to Trash at acceptance`)}</span>
+          <Switch label={t(`允许 ${name} 在验收时提前移入回收站`, `Allow ${name} to move tasks to Trash at acceptance`)} active={callerCleanup} disabled={!allowPair} change={() => setCallerCleanup(!callerCleanup)}/></div>
       </>}
+      </section>
       </div></div></details>
       {!aliasesValid && <p className="remote-stage-error">{t(`最多 ${workerProjectLimit} 个项目。高级设置中的别名需唯一，以英文字母开头，可含数字、短横线和下划线。`,
         `Up to ${workerProjectLimit} projects. Advanced aliases must be unique, starting with a letter; use letters, numbers, hyphens and underscores.`)}</p>}
@@ -822,8 +857,9 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           : !state.binding ? t('请先登录', 'Sign in first') : !name.trim() ? t('选择派工方或填写连接名称', 'Choose an agent or enter a name')
           : !hasScope ? t('选择项目，或在高级设置中指定其他范围', 'Choose a project or another scope in advanced settings')
           : selected.length > workerProjectLimit ? t(`最多选择 ${workerProjectLimit} 个项目`, `Select up to ${workerProjectLimit} projects`)
-          : [selected.length > 0 && t(`已选 ${selected.length} 个项目`, `${selected.length} projects selected`),
-            createProjects && t('允许新建项目', 'Project creation allowed')].filter(Boolean).join(' · ')}</span>
+          : [trusted ? t('完全信任 · 含未来项目', 'Full trust · includes future projects') : selected.length > 0 && t(`已选 ${selected.length} 个项目`, `${selected.length} projects selected`),
+            createProjects && t('允许新建项目', 'Project creation allowed'),
+            !trusted && !selected.length && !createProjects && t('未授权已有项目', 'No existing projects granted')].filter(Boolean).join(' · ')}</span>
         <button type="submit" className="primary" disabled={!allowPair || !valid || !name.trim()}>
         <Link2 size={14}/>{t('配对连接', 'Pair connection')}</button></div>
     </form>}
@@ -888,6 +924,12 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           <section>
             <h4><Folders size={16}/>{t('项目与权限', 'Projects and access')}</h4>
             <dl>
+              {confirmation.trustedAccess && <><dt>{t('项目范围', 'Project scope')}</dt><dd>
+                <strong>{t('完全信任 · 当前和未来的 DFSC 项目', 'Full trust · current and future DFSC projects')}</strong>
+                <p>{confirmation.trustedAccess === 'repair' ? t('允许隔离接手与修复提案。', 'Isolated takeover and repair proposals allowed.')
+                  : confirmation.trustedAccess === 'isolated' ? t('允许隔离接手。', 'Isolated takeover allowed.') : t('仅只读分析。', 'Read only.')}
+                  {t('移除即撤权，同路径重建后自动恢复授权。不包含已有会话。', ' Removal revokes access. Rebuilt folders regain access at the same path. Existing sessions are excluded.')}</p>
+              </dd></>}
               <dt>{t('执行权限', 'Execution')}</dt>
               <dd>{confirmation.policy ? <>
                 <strong className={confirmation.policy.preset === 'full-access' ? 'worker-review-full' : undefined}>

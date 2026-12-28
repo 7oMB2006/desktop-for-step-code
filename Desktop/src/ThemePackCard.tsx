@@ -78,7 +78,7 @@ export function ThemePackCard({ pack, preferences, zh, onSelect, onChange, loadS
       <div><div className="theme-pack-controls">
         {hasMotion && <label className="theme-pack-toggle">
           <span>{zh ? (animated ? '动态背景' : '动态效果') : 'Motion'}</span>
-          <input type="checkbox" aria-label={zh ? (animated ? '星海动态背景' : '主题动态效果')
+          <input type="checkbox" role="switch" aria-label={zh ? (animated ? '星海动态背景' : '主题动态效果')
             : (animated ? 'Animate stellar background' : 'Animate theme')}
             checked={preferences.themeMotion !== false} onChange={e => onChange({ themeMotion: e.target.checked })}/>
         </label>}
@@ -90,7 +90,7 @@ export function ThemePackCard({ pack, preferences, zh, onSelect, onChange, loadS
         </label>}
         {stellarUi && <label className="theme-pack-toggle">
           <span>{zh ? '推进清单星图' : 'Task plan star map'}</span>
-          <input type="checkbox" checked={preferences.stellarTaskMap !== false}
+          <input type="checkbox" role="switch" checked={preferences.stellarTaskMap !== false}
             onChange={e => onChange({ stellarTaskMap: e.target.checked })}/>
         </label>}
       </div></div>

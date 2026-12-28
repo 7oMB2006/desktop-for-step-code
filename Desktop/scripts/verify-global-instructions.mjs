@@ -29,7 +29,12 @@ const server = createServer(async (request, response) => {
   let body = '';
   for await (const part of request) body += part;
   const payload = JSON.parse(body);
-  const user = text(payload.messages.filter(message => message.role === 'user').at(-1));
+  const user = text(payload.messages.findLast(message => {
+    if (message.role !== 'user') return false;
+    const content = text(message) ?? '';
+    return !content.startsWith('<system-reminder>Ultracode and Ultraloop are names for the same multi-agent workflow capability.')
+      && !content.startsWith('<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.');
+  }));
   requests.set(user, {
     user, system: payload.messages.filter(message => ['system', 'developer'].includes(message.role)).map(text).join('\n'),
   });

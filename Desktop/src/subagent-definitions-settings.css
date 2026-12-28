@@ -126,6 +126,39 @@
 .subagent-definition-prompt { line-height: 1.55; white-space: pre-wrap; max-width: 65ch; }
 .subagent-definition-role-actions { margin-top: 14px; }
 .subagent-definition-form fieldset { min-width: 0; margin: -4px; padding: 4px; border: 0; }
+.personal-options, .personal-colors, .subagent-definition-form label.personal-check {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; overflow-wrap: anywhere;
+}
+.personal-options { justify-content: space-between; margin-bottom: 14px; }
+.personal-colors { gap: 6px; }
+.personal-colors small { display: inline-flex; align-items: center; gap: 5px; margin-right: 4px; }
+.role-picker-field { display: grid; min-width: 0; gap: 5px; font-size: calc(13px + var(--ui-delta)); }
+.role-picker-field .model-effort { max-width: none; }
+.role-model-label { display: flex; gap: 8px; align-items: baseline; min-width: 0; white-space: nowrap; }
+.role-model-label small { overflow: hidden; text-overflow: ellipsis; }
+.role-picker-field .routing-trigger { display: flex; align-items: center; justify-content: start; width: 100%; min-width: 0; min-height: 37px; }
+.role-picker-field .routing-trigger > svg:last-child { margin-left: auto; flex: none; }
+.role-picker-field .model-effort-popover[popover] { position: fixed; margin: 0; color: var(--ink); }
+.settings-dialog .personal-colors button {
+  display: grid; place-items: center; width: 19px; height: 19px; min-height: 19px; padding: 0; border-radius: 50%;
+}
+.personal-colors button[aria-pressed="true"] { outline: 1px solid currentColor; outline-offset: 2px; }
+.subagent-definition-form label.personal-check { flex-wrap: nowrap; min-height: 30px; font-size: 13px; cursor: pointer; }
+.subagent-definition-form .personal-check input[type=checkbox] {
+  width: 15px; height: 15px; min-height: 0; flex: none; margin: 0; padding: 0; accent-color: var(--primary);
+}
+.personal-fold { border-top: 1px solid var(--border); padding-block: 5px; }
+.settings-dialog .personal-fold > button {
+  display: flex; align-items: center; gap: 6px; width: 100%; background: transparent; border: none;
+  padding: 7px 3px; font-size: 13px; text-align: start; overflow-wrap: anywhere;
+}
+.personal-fold > button > small { margin-inline-start: auto; flex: none; }
+.personal-fold > button > svg { flex: none; transition: transform 150ms ease; }
+.personal-fold > button[aria-expanded=false] > svg { transform: rotate(-90deg); }
+@media (prefers-reduced-motion: reduce) { .personal-fold > button > svg { transition: none; } }
+.personal-fold > input, .personal-grid { margin: 6px 0 10px; }
+.personal-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 2px 10px; }
+.personal-import { overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
 .subagent-definition-form textarea { display: block; width: 100%; min-height: 152px; padding: 10px; resize: vertical; line-height: 1.5; }
 .subagent-definition-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 34px; margin-top: 14px; }
 .subagent-definition-footer > :last-child { margin-inline-start: auto; }

@@ -4,7 +4,21 @@ Repository: https://github.com/stepfun-ai/Step-Code
 
 ## Current Development Baseline
 
-Development and 1.0.0 pinned commit: `5309624e5deff3d8fee031f0853fe7e07bc68801`
+Windows default: `v030` (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`).
+`node scripts/ci-step-code.mjs all` reads the default from the Desktop selector.
+It fetches a fresh detached checkout and applies exactly one of these entries:
+
+| Windows pin | Source commit | Patch entry |
+| --- | --- | --- |
+| `v018` | `5309624e5deff3d8fee031f0853fe7e07bc68801` | `patches/v018/step-code-desktop.patch` |
+| `v030` | `ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239` | `patches/v030/manifest.json` |
+
+The [Windows v030 policy](v030/README.md) binds the full layered replay.
+Do not stack it on v018 or substitute the candidate package.
+
+## v018 control and Desktop 1.0.0
+
+Pinned commit: `5309624e5deff3d8fee031f0853fe7e07bc68801`
 (reviewed v0.1.8 source baseline, not a claim about an official tag or binary).
 Use the complete ordered `patches/v018/` set:
 

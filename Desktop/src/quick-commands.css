@@ -1,0 +1,40 @@
+.quick-home {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 4px; margin-top: 14px; max-width: min(100%, 720px);
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+.quick-home[inert] { opacity: 0; transform: translateY(4px); pointer-events: none; }
+.quick-home button {
+  min-height: 30px; max-width: min(170px, 100%); font-size: 12px;
+  background: transparent; color: var(--muted); border: 0; gap: 6px;
+}
+.quick-home button:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
+.quick-home button[draggable=true] > svg { color: var(--primary); }
+.quick-home button span, .quick-use span, .quick-use small {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.quick-option { display: flex; align-items: center; }
+.quick-option > [role=option] { flex: 1; min-width: 0; }
+.composer-discovery .quick-star { width: 30px; flex: none; justify-content: center; padding: 0; }
+.composer-discovery .quick-star[aria-pressed=true] svg, .composer-discovery .quick-star:hover svg { color: var(--primary); }
+.quick-dialog form, .quick-list { margin-top: 16px; }
+.quick-dialog label { margin-bottom: 12px; }
+.quick-dialog textarea { min-height: 90px; max-height: 35dvh; line-height: 1.5; }
+.quick-dialog footer { margin-top: 16px; }
+.quick-dialog footer .checkbox { margin: 0 auto 0 0; }
+.quick-icons { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 16px; }
+.quick-icons button { width: 32px; min-height: 32px; padding: 0; color: var(--muted); }
+.quick-icons [aria-pressed=true] { color: var(--primary); border-color: currentColor; }
+.quick-list { max-height: 50dvh; overflow: auto; padding: 5px; margin-inline: -5px; }
+.quick-row { display: flex; align-items: center; gap: 2px; color: var(--muted); }
+.quick-row .quick-grip { cursor: grab; touch-action: none; }
+.quick-row[data-order-dragging] { position: relative; z-index: 1; background: var(--surface); }
+.quick-row[data-order-dragging] .quick-grip { cursor: grabbing; }
+.quick-row .icon-button { width: 26px; height: 28px; min-height: 28px; }
+.quick-row .quick-use {
+  flex: 1; min-width: 0; justify-content: flex-start; padding: 8px;
+  text-align: left; font-size: 13px; color: var(--ink); border: 0; background: transparent;
+}
+.quick-use small { margin-top: 3px; }
+.quick-use > svg:first-child { color: var(--primary); }
+@media (prefers-reduced-motion: reduce) { .quick-home { transition: none; } }

@@ -7,13 +7,14 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { prepareSessionFixture } from './session-fixture.mjs';
+import { isSessionFixtureReminder, prepareSessionFixture } from './session-fixture.mjs';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { planContext, planPath } from './plan-context.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { assertFocusVisible } from './assert-focus-visible.mjs';
 
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
+const background = process.env.DESKTOP_ACCEPTANCE_MODE === 'background';
 const resources = executablePath ? (process.platform === 'darwin' ? resolve(dirname(executablePath), '../Resources') : join(dirname(executablePath), 'resources')) : resolve('.');
 const runtime = join(resources, 'runtime');
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT || 'test-results/remote-access');
@@ -108,6 +109,7 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(raw);
     const text = message => typeof message.content === 'string' ? message.content : message.content?.filter(block => block.type === 'text').map(block => block.text).join('\n');
     const input = body.messages.findLast(message => message.role === 'user'
+      && !isSessionFixtureReminder(text(message))
       && !text(message).startsWith('<collaboration_mode>')
       && !text(message).includes('This is runtime state, not an additional user message.'));
     const task = text(input);
@@ -181,14 +183,29 @@ try {
       throw error;
     }
   };
+  const layoutWindow = async (target, page) => {
+    await target.evaluate(({ BrowserWindow }, hidden) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      if (hidden) {
+        if (window.isVisible() || window.isFocused() || window.isFocusable())
+          throw new Error('Remote background acceptance requires a hidden, nonfocusable fixture');
+      } else {
+        window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+      }
+      window.setSize(1400, 950);
+    }, background);
+    if (background) {
+      const compositor = await page.context().newCDPSession(page);
+      compositor.on('Page.screencastFrame', ({ sessionId }) =>
+        void compositor.send('Page.screencastFrameAck', { sessionId }).catch(() => {}));
+      await compositor.send('Page.startScreencast', { format: 'jpeg', maxWidth: 160, maxHeight: 120 });
+    }
+  };
   app = await launch();
   let page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1400, 950);
-  });
+  await layoutWindow(app, page);
   const owner = await prepareSessionFixture(page);
   await writeFile(join(owner.preferences.workspace, 'remote-chart.png'), fixtureImage);
   const coldId = 'remote-cold-history';
@@ -244,7 +261,11 @@ try {
       if (found) return found;
       await new Promise(resolve => setTimeout(resolve, 30));
     }
-    throw new Error('Expected Remote card not received');
+    throw new Error(`Expected Remote card not received: ${JSON.stringify({
+      recentTasks: received.slice(-5).map(task => /^REMOTE-[A-Z-]+$/.test(task) ? task : 'other'),
+      recentCards: (await cards()).slice(-5).map(card => ({ reply: card.reply, title: card.title, hasActions: Boolean(card.actions) })),
+      fixtureErrorCount: failures.length,
+    })}`);
   };
   const button = name => page.getByRole('button', { name, exact: true });
   const confirmRemoteAction = async name => {
@@ -508,10 +529,7 @@ try {
     await closeDesktopFixture(app); app = undefined;
     app = await launch(); page = await app.firstWindow(); panel = page.locator('.remote-live');
     page.on('pageerror', error => errors.push(error.message));
-    await app.evaluate(({ BrowserWindow }) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1400, 950);
-    });
+    await layoutWindow(app, page);
     await waitState(current => current.saved && current.status === 'connected' && current.binding?.sessionId === remoteNew.sessionId);
     assert.equal((await state()).imagesAllowed, true, 'The separate image opt-in survives encrypted restart recovery');
     assert.equal((await state()).approvalReady, false, 'Old callback readiness is not restored');

@@ -39,11 +39,12 @@ class FixtureChild extends EventEmitter {
   }
 }
 
-function fixture(containTree = false) {
+function fixture(containTree = false, windowsJobVerifier?: () => string) {
   let now = 0;
   const timers = new Map<object, { at: number; callback: () => void }>();
   const helpers: FixtureChild[] = [], targets: FixtureChild[] = [];
   const verifications: ((error: Error | null) => void)[] = [];
+  const verificationCommands: { file: string; args: string[] }[] = [];
   const exports = {} as { RpcProcess: typeof RpcProcess };
   runInNewContext(compiled, {
     exports, Buffer, process: { platform: 'win32', env: {} },
@@ -55,7 +56,8 @@ function fixture(containTree = false) {
           (command === 'taskkill.exe' ? helpers : targets).push(child);
           return child;
         },
-        execFile(_file: string, _args: string[], _options: object, callback: (error: Error | null) => void) {
+        execFile(file: string, args: string[], _options: object, callback: (error: Error | null) => void) {
+          verificationCommands.push({ file, args });
           verifications.push(callback);
         },
       };
@@ -67,7 +69,7 @@ function fixture(containTree = false) {
     },
     clearTimeout(handle: object) { timers.delete(handle); },
   });
-  const rpc = new exports.RpcProcess(() => {}, undefined, containTree);
+  const rpc = new exports.RpcProcess(() => {}, undefined, containTree, windowsJobVerifier);
   const start = () => rpc.start('node', 'step/dist/bundle/step.js', 'fixture', {});
   start();
   if (containTree) {
@@ -75,7 +77,7 @@ function fixture(containTree = false) {
     targets[0].stdout.emit('data', Buffer.from(JSON.stringify({ type: 'dfsc_runtime_job', job, pid: 999 }) + '\n'));
   }
   return {
-    rpc, start, helpers, targets, verifications, timers,
+    rpc, start, helpers, targets, verifications, verificationCommands, timers,
     async advance(milliseconds: number) {
       const end = now + milliseconds;
       await flush();
@@ -150,6 +152,42 @@ test('target exit cannot hide a hung helper or release it for a replacement', as
   assert.doesNotThrow(() => f.helpers[0].emit('error', new Error('old helper error')));
   await f.advance(20000);
   assert.equal(f.rpc.pid, f.targets[1].pid, 'Late old helper events cannot disconnect the replacement');
+});
+
+test('Job verification reports bounded failure reasons without exposing helper details', async () => {
+  for (const [fields, reason] of [
+    [{ killed: true }, 'timeout'],
+    [{ code: 30 }, 'job-not-empty'],
+    [{ code: 31 }, 'invalid-job-name'],
+    [{ code: 32 }, 'job-query-failed'],
+    [{ code: 33 }, 'helper-compile-failed'],
+    [{ code: 'ENOENT' }, 'helper-failed'],
+  ] as const) {
+    const f = fixture(true);
+    const stopped = f.rpc.stopForUpdate();
+    const rejected = assert.rejects(stopped, { message: 'capability:release-unconfirmed', cause: reason });
+    f.targets[0].exit(); f.helpers[0].exit();
+    await flush();
+    assert.equal(f.verifications.length, 1);
+    f.verifications[0](Object.assign(new Error('private helper details'), fields));
+    await rejected;
+  }
+});
+
+test('a configured native verifier checks the exact Job and still requires success', async () => {
+  const path = 'C:\\fixture\\windows-hook-job.exe';
+  const f = fixture(true, () => path);
+  const job = (f.rpc as unknown as { job: { name: string } }).job.name;
+  const stopping = observe(f.rpc.stopForUpdate());
+  f.targets[0].exit(); f.helpers[0].exit();
+  await flush();
+  assert.equal(stopping.state, 'pending');
+  assert.equal(f.verificationCommands.length, 1);
+  assert.equal(f.verificationCommands[0].file, path);
+  assert.deepEqual(Array.from(f.verificationCommands[0].args), ['--verify', job]);
+  f.verifications[0](null);
+  await flush();
+  assert.equal(stopping.state, 'resolved');
 });
 
 test('an old helper close cannot release the next helper cleanup owner', async () => {

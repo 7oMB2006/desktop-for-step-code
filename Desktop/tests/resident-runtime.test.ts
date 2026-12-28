@@ -12,11 +12,11 @@ import { mkdtemp, removeTestProfile, retainTestProfile } from '../scripts/test-p
 const legacyFollow = JSON.stringify({ schemaVersion: 2, mode: 'dfsc', hostAccess: 'confirm' });
 const bvrId = 'bilibili-video-research';
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, requireResident = false) {
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-resident-bvr-')));
   const config = join(profile, 'bvr', 'config.json');
   const entry = join(profile, 'step', 'dist', 'bundle', 'fixture.cjs');
-  const runtime = new ResidentRuntime(profile, 'unused-helper', 'unused-verifier');
+  const runtime = new ResidentRuntime(profile, 'unused-helper', 'unused-verifier', undefined, undefined, requireResident);
   const transports: ReturnType<ResidentRuntime['create']>[] = [];
   t.after(async () => {
     try {
@@ -38,6 +38,12 @@ async function fixture(t: test.TestContext) {
     const { createInterface } = require('node:readline');
     createInterface({ input: process.stdin }).on('line', line => {
       const { op, id, job, key, generation, command } = JSON.parse(line);
+      if (op === 'open' && key.startsWith('refuse')) {
+        process.stdout.write(JSON.stringify({ op: 'result', id, ok: false, code: 'legacy_required',
+          message: key === 'refuse-plugin' ? 'Desktop plugin hosting requires a dedicated CLI' : 'private-fixture',
+          data: { job: key === 'refuse-stale' ? 'other' : job, closed: true } }) + '\\n');
+        return;
+      }
       if (op === 'rpc' && command.type === 'hold') return;
       if (op === 'rpc' && command.type === 'stale') {
         process.stdout.write(JSON.stringify({ op: 'rpc', key, generation: generation - 1,
@@ -65,6 +71,16 @@ async function fixture(t: test.TestContext) {
   return { profile, config, attempt, prepare };
 }
 
+test('shipping admission exposes only safe categories and never replays a refusal', async t => {
+  const { prepare } = await fixture(t, true);
+  for (const [key, reason] of [['plugin', 'plugin'], ['unknown', 'unknown'], ['stale', 'unconfirmed']]) {
+    const transport = prepare(`refuse-${key}`);
+    await assert.rejects(transport.bind(), error =>
+      String(error).includes(`RESIDENT_ADMISSION:${reason}`) && !String(error).includes('private-fixture'));
+    assert.throws(transport.start, /Resident execution host disconnected/);
+  }
+});
+
 test('a transport reserves its execution route before checking async resident eligibility', async t => {
   const { prepare } = await fixture(t);
   const { rpc, bind, start } = prepare('exclusive');
@@ -87,6 +103,21 @@ test('a legacy route may follow a confirmed decline but cannot then change to re
   start();
   await assert.rejects(bind(), /Resident execution host disconnected/);
   assert.equal(rpc.isResident, false);
+});
+
+test('shipping Resident refuses unbound sessions or identity drift without launching a dedicated worker', async t => {
+  const { attempt, prepare } = await fixture(t, true);
+  const unbound = prepare('no-binding');
+  await assert.rejects(unbound.bind({ DESKTOP_SESSION_TOKEN: undefined }), /missing its Desktop session binding/);
+  assert.throws(unbound.start, /Resident execution host disconnected/);
+
+  const live = attempt('bound');
+  assert.equal(await live.bound, true);
+  const pid = await live.rpc.request('pid');
+  const drifted = prepare('drifted');
+  await assert.rejects(drifted.bind({ DFSC_FIXTURE_ENVIRONMENT: 'different' }), /different session settings/);
+  assert.throws(drifted.start, /Resident execution host disconnected/);
+  assert.equal(await live.rpc.request('pid'), pid);
 });
 
 test('stopping during resident eligibility cannot open a lane or start the legacy route', async t => {

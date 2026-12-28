@@ -15,6 +15,20 @@ const notice: Message = { role: 'custom', customType: 'step-auto-resume', displa
   details: { version: 1, kind: 'resume', source: 'autopilot' } };
 const indexed = (messages: Message[]) => messages.map((message, index) => ({ message, index }));
 
+test('a local guard request is a distinct timeline event, not an automatic retry or editable input', () => {
+  const manual: Message = { role: 'user', content: 'Try another path' };
+  const request: Message = { ...manual, desktopGuardRequest: { version: 1, source: 'local-guard-action' } };
+  assert.equal(isUserMessage(manual), true);
+  assert.equal(isUserMessage(request), false);
+  assert.equal(isAutoResumeMessage(request), false);
+  const { content, text } = responsePresentation(indexed([request, { role: 'assistant', content: 'reply' }]));
+  assert.equal(text, 'reply');
+  assert.equal(content[0].type === 'auto-resume' && content[0].manual, true);
+  const html = renderToStaticMarkup(createElement(AutoResumeMessage, { index: 1, language: 'zh', manual: true }));
+  assert.match(html, /已请求换个思路继续/);
+  assert.doesNotMatch(html, /自动续跑|Try another path|<button/);
+});
+
 test('automatic continuation uses structured identity, not the English prompt', () => {
   assert.ok(isAutoResumeMessage(notice));
   assert.ok(!isUserMessage(notice));

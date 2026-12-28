@@ -1,6 +1,6 @@
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
-const { mkdirSync, renameSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, renameSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const databases = new Map();
@@ -52,7 +52,7 @@ function ledger(root) {
         const { id, at, session, category, provider, model, usage } = fact;
         insert.run(id, at, session, category, provider, model, ...(usage ?? [null, null, null, null]), at);
       },
-      enrich(session, id, provider, model) { enrich.run(label(provider), label(model), digest([session, id])); },
+      enrich({ id, provider, model }) { return enrich.run(label(provider), label(model), id).changes; },
       close() { db.close(); databases.delete(root); },
       transaction(fn) {
         db.exec('BEGIN IMMEDIATE');
@@ -70,53 +70,57 @@ function entryFact(session, entry, provenance, subagent = false) {
   if (!validId(session) || !validId(entry.id) || entry.imported) return;
   const msg = entry.message;
   const assistant = entry.type === 'message' && msg?.role === 'assistant';
+  const clm = entry.type === 'custom' && entry.customType === 'step-auto-clm-usage' && entry.data?.sessionId === session
+    ? entry.data : undefined;
   let raw, category;
   if (assistant) { raw = msg.usage; category = 'assistant'; }
   else if (entry.type === 'message' && msg?.role === 'toolResult') raw = msg.usage;
   else if (entry.type === 'compaction' || entry.type === 'branch_summary') raw = entry.usage;
-  else if (entry.type === 'custom' && entry.customType === 'step-auto-clm-usage' && entry.data?.sessionId === session)
-    raw = entry.data.usage;
+  else if (clm) raw = clm.usage;
   else return;
-  if (!assistant && raw === undefined) return;
+  if (!assistant && !clm && raw === undefined) return;
   const timestamp = entry.data?.startedAt ?? msg?.timestamp ?? entry.timestamp;
   const at = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
   if (!Number.isSafeInteger(at) || !Number.isFinite(new Date(at).getTime())) return;
   const values = raw && [raw.input, raw.output, raw.cacheRead, raw.cacheWrite];
   const usage = counters(values) ? values : null;
   // Providers can synthesize all-zero counters for a failed call that never reported usage.
-  const failedWithoutUsage = ['error', 'aborted'].includes(msg?.stopReason) && usage?.every(n => n === 0);
+  const failedWithoutUsage = (clm?.missingUsage || ['error', 'aborted'].includes(msg?.stopReason ?? clm?.stopReason))
+    && usage?.every(n => n === 0);
   return {
     id: digest([session, entry.id]), at,
     session: assistant && !subagent && !/^(subagent|workflow)-/.test(session) ? digest(session) : null,
     category: category ?? 'maintenance',
-    provider: label(msg?.provider ?? entry.data?.requestedProvider ?? provenance?.requestedProvider),
-    model: label(msg?.responseModel ?? msg?.model ?? entry.data?.requestedModel ?? provenance?.requestedModel),
+    provider: label(msg?.provider ?? clm?.provider ?? clm?.requestedProvider ?? provenance?.requestedProvider),
+    model: label(msg?.responseModel ?? msg?.model ?? clm?.model ?? clm?.requestedModel ?? provenance?.requestedModel),
     usage: failedWithoutUsage ? null : usage,
   };
 }
 
 function recordEntry(root, session, entry, subagent) {
+  if (!validId(session) || entry.imported) return;
   const fact = entryFact(session, entry, undefined, subagent);
-  const p = entry.customType === 'step.usage_provenance' ? entry.data : undefined;
-  const owned = p?.originSessionId === session && validId(p?.usageEntryId);
-  if (!fact && !owned) return;
+  const p = entry.type === 'custom' && entry.customType === 'step.usage_provenance' ? entry.data : undefined;
+  const target = p?.usageEntryId ?? p?.summaryEntryId;
+  const labels = p?.originSessionId === session && validId(target) ? {
+    id: digest([session, target]), provider: label(p.requestedProvider), model: label(p.requestedModel),
+  } : undefined;
+  if (!fact && !labels) return;
+  const pending = join(root, 'pending');
   try {
     const db = ledger(root);
-    if (fact) db.add(fact);
-    else db.enrich(session, p.usageEntryId, p.requestedProvider, p.requestedModel);
-  }
-  catch {
+    if (fact) return db.add(fact);
+    // The fact can still be in the outbox when SQLite comes back online.
+    if (db.enrich(labels) || !existsSync(pending)) return;
+  } catch {}
+  try {
+    const key = randomUUID();
+    mkdirSync(pending, { recursive: true, mode: 0o700 });
+    const temporary = join(pending, `${key}.tmp`);
+    writeFileSync(temporary, JSON.stringify(fact ?? labels), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(temporary, join(pending, `${key}${fact ? '' : '.labels'}.json`));
+  } catch {
     // Do not turn an already completed provider request into an agent retry.
-    if (fact) {
-      try {
-        const pending = join(root, 'pending'), key = randomUUID();
-        mkdirSync(pending, { recursive: true, mode: 0o700 });
-        const temporary = join(pending, `${key}.tmp`);
-        writeFileSync(temporary, JSON.stringify(fact), { flag: 'wx', mode: 0o600, flush: true });
-        renameSync(temporary, join(pending, `${key}.json`));
-        return;
-      } catch {}
-    }
     try { writeFileSync(join(root, 'write-incomplete'), '', { flag: 'a', mode: 0o600 }); } catch {}
     process.stderr.write('Desktop usage ledger: could not save a usage record\n');
   }

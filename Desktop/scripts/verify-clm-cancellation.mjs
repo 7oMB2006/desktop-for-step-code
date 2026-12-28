@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { writeSync } from 'node:fs';
 import { mkdtemp } from './test-profile.mjs';
-import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -77,11 +78,13 @@ await mkdir(output, { recursive: true });
 let app, page;
 let phase = 'launch';
 try {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE }
+  app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE }
     : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow(); page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows()[0]; window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      const window = BrowserWindow.getAllWindows()[0]; window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
   });
   phase = 'restore fixture session';
   await page.waitForURL('**/renderer/index.html', { timeout: 60000 });
@@ -89,6 +92,10 @@ try {
     'saved CLM fixture session', 60000);
   await page.evaluate(id => window.desktop.switchSession(id), sessionId);
   await page.reload(); await page.locator('.messages .message').first().waitFor();
+  const restored = await waitForSessionFixtureSnapshot(page,
+    snapshot => snapshot.runtimeId && snapshot.state.sessionId === sessionId, 'active CLM fixture session');
+  const ready = await waitForSessionFixtureTools(page, restored.runtimeId);
+  assert.equal(ready.state.sessionId, sessionId);
   const input = page.getByRole('textbox', { name: 'Message', exact: true });
   phase = 'start held context maintenance';
   await input.fill('Continue checking the protected requirement.'); await input.press('Enter');

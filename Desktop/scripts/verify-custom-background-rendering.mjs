@@ -117,6 +117,17 @@ try {
   const initialGeometry = await geometry();
   await nonblank('imageDesktop');
   await capture('personal-background-desktop-light');
+  const transcript = page.locator('.conversation');
+  const mask = () => transcript.evaluate(element => getComputedStyle(element).maskImage);
+  assert.match(await mask(), /linear-gradient.*72px/);
+  await page.keyboard.press('Tab');
+  await transcript.evaluate(element => { element.tabIndex = 0; element.focus(); });
+  assert.equal(await mask(), 'none', 'The viewport focus ring is not faded');
+  await transcript.locator('button').first().focus();
+  assert.equal(await mask(), 'none', 'Message controls retain their focus rings');
+  await transcript.evaluate(element => { document.activeElement.blur(); element.removeAttribute('tabindex'); });
+  assert.match(await mask(), /linear-gradient.*72px/);
+  assert.equal(await page.locator('.composer-wrap').evaluate(element => getComputedStyle(element).maskImage), 'none');
   const defaultSurfaces = await surfaceState();
   assert.equal(defaultSurfaces.active, 'true');
   assert.deepEqual(defaultSurfaces.surfaces.map(surface => surface.blur), ['blur(8px)', 'blur(8px)', 'blur(8px)', 'none']);

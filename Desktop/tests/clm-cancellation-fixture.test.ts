@@ -13,7 +13,8 @@ const acceptance = source.statements.find((node): node is ts.TryStatement => ts.
 assert.ok(acceptance?.catchClause, 'The real acceptance must report failures before its teardown');
 
 test('CLM acceptance awaits resolved snapshot conditions rather than truthy Promises', () => {
-  let waits = 0;
+  const waits: string[] = [];
+  let waitedForTools = false;
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
       if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'waitForFunction') {
@@ -24,13 +25,24 @@ test('CLM acceptance awaits resolved snapshot conditions rather than truthy Prom
       }
       if (ts.isIdentifier(node.expression) && node.expression.text === 'waitForSessionFixtureSnapshot') {
         assert.ok(ts.isAwaitExpression(node.parent));
-        waits++;
+        const label = node.arguments[2];
+        assert.ok(label && ts.isStringLiteral(label));
+        waits.push(label.text);
+      }
+      if (ts.isIdentifier(node.expression) && node.expression.text === 'waitForSessionFixtureTools') {
+        assert.ok(ts.isAwaitExpression(node.parent));
+        assert.equal(node.arguments[1]?.getText(source), 'restored.runtimeId');
+        waitedForTools = true;
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(waits, 5, 'Restoration, maintenance, queue, cancellation and recovery all await real state');
+  assert.deepEqual(waits, [
+    'saved CLM fixture session', 'active CLM fixture session', 'held context maintenance',
+    'queued recovery message', 'cancelled context maintenance', 'completed CLM recovery',
+  ]);
+  assert.ok(waitedForTools, 'The restored runtime must be ready before the first submission');
 });
 
 test('real CLM recovery predicate cannot pass before the actor response and idle state', async () => {

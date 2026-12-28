@@ -15,23 +15,28 @@ const files = readdirSync(new URL('../Desktop/scripts/', import.meta.url)).filte
 test('macOS inherits shared feature coverage with only explicit native exclusions', () => {
   validateMacosInventory(files);
   assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-resident-session-isolation.mjs',
-    'verify-worker-package.mjs', 'verify-windows-commands.mjs',
+    'verify-resident-project-memory.mjs', 'verify-worker-package.mjs', 'verify-windows-commands.mjs',
     'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs', 'verify-workers-electron.mjs']);
   assert.ok(acceptanceGroups.runtime.includes('verify-workers-electron.mjs'));
   assert.match(macosExclusions['verify-workers-electron.mjs'], /Windows DPAPI/);
   assert.ok(acceptanceGroups.sessions.includes('verify-cold-submission-electron.mjs'));
   assert.match(macosExclusions['verify-cold-submission-electron.mjs'], /Windows x64 resident-runtime package/);
   assert.ok(acceptanceGroups.sessions.includes('verify-resident-session-isolation.mjs'));
+  assert.ok(macosAcceptanceGroups.sessions.includes('verify-project-memory.mjs'));
+  assert.ok(!macosGroupScripts('all').includes('verify-resident-project-memory.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-worker-package.mjs'));
   assert.match(macosExclusions['verify-worker-package.mjs'], /Windows x64 unpacked Desktop/);
-  assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /Windows x64 v018 resident-runtime package/);
+  assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /ordinary Windows x64 package/);
   assert.match(macosExclusions['verify-plugin-update-electron.mjs'], /Windows Job Object/);
   assert.match(macosExclusions['verify-task-workspaces.mjs'], /packaged macOS app/);
   const scripts = macosGroupScripts('all');
   const expected = Object.values(acceptanceGroups).flat().filter(script => !(script in macosExclusions));
   assert.deepEqual([...scripts].sort(), [...expected, 'verify-macos-updater.mjs', 'verify-turn-undo.mjs'].sort());
   const cronUpgrade = 'verify-cron-v018-upgrade.mjs';
-  const sessions = acceptanceGroups.sessions.filter(script => !(script in macosExclusions) && script !== cronUpgrade);
+  const windowsOnlyMoves = ['verify-first-run.mjs', 'verify-device-storage-electron.mjs'];
+  for (const script of windowsOnlyMoves) assert.ok(macosGroupScripts('interface').includes(script));
+  const sessions = acceptanceGroups.sessions.filter(script => !(script in macosExclusions)
+    && script !== cronUpgrade && !windowsOnlyMoves.includes(script));
   assert.deepEqual(macosGroupScripts('sessions').slice(0, sessions.length), sessions);
   const runtime = acceptanceGroups.runtime.filter(script => !(script in macosExclusions));
   runtime.splice(runtime.indexOf('verify-cron-transcript-electron.mjs'), 0, cronUpgrade);

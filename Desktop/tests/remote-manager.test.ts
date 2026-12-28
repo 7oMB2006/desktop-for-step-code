@@ -398,7 +398,8 @@ test('question permission is explicitly not an answer or command authorization',
   assert.ok(Array.isArray(content));
   content[0].name = 'clarify_user'; content[0].arguments = { question: 'Choose a scope', options: [{ label: 'Tests' }] };
   request.title = request.title!.replace('run_command', 'clarify_user');
-  request.message = request.message!.replace('run_command', 'clarify_user');
+  request.message = request.message!.replace('run_command can modify the workspace or execute a command',
+    'Desktop question requires permission to ask');
   f.manager.runtimeEvent(worker, request); await tick();
   const card = f.channels[0].calls.filter(call => call.type === 'card').at(-1)!.args;
   assert.match(card.title, /Allow a question/);

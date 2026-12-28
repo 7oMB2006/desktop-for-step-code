@@ -35,9 +35,43 @@ new MutationObserver(() => {
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
 const github = (method: string, value?: unknown) => ipcRenderer.invoke('desktop-github', method, value);
 const gitlab = (method: keyof import('../src/gitlab-contract').GitLabBridge, value?: unknown) => ipcRenderer.invoke('desktop-gitlab', method, value);
+const invokeSsh = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop-ssh', method, ...args);
 const previewDropListeners = new Set<(event: FilePreviewDropEvent) => void>();
 let previewDropId = 0;
 const bridge: DesktopBridge = {
+  ssh: {
+    hosts: () => invokeSsh('hosts'),
+    candidates: () => invokeSsh('candidates'),
+    deployment: id => invokeSsh('deployment', id),
+    install: (id, digest, previous, path) => invokeSsh('install', id, digest, previous, path),
+    chooseIdentity: () => invokeSsh('chooseIdentity'),
+    inspectHost: input => invokeSsh('inspectHost', input),
+    testHost: (probeId, fingerprint) => invokeSsh('testHost', probeId, fingerprint),
+    saveHost: (probeId, fingerprint, replaceId) => invokeSsh('saveHost', probeId, fingerprint, replaceId),
+    removeHost: id => invokeSsh('removeHost', id),
+    connect: (id, attachOnly) => invokeSsh('connect', id, attachOnly),
+    disconnect: id => invokeSsh('disconnect', id),
+    loginStep: (id, args) => invokeSsh('loginStep', id, args),
+    chooseAttachments: (id, scope) => invokeSsh('chooseAttachments', id, scope),
+    importFile: (id, scope, file) => {
+      const path = webUtils.getPathForFile(file);
+      if (!path) return Promise.reject(new Error('This file has no local path'));
+      return invokeSsh('importFile', id, scope, path);
+    },
+    upload: (id, args, files) => invokeSsh('upload', id, args, files),
+    onDisconnected: receive => {
+      const listener = (_event: Electron.IpcRendererEvent, id: string, reason: string) => receive(id, reason);
+      ipcRenderer.on('desktop-ssh:disconnected', listener);
+      return () => { ipcRenderer.off('desktop-ssh:disconnected', listener); };
+    },
+    call: (id, op, args) => invokeSsh('call', id, op, args),
+    forwards: id => invokeSsh('forwards', id),
+    forward: (id, port) => invokeSsh('forward', id, port),
+    unforward: (id, forwardId) => invokeSsh('unforward', id, forwardId),
+    openPreview: (id, forwardId) => invokeSsh('openPreview', id, forwardId),
+    browserScope: (id, scope) => invokeSsh('browserScope', id, scope),
+    previewInPanel: (id, scope, forwardId) => invokeSsh('previewInPanel', id, scope, forwardId),
+  },
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),
   testNetwork: url => invoke('testNetwork', url),
@@ -135,11 +169,13 @@ const bridge: DesktopBridge = {
   workerAction: action => invoke('workerAction', action),
   externalConnectorAction: action => invoke('externalConnectorAction', action),
   projectInstructions: owner => invoke('projectInstructions', owner),
+  quickCommands: (project, update) => invoke('quickCommands', project, update),
   finishFirstRun: outcome => invoke('finishFirstRun', outcome),
   btwAsk: input => invoke('btwAsk', input),
   btwCancel: input => invoke('btwCancel', input),
   btwClear: input => invoke('btwClear', input),
   capabilityCatalog: () => invoke('capabilityCatalog'),
+  draftSkills: () => invoke('draftSkills'),
   capabilitySkillDetail: id => invoke('capabilitySkillDetail', id),
   capabilitySkillFile: (id, fileId) => invoke('capabilitySkillFile', id, fileId),
   pluginDesktopCatalog: () => invoke('pluginDesktopCatalog'),
@@ -161,6 +197,8 @@ const bridge: DesktopBridge = {
   pluginConnectionChooseProfile: input => invoke('pluginConnectionChooseProfile', input),
   pluginConnectionForgetProfile: input => invoke('pluginConnectionForgetProfile', input),
   githubStatus: scope => github('githubStatus', scope),
+  githubAccess: input => github('githubAccess', input),
+  githubPublish: input => github('githubPublish', input),
   githubSetEnabled: enabled => github('githubSetEnabled', enabled),
   githubConnect: input => github('githubConnect', input),
   githubAuthor: input => github('githubAuthor', input),
@@ -169,6 +207,7 @@ const bridge: DesktopBridge = {
   githubRead: input => github('githubRead', input),
   githubChooseAsset: scope => github('githubChooseAsset', scope),
   githubPrepare: input => github('githubPrepare', input),
+  githubCreateRepository: input => github('githubCreateRepository', input),
   githubConfirm: input => github('githubConfirm', input),
   githubReceipts: scope => github('githubReceipts', scope),
   githubVerify: input => github('githubVerify', input),
@@ -381,6 +420,8 @@ const bridge: DesktopBridge = {
   usageOverview: () => invoke('usageOverview'),
   searchSessions: query => invoke('searchSessions', query),
   cancelSessionSearch: id => invoke('cancelSessionSearch', id),
+  projectMemory: view => invoke('projectMemory', view),
+  changeProjectMemory: (change, view) => invoke('changeProjectMemory', change, view),
   deviceStorage: () => invoke('deviceStorage'),
   deviceStorageLocations: () => invoke('deviceStorageLocations'),
   openStorageLocation: id => invoke('openStorageLocation', id),

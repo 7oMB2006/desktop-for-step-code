@@ -8,6 +8,7 @@ import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
 import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
+import type { SshWorkspaceBridge } from './ssh-workspace';
 import type { WebRemoteBridge } from './web-remote';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { WorkerBridge } from './worker-management';
@@ -17,6 +18,7 @@ import type { PluginRemovalBridge, PluginUpdateBridge } from './plugin-update';
 import type { PluginReloadBridge } from './plugin-reload';
 import type { HooksBridge } from './hooks-contract';
 import type { HookRuntimeBridge } from './hook-runtime-contract';
+import type { ProjectMemoryBridge } from './project-memory';
 export interface Snapshot { windowPresentation?: WindowPresentation; windowPresentationRevision?: number }
 export interface Message { desktopWorkflow?: WorkflowState; desktopToolPending?: boolean }
 export interface Message { desktopImported?: boolean }
@@ -94,7 +96,14 @@ export type RuntimeEvent = { type: string; [key: string]: any };
 export interface Preferences { interfaceSettings?: import('./interface-presets').InterfacePreferences; appearance?: import('./appearance').Appearance; theme: import('./theme').ThemePreference; accentColor?: string | null; language: 'zh' | 'en'; workspaces: string[]; workspace?: string; workspaceNames?: Record<string, string>; workspaceSessionRedirects?: Record<string, string>; archivedSessionIds?: string[]; sessionSort?: 'manual' | 'updated'; sessionOrder?: string[]; pinnedWorkspaces?: string[]; collapsedWorkspaces?: string[]; fileOpeningApps?: Record<string, string>; filePreviewWidth?: 'standard' | 'wide'; updateChannel?: UpdateChannel; autoCheckUpdates?: boolean }
 export type BackgroundLaneSummary = { id: string; status: 'running' | 'settling' };
 export type BackgroundLaneActivity = { status: 'known'; lanes: BackgroundLaneSummary[] } | { status: 'unavailable' };
-export interface RuntimeSummary { runtimeId: string; sessionId: string; cwd: string; name?: string; automaticTitle?: string; firstMessage?: string; backgroundCount?: number; background?: BackgroundLaneActivity; status: 'idle' | 'running' | 'waiting' | 'failed' | 'completed' | 'interrupted' }
+export type GuardStopReason = 'single_turn_loop' | 'repeated_reasoning_no_progress' | 'repeated_tool_calls';
+export interface Message { desktopGuardRequest?: { version: 1; source: 'local-guard-action' } }
+export interface RuntimeSummary {
+  runtimeId: string; sessionId: string; cwd: string; name?: string; automaticTitle?: string; firstMessage?: string;
+  backgroundCount?: number; background?: BackgroundLaneActivity;
+  guardStop?: { id: string; reason: GuardStopReason; toolIndex?: number; unconfirmed?: boolean };
+  status: 'idle' | 'running' | 'waiting' | 'failed' | 'completed' | 'interrupted';
+}
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
 export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
@@ -155,11 +164,12 @@ export interface NetworkProbe { outcome: 'reachable' | 'timeout' | 'network'; st
 export interface Preferences { network?: NetworkConfig }
 export interface Preferences { git?: import('./git-preferences').GitPreferences }
 export interface DesktopBridge {
+  ssh: SshWorkspaceBridge;
   networkSettings(): Promise<NetworkConfig>;
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
   testNetwork(url: string): Promise<NetworkProbe>;
 }
-export interface DesktopBridge extends HooksBridge, HookRuntimeBridge {}
+export interface DesktopBridge extends HooksBridge, HookRuntimeBridge, ProjectMemoryBridge {}
 export interface ProviderThinkingControl { source: 'upstream' | 'official' | 'catalog' | 'manual'; levels: string[]; mapping?: Record<string, string>; adaptive?: boolean; defaultLevel?: string }
 export interface CatalogMetadata { provider: import('./provider-catalog').CatalogProvider; modelId: string; retrievedAt: string; stale: boolean; thinkingMapping?: Record<string, string> }
 export interface ProviderModel { id: string; name: string; reasoning: boolean; vision: boolean; contextWindow: number; maxTokens: number; thinkingLevels?: string[]; thinkingControl?: ProviderThinkingControl; declaredThinkingLevels?: string[]; declaredThinkingSource?: 'upstream' | 'official' | 'catalog'; declaredInput?: string[]; declaredOutput?: string[]; capabilitySources?: CapabilitySources; officialDocumentation?: { url: string; verifiedAt: string }; catalogMetadata?: CatalogMetadata; metadataSource?: 'upstream' | 'manual' }
@@ -249,6 +259,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   projectInstructions(owner: import('./project-instructions').ProjectInstructionsOwner): Promise<import('./project-instructions').ProjectInstructionsStatus>;
   finishFirstRun(outcome: 'completed' | 'skipped'): Promise<Snapshot>;
   capabilityCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
+  draftSkills(): Promise<import('./composer-commands').ComposerCommand[]>;
   capabilitySkillDetail(id: string): Promise<import('./capabilities').CapabilitySkillDetail>;
   capabilitySkillFile(id: string, fileId: string): Promise<import('./capabilities').CapabilitySkillText>;
   pluginDesktopCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
@@ -397,7 +408,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelSessionSearch(id: string): Promise<void>;
   switchSession(id: string): Promise<Snapshot>;
   renameSession(id: string, name: string): Promise<void>;
-  changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
+  changeSessionLabel(id: string | import('./session-labels').SshLabelTarget, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
   sessionSelectionPreview(id: string, revision: number): Promise<SessionSelectionPreview>;
   coldComposerTake(owner: import('./window-conversation').ComposerOwner, revision: number, navigation: number): Promise<{ snapshot: import('./window-conversation').ComposerSnapshot }>;
@@ -443,6 +454,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   openDeviceStorageFolder(id: import('./device-storage').DeviceStorageFolderId): Promise<import('./device-storage').DeviceStorageFolderResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
+  quickCommands(project?: string, update?: import('./quick-commands').QuickList): Promise<import('./quick-commands').QuickList>;
   images(): Promise<Content[]>;
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;

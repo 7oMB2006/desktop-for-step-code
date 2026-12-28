@@ -9,10 +9,11 @@ import { projectInstructionsMessage } from '../electron/project-instructions';
 import { runtimeContextReminder } from './runtime-fixture-input';
 // @ts-expect-error Staged Node ESM adapter.
 import { createDesktopSessionSearch } from '../electron/session-search.mjs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import register from '../electron/project-instructions-extension';
 import { once } from 'node:events';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 
 test('native prompt preflight failures do not arm restrictions and permit a later retry', async () => {
   const upstream = await import(pathToFileURL(resolve('runtime/step/dist/bundle/index.js')).href);
@@ -26,6 +27,7 @@ test('native prompt preflight failures do not arm restrictions and permit a late
   });
   const prompt = (await projectInstructionsMessage(process.cwd(), '/init'));
   const host: any = {
+    ...(await usesPublicProtocol() ? { _prompt: upstream.AgentSession.prototype._prompt, _promptAdmissions: 0, _commandSources: [] } : {}),
     isStreaming: false, model: undefined, _extensionRunner: { hasHandlers: () => false },
     _flushPendingBashMessages() {}, _flushPendingCustomMessages() {}, _expandSkillCommand: (text: string) => text,
     _expandSkillCommands: (text: string) => ({ text }),
@@ -115,7 +117,7 @@ test('real native init creates once, checks read-only, then restores ordinary to
   try {
     rpc.start(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'),
       resolve('runtime/step/dist/bundle/step.js'), cwd, isolatedEnvironment(root),
-      ['--include-live-events', '--extension', resolve('electron/project-instructions-extension.ts')]);
+      ['--include-live-events', '--extension', fileURLToPath(new URL('../electron/project-instructions-extension.ts', import.meta.url))]);
     const prompt = async (message: string) => {
       events.length = 0;
       await rpc.request('prompt', { message: await projectInstructionsMessage(cwd, message) });
@@ -138,6 +140,10 @@ test('real native init creates once, checks read-only, then restores ordinary to
     assert.equal(initInputs.length, 2, 'Saved init inputs preserve the original visible /init');
     const entries = await rpc.request('get_entries');
     assert.equal(JSON.stringify(entries).includes('Desktop project AI instructions'), false, 'No internal template is persisted');
+    if (await usesPublicProtocol()) {
+      const undo = entries.entries.filter((item: any) => item.type === 'custom' && item.customType === 'prompt-input');
+      assert.deepEqual(undo.map((item: any) => item.data.text), ['/init', '/init', 'Ordinary work after checking']);
+    }
     const upstream = await import(pathToFileURL(resolve('runtime/step/dist/bundle/index.js')).href);
     const search = createDesktopSessionSearch(upstream, { storageRoot: root, agentDir: join(root, 'agent'), sessions: join(root, 'sessions') });
     try {

@@ -110,7 +110,7 @@ assert.ok(!executablePath || basename(executablePath).toLowerCase() === 'electro
   'DESKTOP_TEST_ELECTRON must be a source Electron binary, not a packaged app');
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
 const useResident = baseline === residentRuntimeBaseline;
-assert.ok(useResident || baseline === defaultRuntimeBaseline, 'Choose v018 or v018-resident for LAN acceptance');
+assert.ok(useResident || baseline === defaultRuntimeBaseline, `Choose ${defaultRuntimeBaseline} or ${residentRuntimeBaseline} for LAN acceptance`);
 const taskCandidate = process.env.DESKTOP_WEB_REMOTE_TASK_CANDIDATE === '1';
 if (taskCandidate) assert.equal(host, await realpath(join(desktop, 'test-results/acceptance-cli-task-jobs')));
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ||

@@ -21,11 +21,14 @@ test('revoke during native startup waits for exit and never publishes a late wri
   const seed: Attempt = { taskId: 'race', attemptId: 'turn', generation: randomUUID(), keyHash: 'one',
     inputHash: 'two', caller: 'fixture', revision: 'one', worker: 'repair', workspace: { mode: 'isolated', project: 'lab' },
     projectId: 'lab', isolation, phase: 'end_turn', accepted: false, control: 'local', release: 'confirmed', createdAt: 1 };
-  const grant: WorkerGrant = { projects: [{ id: 'lab', directory, access: 'read', isolated: true }],
+  const project = { id: 'lab', directory, access: 'read' as const, isolated: true, repairs: false };
+  const grant: WorkerGrant = { projects: [project],
     workers: new Map([['repair', 'read']]), revision: 'one', scratch: false, current: () => true,
     hasWriter: () => false, prepareIsolation: async () => isolation };
   const tasks = await WorkerTasks.open({ load: async () => ({ version: 1, attempts: [seed] }), save: async () => {} },
     () => grant, async () => assert.fail('unexpected external writer'));
+  await assert.rejects(tasks.reserveNative(seed.taskId, seed.attemptId, seed.generation!, () => true), /worker:scope/);
+  project.repairs = true;
   let started!: () => void, release!: () => void;
   const launching = new Promise<void>(resolve => { started = resolve; });
   const stopped = new Promise<void>(resolve => { release = resolve; });
@@ -104,7 +107,7 @@ for (const crash of ['idle', 'streaming', 'refresh', ''] as const) test(crash ==
   let current = true;
   const grant: WorkerGrant = { revision: seed.revision, scratch: false, current: () => current,
     workers: new Map([['repair', 'read']]), hasWriter: () => false, prepareIsolation: async () => isolation,
-    projects: [{ id: 'lab', directory: await directoryIdentity(root), access: 'read', isolated: true }] };
+    projects: [{ id: 'lab', directory: await directoryIdentity(root), access: 'read', isolated: true, repairs: true }] };
   const openTasks = () => WorkerTasks.open(journal, () => grant, async () => assert.fail('external execution'));
   let tasks = await openTasks();
   const events: string[] = [];

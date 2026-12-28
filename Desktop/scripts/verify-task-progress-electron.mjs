@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { captureWaapi } from './capture-waapi.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'step-task-progress-'));
@@ -84,8 +85,18 @@ const executablePath = process.env.DESKTOP_VERIFY_EXE;
 let app;
 let page;
 const errors = [];
+const screenshot = async path => {
+  if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') return page.screenshot({ path });
+  const png = await app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    const image = await contents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+    if (image.isEmpty()) throw new Error('Missing hidden task progress screenshot');
+    return image.toPNG().toString('base64');
+  });
+  await writeFile(path, Buffer.from(png, 'base64'));
+};
 try {
-  app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'],
     env, timeout: 60000 });
@@ -93,7 +104,10 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1600, 950);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1600, 950);
   });
   await page.getByRole('button', { name: '进度条声画验收', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false'
@@ -143,7 +157,7 @@ try {
   assert.equal(await page.evaluate(() => window.progressAudio.length), 0);
   await page.waitForFunction(() => window.progressFrames.some(frame =>
     frame.phase === 'running' && Math.abs(frame.full - frame.width) < 1));
-  await page.screenshot({ path: 'test-results/task-progress-electron-full-waiting.png' });
+  await screenshot('test-results/task-progress-electron-full-waiting.png');
   assert.equal(typeof finishTaskAnswer, 'function');
   assert.equal(taskUpdateRequests, 1, 'The task command runs once regardless of auxiliary requests');
   assert.equal(taskSummaryRequests, 1, 'Only the post-tool answer is held for completion');
@@ -177,7 +191,7 @@ try {
   await page.waitForFunction(() => window.progressFrames.some(frame => frame.phase === 'settling'));
   await progress.waitFor();
   await page.waitForFunction(() => document.querySelector('.sb-task-progress')?.dataset.phase === 'complete');
-  await page.waitForTimeout(700);
+  await page.waitForFunction(() => !document.querySelector('.sb-task-progress .task-progress-dust i'), undefined, { timeout: 5000 });
   await page.evaluate(() => { window.progressRecording = false; window.progressObserver.disconnect(); });
   const evidence = await page.evaluate(() => ({ frames: window.progressFrames, audio: window.progressAudio }));
   assert.equal(evidence.audio.length, 1, 'Real completion event plays one sound');
@@ -190,7 +204,7 @@ try {
   assert.ok(evidence.frames.some(frame => frame.dust > 0));
   assert.ok(evidence.frames.some(frame => frame.phase === 'running' && Math.abs(frame.full - frame.width) < 1));
   assert.equal(await board.locator('.task-progress-dust i').count(), 0);
-  await page.screenshot({ path: 'test-results/task-progress-electron-complete.png' });
+  await screenshot('test-results/task-progress-electron-complete.png');
   await board.getByRole('button', { name: '关闭侧栏', exact: true }).click();
   await board.waitFor({ state: 'hidden' });
   await page.locator('.right-tool-rail').getByRole('button', { name: '摘要', exact: true }).click();
@@ -226,7 +240,7 @@ try {
   assert.equal(await trigger.getAttribute('aria-expanded'), 'true',
     'Saving the same turn must not close the history a reader opened while it streamed');
   await retiredTask.waitFor();
-  await page.screenshot({ path: 'test-results/task-history-electron.png' });
+  await screenshot('test-results/task-history-electron.png');
   await page.reload();
   await page.waitForFunction(() => document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false');
   if (!await board.isVisible()) await page.locator('.right-tool-rail').getByRole('button', { name: '摘要', exact: true }).click();
@@ -246,6 +260,9 @@ try {
       working: !!document.querySelector('.working'),
       composerDisabled: document.querySelector('.composer > .composer-input')?.disabled,
       composerValue: document.querySelector('.composer > .composer-input')?.value,
+      renderedUsers: [...document.querySelectorAll('.conversation .message.user')].map(element => ({
+        index: element.dataset.messageIndex, entryId: element.dataset.messageEntryId,
+      })),
       progress: [...document.querySelectorAll('.sb-task-progress')].map(root => ({
         now: root.getAttribute('aria-valuenow'), max: root.getAttribute('aria-valuemax'), phase: root.dataset.phase,
         className: root.className,
@@ -271,7 +288,7 @@ try {
         isStreaming: snapshot.state?.isStreaming, runtimeStatus: active?.status,
         tasks: summary?.tasks, plan: summary?.plan,
         messages: snapshot.messages?.map(message => ({
-          role: message.role, timestamp: message.timestamp, toolName: message.toolName,
+          role: message.role, timestamp: message.timestamp, entryId: message.entryId, toolName: message.toolName,
           toolCallId: message.toolCallId, isError: message.isError,
         })),
       };
@@ -280,7 +297,7 @@ try {
       answerPending: typeof finishTaskAnswer === 'function', errors, state, runtime };
     console.error('Task progress failure diagnostic:', JSON.stringify(evidence));
     await writeFile('test-results/task-progress-electron-failure.json', JSON.stringify(evidence, null, 2)).catch(() => {});
-    await page.screenshot({ path: 'test-results/task-progress-electron-failure.png' }).catch(() => {});
+    await screenshot('test-results/task-progress-electron-failure.png').catch(() => {});
   }
   throw error;
 } finally {

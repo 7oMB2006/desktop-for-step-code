@@ -306,9 +306,30 @@ test('first-run model fixture excludes unrelated MCP only after real fresh-profi
   };
   visit(source);
   assert.ok(profile);
-  assert.equal(profile.initializer!.getText(source),
-    "async () => realpath(await mkdtemp(join(tmpdir(), 'desktop-first-run-native-')))",
-    'a fresh profile must not preseed settings or onboarding completion metadata');
+  for (const residentDefault of [false, true]) {
+    const operations: string[] = [];
+    const createProfile = runInNewContext(`(${profile.initializer!.getText(source)})`, {
+      residentDefault,
+      tmpdir: () => '/tmp',
+      join: posix.join,
+      mkdtemp: async (prefix: string) => {
+        operations.push(`mkdtemp:${prefix}`);
+        return '/tmp/desktop-first-run-native-abc';
+      },
+      realpath: async (path: string) => {
+        operations.push(`realpath:${path}`);
+        return path;
+      },
+      mkdir: async (path: string) => { operations.push(`mkdir:${path}`); },
+    });
+    const root = await createProfile();
+    assert.equal(root, `/tmp/desktop-first-run-native-abc${residentDefault ? '/profile' : ''}`);
+    assert.deepEqual(operations, [
+      'mkdtemp:/tmp/desktop-first-run-native-',
+      'realpath:/tmp/desktop-first-run-native-abc',
+      ...(residentDefault ? ['mkdir:/tmp/desktop-first-run-native-abc/profile'] : []),
+    ], 'a fresh profile must not preseed settings or onboarding completion metadata');
+  }
   const launch = text.indexOf('await launch(customRoot);');
   const intro = text.indexOf('await stopIntro();', launch);
   const disable = text.indexOf("await window.desktop.saveMcp('steppage__steppage'");

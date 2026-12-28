@@ -52,6 +52,9 @@ jobs:
         with:
           node-version: 24.16.0
 
+      - name: Enable pnpm for nested upstream build scripts
+        run: corepack enable pnpm
+
       - name: Verify native Windows x64 and candidate source
         id: candidate
         run: |

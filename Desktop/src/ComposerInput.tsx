@@ -1,8 +1,8 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, TextSelection } from 'prosemirror-state';
 import { Decoration, DecorationSet, EditorView } from 'prosemirror-view';
-import { history, redo, undo } from 'prosemirror-history';
+import { closeHistory, history, redo, undo } from 'prosemirror-history';
 import { keymap } from 'prosemirror-keymap';
 import { deleteSelection, selectAll } from 'prosemirror-commands';
 import { CommandCatalog, CommandReference } from './CommandReference';
@@ -12,9 +12,11 @@ import { composerLinkRanges, composerSessionReferences } from './composer-links'
 import { SessionReferenceLabel, SessionReferenceTitles } from './SessionReferenceLabel';
 import { composerDocument, composerSchema, composerSelection, composerValueSync, isComposerInputChange, selectComposer, type ComposerInputElement } from './composer-input';
 import './composer-input.css';
-import type { DesktopBridge } from './contracts';
+import type { DesktopBridge, Message } from './contracts';
+import { composerHistory } from './composer-history';
 
 interface Props {
+  historyMessages?: Message[];
   suggestion?: { bridge: Pick<DesktopBridge, 'promptSuggestion' | 'cancelPromptSuggestion' | 'dismissReplyPrediction'>;
     owner?: string; revision: number; turn: number };
   value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en'; plainText?: boolean;
@@ -26,6 +28,7 @@ interface Props {
 export function ComposerInput(props: Props) {
   const root = useRef<ComposerInputElement>(null);
   const view = useRef<EditorView | null>(null);
+  const recall = useRef<ReturnType<typeof composerHistory> | undefined>(undefined);
   const latest = useRef(props);
   latest.current = props;
   const commands = useContext(CommandCatalog);
@@ -159,6 +162,7 @@ export function ComposerInput(props: Props) {
           setAtEnd(selection.start === editor.state.doc.textContent.length && selection.start === selection.end);
         }
         if (isComposerInputChange(transaction)) {
+          recall.current = undefined;
           editedDraft.current = editor.state.doc.textContent;
           latest.current.onChange(editor.state.doc.textContent);
         }
@@ -207,6 +211,7 @@ export function ComposerInput(props: Props) {
     if (!editor) return;
     const current = editor.state.doc.textContent;
     if (current !== props.value && !editor.composing) {
+      recall.current = undefined;
       editor.dispatch(editor.state.tr.insertText(props.value, 1, current.length + 1)
         .setMeta(composerValueSync, true).setMeta('addToHistory', false));
     }
@@ -234,6 +239,34 @@ export function ComposerInput(props: Props) {
       }}
       onPasteCapture={props.onPaste} onKeyDownCapture={event => {
         const editor = view.current;
+        if (editor?.editable && props.historyMessages && event.target === event.currentTarget
+          && (event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.defaultPrevented
+          && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
+          && !composing && !editor.composing && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
+          && !root.current?.closest('.has-composer-menu') && editor.state.selection.empty
+          && editor.state.doc.textContent === props.value) {
+          const up = event.key === 'ArrowUp';
+          const caret = composerSelection(editor.state).start;
+          if ((up || recall.current) && (!props.value || (recall.current && caret === props.value.length)
+            || editor.endOfTextblock(up ? 'up' : 'down'))) {
+            const cursor = recall.current ?? composerHistory(props.historyMessages, props.value, caret);
+            const next = cursor.move(up ? -1 : 1);
+            if (next || recall.current) {
+              event.preventDefault();
+              event.stopPropagation();
+              if (!next) return;
+              recall.current = next.restored ? undefined : cursor;
+              outstanding.current?.();
+              editedDraft.current = undefined;
+              setCandidate(undefined);
+              const tr = closeHistory(editor.state.tr).insertText(next.text, 1, props.value.length + 1);
+              editor.dispatch(tr.setSelection(TextSelection.create(tr.doc, next.caret + 1))
+                .setMeta(composerValueSync, true).scrollIntoView());
+              props.onChange(next.text);
+              return;
+            }
+          }
+        }
         if (editor && suffix && event.target === event.currentTarget && !event.defaultPrevented && !editor.composing
           && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !event.repeat
           && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey

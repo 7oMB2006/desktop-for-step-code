@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { isolatedEnvironment } from '../electron/runtime';
+import { backgroundEnvironment, backgroundJobVerifier } from './fixtures/background-environment';
 import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
@@ -27,6 +27,7 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
   const workspace = join(profile, 'workspace');
   const entry = join(profile, 'runtime', 'step', 'dist', 'bundle', 'step.js');
   const pool = new SessionRuntimes(() => {}, undefined, {
+    windowsJobVerifier: backgroundJobVerifier,
     backgroundAvailable: () => false,
     backgroundCommandsAvailable: () => true,
     idleLimit: () => 0,
@@ -118,7 +119,7 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
       api: 'openai-completions', baseUrl: origin, apiKey: 'background-command-fixture',
       models: [{ id: 'fixture', name: 'Background command fixture', contextWindow: 100000, maxTokens: 2048 }],
     } } }));
-    const env = isolatedEnvironment(profile);
+    const env = await backgroundEnvironment(profile, origin);
     const a = await pool.open(process.execPath, entry, workspace, env);
     const pidA = await start(a, 0);
     // Compare the live registry with a fresh host reading the same isolated projection.

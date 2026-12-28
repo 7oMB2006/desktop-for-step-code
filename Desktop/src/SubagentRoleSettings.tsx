@@ -1,4 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { SettingsModelPicker, type PickerProps } from './ModelRoutingSettings';
+import { effortLabel, ModelEffortPicker } from './ModelEffortPicker';
+import './model-picker-list.css';
 import { RotateCcw, Save } from 'lucide-react';
 import type { DesktopBridge, Model } from './contracts';
 import { AgentRoleIcon } from './AgentRole';
@@ -10,7 +13,7 @@ import './subagent-role-settings.css';
 const names = { general: ['通用', 'General'], explore: ['探路', 'Explore'], review: ['审查', 'Review'], planner: ['规划', 'Planner'] };
 export function subagentEffortLabel(effort: SubagentEffort | undefined, language: 'zh' | 'en') {
   if (effort === undefined) return language === 'zh' ? '模型默认' : 'Model default';
-  return effort === 'off' ? language === 'zh' ? '关闭' : 'Off' : effort[0].toUpperCase() + effort.slice(1);
+  return effortLabel(effort, language);
 }
 
 export function SubagentModelPicker({ language, catalog, value, onChange, name, disabled }: {
@@ -37,6 +40,45 @@ export function SubagentModelPicker({ language, catalog, value, onChange, name, 
     {value && !catalog.has(value) && <option value={value} disabled>{value} ({t('不可用', 'unavailable')})</option>}
     {options.map(([ref, text]) => <option key={ref} value={ref}>{duplicates.has(text) ? `${text} (${ref})` : text}</option>)}
   </DisclosureSelect></label>;
+}
+
+export const RoleFavorites = createContext<PickerProps & { inheritedModel?: Model }>({});
+
+export function RolePickers({ catalog, language, value, effort, name, disabled = false, optional = true, onModel, onEffort }: {
+  catalog: ReadonlyMap<string, Model>; language: 'zh' | 'en'; value: string | null; effort?: SubagentEffort;
+  name?: string; disabled?: boolean; optional?: boolean; onModel(model: Model | null): void; onEffort(level?: SubagentEffort): void;
+}) {
+  const { inheritedModel, ...favorites } = useContext(RoleFavorites);
+  const zh = language === 'zh';
+  const modelLabel = zh ? '模型' : 'Model';
+  const effortTitle = zh ? '思考强度' : 'Thinking effort';
+  const label = (title: string) => name ? `${name} ${title}` : title;
+  const models = Array.from(catalog, ([ref, model]) => ({ ...model, ref }));
+  const model = catalog.get(value ?? '');
+  const available = model ? subagentModelLevels(model) : [];
+  const fallback = subagentEffortLabel(undefined, language);
+  const levels = optional ? [fallback, ...available] : available;
+  const stale = effort && !available.includes(effort);
+  const caption = !value ? zh ? '继承' : 'Inherited' : effort ? effortLabel(effort, language)
+    : model?.thinkingServiceDefault ? zh ? '服务默认' : 'Service default' : fallback;
+  return <>
+    <div className="role-picker-field"><span className="role-model-label">{modelLabel}
+      {!value && inheritedModel && <small className="muted" title={`${inheritedModel.provider}/${inheritedModel.id}`}>{inheritedModel.name}</small>}
+    </span>
+      <SettingsModelPicker {...favorites} models={models} language={language} label={label(modelLabel)} disabled={disabled}
+        value={value ?? ''} choices={{ '': zh ? '继承主会话' : 'Inherit conversation' }}
+        onChange={ref => { if (ref !== (value ?? '')) onModel(catalog.get(ref) ?? null); }}/>
+    </div>
+    <div className="role-picker-field">{effortTitle}
+      <ModelEffortPicker {...favorites} effortField={{ label: label(effortTitle), caption }} language={language}
+        models={models} model={model} levels={levels} level={effort ?? fallback}
+        disabled={disabled || !model || !available.length || model.reasoning === false}
+        onModel={async next => onModel(next)}
+        onEffort={async next => onEffort(available.find(level => level === next))}/>
+      {optional && stale && <button type="button" disabled={disabled} onClick={() => onEffort(undefined)}>
+        <RotateCcw size={14}/>{fallback}</button>}
+    </div>
+  </>;
 }
 
 export function SubagentModelSection({ title, children, footer }: { title: string; children: ReactNode; footer?: ReactNode }) {
@@ -113,14 +155,17 @@ export function RoleRow({ role, language, catalog, modelOnly, saved, onSave, det
     setState(undefined);
     setDraft(value);
   }
-  const fields = <>
+  function chooseModel(model: Model | null) {
+    if (!model) return update(null);
+    const available = subagentModelLevels(model);
+    const effort = draft?.effort && available.includes(draft.effort) ? draft.effort : modelOnly ? undefined : available[0];
+    update({ provider: model.provider, id: model.id, ...(effort === undefined ? {} : { effort }) });
+  }
+  const fields = detail ? <RolePickers language={language} catalog={catalog} value={draft ? subagentModelId(draft) : null}
+    name={name} disabled={busy} optional={!!modelOnly} effort={draft?.effort} onModel={chooseModel}
+    onEffort={effort => { if (draft) update({ provider: draft.provider, id: draft.id, ...(effort ? { effort } : {}) }); }}/> : <>
     <SubagentModelPicker language={language} catalog={catalog} value={draft ? subagentModelId(draft) : null} name={name} disabled={busy}
-      onChange={model => {
-        if (!model) return update(null);
-        const available = subagentModelLevels(model);
-        const effort = draft?.effort && available.includes(draft.effort) ? draft.effort : modelOnly ? undefined : available[0];
-        update({ provider: model.provider, id: model.id, ...(effort === undefined ? {} : { effort }) });
-      }}/>
+      onChange={chooseModel}/>
     <label>{t('思考强度', 'Thinking effort')}<DisclosureSelect aria-label={`${name} ${t('思考强度', 'thinking effort')}`} value={draft?.effort ?? ''} disabled={busy || !canEditEffort} onChange={event => {
       if (!draft) return;
       const { provider, id } = draft;
@@ -141,7 +186,7 @@ export function RoleRow({ role, language, catalog, modelOnly, saved, onSave, det
     }}>{detail && <Save size={14}/>}
       {busy ? t('保存中…', 'Saving…') : detail ? t('保存模型设置', 'Save model settings') : t('保存', 'Save')}</button>;
   const resetLabel = t('恢复模型默认档位', 'Restore model default effort');
-  const resetEffort = modelOnly && selected && !canEditEffort && draft?.effort !== undefined && invalid
+  const resetEffort = !detail && modelOnly && selected && !canEditEffort && draft?.effort !== undefined && invalid
     ? <button type="button" title={resetLabel} aria-label={resetLabel} disabled={busy}
       onClick={() => update({ provider: draft.provider, id: draft.id })}><RotateCcw size={14}/></button> : null;
   const result = (invalid || state) && <small className="subagent-role-result" role={invalid || state === 'error' ? 'alert' : 'status'}>{invalid

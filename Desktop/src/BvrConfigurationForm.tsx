@@ -146,7 +146,7 @@ export function BvrConfigurationForm({ bridge, language, busy, formId, visible, 
             {pathField(t('Bilibili Cookie 文件', 'Bilibili cookie file'), 'cookie', 'cookieFile')}
             <Field label={t('下载 HTTP 代理', 'Download HTTP proxy')} hint={t('用于媒体下载，不代表模型请求也通过代理。', 'For media downloads; model requests are not covered.')}>
               <input value={draft.proxy} onChange={event => update('proxy', event.target.value)} placeholder="http://127.0.0.1:7897"/></Field>
-            <label className="pc-checkbox"><input type="checkbox" checked={draft.preferCaptions} onChange={event => update('preferCaptions', event.target.checked)}/>
+            <label className="pc-checkbox"><input type="checkbox" role="switch" checked={draft.preferCaptions} onChange={event => update('preferCaptions', event.target.checked)}/>
               {t('优先使用已有字幕', 'Prefer available captions')}</label>
           </div>
         </CapabilityDisclosure>

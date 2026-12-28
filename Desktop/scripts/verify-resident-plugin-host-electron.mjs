@@ -343,9 +343,13 @@ try {
         const body = JSON.parse(raw);
         assert.equal(body.model, 'step-3.7-flash');
         if (body.stream === true) {
-          const text = JSON.stringify(body.messages.at(-1).content);
-          const session = sessions.find(item => text.includes(item.prompt));
-          assert.ok(session, 'Unexpected chat prompt');
+          const users = body.messages.filter(message => message.role === 'user').map(message => JSON.stringify(message.content));
+          const matches = sessions.filter(item => users.some(text => text.includes(item.prompt)));
+          assert.equal(matches.length, 1, 'Expected one conversation in the chat request');
+          const [session] = matches;
+          assert.equal(users.filter(text => text.includes(session.prompt)).length, 1);
+          assert.ok(users.some(text => text.includes(session.history)));
+          assert.ok(!sessions.some(peer => peer !== session && users.some(text => text.includes(peer.history))));
           for (const plugin of plugins) assert.ok(body.tools?.some(tool => tool.function?.name.startsWith(`${plugin.id}__${plugin.consumer}__`)));
           chatCalls.push(session.id);
           response.setHeader('content-type', 'text/event-stream');
@@ -363,7 +367,8 @@ try {
           else response.end(JSON.stringify({ choices: [{ message: { content: `Fixture summary ${text}` } }] }));
         }
       }
-    } catch {
+    } catch (error) {
+      console.error('Loopback assertion:', error.stack?.split('\n').find(line => line.includes('at Server.')));
       providerErrors.push('Unexpected isolated provider route, synthetic account, or payload');
       if (!response.headersSent) response.writeHead(500);
       response.end('{}');
@@ -388,6 +393,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   Object.assign(env, {
     DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
     DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-personal-steppage.mjs'), HOME: home,
+    HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1',
     LOCALAPPDATA: join(home, 'AppData/Local'), TEMP: join(profile, 'temp'), TMP: join(profile, 'temp'),
     ...(staged ? { DFSC_RESIDENT_EXECUTOR: '1' } : { APPDATA: join(home, 'AppData/Roaming') }),
   });

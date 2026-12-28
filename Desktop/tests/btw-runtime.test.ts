@@ -4,7 +4,8 @@ import { createServer, type ServerResponse } from 'node:http';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
+import { RpcProcess } from '../electron/runtime';
+import { backgroundEnvironment } from './fixtures/background-environment';
 
 import { runtimeContextReminder } from './runtime-fixture-input';
 
@@ -69,7 +70,8 @@ test('native side questions stream on the applied route, remain transient, and c
   };
   try {
     rpc.start(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'),
-      resolve('runtime/step/dist/bundle/step.js'), workspace, isolatedEnvironment(profile), ['--include-live-events']);
+      resolve('runtime/step/dist/bundle/step.js'), workspace,
+      await backgroundEnvironment(profile, `http://127.0.0.1:${(server.address() as { port: number }).port}`), ['--include-live-events']);
     const state = await rpc.request('get_state');
     const ask = (requestId: string, question: string, scopeId = 'scope-1', sessionId = state.sessionId) =>
       rpc.request('desktop_btw', { action: 'ask', requestId, scopeId, sessionId, question });

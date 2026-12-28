@@ -10,6 +10,7 @@ registerStepClarifyUserExtension({
   registerFlag(name, flag) { assert.equal(name, 'desktop-clarification'); assert.equal(flag.default, false); },
   registerTool(value) { tool = value; },
   getFlag() { return enabled; },
+  on(event) { assert.equal(event, 'session_start'); },
 });
 assert.equal(tool.name, 'clarify_user');
 const params = { questions: [

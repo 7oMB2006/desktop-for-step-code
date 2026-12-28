@@ -65,7 +65,7 @@ try {
   assert.equal(await allowance.getByText('5 小时额度', { exact: true }).count(), 0);
   assert.equal((await page.evaluate(() => window.desktop.accountAllowance())).plan.name, '官方套餐示例');
   assert.equal(await app.evaluate(() => globalThis.allowanceFixture.requests), 1, 'cached reads do not query again');
-  const rules = page.getByRole('checkbox', { name: '按历史订阅保护规则估算' });
+  const rules = page.getByRole('switch', { name: '按历史订阅保护规则估算' });
   mark('estimate rules and account isolation');
   await rules.waitFor();
   assert.equal(await rules.isChecked(), false);

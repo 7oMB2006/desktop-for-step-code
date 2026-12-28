@@ -8,10 +8,12 @@ import { join, resolve } from 'node:path';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
 import { defaultCompactionConfiguration } from '../src/compaction-settings';
 import { readRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
+import { usesPublicProtocol } from './fixtures/public-evaluation';
 
 const runtime = resolve(process.env.DESKTOP_COMPACTION_RUNTIME ?? 'runtime');
 
 test('pinned admin saves isolated TOML consumed by native settings, without resetting CLM or project overrides', { timeout: 60000 }, async () => {
+  const currentPublic = await usesPublicProtocol(runtime);
   const root = await mkdtemp(join(tmpdir(), 'desktop-compaction-native-'));
   const workspace = join(root, 'workspace');
   await mkdir(join(workspace, '.stepcode'), { recursive: true });
@@ -20,6 +22,7 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
   const config = join(root, 'config.toml');
   const original = '# Keep the header\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n'
     + '[compaction]\ncontextProjection = "clm-v1"\nkeepRecentTokens = 4000\n'
+    + (currentPublic ? 'summaryTargetTokens = 3500\n' : '')
     + '[mcp_servers.fixture.env]\nAPI_KEY = "fixture-private-value"\n';
   await writeFile(config, original);
   const admin = new RpcProcess(() => {});
@@ -39,11 +42,11 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
     other.start(node, join(runtime, 'admin.mjs'), workspace, env);
     const initial = await admin.request('compaction_settings');
     const stale = await other.request('compaction_settings');
-    const { manifest: selected } = await readRuntimeBaseline();
     const { manifest: v018 } = await readRuntimeBaseline('v018');
     const staged = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
-    const evaluation = staged.evaluationOnly && staged.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60';
-    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (!evaluation && selected.commit === v018.commit ? .85 : .9));
+    const evaluation = currentPublic
+      || staged.evaluationOnly && staged.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60';
+    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (!evaluation && staged.commit === v018.commit ? .85 : .9));
     const defaultNative = await nativeSettings();
     assert.equal(initial.defaultTriggerRatio, expected);
     assert.equal(initial.triggerRatio, expected);
@@ -56,8 +59,11 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
     const native = await nativeSettings();
     assert.equal(native.trigger.triggerRatio, .8); assert.equal(native.trigger.tokenLimit, 50000);
     assert.deepEqual(native.trigger.modelTriggerRatios, { 'step/shared-id': .7, 'custom/shared-id': .6 });
-    assert.equal(native.compaction.contextProjection, 'clm-v1'); assert.equal(native.compaction.keepRecentTokens, 4000);
+    assert.equal(native.compaction.contextProjection, 'clm-v1');
+    if (currentPublic) assert.equal(native.compaction.summaryTargetTokens, 3500);
+    else assert.equal(native.compaction.keepRecentTokens, 4000);
     const stored = await readFile(config, 'utf8');
+    assert.match(stored, /^keepRecentTokens = 4000$/mu);
     assert.match(stored, evaluation ? /^#:schema \.\/config\.schema\.json\r?\n# Keep the header/ : /^# Keep the header/);
     assert.match(stored, /fixture-private-value/);
     await assert.rejects(other.request('save_compaction_settings', { update: {

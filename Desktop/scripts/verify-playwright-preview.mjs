@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -16,7 +17,8 @@ import { outsideSite, publicBrowserFixture, publicHome } from './public-browser-
 const tool = 'desktop_playwright';
 const handoffHost = 'handoff.dfsc-fixture.test';
 const browserPermissions = process.argv.includes('--browser-permissions-only');
-const permissionsOnly = browserPermissions || process.argv.includes('--local-permissions-only');
+const childMode = process.argv.includes('--child-resident') ? 'resident' : process.argv.includes('--child-legacy') ? 'legacy' : undefined;
+const permissionsOnly = childMode || browserPermissions || process.argv.includes('--local-permissions-only');
 const handoffOnly = process.argv.includes('--handoff-only');
 assert.ok(!permissionsOnly || !handoffOnly);
 const html = `<!doctype html><title>Playwright preview fixture</title><body style="margin:0">
@@ -93,7 +95,7 @@ const close = async server => {
   await new Promise(resolve => server.close(resolve));
 };
 const waitFor = async (read, description) => {
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < (childMode ? 1200 : 300); i++) {
     if (failure) throw failure;
     const output = await read();
     if (output) return output;
@@ -107,17 +109,19 @@ const ref = (text, label) => {
   return /\[ref=((?:f\d+)?e\d+)\]/.exec(line)[1];
 };
 // Vite's file access checks must see the real path, not a Windows TEMP short-name alias.
-const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
+const workspace = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
+const profile = join(workspace, 'profile');
+await mkdir(profile);
 verification: try {
-  const frontendRoot = join(profile, 'frontend');
+  const frontendRoot = join(workspace, 'frontend');
   const marker = join(frontendRoot, 'marker.js');
   let outsideHits = 0;
   const submissions = [];
-  const ownedPortPath = join(profile, 'owned-preview-port.txt');
+  const ownedPortPath = join(workspace, 'owned-preview-port.txt');
   await mkdir(frontendRoot);
   await writeFile(join(frontendRoot, 'index.html'), html);
   await writeFile(marker, 'export const marker = "Initial Vite marker";\n');
-  await writeFile(join(profile, 'owned-preview.cjs'), `
+  await writeFile(join(workspace, 'owned-preview.cjs'), `
     const { createServer } = require('node:http');
     const { writeFileSync } = require('node:fs');
     const server = createServer((_req, res) => res.end('<title>Owned preview fixture</title><h1>Started by this turn</h1>'));
@@ -159,20 +163,21 @@ verification: try {
   const index = await fetch(origin, { headers: { Accept: 'text/html' } });
   assert.equal(index.status, 200, 'Vite must serve the isolated frontend index');
   assert.match(await index.text(), /<title>Playwright preview fixture<\/title>/);
+  const padded = () => ({ childId: '', key: '', level: 'error', ref: '', text: '', url: '', values: [''] });
   const stoppedOperations = [
-    ['start', () => ({ url: origin })],
-    ['snapshot'],
+    ['start', () => ({ ...padded(), url: origin })],
+    ['snapshot', padded],
     ['type', () => ({ ref: ref(resultByOperation.get('snapshot'), 'textbox "Name"'), text: 'Right sidebar' })],
     ['snapshot'],
     ['click', () => ({ ref: ref(resultByOperation.get('snapshot'), 'button "Apply example"') })],
-    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot'], ['network'],
+    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot', padded], ['network'],
     ['show'], ['show'], ['snapshot'], ['start', () => ({ url: origin })],
   ];
   const normalOperations = [['start', () => ({ url: origin })], ['snapshot']];
   const deniedOperations = [['start', () => ({ url: origin })], ['start', () => ({ url: 'https://127.0.0.1/' })]];
   const backgroundOperations = [['start', () => ({ url: `${origin}/?background-connect` })]];
   let ownedOrigin;
-  const ownedOperations = [['command'], ['start', () => ({ url: ownedOrigin })], ['snapshot'], ['start', () => ({ url: ownedOrigin })]];
+  const ownedOperations = [['command'], ['start', () => ({ ...padded(), url: ownedOrigin })], ['snapshot', padded], ['start', () => ({ url: ownedOrigin })]];
   const unrelatedOperations = [['start', () => ({ url: origin })]];
   const publicDeniedOperations = [['start', () => ({ url: publicHome })]];
   const publicOperations = browserPermissions ? [
@@ -224,16 +229,117 @@ verification: try {
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
+  const childSteps = new Map();
+  let inspectedChild;
+  let goalStep;
   backend = createServer(async (request, response) => {
     try {
       let data = '';
       for await (const body of request) data += body;
       const payload = JSON.parse(data);
       const playwright = payload.tools?.find(entry => entry.function.name === tool);
+      if (childMode) {
+        const task = payload.messages.filter(m => m.role === 'user').map(m => contentText(m.content)).join('\n');
+        const id = task.match(/PREVIEW-CHECK-([ABCD])/)?.[1] ?? 'parent';
+        const stage = childSteps.get(id) ?? 0;
+        childSteps.set(id, stage + 1);
+        const last = contentText(payload.messages.findLast(message => message.role === 'tool')?.content);
+        providerSteps.push([id, stage, last.slice(0, 160)]);
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const invoke = (name, args) => response.end(chunk({ tool_calls: [{ index: 0, id: `preview-${id}-${stage}`,
+          type: 'function', function: { name, arguments: JSON.stringify(args) } }] }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+        const done = () => response.end(chunk({ role: 'assistant', content: `Verified preview ${id}.` }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+        if (id === 'parent') {
+          assert.ok(playwright);
+          if (!stage) return invoke('subagent', { tasks: ['A', 'B', 'C'].map(key =>
+            ({ agent: key === 'C' ? 'explore' : 'general', task: `PREVIEW-CHECK-${key}` })), run_in_background: false });
+          if (stage === 1) {
+            for (const key of ['A', 'B', 'C']) assert.ok(last.includes(`Verified preview ${key}`));
+            return invoke('subagent', { agent: 'general', task: 'PREVIEW-CHECK-D', run_in_background: true });
+          }
+          if (stage === 2) {
+            await waitFor(() => childSteps.get('D') === 2, 'background preview');
+            return invoke(tool, { operation: 'list_children', ...padded() });
+          }
+          if (stage === 3) {
+            const ids = JSON.parse(last);
+            assert.equal(ids.length, 1);
+            inspectedChild = ids[0];
+            return invoke(tool, { operation: 'snapshot', ...padded(), childId: inspectedChild });
+          }
+          if (stage === 4) {
+            assert.match(last, /Apply example/);
+            return invoke(tool, { operation: 'press', key: 'Enter', childId: inspectedChild });
+          }
+          if (stage === 5) assert.match(last, /read-only/);
+          return done();
+        }
+        if (id === 'C') {
+          assert.equal(playwright, undefined);
+          return done();
+        }
+        assert.ok(playwright, `Missing child preview: ${payload.tools?.map(t => t.function.name)}`);
+        for (const name of ['read_file', 'write_file']) assert.ok(payload.tools.some(t => t.function.name === name), name);
+        assert.ok(!playwright.function.parameters.properties.childId);
+        assert.match(JSON.stringify(payload.messages), /use desktop_playwright by default/);
+        if (!stage) return invoke(tool, { operation: 'start', url: origin });
+        if (stage === 1) {
+          assert.match(last, /original preview tab/);
+          if (id === 'D') {
+            await waitFor(() => childSteps.get('parent') >= 6, 'parent inspection');
+            return done();
+          }
+          await waitFor(() => childSteps.get(id === 'A' ? 'B' : 'A') >= 2, 'parallel child connections');
+          return invoke(tool, { operation: 'snapshot' });
+        }
+        if (stage === 2) {
+          assert.match(last, /Apply example/);
+          return invoke(tool, { operation: 'type', ref: ref(last, 'Name'), text: `sample-${id}` });
+        }
+        if (stage === 3) return invoke(tool, { operation: 'snapshot' });
+        if (stage === 4) {
+          assert.match(last, new RegExp(`sample-${id}`));
+          assert.doesNotMatch(last, new RegExp(`sample-${id === 'A' ? 'B' : 'A'}`));
+          return invoke(tool, { operation: 'screenshot' });
+        }
+        assert.doesNotMatch(last, /error|failed|oversized|unavailable/i);
+        return done();
+      }
       assert.match(playwright?.function.description ?? '', /Default tool for local frontend verification/);
-      const user = payload.messages.findLast(message => message.role === 'user');
+      const user = payload.messages.findLast(message => message.role === 'user' && (
+        contentText(message.content).startsWith('Run browser scenario ')
+        || [
+          'Verify the local frontend with Playwright.',
+          'Verify normal handoff after the next local frontend check.',
+          'Verify a background connection in the browser.',
+          'Verify that I can decline anonymous browsing.',
+          'Verify denied approval in a later local turn.',
+          'Verify the same-turn owned preview without confirmation.',
+          'Try the unrelated local service in Full Access.',
+          'Run the public browser fixture in the built-in browser.',
+          'Run a live Bilibili search in the built-in browser.',
+        ].includes(contentText(message.content))));
       const prompt = contentText(user?.content);
       const last = payload.messages.findLast(message => message.role === 'tool');
+      if (goalStep !== undefined) {
+        const index = goalStep++;
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (index % 3 !== 0 || index === 9) {
+          assert.equal(last?.tool_call_id, `goal-preview-${index - 1}`);
+          if (index % 3 === 1) assert.match(contentText(last.content), /original preview tab/);
+          if (index % 3 === 2) assert.match(contentText(last.content), /Apply example/);
+        }
+        if (index === 5) return response.write(chunk({ role: 'assistant' })); // Pause mid-stream, then resume.
+        // Return prose once without completing the Goal to exercise native auto-continuation.
+        if (index === 2 || index === 9)
+          return response.end(chunk({ role: 'assistant', content: `Goal preview pass ${index}.` }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+        assert.ok(index < 9);
+        const operation = index % 3 === 0 ? { operation: 'start', url: origin } : { operation: 'snapshot' };
+        const call = index === 8 ? { name: 'update_goal', arguments: '{"status":"complete"}' }
+          : { name: tool, arguments: JSON.stringify(operation) };
+        return response.end(chunk({ tool_calls: [{ index: 0, id: `goal-preview-${index}`, type: 'function', function: call }] })
+          + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+      }
       // Context compaction can omit the latest user prompt from a tool continuation.
       const explicit = Object.keys(scenarios).find(key => prompt.includes(`browser scenario ${key}.`));
       const scenario = pendingTools.get(last?.tool_call_id) ?? explicit ?? (prompt.includes('normal handoff') ? 'normal'
@@ -266,6 +372,20 @@ verification: try {
           pendingTools.delete(id);
         }
       } else if (stage > 0) {
+        if (last?.tool_call_id !== `pw-call-${scenario}-${stage - 1}`) {
+          const fixtureId = value => typeof value === 'string' && /^pw-call-[A-Za-z]+-\d+$/.test(value)
+            ? value.slice(0, 80) : undefined;
+          console.error('Fixture tool sequence mismatch:', JSON.stringify({
+            scenario, stage, requestBytes: Buffer.byteLength(data), messageCount: payload.messages.length,
+            pending: [...pendingTools.keys()].map(fixtureId).filter(Boolean).slice(-20),
+            messages: payload.messages.slice(-30).map(message => ({
+              role: ['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) ? message.role : 'other',
+              result: fixtureId(message.tool_call_id),
+              calls: (Array.isArray(message.tool_calls) ? message.tool_calls : [])
+                .map(call => fixtureId(call.id)).filter(Boolean).slice(0, 10),
+            })),
+          }));
+        }
         assert.equal(last?.tool_call_id, `pw-call-${scenario}-${stage - 1}`, 'expected the matching runtime tool result');
         pendingTools.delete(last.tool_call_id);
         const [operation] = operations[stage - 1];
@@ -295,8 +415,7 @@ verification: try {
           return { index, id, type: 'function', function: call };
         });
         stages[scenario] += count;
-        response.end(chunk({ tool_calls: calls })
-          + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
+        response.end(chunk({ tool_calls: calls }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
       };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       if (scenario === 'stopped' && stage === 1) { response.write(chunk({ role: 'assistant' })); afterStart = send; }
@@ -325,27 +444,40 @@ verification: try {
   const model = await listen(backend);
   const desktop = resolve('.');
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  if (!executablePath) await prepareAgentPreviewFixture(profile);
+  if (!executablePath) await prepareAgentPreviewFixture(workspace);
   const root = join(profile, 'step-runtime');
   await mkdir(join(root, 'sessions'), { recursive: true });
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [] }));
+  if (childMode) await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: childMode }));
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+  // Keep the long browser history and native tool results in context; this fixture does not model compaction.
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: { baseUrl: `${model}/v1`, api: 'openai-completions',
-    apiKey: 'local-test-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 2048 }] } } }));
+    apiKey: 'local-test-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 100000, maxTokens: 2048 }] } } }));
   for (const id of ['playwright-a', 'playwright-b']) {
     const timestamp = new Date().toISOString();
     await writeFile(join(root, 'sessions', `${id}.jsonl`), [
-      { type: 'session', version: 3, id, cwd: profile, timestamp },
+      { type: 'session', version: 3, id, cwd: workspace, timestamp },
       { type: 'message', id: 'seed', parentId: null, timestamp,
         message: { role: 'user', content: [{ type: 'text', text: id }], timestamp: Date.parse(timestamp) } },
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
   }
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
+  if (childMode) {
+    for (const key of Object.keys(env))
+      if (!/^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture|processor_architew6432|DESKTOP_TEST_USER_DATA|DESKTOP_TEST_NO_FOCUS)$/i.test(key)) delete env[key];
+    const home = join(profile, 'home');
+    Object.assign(env, { HOME: home, DESKTOP_ACCEPTANCE_MODE: 'background',
+      DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-personal-steppage.mjs'),
+      HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1',
+      APPDATA: join(home, 'AppData/Roaming'), LOCALAPPDATA: join(home, 'AppData/Local'),
+      TEMP: join(profile, 'temp'), TMP: join(profile, 'temp') });
+    for (const dir of [env.APPDATA, env.LOCALAPPDATA, env.TEMP]) await mkdir(dir, { recursive: true });
+  }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
   const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [desktop]), ...(permissionsOnly ? [] : [`--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`])],
-    cwd: profile, env, timeout: 60_000 });
+    cwd: workspace, env, timeout: 60_000 });
   app = await launch();
   if (executablePath) assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
   page = await app.firstWindow();
@@ -405,6 +537,30 @@ verification: try {
   const panel = page.getByRole('complementary', { name: 'Browser', exact: true });
   const rail = page.locator('button[aria-controls="browser-panel"]');
   const activity = panel.locator('.browser-tab-activity');
+  let verifyGoalPreview;
+  if (childMode) {
+    assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeExecution.active, childMode);
+    await fullAccess();
+    const prompt = 'Use parallel subagents to verify the local frontend.';
+    await input.fill(prompt);
+    await submitSessionFixture(page, async () => {
+      // Runtime readiness can precede the editor's committed draft after session selection.
+      await page.waitForFunction(text => document.querySelector('.composer > .composer-input')?.value === text
+        && document.querySelector('.composer-action-button[data-action="send"]')?.disabled === false, prompt);
+      await input.press('Enter');
+    });
+    await page.locator('.messages').getByText(prompt, { exact: true }).first().waitFor({ state: 'attached' });
+    assert.equal((await page.evaluate(() => window.desktop.snapshot())).state.sessionId, 'playwright-a');
+    await waitFor(() => failure || childSteps.get('parent') >= 6, 'parallel preview results');
+    if (failure) throw failure;
+    await page.getByText('Verified preview parent.', { exact: true }).first().waitFor();
+    const tabs = (await page.evaluate(() => window.desktop.browserList())).tabs;
+    assert.equal(tabs.filter(tab => tab.url.startsWith(origin)).length, 3);
+    assert.ok(tabs.every(tab => !tab.testing));
+    assert.deepEqual(await app.evaluate(() => globalThis.previewFixtureFocus), []);
+    console.log(`Closing parallel preview fixture: ${childMode}`);
+    break verification;
+  }
   if (!handoffOnly) {
   const reveals = () => page.evaluate(() => window.previewFixture.reveals);
   const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
@@ -646,7 +802,33 @@ verification: try {
   await page.getByText('Fixture unrelated verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('unrelated:start'), /original preview tab/);
   assert.equal(await totalConfirmations(), beforeFullAccess + 1);
+  verifyGoalPreview = async () => {
+    const previousTabs = await page.evaluate(async () => (await window.desktop.browserList()).tabs.map(tab => tab.id));
+    const confirmations = await totalConfirmations();
+    goalStep = 0;
+    await page.evaluate(async () => {
+      const { runtimeId } = await window.desktop.snapshot();
+      await window.desktop.command('set_launch_mode', { mode: 'goal', enabled: true }, runtimeId);
+      await window.desktop.command('prompt', { message: 'Check the local preview twice.' }, runtimeId);
+    });
+    await waitFor(() => goalStep === 6, 'two local Goal preview runs');
+    const goalAction = action => page.evaluate(async action => {
+      const { runtimeId } = await window.desktop.snapshot();
+      await window.desktop.command('goal_action', { action }, runtimeId);
+    }, action);
+    await goalAction('pause');
+    await page.waitForFunction(async () => (await window.desktop.snapshot()).launch.goal?.status === 'paused');
+    await goalAction('resume');
+    await waitFor(() => goalStep === 10, 'resumed Goal preview');
+    await page.waitForFunction(async () => (await window.desktop.snapshot()).launch.goal?.status === 'complete');
+    goalStep = undefined;
+    const tabs = await page.evaluate(async () => (await window.desktop.browserList()).tabs);
+    assert.equal(tabs.filter(tab => !previousTabs.includes(tab.id) && tab.url === `${origin}/`).length, 3);
+    assert.equal(await totalConfirmations(), confirmations);
+    console.log('Goal preview opened and read separate local tabs on first, continued and manually resumed turns.');
+  };
   if (permissionsOnly && !browserPermissions) {
+    await verifyGoalPreview();
     console.log('Local Playwright verification passed, including Full Access, existing services and user stop.');
     break verification;
   }
@@ -677,6 +859,7 @@ verification: try {
     assert.equal(await publicConfirmations(), 0);
     assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
     assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
+    await verifyGoalPreview();
     console.log('Local and anonymous cross-site browser permissions passed.');
     break verification;
   }
@@ -874,6 +1057,7 @@ verification: try {
   resumeSubmit();
   await page.getByText('Fixture sharedSubmit verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('sharedSubmit:snapshot'), /Untouched/);
+  assert.deepEqual(submissions, [{ method: 'POST', body: { name: 'Agent submitted', choice: 'second' } }]);
   assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).getURL(), samePage), `${handoffOrigin}/?same-final`);
   assert.equal((await handoffState()).activeId, prefilled.activeId);
   assert.equal(await countApprovals(), shareApprovals);
@@ -966,6 +1150,7 @@ verification: try {
   await fullAccess();
   await share();
   if (!handoffOnly) {
+    await verifyGoalPreview();
     await app.evaluate(async ({ session }, url) => {
       const agent = session.fromPartition('persist:desktop-browser-agent');
       await agent.cookies.set({ url, name: 'persist_fixture', value: 'restart', expirationDate: Date.now() / 1000 + 86400 });
@@ -1002,6 +1187,10 @@ verification: try {
   throw error;
 } finally {
   if (backend?.listening) backend.closeAllConnections();
-  try { await app?.close(); }
+  try {
+    if (childMode && app && app.process().exitCode === null) await closeDesktopFixtureAndWait(app);
+    else await app?.close();
+  }
   finally { await Promise.all([frontend?.close(), publicFixture?.close(), close(backend)]); }
 }
+if (childMode) console.log(`Parallel general preview and explore exclusion passed: ${childMode}`);

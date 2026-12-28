@@ -37,6 +37,7 @@ function harness() {
     const finishSettingsClose = () => {};
     const setSitesOpen = value => { state.sitesOpen = value; };
     const setRemoteOpen = () => {}, setUtilityView = () => {}, setScheduledOpen = () => {};
+    const setSshOpen = () => {};
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = persist => { if (persist) throw new Error('Cannot persist the old view'); };
     const installSnapshot = () => true;

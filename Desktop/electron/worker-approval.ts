@@ -31,6 +31,12 @@ export class RetentionApprovals {
     for (const [nonce, pending] of this.pending) if (pending.channel === channel) this.pending.delete(nonce);
   }
 
+  invalidate(caller: string) {
+    const channel = this.channels.get(caller);
+    this.clear(caller);
+    if (channel) this.channels.set(caller, { ...channel });
+  }
+
   trusted(caller: string, revision: string) {
     const channel = this.channels.get(caller);
     return channel?.revision === revision ? channel.publicKey : undefined;

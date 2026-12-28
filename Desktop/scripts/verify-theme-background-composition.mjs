@@ -150,7 +150,7 @@ try {
   assert.equal(await material(), undefined);
   assert.equal(await scene().count(), 0);
   assert.equal(await workspaceCount(), 1);
-  assert.equal(await page.getByRole('checkbox', { name: '主题动态效果', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('switch', { name: '主题动态效果', exact: true }).count(), 0);
   const sourceBefore = await image().getAttribute('src');
   await page.getByRole('button', { name: '更新图片', exact: true }).click();
   await imageReady();
@@ -178,7 +178,7 @@ try {
   await page.waitForTimeout(150);
   assert.equal(await workspaceCount(), 0);
   assert.equal(await material(), 'stellar');
-  await page.getByRole('checkbox', { name: '主题动态效果', exact: true }).waitFor();
+  await page.getByRole('switch', { name: '主题动态效果', exact: true }).waitFor();
   assert.equal(await page.getByLabel('背景亮度', { exact: true }).count(), 0);
   results.disposedImageLoadIgnored = true;
 
@@ -186,7 +186,7 @@ try {
   await select('星辰图片');
   await imageReady();
   assert.equal(await material(), 'stellar');
-  await page.getByRole('checkbox', { name: '主题动态效果', exact: true }).waitFor();
+  await page.getByRole('switch', { name: '主题动态效果', exact: true }).waitFor();
   await page.getByRole('button', { name: '星辰图片', exact: true }).hover();
   await page.waitForTimeout(250);
   assert.equal(await page.locator('.theme-pack-play, .theme-pack-motion').count(), 0);

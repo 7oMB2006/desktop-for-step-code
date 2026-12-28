@@ -1,16 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { workerResources } from './worker-routes';
 import { DECISIONS_PREFIX, JEV_MODEL_REF, MODEL_SERVICES_FIELD, defaultModelPolicy, draftTarget, normalizeModelPolicy,
   purposeTarget, pluginSources, sharedModel, type LegacyModelPolicy, type ModelPolicy, type ModelPool, type ModelPurpose,
   type ModelServicesSettings, type TextResource } from '../src/model-services';
 import { titleModelProviders } from '../src/session-title-model';
-import { providerInfos } from './custom-providers';
+import { keylessToken, providerInfos } from './custom-providers';
 import { pluginHostAccount } from './plugin-host-account';
-import { customTextRoute, readModelJson, requestText, type TextFetch, type TextRoute } from './model-text-gateway';
+import { customTextRoute, readModelJson, requestText, textRequestUrl, type TextFetch, type TextRoute } from './model-text-gateway';
 import { record } from './web-search-config';
-import { providerBrandFor } from '../src/provider-presets';
+import { providerBrandFor, providerPresets } from '../src/provider-presets';
 import { isStepPreview, stepHostModels, stepHostUnavailable, type StepHostRoute } from '../src/step-host-catalog';
 import { CAPABILITIES } from '../../examples/plugins/host-client/protocol.mjs';
-import type { Model } from '../src/contracts';
+import type { Model, ProviderApi } from '../src/contracts';
+import type { MemoryModel } from '../src/project-memory';
 
 const officialTextModel = 'step-3.5-flash-2603';
 function officialModels(route: StepHostRoute) {
@@ -21,7 +23,7 @@ function shareKeys(resources: TextResource[]) {
 }
 
 type Auth = Record<string, unknown>;
-type Config = { revision: number; policy: ModelPolicy; jevKey?: string; bindings?: Record<string, string>;
+type Config = { revision: number; policy: ModelPolicy; jevKey?: string; bindings?: Record<string, string>; workerBindings?: Record<string, string>;
   stepSelections?: Record<string, string> };
 type StoredConfig = Omit<Config, 'policy'> & { policy: ModelPolicy | LegacyModelPolicy };
 const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -80,6 +82,63 @@ export function modelServicesSettings(auth: Auth, catalog: readonly Model[] = []
   return { revision, policy: visible, resources, ...(pluginAccount && { pluginAccount }), hasJevKey: !!jevKey };
 }
 
+// Mirror the runtime's provider-base-url normalization and the SDK operation.
+// The background text gateway can use a different path from the chat SDK.
+function memoryEndpoints(endpoint: string, api: ProviderApi) {
+  const url = new URL(endpoint);
+  const suffix = api === 'anthropic-messages' ? '/messages' : api === 'openai-responses' ? '/responses' : '/chat/completions';
+  let root = url.pathname.replace(/\/+$/u, '');
+  if (root.toLowerCase().endsWith(suffix)) root = root.slice(0, -suffix.length).replace(/\/+$/u, '');
+  url.pathname = root;
+  const learningRoot = url.href.replace(/\/$/u, '');
+  if (api === 'anthropic-messages') root = root.replace(/\/v1$/iu, '').replace(/\/+$/u, '') + '/v1';
+  url.pathname = root + suffix;
+  return { destination: url.href, learningRoot, host: url.hostname.replace(/\.+$/u, '') };
+}
+
+// A hand-entered URL or alternate protocol on a dedicated interactive
+// service does not turn its subscription into a background learning route.
+const interactiveHosts = new Set(providerPresets.filter(p => p.interactiveOnly).map(p => new URL(p.baseUrl).hostname));
+
+export function memoryModels(auth: Auth, catalog?: readonly Model[]): MemoryModel[] {
+  const providers = new Map(providerInfos(auth).map(p => [p.id, p]));
+  const official = pluginHostAccount(auth)?.account;
+  return modelServicesSettings(auth, catalog).resources.flatMap(({ ref, source, provider, providerName, providerBrand, model, name, billing }) => {
+    const custom = providers.get(provider);
+    const endpoint = provider === 'step' ? official?.endpoint : custom?.baseUrl;
+    if (!endpoint) return [];
+    const api = custom?.api ?? 'openai-completions';
+    const { destination, learningRoot, host } = memoryEndpoints(endpoint, api);
+    return [{ ref, source, provider, providerName, providerBrand, model, name, billing, api,
+      destination, ...(!interactiveHosts.has(host) && { learningDestination: textRequestUrl(learningRoot, api) }) }];
+  });
+}
+
+export function memoryLearningRoute(auth: Auth, ref: string, catalog?: readonly Model[]) {
+  const allowed = memoryModels(auth, catalog).find(resource => resource.ref === ref);
+  if (!allowed?.learningDestination) return;
+  const route = resolveTextResource(auth, ref, 1024, catalog);
+  if (!route || route.api !== allowed.api) return;
+  const { learningRoot } = memoryEndpoints(route.endpoint, route.api);
+  if (textRequestUrl(learningRoot, route.api) === allowed.learningDestination) return { ...route, endpoint: learningRoot };
+}
+
+// Bind the actual SDK authorization header to the current Desktop credential.
+// Only a proof scoped to this turn crosses the internal loopback channel.
+export function memoryCredentialMatches(auth: Auth, chat: Pick<MemoryModel, 'provider' | 'model'>, nonce: string, proof: unknown) {
+  if (typeof proof !== 'string' || !/^[0-9a-f]{64}$/u.test(proof)) return false;
+  const custom = chat.provider !== 'step' && customTextRoute(auth, { provider: chat.provider, id: chat.model }, 1);
+  const key = chat.provider === 'step' ? pluginHostAccount(auth)?.account.key : custom && (custom.key ?? keylessToken(chat.provider));
+  if (!key) return false;
+  const expected = createHmac('sha256', key).update(`dfsc-memory-v1:${nonce}`).digest();
+  return timingSafeEqual(expected, Buffer.from(proof, 'hex'));
+}
+
+// Keep worker-only resources out of plugin sharing and other text routes.
+export function routingEditorSettings(auth: Auth, catalog?: readonly Model[]): ModelServicesSettings {
+  return { ...modelServicesSettings(auth, catalog), workerResources: workerResources(auth) };
+}
+
 export function sharedStepAccount(auth: Auth, scope: { accountId: string; channel: string; region: string; model?: string }) {
   const official = pluginHostAccount(auth);
   if (!official || official.binding.id !== scope.accountId || official.binding.channel !== scope.channel
@@ -126,7 +185,7 @@ export function saveModelServices(auth: Auth, input: unknown, catalog: readonly 
     || typeof decision !== 'string') return invalid();
   const fields = { title, next, completion, decision, history: value.history, share: [...share] };
   const stored = storedConfig(auth);
-  const legacyOnly = !stored || 'auxiliary' in stored.policy;
+  const legacyOnly = !stored?.revision || 'auxiliary' in stored.policy;
   const legacySave = legacyOnly && !('auxiliaryPool' in value) && !('decisionPool' in value);
   if (legacySave ? ((value.auxiliary !== null && typeof value.auxiliary !== 'string')
     || !decision || decision === 'inherit') : 'auxiliary' in value)
@@ -160,6 +219,22 @@ export function saveModelServices(auth: Auth, input: unknown, catalog: readonly 
     completion: select(completion, auxiliaryPool, 'off'),
     decision: select(legacySave && decision !== 'off' ? 'inherit' : decision, decisionPool, 'off'),
   };
+  const workerBindings: Record<string, string> = {};
+  if (value.workerPool !== undefined || previous.policy.workerPool) {
+    const rawPool = record(value.workerPool ?? previous.policy.workerPool);
+    const { members } = rawPool;
+    if (!Array.isArray(members) || members.length > 16 || new Set(members).size !== members.length) return invalid();
+    const availableWorkers = workerResources(auth);
+    for (const ref of members) {
+      if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/u.test(ref)) return invalid();
+      const resource = availableWorkers.find(r => r.ref === ref);
+      const old = previous.policy.workerPool;
+      if (!resource && !old?.members.includes(ref)) return invalid();
+      // Re-adding a removed model must not restore an old caller's permission.
+      workerBindings[ref] = previous.workerBindings?.[ref] ?? randomUUID();
+    }
+    if (members.length) policy.workerPool = { members: [...members] };
+  }
   const target = draftTarget(policy);
   if (value.completionContextTarget !== undefined) {
     if (!target || value.completionContextTarget !== target || legacySave) return invalid();
@@ -173,6 +248,7 @@ export function saveModelServices(auth: Auth, input: unknown, catalog: readonly 
   for (const r of resources) if (r.provider === 'step' && r.model !== officialTextModel && members.has(r.ref))
     stepSelections[r.ref] = r.model;
   return { ...auth, [MODEL_SERVICES_FIELD]: { revision: previous.revision + 1, policy,
+    ...(Object.keys(workerBindings).length && { workerBindings }),
     ...(Object.keys(stepSelections).length && { stepSelections }),
     bindings: previous.bindings, jevKey: key ?? undefined } };
 }

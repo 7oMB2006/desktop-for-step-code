@@ -8,7 +8,7 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { queueFixture } from './queue-demo-fixture.mjs';
-import { readRuntimeBaseline } from './runtime-baseline.mjs';
+import { readAcceptanceRuntime } from './acceptance-runtime-pin.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
@@ -20,9 +20,7 @@ const executablePath = executable ? await realpath(resolve(executable)) : undefi
 const runtime = executablePath ? join(dirname(executablePath), process.platform === 'darwin' ? '../Resources/runtime' : 'resources/runtime')
   : await realpath(resolve(staged ?? 'runtime'));
 assert.equal(basename(runtime), 'runtime', 'Stage the candidate in an isolated directory named runtime');
-const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
-const { manifest: baseline } = await readRuntimeBaseline('v018');
-assert.equal(manifest.commit, baseline.commit, 'Use the staged v0.1.8 runtime');
+const manifest = await readAcceptanceRuntime(runtime, executablePath);
 assert.ok(manifest.patches?.includes('desktop-cron-session-ownership-v1'), 'The candidate must attest native Cron session ownership');
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-cron-v018-')));
@@ -232,7 +230,7 @@ try {
   assert.doesNotMatch(await readFile(join(sessions, `${ownerA}.jsonl`), 'utf8'), /Wake and execute only in conversation B/);
   assert.equal(await readFile(grantFile, 'utf8'), grant);
   assert.deepEqual(errors, []);
-  console.log('v018 Cron Electron passed: upgrade, scoped recovery, scheduling modes and one background wake after restart.');
+  console.log(`${manifest.runtimeCandidate ?? manifest.runtimeRelease ?? 'v018'} Cron Electron passed: upgrade, scoped recovery, scheduling modes and one background wake after restart.`);
 } finally {
   try {
     if (app) await closeDesktopFixtureAndWait(app);

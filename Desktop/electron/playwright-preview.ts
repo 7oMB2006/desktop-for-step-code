@@ -16,12 +16,34 @@ const operations = new Map([
   ['snapshot', []], ['console', []], ['network', []], ['screenshot', []], ['show', []], ['stop', []],
 ]);
 
+// Some models populate every optional tool field even for a no-argument snapshot.
+function unusedPlaceholder(key: string, value: unknown) {
+  if (key === 'level') return value === 'error';
+  if (key === 'values') return Array.isArray(value) && value.length === 1 && value[0] === '';
+  return ['url', 'ref', 'text', 'key'].includes(key) && value === '';
+}
+
+export function previewRequest(raw: Record<string, unknown>) {
+  const { lane, previewRun, childId, ...request } = raw;
+  const target = childId === '' ? undefined : childId;
+  if (request.operation === 'list_children' && (lane !== undefined || previewRun !== undefined || target !== undefined
+    || Object.entries(request).some(([key, value]) => key !== 'action' && key !== 'operation' && !unusedPlaceholder(key, value))))
+    throw new Error('Unexpected Playwright arguments for list_children. Send only operation.');
+  return { lane, previewRun, childId: target, request };
+}
+
 export function previewInput(raw: Record<string, unknown>): PreviewInput {
   const action = raw.operation;
   const keys = typeof action === 'string' ? operations.get(action) : undefined;
   const hasLevel = action === 'console' && Object.hasOwn(raw, 'level');
-  if (typeof action !== 'string' || !keys || Object.keys(raw).length !== keys.length + 2 + Number(hasLevel))
-    throw new Error('Invalid Playwright operation');
+  if (typeof action !== 'string' || !keys || raw.action !== 'playwright-preview')
+    throw new Error(`Invalid Playwright operation. Use one of: ${[...operations.keys()].join(', ')}.`);
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'action' || key === 'operation' || keys.includes(key) || (key === 'level' && hasLevel)) continue;
+    if (unusedPlaceholder(key, value)) continue;
+    const fields = action === 'console' ? ['optional level'] : keys;
+    throw new Error(`Unexpected Playwright arguments for ${action}. Send only ${['operation', ...fields].join(', ')}.`);
+  }
   const input: PreviewInput = { action };
   if (hasLevel) {
     if (raw.level !== 'error' && raw.level !== 'warning' && raw.level !== 'info')
@@ -37,10 +59,10 @@ export function previewInput(raw: Record<string, unknown>): PreviewInput {
       input.values = [...value];
       continue;
     }
-    if (typeof value !== 'string' || value.length > 4096
+    if (typeof value !== 'string' || value.length > 4096 || (key === 'url' && !value.trim())
       || (key === 'ref' && !/^(?:f\d{1,10})?e\d{1,10}$/.test(value))
       || (key === 'key' && !/^(?:[a-z\d]|Enter|Tab|Escape|Backspace|Delete|Space|Arrow(?:Up|Down|Left|Right)|Home|End|Page(?:Up|Down))$/i.test(value)))
-      throw new Error('Invalid Playwright operation arguments');
+      throw new Error(`Invalid or missing Playwright ${key} for ${action}.`);
     input[key] = value;
   }
   return input;

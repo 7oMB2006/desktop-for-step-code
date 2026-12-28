@@ -1,4 +1,4 @@
-export const deviceStorageAreas = ['app', 'runtime', 'sessions', 'plugins', 'workspaces', 'worktrees', 'runtime-cache', 'updates', 'other'] as const;
+export const deviceStorageAreas = ['app', 'runtime', 'sessions', 'plugins', 'workspaces', 'worktrees', 'workers', 'runtime-cache', 'updates', 'other'] as const;
 export const storageLocations = ['app', 'profile', 'local-plugins', 'installed', 'markets', 'sessions', 'workspaces', 'worktrees'] as const;
 export type StorageLocation = typeof storageLocations[number];
 export type StorageLocations = Partial<Record<StorageLocation, { path: string; available: boolean; custom?: boolean }>>;

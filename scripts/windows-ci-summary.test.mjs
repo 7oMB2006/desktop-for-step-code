@@ -55,6 +55,11 @@ test('Cron browser regressions remain a named failure after native acceptance su
   assert.deepEqual(result.annotations, ['Windows interface: Cron manager browser regressions failed.']);
 });
 
+test('native regressions are named even outside the runtime group', () => {
+  const result = summarizeWindows({ group: 'sessions', steps: steps({ native: 'failure', acceptance: 'skipped' }) });
+  assert.deepEqual(result.annotations, ['Windows sessions: Native desktop runtime regressions failed.']);
+});
+
 test('native-prebuild failures are identified before installation or acceptance starts', () => {
   const result = summarizeWindows({
     group: 'runtime',

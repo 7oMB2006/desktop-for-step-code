@@ -1,0 +1,361 @@
+diff --git a/packages/coding-agent/src/features/step-subagent-agents.ts b/packages/coding-agent/src/features/step-subagent-agents.ts
+index 9958fd847caed8bd553146ed5d109d88503c5d9e..909d95c8f62f619f0944230d9ec6b2a52e96fc27 100644
+--- a/packages/coding-agent/src/features/step-subagent-agents.ts
++++ b/packages/coding-agent/src/features/step-subagent-agents.ts
+@@ -24,6 +24,7 @@ export type StepAgentScope = "user" | "project" | "both";
+ export type StepAgentSource = "builtin" | "user" | "project" | "personal" | "plugin";
+ 
+ export interface StepAgentConfig {
++	personalPolicy?: { enabled: boolean; project?: string; inject: boolean; effort?: string; servers: Record<string, string> };
+ 	name: string;
+ 	/** Desktop-owned personal roles keep their user-facing name separate from the invocation ID. */
+ 	displayName?: string;
+@@ -49,6 +50,7 @@ export interface StepAgentDiscoveryResult {
+ }
+ 
+ export interface StepAgentDiscoveryOptions {
++	includeInactivePersonal?: boolean;
+ 	/** Global Step agent root (`~/.stepcode/agent` by default). */
+ 	agentDir?: string;
+ 	/** Project resource directory (`.stepcode` by default). */
+@@ -74,6 +76,7 @@ type AgentFrontmatter = {
+ 	aliases?: unknown;
+ 	"dfsc-managed"?: unknown;
+ 	"dfsc-tool-profile"?: unknown;
++	"dfsc-policy"?: unknown;
+ };
+ 
+ export const desktopSubagentSlug = /^[a-z0-9][a-z0-9-]{0,47}$/u;
+@@ -482,6 +485,7 @@ async function loadAgentsFromDirectory(
+ 		}
+ 
+ 		let displayName: string | undefined;
++		let personalPolicy: StepAgentConfig["personalPolicy"];
+ 		let aliases: string[] | undefined;
+ 		if (source === "personal") {
+ 			const slug = parsed.frontmatter.name.slice("custom:".length);
+@@ -489,11 +493,28 @@ async function loadAgentsFromDirectory(
+ 				? parsed.frontmatter["display-name"]
+ 				: slug;
+ 			const profile = parsed.frontmatter["dfsc-tool-profile"];
+-			const allowed =
++			let allowed: readonly string[] | undefined =
+ 				typeof profile === "string" && Object.hasOwn(desktopSubagentProfiles, profile)
+ 					? desktopSubagentProfiles[profile as keyof typeof desktopSubagentProfiles]
+ 					: undefined;
+ 			const tools = parsed.frontmatter.tools;
++			if (profile === "selected") {
++				const p = parsed.frontmatter["dfsc-policy"] as StepAgentConfig["personalPolicy"];
++				if (!p || typeof p.enabled !== "boolean" || typeof p.inject !== "boolean" ||
++					(p.project !== undefined && (typeof p.project !== "string" || !path.isAbsolute(p.project))) ||
++					(p.effort !== undefined && (!parsed.frontmatter.model || !["off","minimal","low","medium","high","xhigh","max","ultra"].includes(p.effort))) ||
++					!p.servers || typeof p.servers !== "object" || Array.isArray(p.servers) ||
++					!Array.isArray(tools) || tools.length > 64 || new Set(tools).size !== tools.length ||
++					tools.some(name => typeof name !== "string" || !(desktopSubagentProfiles.edit as readonly string[]).includes(name) &&
++						(!Object.hasOwn(p.servers, name) || typeof p.servers[name] !== "string" || !p.servers[name] ||
++						!/^[A-Za-z0-9][\w.-]{0,127}$/u.test(name) || !name.includes("__"))) ||
++					Object.keys(p.servers).some(name => !tools.includes(name) || !name.includes("__"))) {
++					invalid();
++					continue;
++				}
++				personalPolicy = p;
++				allowed = tools;
++			}
+ 			if (
+ 				parsed.frontmatter.name !== `custom:${slug}` ||
+ 				!desktopSubagentSlug.test(slug) ||
+@@ -552,7 +573,8 @@ async function loadAgentsFromDirectory(
+ 			...(displayName === undefined ? {} : { displayName }),
+ 			...(aliases === undefined ? {} : { aliases }),
+ 			description: parsed.frontmatter.description.trim(),
+-			tools: parseToolList(parsed.frontmatter.tools),
++			tools: personalPolicy ? parsed.frontmatter.tools as string[] : parseToolList(parsed.frontmatter.tools),
++			...(personalPolicy ? { personalPolicy } : {}),
+ 			model: typeof parsed.frontmatter.model === "string" ? parsed.frontmatter.model.trim() || undefined : undefined,
+ 			systemPrompt: parsed.body,
+ 			source,
+@@ -756,8 +778,12 @@ export async function discoverStepAgents(
+ 			options.desktopStorageRoot,
+ 			options.strictDesktopPersonal,
+ 			budget,
+-		))
++		)) {
++			const policy = role.personalPolicy;
++			if (!options.includeInactivePersonal && policy && (!policy.enabled ||
++				(policy.project && path.relative(policy.project, path.resolve(cwd)) !== ""))) continue;
+ 			byName.set(role.name, role);
++		}
+ 		for (const role of await loadPluginAgents(
+ 			path.join(options.desktopStorageRoot, "plugins"),
+ 			budget,
+diff --git a/packages/coding-agent/src/features/subagent/desktop-role-names.ts b/packages/coding-agent/src/features/subagent/desktop-role-names.ts
+index 23030b19ee8d5fe0555a675bcf9a085847e7e93a..208fde64c026ec67fdea208be0427a8e114c30a9 100644
+--- a/packages/coding-agent/src/features/subagent/desktop-role-names.ts
++++ b/packages/coding-agent/src/features/subagent/desktop-role-names.ts
+@@ -69,6 +69,7 @@ export function desktopRoleContinuationFingerprint(agent: StepAgentConfig): stri
+ 			agent.model,
+ 			agent.systemPrompt,
+ 			agent.filePath,
++			...(agent.personalPolicy ? [agent.personalPolicy] : []),
+ 		]))
+ 		.digest("hex");
+ }
+@@ -98,7 +99,7 @@ export function desktopRoleDirectory(
+ 		const otherTools = tools?.some((tool) => !catalogToolNames.has(tool)) ?? false;
+ 		const capabilities = blocked ? "unavailable: plugin installation could not be verified" : tools
+ 			? `configured tools: ${[...knownTools, ...(otherTools ? ["other configured tools"] : [])].join(", ")}`
+-			: "default tools";
++			: agent.personalPolicy ? "no tools" : "default tools";
+ 		const fingerprint = createHash("sha256")
+ 			.update(JSON.stringify([
+ 				agent.source,
+@@ -111,6 +112,7 @@ export function desktopRoleDirectory(
+ 				agent.model,
+ 				agent.systemPrompt,
+ 				agent.filePath,
++				...(agent.personalPolicy ? [agent.personalPolicy] : []),
+ 				agent.pluginId,
+ 				agent.pluginRoot,
+ 				blocked,
+diff --git a/packages/coding-agent/src/features/subagent/execute.ts b/packages/coding-agent/src/features/subagent/execute.ts
+index 7edd5c236d5c00a4daafff241a637313cbbc9a6c..12160098fc6a3bbd3016c095755d98c7ffd91466 100644
+--- a/packages/coding-agent/src/features/subagent/execute.ts
++++ b/packages/coding-agent/src/features/subagent/execute.ts
+@@ -708,7 +708,7 @@ export async function prepareSubagentRun(
+ 	const agents = checks.map((check) => desktopAgentForRole(discovery, check.selected)!);
+ 	const pluginRoles = new Map<number, AuthorizedPluginRole>();
+ 	for (const [index, agent] of agents.entries()) {
+-		if (agent.source !== "plugin") continue;
++		if (agent.source !== "plugin" && !agent.personalPolicy) continue;
+ 		const task = tasks[index]!;
+ 		try {
+ 			if (task.isolateWorkspace || task.worktreeName || task.retainWorktree !== undefined) {
+@@ -992,7 +992,7 @@ export async function runPreparedSubagent(
+ 			emit(mode);
+ 			if (signal?.aborted) return await finishAborted();
+ 			const pluginRoleRuntime = prepared.pluginRoles?.get(index);
+-			if (agent.source === "plugin") {
++			if (agent.source === "plugin" || agent.personalPolicy) {
+ 				if (!pluginRoleRuntime) throw new Error("Plugin role requires host authorization.");
+ 				await pluginRoleRuntime.check(signal);
+ 				childCwd = pluginRoleRuntime.cwd;
+diff --git a/packages/coding-agent/src/features/subagent/plugin-role-authority.ts b/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
+index 115e222c189a6506c654bdbf77191aae29e7ed4e..23c2dc5c0382cd4fee73929c4ef36cb1e919689e 100644
+--- a/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
++++ b/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
+@@ -7,7 +7,7 @@ import {
+ 	verifyDesktopPluginInstallation,
+ } from "../../step/desktop-plugin-installation.ts";
+ import type { StepMcpPluginToolBinding } from "../../step/mcp.ts";
+-import { loadPluginAgents, type StepAgentConfig } from "../step-subagent-agents.ts";
++import { discoverDesktopPersonalAgents, loadPluginAgents, type StepAgentConfig } from "../step-subagent-agents.ts";
+ import {
+ 	type PluginRoleGrant,
+ 	type PluginRoleGrantSubject,
+@@ -35,7 +35,7 @@ const changed = () => new Error("Plugin role authorization is unavailable or no
+ const samePath = (a: string, b: string) => path.relative(a, b) === "";
+ 
+ function identity(agent: StepAgentConfig) {
+-	return JSON.stringify([agent.pluginRoot, agent.name, agent.systemPrompt, agent.tools, agent.model]);
++	return JSON.stringify([agent.source, agent.pluginRoot, agent.name, agent.systemPrompt, agent.tools, agent.model, agent.personalPolicy]);
+ }
+ 
+ function scopeSummary(tools: readonly PluginRoleTool[]) {
+@@ -59,6 +59,61 @@ export class PluginRoleAuthority {
+ 	private readonly grants = new PluginRoleGrants();
+ 	private approvalQueue: Promise<void> = Promise.resolve();
+ 	private readonly lifetime = new AbortController();
++	private readonly personal = new Map<string, { key: string; bindings: object[]; controller: AbortController }>();
++
++	private async preparePersonal(ctx: ExtensionContext, agent: StepAgentConfig, base: string, signal?: AbortSignal): Promise<AuthorizedPluginRole> {
++		const storage = process.env.STEPCODE_STORAGE_ROOT_DIR;
++		const manager = ctx.sessionManager;
++		const lookup = delegatedToolHosts.get(manager);
++		const session = manager.getSessionId();
++		const cwd = path.resolve(ctx.cwd);
++		const policy = agent.personalPolicy;
++		if (!storage || !path.isAbsolute(storage) || process.env.STEP_CLIENT !== "desktop-for-step-code" ||
++			!lookup || !session || !policy?.enabled || !agent.tools || !samePath(cwd, path.resolve(cwd, base)) ||
++			(policy.project && !samePath(cwd, policy.project))) throw changed();
++		const { activeRoleServer } = await import("../../step/mcp.ts");
++		const find = (name: string) => {
++			const executor = lookup(name);
++			if (!executor || (Object.hasOwn(policy.servers, name)
++				? activeRoleServer(executor.definition) !== policy.servers[name]
++				: executor.origin !== "product")) throw new Error(`Personal role tool unavailable: ${name}`);
++			return executor;
++		};
++		const tools = new Map(agent.tools.map(name => [name, find(name)]));
++		const bindings: object[] = [lookup, ...Array.from(tools.values(), tool => tool.definition)];
++		const key = JSON.stringify([session, cwd, identity(agent)]);
++		const previous = this.personal.get(agent.name);
++		const controller = previous?.key === key && bindings.every((item, i) => item === previous.bindings[i])
++			? previous.controller : new AbortController();
++		if (previous?.controller !== controller) previous?.controller.abort();
++		this.personal.set(agent.name, { key, controller, bindings });
++		const check = async (operation?: AbortSignal) => {
++			const latest = (await discoverDesktopPersonalAgents(storage)).find(role => role.name === agent.name);
++			operation?.throwIfAborted();
++			this.lifetime.signal.throwIfAborted();
++			controller.signal.throwIfAborted();
++			if (!latest || identity(latest) !== identity(agent) || manager.getSessionId() !== session ||
++				delegatedToolHosts.get(manager) !== lookup || !samePath(ctx.cwd, cwd)) throw changed();
++			for (const [name, tool] of tools) if (find(name).definition !== tool.definition) throw changed();
++		};
++		await check(signal);
++		const runtime: AuthorizedPluginRole = {
++			cwd, check, signal: controller.signal, tools: Array.from(tools.values(), tool => tool.descriptor),
++			invoke: async (id, name, args, callSignal, child) => {
++				const tool = tools.get(name);
++				if (!tool || !child?.isCurrent()) throw changed();
++				const operation = AbortSignal.any([controller.signal, callSignal]);
++				await check(operation);
++				return tool.execute(id, args, operation, async validated => {
++					await check(operation);
++					if (!child.isCurrent()) throw changed();
++					return validated;
++				}, child);
++			},
++		};
++		ownedRuntimes.set(runtime, identity(agent));
++		return runtime;
++	}
+ 	private readonly pending = new Map<string, Set<AbortController>>();
+ 
+ 	revoke(role?: string) {
+@@ -69,6 +124,8 @@ export class PluginRoleAuthority {
+ 	}
+ 
+ 	close() {
++		for (const grant of this.personal.values()) grant.controller.abort();
++		this.personal.clear();
+ 		this.lifetime.abort();
+ 		this.revoke();
+ 	}
+@@ -80,6 +137,7 @@ export class PluginRoleAuthority {
+ 		allowPrompt: boolean,
+ 		signal?: AbortSignal,
+ 	): Promise<AuthorizedPluginRole> {
++		if (agent.source === "personal") return this.preparePersonal(ctx, agent, base, signal);
+ 		const storage = process.env.STEPCODE_STORAGE_ROOT_DIR;
+ 		const root = agent.pluginRoot;
+ 		const pluginId = agent.pluginId;
+diff --git a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
+index 3cade838668012da38443b92bc93e54384a3aaa5..43592dba693df19efb69daf4a86f43b5ec02847d 100644
+--- a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
++++ b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
+@@ -31,10 +31,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
+ 	return !!value && typeof value === "object" && !Array.isArray(value);
+ }
+ 
+-export function parsePluginRoleToolCatalog(value: unknown): PluginRoleToolDescriptor[] {
++export function parsePluginRoleToolCatalog(value: unknown, personal = false): PluginRoleToolDescriptor[] {
+ 	if (
+ 		!Array.isArray(value) ||
+-		!parsePluginRoleTools(value.map((tool: unknown) => (isRecord(tool) ? tool.name : undefined)))
++		(personal ? value.length > 64 || value.some(tool => !isRecord(tool) || typeof tool.name !== "string" ||
++			!/^[A-Za-z0-9][\w.-]{0,127}$/u.test(tool.name))
++			: !parsePluginRoleTools(value.map((tool: unknown) => isRecord(tool) ? tool.name : undefined)))
+ 	) {
+ 		throw new Error("Invalid plugin role tool catalog.");
+ 	}
+@@ -59,7 +61,7 @@ export async function loadPluginRoleWorkerTools(): Promise<ToolDefinition[]> {
+ 		throw new Error("Plugin role worker requires its parent tool host.");
+ 	const info = await stat(file);
+ 	if (!info.isFile() || info.size > PLUGIN_ROLE_CATALOG_LIMIT) throw new Error("Plugin role tool catalog is invalid.");
+-	const tools = parsePluginRoleToolCatalog(JSON.parse(await readFile(file, "utf8")));
++	const tools = parsePluginRoleToolCatalog(JSON.parse(await readFile(file, "utf8")), file.endsWith("personal-tool-catalog.json"));
+ 	const client = createPluginRoleToolClient(process, (message) => {
+ 		if (!process.connected) throw new Error("Plugin role tool host disconnected.");
+ 		process.send?.(message, (error) => {
+diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+index 8f30d56430671c238a09fd64da5aa829f97174f7..735d9afaa2e3944fcffa4053d4cc95c6f4eb2a29 100644
+--- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
++++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+@@ -321,11 +321,13 @@ export async function createSubagentRpcSession(
+ 	const hooks = desktopHookBridge();
+ 	const parent = input.desktopHookParentScope?.sessionId === input.parentSessionId && input.desktopHookParentScope
+ 		? input.desktopHookParentScope : input.parentSessionId ? hooks?.getParentScope(input.parentSessionId) : undefined;
+-	const pluginRuntime = input.agent.source === "plugin" ? input.pluginRoleRuntime : undefined;
+-	if (input.agent.source === "plugin" && !isAuthorizedPluginRole(pluginRuntime, input.agent))
++	const policy = input.agent.personalPolicy;
++	const hosted = input.agent.source === "plugin" || !!policy;
++	const pluginRuntime = hosted ? input.pluginRoleRuntime : undefined;
++	if (hosted && !isAuthorizedPluginRole(pluginRuntime, input.agent))
+ 		throw new Error("Plugin role requires host authorization.");
+ 	pluginRuntime?.signal.throwIfAborted();
+-	const pluginTools = pluginRuntime ? parsePluginRoleToolCatalog(pluginRuntime.tools) : undefined;
++	const pluginTools = pluginRuntime ? parsePluginRoleToolCatalog(pluginRuntime.tools, !!policy) : undefined;
+ 	const pluginToolJson = pluginTools ? JSON.stringify(pluginTools) : undefined;
+ 	if (pluginToolJson && Buffer.byteLength(pluginToolJson, "utf8") > PLUGIN_ROLE_CATALOG_LIMIT) {
+ 		throw new Error("Plugin role tool catalog exceeds the worker limit.");
+@@ -343,15 +345,17 @@ export async function createSubagentRpcSession(
+ 		// list. Serialized transports default to durable events, so ask for them.
+ 		const args = ["--mode", "rpc", "--session-id", sessionId, "--include-live-events"];
+ 		if (model) args.push("--model", model);
+-		if (selected?.effort !== undefined) args.push("--thinking", selected.effort);
++		if (policy?.effort) args.push("--thinking", policy.effort);
++		else if (selected?.effort !== undefined) args.push("--thinking", selected.effort);
+ 		else if (!selected && input.thinkingLevel && !input.agent.model) args.push("--thinking", input.thinkingLevel);
+ 		const tools = pluginTools ? pluginTools.map((tool) => tool.name) : normalizeChildTools(input.agent.tools);
+ 		if (tools && tools.length > 0) args.push("--tools", tools.join(","));
++		else if (policy) args.push("--no-tools");
+ 		let pluginToolCatalog: string | undefined;
+ 		if (pluginToolJson !== undefined) {
+-			pluginToolCatalog = path.join(tempDir, "plugin-tool-catalog.json");
++			pluginToolCatalog = path.join(tempDir, policy ? "personal-tool-catalog.json" : "plugin-tool-catalog.json");
+ 			await writeFile(pluginToolCatalog, pluginToolJson, { encoding: "utf8", mode: 0o600, flag: "wx" });
+-			args.push(...pluginRoleWorkerFlags);
++			args.push(...pluginRoleWorkerFlags.filter(flag => !policy?.inject || flag !== "--no-context-files"));
+ 		}
+ 		if (input.agent.systemPrompt.trim()) {
+ 			const promptPath = path.join(tempDir, "system-prompt.md");
+@@ -797,6 +801,7 @@ export async function createSubagentRpcSession(
+ 								provider !== selected.provider ||
+ 								id !== selected.id ||
+ 								(selected.effort !== undefined && effort !== selected.effort))) ||
++						(policy?.effort && effort !== policy.effort) ||
+ 						(exactModel && (!hasModel || `${provider}/${id}` !== exactModel))
+ 					) {
+ 						closeStdin();
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 44e6b25c7886c7b0947cc666c4f1b241ca54eedd..a07b0b495e223a9885abed8765ade967f96af280 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -59,7 +59,7 @@ import {
+ 	prepareDesktopStartup,
+ 	withStartupSubmission,
+ } from "../../step/desktop-startup.ts";
+-import { desktopPluginReload, getStepMcpStatuses } from "../../step/mcp.ts";
++import { activeRoleServer, desktopPluginReload, getStepMcpStatuses } from "../../step/mcp.ts";
+ import { STEPCODE_VERSION } from "../../step/version.ts";
+ import { type Theme, theme } from "../../theme/theme.ts";
+ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+@@ -954,6 +954,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 					sessionId: session.sessionId,
+ 					tasks: tasks?.type === "custom" ? tasks.data : null,
+ 					mcp: getStepMcpStatuses(),
++					roleTools: session.getActiveToolNames().flatMap(name => {
++						const definition = session.getToolDefinition(name);
++						const server = definition && activeRoleServer(definition);
++						return server && server.length <= 256 && name.includes("__") && /^[A-Za-z0-9][\w.-]{0,127}$/u.test(name)
++							? [{ name, server }] : [];
++					}).slice(0, 1024),
+ 					status: {
+ 						trusted: session.settingsManager.isProjectTrusted(),
+ 						agents: session.resourceLoader.getAgentsFiles().agentsFiles.map((file) => file.path),
+diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
+index 4c1414d5b095b1ff124791d187a9477c58d963ca..ec36084a89a9a1f94e81b86874319b3344e0f27b 100644
+--- a/packages/coding-agent/src/step/mcp.ts
++++ b/packages/coding-agent/src/step/mcp.ts
+@@ -96,6 +96,10 @@ export interface StepMcpStatus {
+ let currentMcpStatuses: StepMcpStatus[] = [];
+ const currentMcpToolOwners = new WeakMap<object, Map<string, ConnectedServer>>();
+ const mcpExecutors = new WeakMap<ToolDefinition, ConnectedServer>();
++export function activeRoleServer(definition: ToolDefinition) {
++	const connection = mcpExecutors.get(definition);
++	return connection && !connection.retiring && !connection.signal.aborted ? connection.name : undefined;
++}
+ 
+ export interface StepMcpPluginToolBinding {
+ 	readonly pluginId: string;

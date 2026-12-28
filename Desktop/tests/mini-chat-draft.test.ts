@@ -8,6 +8,7 @@ import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { defaultModelPreference, modelPreference, preferredModel } from '../electron/model-preference';
+import { defaultModelThinkingLevel } from '../electron/model-selection';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
 import { statusAccount } from '../electron/status-account';
 import type { SessionRuntime } from '../electron/session-runtimes';
@@ -66,6 +67,16 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const wakingWorkspaces = new Set<string>();
   const creatingDrafts = new Set<string>();
   const createdDrafts = new Map<string, string>();
+  const memory = { restricted: new Set<string>(), bound: [] as string[], failBind: false, failSave: false };
+  const projectMemory = {
+    hasDraft: (id: string) => memory.restricted.has(id),
+    bindDraft(id: string, sessionId: string) {
+      assert.ok(memory.restricted.has(id));
+      if (memory.failBind) throw new Error('storage');
+      memory.bound.push(sessionId);
+    },
+    finishDraft: (id: string) => memory.restricted.delete(id),
+  };
   const composers = new ComposerStore(() => {});
   const setupStarted = deferred(), setup = deferred();
   const removalStarted = deferred(), removal = deferred();
@@ -83,8 +94,10 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     selectRuntime: (surface: Surface, value: SessionRuntime) => void;
     performProviderSettings: () => Promise<void>;
   };
-  const prepare = async (_node: string, _entry: string, cwd: string) => {
+  const prepare = async (_node: string, _entry: string, cwd: string, _env: unknown, _session: unknown,
+    _branch: unknown, _recover: unknown, _task: unknown, _mobile: unknown, beforeConnect?: (id: string) => void) => {
     assert.equal(cwd, projectA);
+    beforeConnect?.(worker.state!.sessionId!);
     workers.set(worker.id, worker);
     return worker;
   };
@@ -124,7 +137,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     browser: undefined, pluginSidebar: undefined, composerKey,
     pluginFrontendIpc: { closeInvalid: () => frontendChecks.push(api.selectedDraft('main')?.id) },
     sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences, process,
-    creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
+    creatingDrafts, createdDrafts, composers, projectMemory, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
     predictionScope: () => 'fixture-scope',
@@ -148,8 +161,10 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     } },
     app: { getPath: () => 'C:/mini-chat-fixture/documents' },
     randomUUID: () => `new-draft-${++sequence}`,
-    preferredModel, modelPreference, defaultModelPreference, statusAccount,
-    emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
+    preferredModel, modelPreference, defaultModelPreference, defaultModelThinkingLevel, statusAccount,
+    emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {
+      if (memory.failSave) throw new Error('PREFERENCES_FAILED');
+    },
     workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
     queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
     nodePath: 'fixture-node', runtimeRoot: 'fixture-runtime', independentRoot: 'fixture-independent', join,
@@ -190,7 +205,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     pauseRemoval = true;
     return { started: removalStarted.promise, release: removal.resolve };
   };
-  return { api, draft, worker, miniView, runtimes, setup, composers, creatingDrafts, createdDrafts, externalWorkers,
+  return { api, draft, worker, miniView, runtimes, setup, composers, creatingDrafts, createdDrafts, externalWorkers, memory,
     observedMainDrafts, frontendChecks, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
     readingSelections: context.readingSelections,
     setModels: (models: Model[]) => { availableModels = models; } };
@@ -394,6 +409,35 @@ test('promoted MiniChat cannot change the model of an externally owned session',
 });
 
 for (const surface of ['main', 'mini'] as const) {
+  test(`a restricted ${surface} draft keeps its exception and input through failed binding and failed preference writes`, async () => {
+    const f = await fixture();
+    const id = f.draft.id;
+    f.composers.write({ owner: { draftId: id }, revision: 0, value: { text: 'still private' } });
+    f.memory.restricted.add(id);
+    const create = () => f.api.handle('createDraftSession', [id], surface);
+    f.memory.failBind = true;
+    await assert.rejects(create(), /memory settings/);
+    assert.equal(f.runtimes.workers.size, 0);
+    assert.equal(f.api.selectedDraft(surface), f.draft);
+    assert.ok(f.memory.restricted.has(id));
+    f.memory.failBind = false;
+    f.memory.failSave = true;
+    await assert.rejects(create(), /PREFERENCES_FAILED/);
+    assert.equal(f.api.selectedDraft('main'), f.draft);
+    assert.equal(f.api.selectedDraft('mini'), f.draft);
+    assert.equal(f.runtimes.workers.size, 0);
+    assert.equal(f.composers.read({ draftId: id }).value.text, 'still private');
+    assert.ok(f.memory.restricted.has(id));
+    assert.deepEqual(f.memory.bound, ['session-A']);
+    f.memory.failSave = false;
+    f.worker.state!.sessionId = 'session-retry';
+    f.setup.resolve();
+    await create();
+    assert.deepEqual(f.memory.bound, ['session-A', 'session-retry']);
+    assert.equal(f.memory.restricted.has(id), false);
+    assert.equal(f.composers.read({ sessionId: 'session-retry' }).value.text, 'still private');
+  });
+
   test(`failed ${surface} creation does not restore an old draft over a newer view`, async () => {
     const f = await fixture();
     const { creation } = await f.start(surface);

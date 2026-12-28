@@ -2,22 +2,25 @@ export type SettingsCategory = readonly [id: string, label: string, alternateLab
 
 export const runtimeExecutionSetting = {
   anchor: 'runtime-execution',
-  zh: '常驻 Runtime（Beta）',
-  en: 'Resident runtime (Beta)',
+  zh: '常驻 Runtime',
+  en: 'Resident runtime',
 } as const;
 
 const entries = [
   ['workers', 'dispatch', '外部 Agent 派工', 'External agent dispatch', '配对 接入 授权 连接 ACP pairing permissions'],
-  ['worker-storage', 'ledger', '派工账本', 'Dispatch ledger', '百工 外部 Agent 设备存储 本机存储 回收 空间 device storage workers replies'],
+  ['device-storage', 'ledger', '派工账本', 'Dispatch ledger', '派工存储 百工 外部 Agent 回收 worker storage replies'],
   ['model-routing', 'routing-auxiliary', '辅助模型池', 'Auxiliary pool', '默认辅助模型 小模型 utility routing default auxiliary model'],
   ['model-routing', 'routing-title', '会话标题用途', 'Session title routing', '自动生成标题'],
   ['model-routing', 'routing-next', '回复后预测下一句', 'Suggest a follow-up', '下一条建议 prompt suggestions'],
   ['model-routing', 'routing-completion', '输入时补全草稿', 'Complete drafts as I type', 'Tab 自动补全 隐私 历史输入 autocomplete prediction'],
   ['model-routing', 'routing-decision', '建议筛选模型', 'Suggestion classifier', '决策模型池 decision pool Jev TypeSafe'],
+  ['model-routing', 'routing-worker', '百工模型池', 'Worker model pool', '派工 思考强度 worker effort'],
   ['account', 'usage', '用量统计', 'Usage overview', 'token 用量 消耗'],
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
   ['browser', 'browser-profiles', '浏览器资料', 'Browser profiles', 'Cookie 登录 站点数据 sign-in storage'],
   ['browser', 'browser-presets', 'Agent 打开预设', 'Agent opening presets', '匿名 会话 站点 anonymous website'],
+  ['memory', 'memory-policy', '跨会话记忆（实验性）', 'Cross-session memory (Experimental)', '项目 召回 个人偏好 自动整理 隐私 recall learn preferences'],
+  ['memory', 'memory-entries', '管理记忆', 'Manage memories', '更正 忘记 清空 决策 删除 forget clear decisions'],
   ['integrations', 'github-accounts', 'GitHub 账户', 'GitHub accounts', '代码协作 令牌 连接 断开 重连 token credentials connect reconnect disconnect'],
   ['integrations', 'gitlab-accounts', 'GitLab 账户', 'GitLab accounts', '代码协作 自托管 私有部署 令牌 连接 token credentials self-managed connect'],
   ['subagents', '', '子代理模型', 'Subagent models', '自定义 角色 提示词 内置角色 思考强度 agent role model tools thinking effort'],
@@ -48,15 +51,17 @@ const entries = [
 ] as const;
 
 export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en',
-  { runtimeExecution = false }: { runtimeExecution?: boolean } = {}) {
+  { runtimeExecution = false, workerLedger = false }: { runtimeExecution?: boolean; workerLedger?: boolean } = {}) {
   const normalized = query.normalize('NFKC').trim().toLowerCase();
   if (!normalized) return [];
   const terms = normalized.split(/\s+/);
   return categories.flatMap(([category, categoryLabel, otherCategoryLabel]) =>
     [{ category, categoryLabel, anchor: '', label: categoryLabel, text: category === 'device-storage'
       ? `${otherCategoryLabel} 本机数据 磁盘 缓存 清理 缓存清理 清理缓存 存储位置 本地插件目录 local data disk cache cleanup storage locations local plugins`
+      : category === 'ssh' ? `${otherCategoryLabel} 远端主机 远端宿主 管理设备 远端项目 远端模型服务 remote host device project model services`
       : otherCategoryLabel },
-      ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution))
+      ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution)
+        && (anchor !== 'ledger' || workerLedger))
         .map(([, anchor, zh, en, aliases]) => ({
           category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
         }))].flatMap(result => {

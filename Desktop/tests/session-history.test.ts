@@ -173,7 +173,13 @@ test('native preview follows the active branch including custom and compacted co
   const copy = join(sessions, 'copy.jsonl');
   await writeFile(copy, await readFile(file));
   const manager = native.SessionManager.open(copy, sessions);
-  assert.deepEqual(history.messages, manager.buildSessionContext().messages);
+  const [summary, ...remaining] = manager.buildSessionContext().messages;
+  // Newer managers supply an active transcript to the model. A read-only
+  // preview must never advertise that path, including the test copy's path.
+  const { transcriptPath, ...previewSummary } = summary;
+  if ('transcriptPath' in summary) assert.equal(transcriptPath, copy);
+  assert.equal('transcriptPath' in history.messages[0], false);
+  assert.deepEqual(history.messages, [previewSummary, ...remaining]);
   assert.equal(history.leafId, manager.getLeafId());
   assert.ok(JSON.stringify(history.messages).includes('earlier work'));
   assert.ok(!JSON.stringify(history.messages).includes('hidden branch'));

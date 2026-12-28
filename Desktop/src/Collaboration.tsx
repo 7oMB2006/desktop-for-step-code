@@ -1,5 +1,5 @@
 import { useEffect, useState, type ComponentProps } from 'react';
-import { ArrowLeft, GitPullRequest, RotateCw, Settings2 } from 'lucide-react';
+import { ArrowLeft, GitPullRequest, Plus, RotateCw, Settings2 } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import { IconButton } from './IconButton';
 import { GitHubSettings } from './GitHubSettings';
@@ -59,6 +59,7 @@ export function Collaboration({ bridge, projects, target, language, revision, bu
   const t = githubTranslate(language);
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState<string>();
+  const [setup, setSetup] = useState<string>();
   const [result, setResult] = useState<Awaited<ReturnType<typeof discover>>>();
   const workspace = projects.find(p => p.path === target.scope.workspace)?.path ?? '';
   const { sessionId, remote } = target.scope;
@@ -72,18 +73,21 @@ export function Collaboration({ bridge, projects, target, language, revision, bu
   // A workbench deep link must never open the same PR number on another remote.
   const linked = options.filter(d => d.provider === 'github' && (!remote || d.name === remote));
   const automatic = remote || target.pull ? linked : result?.failed.length ? [] : options;
-  const current = workspace && (selection === undefined
+  const current = !workspace ? undefined : (selection === undefined
     ? automatic.length === 1 ? automatic[0] : undefined
     : options.find(d => identity(d) === selection));
-  const chosen = current ? { workspace, sessionId, remote: current.name } : undefined;
-  const provider = current ? current.provider : undefined;
+  const canSetup = Boolean(workspace && result && !result.failed.includes('GitHub') && !remote && !target.pull
+    && !options.some(destination => destination.provider === 'github'));
+  const settingUp = canSetup && setup === JSON.stringify([workspace, sessionId]);
+  const chosen = settingUp || current ? { workspace, sessionId, remote: settingUp ? undefined : current?.name } : undefined;
+  const provider = settingUp ? 'github' : current ? current.provider : undefined;
   useEffect(() => {
     onProvider(provider);
     return () => onProvider(undefined);
   }, [provider, onProvider]);
   return <CollaborationBusy.Provider value={onBusy}>
     <div className="hosting-bar" role="group" aria-label={t('代码协作', 'Code collaboration')}>
-      {!current && <IconButton title={t('返回会话', 'Back to conversation')} onClick={onClose}><ArrowLeft size={16}/></IconButton>}
+      {!provider && <IconButton title={t('返回会话', 'Back to conversation')} onClick={onClose}><ArrowLeft size={16}/></IconButton>}
       <GitPullRequest size={16} aria-hidden="true"/>
       <DisclosureSelect autoFocus disabled={busy} aria-label={t('协作项目', 'Collaboration project')} value={workspace}
         onChange={event => onProject(event.currentTarget.value)}>
@@ -93,21 +97,24 @@ export function Collaboration({ bridge, projects, target, language, revision, bu
         </option>)}
       </DisclosureSelect>
       {!!options.length && workspace && <DisclosureSelect disabled={busy} aria-label={t('代码托管远端', 'Hosting remote')}
-        value={current ? identity(current) : ''} onChange={event => setSelection(event.currentTarget.value)}>
+        value={current && !settingUp ? identity(current) : ''} onChange={event => { setSetup(undefined); setSelection(event.currentTarget.value); }}>
+        {settingUp && current && <option value="" disabled>GitHub</option>}
         {!current && <option value="" disabled>{t('选择远端', 'Select remote')}</option>}
         {options.map(d => <option key={identity(d)} value={identity(d)}>
           {platforms[d.provider]} · {d.name} · {d.origin.slice(8)}/{d.repository}
         </option>)}
       </DisclosureSelect>}
+      {canSetup && !settingUp && <IconButton disabled={busy} title={t('新建 GitHub 仓库', 'New GitHub repository')}
+        onClick={() => setSetup(JSON.stringify([workspace, sessionId]))}><Plus size={16}/></IconButton>}
       <IconButton disabled={busy} title={t('重新读取远端', 'Reload remotes')} onClick={() => setRefresh(n => n + 1)}><RotateCw size={15}/></IconButton>
     </div>
     {result?.failed.length && workspace ? <p className="github-error" role="alert">{result.failed.join(' / ')}
       {t('：无法读取项目远端。', ': Could not read project remotes.')}</p> : null}
-    {current && chosen ? current.provider === 'github'
-      ? <GitHubWorkspace key={identity(current)} bridge={bridge} language={language} resolvePullTemplate={resolvePullTemplate}
-          target={{ ...target, scope: chosen, pull: selection === undefined || target.pull && 'create' in target.pull ? target.pull : undefined }}
+    {provider && chosen ? provider === 'github'
+      ? <GitHubWorkspace key={settingUp ? setup : current && identity(current)} bridge={bridge} language={language} resolvePullTemplate={resolvePullTemplate}
+          target={{ ...target, scope: chosen, pull: !settingUp && (selection === undefined || target.pull && 'create' in target.pull) ? target.pull : undefined }}
           onSettings={() => onSettings('github')} onClose={onClose}/>
-      : <GitLabWorkspace key={identity(current)} bridge={bridge} language={language} scope={chosen}
+      : <GitLabWorkspace key={current && identity(current)} bridge={bridge} language={language} scope={chosen}
           onSettings={() => onSettings('gitlab')} onClose={onClose}/>
       : <section className="hosting-empty">
         <h1>{t('代码协作', 'Code collaboration')}</h1>

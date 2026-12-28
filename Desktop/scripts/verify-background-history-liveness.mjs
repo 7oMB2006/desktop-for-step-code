@@ -27,7 +27,7 @@ await writeFile(join(runtime, 'sessions', `${sessionId}.jsonl`), [
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now() } },
   { type: 'message', id: 'result', parentId: 'call', timestamp,
-    message: { role: 'toolResult', toolName: 'subagent', toolCallId: 'subagent-call', content: 'Started',
+    message: { role: 'toolResult', toolName: 'subagent', toolCallId: 'subagent-call', content: [{ type: 'text', text: 'Started' }], isError: false,
       details: { agentId: 'lane_deadbeef', status: 'running', results: [] }, timestamp: Date.now() } },
   { type: 'session_info', id: 'name', parentId: 'result', timestamp, name: 'Stale background history' },
 ].map(value => JSON.stringify(value)).join('\n') + '\n');
@@ -118,7 +118,7 @@ try {
     const snapshot = await page.evaluate(() => window.desktop.snapshot());
     for (const pending of snapshot.requests ?? []) await page.evaluate(request => window.desktop.command('extension_ui_response',
       { id: request.id, confirmed: true }, request.runtimeId), pending);
-    assert.ok(Date.now() < deadline, `The real background child reaches its held provider request (${modelRequests} requests)`);
+    assert.ok(Date.now() < deadline, 'The real background child reaches its held provider request');
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   const running = await waitForSessionFixtureSnapshot(page, value => value.runtimeId === moved.runtimeId

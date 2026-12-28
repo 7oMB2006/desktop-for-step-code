@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SubagentDefinitionsSettings } from '../../src/SubagentDefinitionsSettings';
+import { Bot, Route } from 'lucide-react';
+import { ModelRoutingSettings } from '../../src/ModelRoutingSettings';
+import { defaultModelPolicy, type ModelServicesSettings } from '../../src/model-services';
 import { applyTheme } from '../../src/theme';
 import type { DesktopBridge } from '../../src/contracts';
 import type { SubagentDefinition } from '../../src/subagent-definitions';
@@ -30,7 +33,62 @@ const roles: SubagentDefinition[] = [
 type FixtureBridge = Pick<DesktopBridge, 'subagentDefinitions' | 'saveSubagentDefinition' | 'removeSubagentDefinition' |
   'copyText' | 'subagentRoleSettings' | 'saveSubagentRole' | 'revokePluginSubagentRole'>;
 
+const preview = new URLSearchParams(location.search).has('personal');
+const params = new URLSearchParams(location.search);
+const adding = params.has('add');
+const decision = { anchor: 'routing-decision' };
+const noop = () => {};
+let routing: ModelServicesSettings = {
+  revision: 1, hasJevKey: true,
+  resources: [
+    ['step', 'Step', 'flash', 'Step Flash'], ['step', 'Step', 'step-5', 'step-5'],
+    ['openai', 'OpenAI', 'gpt-6.1-terra', 'gpt-6.1-terra'], ['openai', 'OpenAI', 'gpt-6.2-sol', 'gpt-6.2-sol'],
+    ['step', 'Step', 'step-mini', 'Step Mini'],
+    ['local', 'local', 'review', 'Review Pro'], ['local', 'local', 'review-lite', 'Review Lite'],
+  ].map(([provider, providerName, model, name]) => ({ ref: model, source: provider, provider, providerName, model, name,
+    billing: provider === 'step' ? 'plan' : 'custom', destination: 'preview.invalid' })),
+  policy: { ...defaultModelPolicy(), title: 'legacy', next: 'inherit', decision: 'inherit',
+    auxiliaryPool: { members: ['flash', 'review', 'gpt-6.1-terra'], default: 'flash' },
+    decisionPool: { members: adding ? ['review'] : ['review', 'gpt-6.1-terra', 'flash', 'jev'], default: 'review' } },
+};
+const routingBridge: Pick<DesktopBridge, 'modelServicesSettings' | 'saveModelServices'> = {
+  modelServicesSettings: async () => routing,
+  saveModelServices: async ({ policy }) => (routing = { ...routing, policy, revision: routing.revision + 1 }),
+};
+const key = 'dfsc-role-preview-v1';
+const samples: SubagentDefinition[] = ['general', 'explore', 'review', 'planner'].map(id => ({
+  source: 'builtin', id, description: '内置子代理', model: null, tools: null, prompt: `You are the ${id} agent.`,
+}));
+samples.push({ source: 'personal', id: 'custom:ping-agent', slug: 'ping-agent', displayName: '服务巡检员',
+  description: '检查服务连通性，定位异常并整理巡检报告。', prompt: '只读取健康状态和日志。按影响范围列出异常、证据和建议，不修改线上状态。',
+  revision: 'example', model: 'step/flash', profile: 'selected', tools: ['read_file', 'search_files', 'monitor__ping'],
+  policy: { enabled: true, color: 'green', effort: 'medium', servers: { monitor__ping: 'monitor' }, inject: true } });
+const list = (): SubagentDefinition[] => JSON.parse(localStorage.getItem(key) ?? 'null') ?? samples;
+const store = (items: SubagentDefinition[]) => localStorage.setItem(key, JSON.stringify(items));
+const roleTools = Object.entries({ monitor: ['ping', 'health', 'logs', 'restart'], docs: ['search', 'get_page'], git: ['list_issues', 'create_issue'] })
+  .flatMap(([server, names]) => names.map(name => ({ name: `${server}__${name}`, server })));
+const personal: FixtureBridge = {
+  subagentDefinitions: async () => ({ available: true, nameMappingAvailable: true, policyAvailable: true,
+    project: 'D:\\Projects\\Demo', roleTools, roles: list() }),
+  saveSubagentDefinition: async input => {
+    const id = `custom:${input.slug}`;
+    const previous = list().find(role => role.id === id);
+    if ((previous?.source === 'personal' ? previous.revision : null) !== input.revision) throw new Error('subagent:conflict');
+    const saved = { ...input, id, revision: crypto.randomUUID(), source: 'personal' as const, tools: input.tools ?? [] };
+    store([...list().filter(role => role.id !== id), saved]);
+    return saved;
+  },
+  removeSubagentDefinition: async input => { store(list().filter(role => role.id !== `custom:${input.slug}`)); return null; },
+  subagentRoleSettings: async () => ({ available: false, values: {} }), saveSubagentRole: async () => ({}),
+  copyText: text => navigator.clipboard.writeText(text), revokePluginSubagentRole: async () => {},
+};
 function Fixture() {
+  const [showRouting, setShowRouting] = useState(preview && params.has('routing'));
+  const [favorites, setFavorites] = useState<{ provider: string; id: string }[]>([
+    { provider: 'openai', id: 'gpt-6.1-terra' }, { provider: 'openai', id: 'gpt-6.2-sol' }, { provider: 'step', id: 'step-5' },
+  ]);
+  const favorite: NonNullable<React.ComponentProps<typeof ModelRoutingSettings>['onFavorite']> = async ({ provider, id }, add) =>
+    setFavorites(items => add ? [...items, { provider, id }] : items.filter(item => item.provider !== provider || item.id !== id));
   const [session, setSession] = useState<{ runtimeId: string; sessionId: string; name: string } | undefined>(
     { runtimeId: 'runtime-a', sessionId: 'session-a', name: '测试会话 A' });
   const [authority, setAuthority] = useState(true);
@@ -57,7 +115,10 @@ function Fixture() {
     <section className="settings-dialog" aria-label="设置预览">
       <header><h2>设置</h2></header>
       <div className="settings-layout">
-        <nav aria-label="测试控制">
+        {preview ? <nav>
+          <button className={showRouting ? 'selected' : ''} aria-label="模型路由" onClick={() => setShowRouting(true)}><Route size={16}/>模型路由</button>
+          <button className={!showRouting ? 'selected' : ''} aria-label="子代理" onClick={() => setShowRouting(false)}><Bot size={16}/>子代理</button>
+        </nav> : <nav aria-label="测试控制">
           <button className="selected">子代理</button>
           <button onClick={() => setSession({ runtimeId: 'runtime-b', sessionId: 'session-b', name: '测试会话 B' })}>切换会话</button>
           <button onClick={() => setSession(undefined)}>停用会话</button>
@@ -65,9 +126,17 @@ function Fixture() {
           <button onClick={() => setRevokeMode('late-success')}>切换后返回成功</button>
           <button onClick={() => setRevokeMode('late-failure')}>切换后返回失败</button>
           <output aria-label="调用记录">{JSON.stringify(calls)}</output>
-        </nav>
-        <div className="settings-content is-subagents">
-          <SubagentDefinitionsSettings bridge={bridge} language={language} models={[]} currentSession={session}/>
+        </nav>}
+        <div className={showRouting ? 'settings-content' : 'settings-content is-subagents'}>
+          {showRouting ? <ModelRoutingSettings bridge={routingBridge} language={language} location={decision}
+            favoriteModels={favorites} onFavorite={favorite} onReady={noop} onProviders={noop}/> :
+          <SubagentDefinitionsSettings bridge={preview ? personal : bridge} language={language} favoriteModels={favorites}
+            onFavorite={favorite} models={preview ? [
+            { provider: 'step', id: 'flash', name: 'Step Flash', contextWindow: 128000, input: ['text'], reasoning: true, thinkingLevels: ['low', 'medium', 'high'] },
+            { provider: 'local', id: 'review', name: 'Review Pro', contextWindow: 256000, input: ['text', 'image'], reasoning: true, thinkingLevels: ['medium', 'high', 'max'] },
+          ] : []} currentSession={preview && session ? { ...session, model: {
+            provider: 'local', id: 'review', name: 'Review Pro', contextWindow: 256000, input: ['text'], reasoning: true,
+          } } : session}/>}
         </div>
       </div>
     </section>

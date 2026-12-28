@@ -12,12 +12,27 @@ const categories: readonly SettingsCategory[] = [
 ];
 
 test('worker storage search follows availability and only indexes the ledger label', () => {
-  const available: SettingsCategory[] = [...categories, ['worker-storage', '派工存储', 'Worker storage']];
+  const options = { workerLedger: true };
   assert.deepEqual(searchSettings('设备存储', categories, 'zh').map(hit => hit.category), ['device-storage']);
-  const results = searchSettings('设备存储', available, 'zh');
-  assert.equal(results[0]?.category, 'device-storage');
-  assert.deepEqual(results.filter(hit => hit.category === 'worker-storage').map(hit => hit.anchor), ['ledger']);
-  assert.equal(searchSettings('dispatch ledger', available, 'en')[0]?.category, 'worker-storage');
+  assert.deepEqual(searchSettings('派工账本', categories, 'zh'), []);
+  assert.deepEqual(searchSettings('派工存储', categories, 'zh', options).map(hit => hit.anchor), ['ledger']);
+  assert.equal(searchSettings('dispatch ledger', categories, 'en', options)[0]?.category, 'device-storage');
+});
+
+test('remote device aliases only lead to SSH in windows with the SSH bridge', () => {
+  const desktop: SettingsCategory[] = [...categories, ['ssh', 'SSH 连接', 'SSH connections']];
+  for (const query of ['管理设备', '远端模型服务', 'remote host', 'ssh project']) {
+    assert.equal(searchSettings(query, desktop, 'zh')[0]?.category, 'ssh');
+    assert.equal(searchSettings(query, categories, 'en').some(result => result.category === 'ssh'), false);
+  }
+});
+
+test('experimental memory search leads to the opt-in switch only where memory is available', () => {
+  const desktop: SettingsCategory[] = [...categories, ['memory', '记忆', 'Memory']];
+  assert.equal(searchSettings('实验性', desktop, 'zh')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('experimental memory', desktop, 'en')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('跨会话记忆', desktop, 'zh')[0]?.label, '跨会话记忆（实验性）');
+  assert.deepEqual(searchSettings('experimental', categories, 'en'), []);
 });
 
 test('finds settings across languages and ranks exact labels ahead of aliases', () => {
@@ -38,9 +53,9 @@ test('finds About, update controls and build information in either language', ()
 
 test('only indexes resident runtime when this window has the setting', () => {
   assert.deepEqual(searchSettings('resident runtime', categories, 'en'), []);
-  assert.deepEqual(searchSettings('常驻 Runtime（Beta）', categories, 'zh', { runtimeExecution: false }), []);
+  assert.deepEqual(searchSettings('常驻 Runtime', categories, 'zh', { runtimeExecution: false }), []);
   assert.equal(searchSettings('resident runtime', categories, 'zh', { runtimeExecution: true })[0]?.anchor, 'runtime-execution');
-  assert.equal(searchSettings('常驻 Runtime（Beta）', categories, 'en', { runtimeExecution: true })[0]?.label, 'Resident runtime (Beta)');
+  assert.equal(searchSettings('常驻 Runtime', categories, 'en', { runtimeExecution: true })[0]?.label, 'Resident runtime');
   assert.equal(searchSettings('冷切', categories, 'en', { runtimeExecution: true })[0]?.category, 'general');
 });
 

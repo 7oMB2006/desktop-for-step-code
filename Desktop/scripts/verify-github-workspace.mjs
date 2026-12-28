@@ -32,7 +32,8 @@ const errors = [];
 try {
   app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE
     ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
-  page = await app.firstWindow();
+  page = await app.firstWindow({ timeout: 30000 });
+  page.setDefaultTimeout(30000);
   page.on('pageerror', error => errors.push(error.message));
   phase = 'unconfigured built-ins and real local remotes';
   const entry = page.locator('nav.right-tool-rail [aria-controls="git-panel"] + [aria-controls="collaboration-workspace"]');
@@ -50,7 +51,7 @@ try {
   await entry.locator('.gitlab-mark').waitFor();
   await page.getByRole('button', { name: 'Open GitLab settings', exact: true }).click();
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await settings.getByRole('checkbox', { name: 'Enable GitLab workspace', checked: false }).waitFor();
+  await settings.getByRole('switch', { name: 'Enable GitLab workspace', checked: false }).waitFor();
   await settings.getByRole('button', { name: 'Close', exact: true }).click();
   await settings.waitFor({ state: 'hidden' });
   await remotes.selectOption({ label: 'GitHub · origin · github.com/fixture/example' });
@@ -102,11 +103,13 @@ try {
     ipcMain.removeHandler('desktop-github');
     ipcMain.handle('desktop-github', async (_event, method, input) => {
       fixture.calls.push({ method, input });
+      if (method === 'githubAccess') return { login: 'fixture-one', fineGrained: true, mode: 'custom' };
+      if (method === 'githubPublish') return 'succeeded';
       if (method === 'githubStatus') return {
-        installed: fixture.installed, enabled: fixture.enabled, connections: fixture.accounts,
+        installed: fixture.installed, enabled: fixture.enabled, connections: fixture.accounts, globalConnectionId: fixture.global,
         ...(input?.workspace === project ? {
-          selectedId: fixture.selected, projectConnectionId: fixture.selected, repository,
-          remotes: [{ name: 'origin', repository, pushIdentity: 'ssh' }], branch: 'feature', headSha: head,
+          selectedId: fixture.selected, projectConnectionId: fixture.selected, repository: fixture.noRemote ? undefined : repository,
+          remotes: fixture.noRemote ? [] : [{ name: 'origin', repository, pushIdentity: 'ssh' }], branch: 'feature', headSha: head,
           author: { name: 'Fixture Git Author', email: 'fixture@example.invalid' },
         } : { remotes: [] }),
       };
@@ -121,7 +124,14 @@ try {
         account.author = input.author;
         return;
       }
-      if (method === 'githubSelect') { fixture.selected = input.connectionId; return; }
+      if (method === 'githubSelect') {
+        if (input.scope === 'global') fixture.global = input.connectionId;
+        else fixture.selected = input.connectionId;
+        return;
+      }
+      if (method === 'githubCreateRepository') return {
+        status: 'succeeded', repository: 'fixture-one/new-repo', url: 'https://github.com/fixture-one/new-repo',
+      };
       if (method === 'githubReceipts') return fixture.receipts;
       if (method === 'githubVerify') {
         const receipt = fixture.receipts.find(row => row.id === input.id);
@@ -174,19 +184,39 @@ try {
   await settings.getByRole('button', { name: 'Integrations', exact: true }).click();
   await settings.getByRole('button', { name: 'GitHub', exact: true }).click();
   const enableWorkspace = { name: 'Enable GitHub workspace', exact: true };
-  await settings.getByRole('checkbox', { ...enableWorkspace, checked: false }).click();
-  await settings.getByRole('checkbox', { ...enableWorkspace, checked: true }).waitFor();
+  const workspaceSwitch = settings.getByRole('switch', { ...enableWorkspace, checked: false });
+  assert.equal(await workspaceSwitch.evaluate(input => {
+    const row = input.parentElement.getBoundingClientRect();
+    const label = input.previousElementSibling.getBoundingClientRect();
+    const toggle = input.getBoundingClientRect();
+    return getComputedStyle(input).appearance === 'none' && toggle.width === 32 && toggle.height === 18 &&
+      row.right - toggle.right === 5 && label.right < toggle.left &&
+      Math.abs(label.top + label.height / 2 - (toggle.top + toggle.height / 2)) < 1;
+  }), true, 'workspace switch is styled and aligned on the right of its label');
+  await workspaceSwitch.press('Space');
+  await settings.getByRole('switch', { ...enableWorkspace, checked: true }).waitFor();
   assert.deepEqual(await app.evaluate(() => {
     const { enabled, calls } = globalThis.githubWorkspaceFixture;
     return { enabled, writes: calls.filter(call => call.method === 'githubSetEnabled').map(call => call.input) };
   }), { enabled: true, writes: [true] });
-  await settings.getByRole('button', { name: 'Browser', exact: true }).click();
-  await settings.getByLabel(/OAuth App client ID/).fill('fixture-client');
+  await settings.getByRole('button', { name: 'Browser (OAuth)', pressed: true }).waitFor();
+  await settings.getByRole('button', { name: 'Development', pressed: true }).waitFor();
+  await settings.getByRole('button', { name: 'Sign in with GitHub' }).waitFor();
+  assert.equal(await settings.getByLabel('OAuth App client ID').count(), 0);
+  assert.ok(await settings.getByRole('button', { name: 'Sign in with GitHub' }).isEnabled());
   await settings.getByRole('button', { name: 'GitHub CLI', exact: true }).click();
   await settings.getByLabel('GitHub username signed in to gh').fill('fixture-one');
   await settings.getByLabel('Account label (optional)', { exact: true }).fill('Work fixture');
   await settings.getByRole('button', { name: 'Connect GitHub' }).click();
   await settings.getByText('Verified and saved @fixture-one.').waitFor();
+  const defaultAccount = settings.getByRole('combobox', { name: 'Global default account' });
+  assert.equal(await defaultAccount.locator('option:checked').innerText(), 'Automatically use @fixture-one');
+  await defaultAccount.selectOption('fixture-connection');
+  await settings.locator('select:enabled option:checked[value="fixture-connection"]').waitFor({ state: 'attached' });
+  await defaultAccount.selectOption('');
+  await settings.locator('select:enabled option:checked[value=""]').filter({ hasText: 'Automatically use' }).waitFor({ state: 'attached' });
+  await settings.getByRole('button', { name: 'Check access' }).click();
+  await settings.getByText('Workflow edits · Unverified', { exact: true }).waitFor();
   assert.deepEqual(await app.evaluate(() => globalThis.githubWorkspaceFixture.calls.find(c => c.method === 'githubConnect').input.source),
     { method: 'gh', login: 'fixture-one' });
   await settings.getByLabel('Author name', { exact: true }).fill('Second Author');
@@ -229,7 +259,34 @@ try {
   await workspace.getByText('Second Author · second@example.invalid', { exact: true }).waitFor();
   await workspace.locator('.git-workbench-location').click();
 
+  phase = 'repository creation without a remote';
+  await app.evaluate(() => { globalThis.githubWorkspaceFixture.noRemote = true; });
+  await page.getByRole('button', { name: 'Reload remotes' }).click();
+  await page.getByRole('button', { name: 'New GitHub repository' }).click();
+  await workspace.getByRole('button', { name: 'Create GitHub repository' }).click();
+  await workspace.getByLabel('Repository name').fill('new-repo');
+  assert.equal(await workspace.getByLabel('Visibility').inputValue(), 'private');
+  await workspace.getByRole('button', { name: 'Review creation' }).click();
+  await workspace.getByRole('link', { name: 'fixture-one/new-repo' }).waitFor();
+  const create = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls.find(entry => entry.method === 'githubCreateRepository').input);
+  assert.equal(create.connectionId, 'fixture-connection');
+  assert.equal(create.revision, 'fixture-v1');
+  assert.equal(create.name, 'new-repo');
+  assert.equal(create.visibility, 'private');
+  assert.equal(create.scope.remote, undefined);
+  assert.equal(await workspace.getByLabel('Existing repository').inputValue(), 'fixture-one/new-repo');
+  await workspace.getByRole('button', { name: 'Add origin · @fixture-one' }).click();
+  await workspace.getByText('Added origin', { exact: true }).waitFor();
+  await app.evaluate(() => { globalThis.githubWorkspaceFixture.noRemote = false; });
+  await page.getByRole('button', { name: 'Reload remotes' }).click();
+
   phase = 'linked draft PR and native write preview';
+  await workspace.getByRole('button', { name: 'Push branch · @fixture-one' }).click();
+  await workspace.getByText('Pushed feature', { exact: true }).waitFor();
+  assert.deepEqual(await app.evaluate(() => globalThis.githubWorkspaceFixture.calls.filter(c => c.method === 'githubPublish')
+    .map(({ input }) => [input.action, input.repository, input.connectionId, input.headSha])), [
+    ['add-origin', 'fixture-one/new-repo', 'fixture-connection', head], ['push', repository, 'fixture-connection', head],
+  ]);
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();
   await workspace.getByText('<script>fixture issue text</script>', { exact: true }).waitFor();
   await workspace.getByRole('button', { name: 'Draft a linked pull request' }).click();

@@ -212,7 +212,18 @@ public static class DfscHookJob {
     if (value.IndexOf('\0') >= 0) throw new InvalidDataException();
     return value;
   }
-  public static int Main() {
+  static bool ValidJobName(string job) {
+    const string prefix = @"Local\DFSC-";
+    Guid guid;
+    return job.StartsWith(prefix, StringComparison.Ordinal) && job.Length == prefix.Length + 36
+      && Guid.TryParseExact(job.Substring(prefix.Length), "D", out guid);
+  }
+  public static int Main(string[] command) {
+    if (command.Length != 0) {
+      if (command.Length != 2 || command[0] != "--verify" || !ValidJobName(command[1])) return 31;
+      try { return DfscRuntimeJob.Released(command[1]) ? 0 : 30; }
+      catch { return 32; }
+    }
     try {
       byte[] data;
       // Read exactly one launch frame. The child's payload starts at the next byte
@@ -227,10 +238,7 @@ public static class DfscHookJob {
         int count = reader.ReadUInt16();
         if (count > 24) throw new InvalidDataException();
         string job = ReadText(reader), executable = ReadText(reader), cwd = ReadText(reader);
-        const string prefix = @"Local\DFSC-";
-        Guid guid;
-        if (!job.StartsWith(prefix, StringComparison.Ordinal) || job.Length != prefix.Length + 36
-          || !Guid.TryParseExact(job.Substring(prefix.Length), "D", out guid)) throw new InvalidDataException();
+        if (!ValidJobName(job)) throw new InvalidDataException();
         var args = new string[count];
         for (int i = 0; i < count; i++) args[i] = ReadText(reader);
         if (reader.BaseStream.Position != reader.BaseStream.Length) throw new InvalidDataException();
@@ -247,6 +255,14 @@ if ($BuildHookJob) {
   Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly $BuildHookJob
   exit 0
 }
+if ($Verify) {
+  if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 31 }
+  try { Add-Type -TypeDefinition $source } catch { exit 33 }
+  try {
+    if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
+    exit 30
+  } catch { exit 32 }
+}
 Add-Type -TypeDefinition $source
 try {
   if ($CheckNoPayload) {
@@ -258,11 +274,6 @@ try {
     if ($PreviewJob -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $PreviewPort -lt 1 -or $PreviewPort -gt 65535 -or $PreviewStartedAt -lt 1) { exit 2 }
     $listeners = @(Get-NetTCPConnection -LocalPort $PreviewPort -State Listen | Select-Object -ExpandProperty OwningProcess -Unique)
     if ([DfscRuntimeJob]::OwnsListeners($PreviewJob, [int[]]$listeners, $PreviewStartedAt)) { exit 0 }
-    exit 1
-  }
-  if ($Verify) {
-    if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
-    if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
     exit 1
   }
   $launch = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Spec)) | ConvertFrom-Json

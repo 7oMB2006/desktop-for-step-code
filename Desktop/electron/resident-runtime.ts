@@ -23,6 +23,23 @@ const generationEnv = new Set([
 type Pending = { receive: (message: any) => void; fail: (error: Error) => void };
 type Control = { ok: boolean; code?: string; message?: string; data?: any };
 type ReleaseKind = 'native' | 'keeper-exit' | 'unopened';
+const admissionReasons = new Map([
+  ['Desktop plugin hosting requires a dedicated CLI', 'plugin'],
+  ['Host-authorized or ambiguous MCP declarations require a dedicated CLI', 'plugin'],
+  ['Initial plugin provisioning requires a dedicated CLI', 'plugin'],
+  ['Managed StepPage provisioning requires a dedicated CLI', 'steppage'],
+  ['MCP OAuth requires a dedicated CLI', 'oauth'],
+  ['This command requires an interpreter, launcher, or shim unsupported by the resident runtime', 'launcher'],
+  ['An MCP launcher could not be admitted as a native Windows executable', 'launcher'],
+  ['Command-backed configuration requires a dedicated CLI', 'config'],
+  ['Native extension code requires a dedicated CLI', 'extension'],
+  ['Configured extension packages require a dedicated CLI', 'extension'],
+  ['Explicit external extensions require a dedicated CLI', 'extension'],
+  ['Repairing a saved transcript requires a dedicated CLI', 'history'],
+  ['Initializing an empty saved transcript requires a dedicated CLI', 'history'],
+  ['Migrating an older saved transcript requires a dedicated CLI', 'history'],
+  ['Relocating a legacy transcript requires a dedicated CLI', 'history'],
+]);
 
 class ResidentEngine {
   readonly lanes = new Map<string, ResidentLane>();
@@ -133,6 +150,8 @@ class ResidentLane {
     const { env } = input;
     const ack = await this.host.control({
       op: 'open', ...this.addressing, job: this.job, cwd: input.cwd, sessionFile: input.sessionFile,
+      ...(input.subagentApproval === true && !input.remote && env.DFSC_HOOK_BRIDGE_V1 === '1'
+        ? { subagentApproval: true } : {}),
       sessionId: input.sessionFile ? undefined : input.sessionId,
       startup: { runtimeId: input.runtimeId, configurationRevision: env.DFSC_CONFIGURATION_REVISION },
       launch: {
@@ -145,7 +164,11 @@ class ResidentLane {
     if (!ack.ok) {
       const release = this.releaseKind(ack.data);
       if (release) this.retire();
-      if (release === 'unopened' && ack.code === 'legacy_required' && !this.closeRequested) return false;
+      if (ack.code === 'legacy_required') {
+        if (release !== 'unopened' || this.closeRequested)
+          throw new RpcCommandError('RESIDENT_ADMISSION:unconfirmed', { code: ack.code });
+        return admissionReasons.get(ack.message ?? '') ?? 'unknown';
+      }
       throw new RpcCommandError(ack.message ?? 'Resident execution failed to open the session', { code: ack.code });
     }
     const data = ack.data;
@@ -313,10 +336,11 @@ class ResidentLane {
 export class ResidentRuntime {
   private engine?: ResidentEngine;
   private generation = 0;
-  constructor(private profileRoot: string, private helper: string, private previewVerifier: string, private playwrightMcp?: string) {}
+  constructor(private profileRoot: string, private helper: string, private previewVerifier: string, private playwrightMcp?: string,
+    private windowsJobVerifier?: () => string, private requireResident = false) {}
 
   create(receive: (event: RuntimeEvent) => void): WorkerTransport {
-    const legacy = new RpcProcess(receive, recordLimit, true);
+    const legacy = new RpcProcess(receive, recordLimit, true, this.windowsJobVerifier);
     let lane: ResidentLane | undefined;
     let stopped = false;
     let routeClaimed = false;
@@ -332,12 +356,19 @@ export class ResidentRuntime {
       openBound: async input => {
         claimRoute();
         // Only an explicit decline permits the caller to start a dedicated CLI.
-        const decline = () => { routeClaimed = false; return false; };
-        if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET
-          || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return decline();
+        const decline = (reason?: string) => {
+          if (this.requireResident && reason)
+            throw new Error(`${reason} Restart in independent execution mode to use this session.`);
+          routeClaimed = false;
+          return false;
+        };
+        if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET || input.env.DESKTOP_CRON_SCOPE_DIR)
+          return decline();
+        if (!input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN)
+          return decline('Resident is missing its Desktop session binding.');
         const dedicated = await bvrRequiresDedicatedRuntime(this.profileRoot);
         if (stopped) throw offline();
-        if (dedicated) return decline();
+        if (dedicated) return decline('This plugin setup requires an independent runtime.');
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>
           value !== undefined && !generationEnv.has(key),
         ));
@@ -349,7 +380,7 @@ export class ResidentRuntime {
           const current = this.engine;
           if (current && (current.identity !== identity || !current.live)) {
             if (current.lanes.size) {
-              if (current.live) return decline();
+              if (current.live) return decline('The running Resident host uses different session settings.');
               // A crashed engine cannot acknowledge close. Only its actual
               // exit plus proof for every reserved Job lets it yield ownership.
               await Promise.all([...current.lanes.values()].map(lane => lane.recoverAfterHostExit()));
@@ -366,9 +397,9 @@ export class ResidentRuntime {
           engine.lanes.set(input.runtimeId, next);
           const opened = await next.open(input);
           if (stopped) throw offline();
-          if (opened) return true;
+          if (opened === true) return true;
           lane = undefined;
-          return decline();
+          return decline(`RESIDENT_ADMISSION:${opened}`);
         }
       },
       request: (...args) => lane ? lane.request(...args) : legacy.request(...args),

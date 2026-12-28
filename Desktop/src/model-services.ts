@@ -44,6 +44,7 @@ export type ModelPool = {
 };
 export type ModelPurpose = 'title' | 'next' | 'completion' | 'decision';
 export type ModelPolicy = {
+  workerPool?: Pick<ModelPool, 'members'>;
   auxiliaryPool: ModelPool;
   decisionPool: ModelPool;
   title: string;
@@ -58,6 +59,7 @@ export type LegacyModelPolicy = Omit<ModelPolicy, 'auxiliaryPool' | 'decisionPoo
   auxiliary: string | null;
 };
 export type ModelServicesSettings = {
+  workerResources?: TextResource[];
   pluginAccount?: TextResource;
   revision: number; policy: ModelPolicy; resources: TextResource[]; hasJevKey: boolean;
 };
@@ -77,7 +79,8 @@ export function draftTarget(policy: ModelPolicy) {
 }
 
 export function normalizeModelPolicy(policy: ModelPolicy | LegacyModelPolicy): ModelPolicy {
-  if (!('auxiliary' in policy)) return policy;
+  if (!('auxiliary' in policy)) return policy.workerPool
+    ? { ...policy, workerPool: { members: policy.workerPool.members } } : policy;
   const { auxiliary, decision, ...rest } = policy;
   const refs = [auxiliary, policy.title, policy.next, policy.completion]
     .filter((ref): ref is string => !!ref && !['off', 'legacy', 'inherit'].includes(ref));

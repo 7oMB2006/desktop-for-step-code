@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Preferences, Session } from '../src/contracts';
-import { filterSessions, sessionSearchParts } from '../src/session-search';
+import { filterSessions, sessionMatcher, sessionSearchParts } from '../src/session-search';
+import { initialRows, pageSize, sessionPage } from '../src/session-page';
 import { normalizeSessionLabels } from '../src/session-labels';
 
 const preferences: Preferences = {
@@ -15,6 +16,24 @@ const sessions: Session[] = [
   { id: 'archived', name: '修复登录', firstMessage: 'TOKEN', cwd: 'D:\\Projects\\App', path: 'd', modified: '', messageCount: 1 },
 ];
 const ids = (query: string) => filterSessions(sessions, preferences, query).map(session => session.id);
+
+test('remote project search matches normalized terms across host, directory and session', () => {
+  const matches = sessionMatcher('ＭＡＣ 项目\\src 登录');
+  assert.ok(matches(['mac-mini', '/home/项目/src', '检查登录']));
+  assert.ok(!matches(['mac-mini', '/home/项目/src', '检查状态']));
+});
+
+test('local and SSH pagination skip already visible exceptions when revealing ten more rows', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({ id: `${i}` }));
+  const pinned = ({ id }: { id: string }) => ['5', '10', '17'].includes(id);
+  const first = sessionPage(rows, initialRows, false, pinned);
+  assert.equal(first.firstHidden, '6');
+  assert.equal(first.items.length, initialRows + 3);
+  const next = sessionPage(rows, first.nextLimit, false, pinned);
+  assert.equal(next.items.length, first.items.length + pageSize);
+  assert.equal(next.canCollapse, true);
+  assert.deepEqual(sessionPage(rows, initialRows, true, pinned).items, rows);
+});
 
 test('empty and whitespace queries retain catalog order but exclude archived sessions', () => {
   assert.deepEqual(ids(''), ['named', 'untitled', 'independent']);

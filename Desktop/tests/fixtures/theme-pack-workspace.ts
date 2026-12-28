@@ -11,6 +11,7 @@ import { themeControlModels, themeControlCommands, selectThemeControlModel } fro
 import { themePackSurfaces } from './theme-pack-surfaces';
 import { changeFavoriteModel, normalizeFavoriteModels } from '../../src/model-favorites';
 import { createThemePreviewComposer } from './theme-pack-composer';
+import { initialQuickList, type QuickItem, type QuickList } from '../../src/quick-commands';
 import { workbenchCronSample, workbenchUsageSample } from './theme-pack-workbench-data';
 
 const manifest = await fetch(new URL('../../../theme-marketplace/plugins/stellar-cruise/dfsc.theme.json', import.meta.url)).then(r => r.json());
@@ -26,8 +27,10 @@ const project = 'D:\\Preview\\Stellar';
 const website = 'D:\\Preview\\Release';
 const params = new URLSearchParams(location.search);
 const view = params.get('view');
+const quickPreview = view === 'quick';
+if (quickPreview) document.title = 'DFSC · 快捷指令交互预览';
 const workbenchPreview = view === 'sites' || view === 'cron' || view === 'usage';
-const workbenchTheme = workbenchPreview ? params.get('theme') : null;
+const workbenchTheme = workbenchPreview || quickPreview ? params.get('theme') : null;
 const previewProjects = workbenchPreview ? ['Design System', 'Field Notes', 'Studio', 'Documentation', 'Lab', 'Portfolio', 'Client Portal']
   .map(name => `D:\\Preview\\${name}`) : [];
 const previewSites: StepSite[] = [
@@ -103,7 +106,23 @@ const running = new Map<string, ReturnType<typeof setTimeout>>();
 const queues = new Map([['sample-queue', themeQueueSamples()]]);
 let snapshot: Snapshot = { preferences, status: 'ready', draftId: 'welcome', messages: [], models: [model],
   sessions, themePacks: [pack], permissionPreset: 'ask', modelSelection: { model, thinkingLevel: 'medium' } };
-const clone = () => structuredClone(snapshot);
+const clone = () => structuredClone(quickPreview ? { ...snapshot, projectPath: snapshot.preferences.workspace } : snapshot);
+const previewCommands: DesktopBridge['quickCommands'] = async (owner, update) => {
+  const key = 'dfsc-quick-preview-v1';
+  const stored: Omit<QuickList, 'items'> & { items: (QuickItem & { owner?: string })[] } =
+    JSON.parse(localStorage.getItem(key) || 'null') ?? initialQuickList();
+  const visible = (item: QuickItem & { owner?: string }) => !item.project || item.owner === owner;
+  if (update) {
+    if (stored.revision !== update.revision) throw new Error('Refresh preview');
+    const next = update.items.map(item => ({ ...item, owner: item.project ? owner : undefined }));
+    let i = 0;
+    stored.items = stored.items.flatMap(item => !visible(item) ? [item] : i < next.length ? [next[i++]] : []).concat(next.slice(i));
+    stored.hidden = update.hidden;
+    stored.revision++;
+    localStorage.setItem(key, JSON.stringify(stored));
+  }
+  return { ...stored, items: stored.items.filter(visible).map(({ owner: _, ...item }) => item) };
+};
 const listeners = new Set<(event: any) => void>();
 const emit = (event: Record<string, unknown>, id = snapshot.state?.sessionId) =>
   listeners.forEach(listener => listener({ ...event, runtimeId: id ? `preview-${id}` : undefined, sessionId: id }));
@@ -165,6 +184,13 @@ function finish(id: string, aborted = false) {
   emit({ type: 'agent_end' }, id);
 }
 const bridge: Partial<DesktopBridge> = {
+  ...(quickPreview ? { capabilityCatalog: async () => ({
+    plugins: [], available: [], marketplaces: [], mcp: [], warnings: [],
+    skills: [['frontend-design', '设计前端界面'], ['ui-polish', '检查界面细节'], ['review-code', '审查代码改动']]
+      .map(([name, description]) => ({ id: name, name, description, location: '', source: 'user' as const,
+        enabled: true, toggleable: false, deletable: false })),
+  }) } : {}),
+  quickCommands: quickPreview ? previewCommands : undefined,
   surface: view === 'mini' || new URLSearchParams(location.search).get('surface') === 'mini'
     ? 'mini' : view === 'plugin' ? 'plugin' : 'main',
   platform: 'win32', snapshot: async () => clone(), navigateSession: open, switchSession: open,

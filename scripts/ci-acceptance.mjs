@@ -48,6 +48,7 @@ const sharedAcceptanceGroups = {
     'verify-hooks-electron.mjs',
     'verify-notice-toast.mjs',
     'verify-composer-menu.mjs',
+    'verify-quick-commands.mjs',
     'verify-command-dispatch.mjs',
     'verify-mini-chat-preview.mjs',
     'verify-btw.mjs',
@@ -115,6 +116,8 @@ const sharedAcceptanceGroups = {
     'verify-send-queue.mjs',
     'verify-model-switch.mjs',
     'verify-cross-session.mjs',
+    'verify-project-memory.mjs',
+    'verify-resident-project-memory.mjs',
     'verify-session-attachments.mjs',
     'verify-composer-paste-electron.mjs',
     'verify-conversation-media.mjs',
@@ -176,12 +179,14 @@ const sharedAcceptanceGroups = {
   ],
 };
 
-// Windows runtime also owns the full protocol suite; sessions has room for
-// these two long, independent upgrade checks. Keep the macOS order unchanged.
-const windowsSessionMoves = new Set(['verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs']);
+// These isolated Electron checks don't require the interface job's Chromium install.
+// Keep the shared ordering intact for macOS.
+const windowsSessionMoves = new Set(['verify-first-run.mjs', 'verify-device-storage-electron.mjs',
+  'verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs']);
 export const acceptanceGroups = {
-  ...sharedAcceptanceGroups,
+  interface: sharedAcceptanceGroups.interface.filter(script => !windowsSessionMoves.has(script)),
   sessions: [...sharedAcceptanceGroups.sessions,
+    ...sharedAcceptanceGroups.interface.filter(script => windowsSessionMoves.has(script)),
     ...sharedAcceptanceGroups.runtime.filter(script => windowsSessionMoves.has(script))],
   runtime: sharedAcceptanceGroups.runtime.filter(script => !windowsSessionMoves.has(script)),
 };
@@ -189,6 +194,9 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Requires separately staged Linux WSL runtime and ssh2 fixture paths.
+  // SSH protocol/state tests run in the standard protocol inventory.
+  'verify-ssh-workspace.mjs',
   // Browser-only checks of the narrow recovery surface with a simulated preload.
   'verify-startup-recovery-surface.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.
@@ -199,8 +207,10 @@ export const localOnly = [
   // session ownership and verifies the old records are preserved but not run.
   'verify-cron-runtime.mjs',
   'verify-cron-management.mjs',
-  // Requires an unpacked Windows installer build, not the Windows source runner.
+  // The Windows sessions workflow invokes these directly for BOTH package routes,
+  // outside the generic source runner. scripts/ci-docs.mjs guards those calls.
   'verify-v018-process-electron.mjs',
+  'verify-resident-plugin-host-electron.mjs',
   // Require the separately replayed task overlays, not the standard v018 payload.
   // See docs/RUNTIME_TASK_SETTINGS.md for the Windows Job and native Mac inputs.
   'verify-macos-task-candidate.mjs',
@@ -213,7 +223,6 @@ export const localOnly = [
   'verify-resident-daily-opt-in.mjs',
   'verify-resident-desktop-update.mjs',
   'verify-resident-launcher.mjs',
-  'verify-resident-plugin-host-electron.mjs',
   'verify-resident-profile-guard.mjs',
   // Exact published payloads and BVR's separately pinned Node project are local inputs.
   'verify-resident-published-marketplace.mjs',
@@ -416,7 +425,8 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
   'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
-  'verify-resident-session-isolation.mjs': 'Requires the Windows x64 v018 resident-runtime package and process/Job checks.',
+  'verify-resident-session-isolation.mjs': 'Requires the ordinary Windows x64 package with Resident and selected-tool policy.',
+  'verify-resident-project-memory.mjs': 'Requires actual Windows Resident execution; verify-project-memory.mjs covers the independent CLI on both platforms.',
   'verify-worker-package.mjs': 'Requires the Windows x64 unpacked Desktop, DPAPI and bundled worker launcher.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',

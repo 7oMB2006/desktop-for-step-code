@@ -53,6 +53,8 @@ For upgrades, open **Settings → About**. Supported installations can download 
 
 ### Data and Troubleshooting
 
+Windows: [Delegate to DFSC Workers](docs/DFSC_WORKERS.md) via MCP, ACP or CLI. [Agent skill](skills/dfsc-worker/SKILL.md).
+
 Desktop uses `%APPDATA%\Desktop for Step Code` on Windows and `~/Library/Application Support/Desktop for Step Code/` on macOS, not your personal Step Code CLI profile. Windows user encryption or macOS Keychain-backed encryption protects the saved Step credentials; it does not protect against arbitrary software running as the same user. Signing out clears the saved Step credentials. Check the `logs/` subdirectory for crash reports before reinstalling. Concurrent sessions do not provide file locks or transaction isolation.
 
 Open **Settings → Plugins → Installed → StepPage** to prepare the official bundle explicitly with bundled Node. Setup does not run silently or copy a personal StepPage profile. See [StepPage setup and limits](docs/STEPPAGE.md).
@@ -65,12 +67,13 @@ Windows instructions follow. For a native Apple Silicon build and package verifi
 
 Requirements: Windows x64, Git, Node.js 24.16.0 and Corepack. Avoid Node.js 24.0 through 24.15 on Windows: their TCP-connect path can crash the process (nodejs/node#63620). Before building, fetch the pinned Step Code upstream revision in the repository root and apply the Windows/Desktop integration patch maintained here.
 
+Windows default: `v030` (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`).
+See the [patch entry for each pin](patches/README.md). Use a fresh checkout
+without a `Step-Code` directory or runtime overrides. Stop on any failure.
 Run these commands in PowerShell from the repository root:
 
 ```powershell
-git clone https://github.com/stepfun-ai/Step-Code.git Step-Code
-git -C Step-Code checkout --detach 5309624e5deff3d8fee031f0853fe7e07bc68801
-node scripts/apply-step-code-desktop-patch.mjs Step-Code patches\v018\step-code-desktop.patch
+node scripts/ci-step-code.mjs all
 
 Push-Location Step-Code
 corepack pnpm install --frozen-lockfile
@@ -80,17 +83,26 @@ Pop-Location
 Push-Location Desktop
 corepack pnpm install --frozen-lockfile
 node node_modules/electron/install.js
-corepack pnpm stage:runtime
+corepack pnpm stage:runtime --ci-default
 corepack pnpm typecheck
 corepack pnpm test
-corepack pnpm build
-node scripts/verify-electron.mjs
-corepack pnpm dev
+node scripts/build.mjs --ci-source
+node scripts/verify-background-desktop.mjs
 ```
+
+Run `corepack pnpm dev` for interactive development. On Windows x64 it binds the
+verified `v030` runtime to the local Vite server and uses a separate
+`DFSC Windows Development Data` profile. The `--ci-source` build is for
+[isolated checks](patches/v030/README.md) only. Packaging rebuilds without either source proof.
+This smoke check does not replace `node scripts/verify-electron.mjs`. For that
+visible suite, use isolated hosted CI for the source build. Local runs require
+explicit approval and `DESKTOP_VERIFY_EXE` pointing to the verified unpacked executable.
 
 Both v1.0.0 builds use the reviewed Step Code `v018` source baseline and `patches/v018/`. This pin does not identify an upstream GitHub Release or prove a match with an upstream binary. See [runtime integration](docs/UPSTREAM_V018.md).
 
-To produce a Windows x64 installer:
+To produce a Windows x64 installer, install the full 7-Zip at
+`%ProgramFiles%\7-Zip\7z.exe` for the [embedded payload check](docs/RELEASE.md).
+This is a build requirement only.
 
 ```powershell
 corepack pnpm package

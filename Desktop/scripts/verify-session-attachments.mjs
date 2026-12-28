@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { restartIdleSessionFixture, submitSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
 import { sha256File } from './verification-artifacts.mjs';
@@ -86,13 +88,16 @@ try {
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
   if (rollbackExecutable) assert.ok(executablePath && await realpath(executablePath) !== rollbackExecutable,
     'Reference roundtrip needs two distinct packages');
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }),
     cwd: executablePath ? process.env.DESKTOP_VERIFY_CWD : undefined, env, timeout: 60000 });
   const page = await app.firstWindow();
   await page.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60000 });
   const select = async id => {
     await page.locator(`[data-reorder-kind="session"][data-reorder-id="${id}"]`).locator('button').first().click();
-    return waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === id && !snapshot.draftId, id);
+    const target = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === id && !snapshot.draftId, id);
+    await waitForSessionFixtureTools(page, target.runtimeId);
+    await page.locator('.composer-wrap.session-navigation-pending').waitFor({ state: 'detached' });
+    return target;
   };
   const input = page.locator('.composer > .composer-input');
   const send = async (scenario, runtimeId) => {
@@ -177,7 +182,7 @@ try {
   assert.equal(imageCounts.get('compact'), 0, 'the model context no longer contains the original image');
   assert.equal(compact.messageId, 'saved-image');
   await checkBytes(compact.images[0], saved);
-  await app.close();
+  await closeDesktopFixtureAndWait(app);
   app = undefined;
   assert.deepEqual(await readdir(cache), []);
   if (rollbackExecutable) {
@@ -207,7 +212,7 @@ try {
     await writeFile(join(rollback, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [profile] }));
     for (const name of ['config.toml', 'models.json'])
       await writeFile(join(rollback, 'step-runtime', name), await readFile(join(root, name)));
-    app = await electron.launch({ executablePath: rollbackExecutable, cwd: dirname(rollbackExecutable),
+    app = await launchDesktopAcceptance(electron, { executablePath: rollbackExecutable, cwd: dirname(rollbackExecutable),
       args: ['--disable-background-networking'],
       env: { ...env, DESKTOP_TEST_USER_DATA: rollback, DFSC_RESIDENT_EXECUTOR: '0' }, timeout: 60000 });
     const oldPage = await app.firstWindow();
@@ -225,7 +230,7 @@ try {
     const inline = recovered.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
       .filter(block => block.type === 'image').map(block => block.data);
     assert.deepEqual(inline, original, 'v018 history must return exactly the images written by the packaged candidate');
-    await app.close();
+    await closeDesktopFixtureAndWait(app);
     app = undefined;
     await writeFile(resolve(receiptArg), JSON.stringify({
       candidateSha256: await sha256File(candidate), v018Sha256: await sha256File(rollbackExecutable),
@@ -234,6 +239,6 @@ try {
   }
   console.log('Session attachments passed: exact pasted bytes, stable selection, cache reuse, peer isolation, compaction, reconnect, and cleanup.');
 } finally {
-  try { await app?.close(); }
+  try { if (app) await closeDesktopFixtureAndWait(app); }
   finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }

@@ -290,14 +290,14 @@ try {
   await assertIdentity(before, 'Switching theme background ownership must retain the active draft');
 
   await configure();
-  await settings().getByRole('checkbox', { name: 'Enable background', exact: true }).click();
+  await settings().getByRole('switch', { name: 'Enable background', exact: true }).click();
   await saved();
   await waitState(value => !value.options.enabled,
     'Disabling custom background follows the theme and retains the local image');
   assert.deepEqual((await state()).image, jpegState.image);
   await page.waitForFunction(() => !document.querySelector('.custom-background-plane'));
   assert.equal(await page.evaluate(() => document.documentElement.dataset.customBackgroundSurfaces), undefined);
-  await settings().getByRole('checkbox', { name: 'Enable background', exact: true }).click();
+  await settings().getByRole('switch', { name: 'Enable background', exact: true }).click();
   await saved();
   await imageReady();
   const persisted = await state();

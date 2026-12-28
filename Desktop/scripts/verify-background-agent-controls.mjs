@@ -18,8 +18,12 @@ const children = new Map();
 const failures = [];
 const otherPrompt = 'CONTROL-OTHER-SESSION';
 const blockedPrompt = 'CONTROL-OTHER-BEFORE-TOOLS';
+const scenarios = new Set(['CONTROL-PARENT', 'CONTROL-CHILD-A', 'CONTROL-CHILD-B', otherPrompt, blockedPrompt]);
+const seen = [];
 const otherRequests = [];
 const releaseTools = join(profile, 'release-other-session-tools');
+// Cross the output tail boundary without triggering the runtime's repetition guard.
+const longSyntheticKey = Array.from({ length: 10002 }, (_, index) => index.toString(36).padStart(5, 'a')).join('');
 let modelRequests = 0;
 const text = message => typeof message?.content === 'string' ? message.content
   : message?.content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '';
@@ -29,7 +33,10 @@ const server = createServer(async (request, response) => {
     for await (const part of request) { raw += part; assert.ok(raw.length < 8 * 1024 * 1024); }
     const body = JSON.parse(raw);
     modelRequests++;
-    const task = text(body.messages.findLast(message => message.role === 'user'));
+    const task = body.messages.filter(message => message.role === 'user').map(text)
+      .findLast(value => scenarios.has(value));
+    assert.ok(task, 'Expected an explicit background controls fixture scenario');
+    seen.push(task);
     if (task === otherPrompt || task === blockedPrompt) otherRequests.push(task);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (delta, finish_reason = null) => response.write(`data: ${JSON.stringify({
@@ -39,7 +46,7 @@ const server = createServer(async (request, response) => {
     send({ role: 'assistant', content: '' });
     if (task === 'CONTROL-CHILD-A' || task === 'CONTROL-CHILD-B') {
       if (task === 'CONTROL-CHILD-B') {
-        send({ content: `BACKGROUND-CONTROL-BEGIN\napi_key = ${'x'.repeat(50010)}synthetic-background-control-tail\nBACKGROUND-CONTROL-END` });
+        send({ content: `BACKGROUND-CONTROL-BEGIN\napi_key = ${longSyntheticKey}synthetic-background-control-tail\nBACKGROUND-CONTROL-END` });
       }
       children.set(task, () => {
         if (!response.destroyed) {
@@ -92,12 +99,20 @@ try {
   await compositor.send('Page.startScreencast', { format: 'jpeg', maxWidth: 160, maxHeight: 120 });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1400, 900));
   const owner = await prepareSessionFixture(page);
-  await waitForSessionFixtureTools(page, owner.runtimeId);
+  const readyOwner = await waitForSessionFixtureTools(page, owner.runtimeId);
+  assert.equal(readyOwner.state.sessionId, owner.state.sessionId);
   await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'CONTROL-PARENT' }, runtimeId), owner.runtimeId);
   const until = Date.now() + 45000;
   while (children.size < 2) {
     assert.deepEqual(failures, []);
-    if (Date.now() > until) throw new Error(`Background children not started (${children.size})`);
+    if (Date.now() > until) {
+      const state = await page.evaluate(() => window.desktop.snapshot());
+      throw new Error(`Background children not started: ${JSON.stringify({
+        children: [...children.keys()], seen, modelRequests, status: state.status,
+        sameRuntime: state.runtimeId === owner.runtimeId, streaming: state.state?.isStreaming,
+        pendingRequests: state.requests?.length,
+      })}`);
+    }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
@@ -295,7 +310,13 @@ try {
   assert.equal(await details.getAttribute('data-lane-id'), second.id, 'Agents with the same role remain distinct');
   children.get('CONTROL-CHILD-B')();
   await page.waitForFunction(id => document.querySelector(`.background-agent-lane[data-lane-id="${id}"]`)
-    ?.getAttribute('data-lane-status') === 'completed', second.id);
+    ?.getAttribute('data-lane-status') === 'completed', second.id).catch(async error => {
+      const live = (await query()).lanes.find(lane => lane.id === second.id);
+      console.error('Background completion diagnostic:', JSON.stringify({
+        seen, status: live?.status, steps: live?.steps.map(step => ({ status: step.status, error: step.error })),
+      }));
+      throw error;
+    });
   await page.waitForFunction(() => document.querySelector('.background-agent-inspector')?.textContent.includes('BACKGROUND-CONTROL-END'));
   assert.equal((await details.innerText()).includes('synthetic-background-control-tail'), false,
     'completed detail remains safe after the authoritative final message');

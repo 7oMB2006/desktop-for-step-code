@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
-import { findGithubCli, githubBrowserToken, githubCliToken } from '../electron/github-cli-login';
+import { findGithubCli, githubBrowserToken, githubCliToken, refreshGitHubGrant } from '../electron/github-cli-login';
 
 const accessToken = 'gho_fixture_0123456789abcdef';
 
@@ -101,6 +101,27 @@ function browserFixture(results: object[]) {
     },
   };
 }
+
+test('device scopes are explicit and development never requests deletion or organization administration', async () => {
+  for (const [mode, scope] of [['read', 'read:user'], ['development', 'repo workflow'], ['custom', 'repo']] as const) {
+    const f = browserFixture([device, { access_token: accessToken, token_type: 'bearer' }]);
+    await githubBrowserToken({ clientId, mode, onDeviceCode() {} }, f);
+    assert.equal((f.requests[0].options.body as URLSearchParams).get('scope'), scope);
+  }
+});
+
+test('device grant rotates without a client secret or a scope change', async () => {
+  const reply = { access_token: accessToken, token_type: 'bearer', expires_in: 28800, refresh_token: 'fixture-refresh-token' };
+  const f = browserFixture([device, reply, { ...reply, refresh_token: 'fixture-refresh-token-2' }, { error: 'bad_refresh_token' }]);
+  const result = await githubBrowserToken({ clientId, onDeviceCode() {} }, f);
+  assert.ok(typeof result === 'object');
+  assert.ok(result.renewal.expiresAt > Date.now());
+  const next = await refreshGitHubGrant(result.renewal, f.request);
+  assert.equal(next.renewal.refreshToken, 'fixture-refresh-token-2');
+  assert.deepEqual(Object.fromEntries(f.requests[2].options.body as URLSearchParams),
+    { client_id: clientId, grant_type: 'refresh_token', refresh_token: reply.refresh_token });
+  await assert.rejects(refreshGitHubGrant(next.renewal, f.request), /^Error: github:UNAUTHORIZED$/);
+});
 
 test('device flow returns only the access token, displays only the user code and handles slowdown', async () => {
   const fixture = browserFixture([device, { error: 'authorization_pending' }, { error: 'slow_down', interval: 12 },

@@ -1,0 +1,2433 @@
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index 8a6a142b3c18a6076f0fbcc51d131cd1cfecd285..f47008a97caf2dba8bc3568f7773e320ea837ad4 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -58,6 +58,7 @@ Features connect through existing extension and session-event interfaces. Reuse
+ 
+ ## Boundaries and invariants
+ 
++- On Desktop, defer hosted MCP consumers to the dedicated worker's private launch protocol. Never pass launch contexts to sibling servers, pooled identities or diagnostics. Preserve Agent Team state checks before uninstall and keep Resident `/plugin` read-only.
+ - The Desktop candidate's Resident endpoint owns one session, never process stdin, signals or exit. Preserve its immutable binding, per-session MCP and approval routing, and require native Job retirement before releasing a writer claim.
+ - Desktop task actions require live session, endpoint generation and registration identity; never stop by a caller-supplied PID. Desktop durable Cron additionally requires trust, a matching session file and revision checks under the store lock. Leave unowned rows untouched.
+ - Desktop plan decisions belong to the exact proposed snapshot. Keep structured clarification tied to the originating tool call, BTW transient and tool-free, and automatic completion review single-use with fresh admission. Preserve native prompt undo separately from Desktop presentation metadata.
+diff --git a/packages/coding-agent/docs/mcp-catalog.md b/packages/coding-agent/docs/mcp-catalog.md
+index 606a37cb702898055f8b133bfddbdd240d854ccd..da952c62daedb7ae473fff16d94a6f7a50afc297 100644
+--- a/packages/coding-agent/docs/mcp-catalog.md
++++ b/packages/coding-agent/docs/mcp-catalog.md
+@@ -37,6 +37,11 @@ A host can call one tool of a global server outside any session with `callStepMc
+ 
+ ## Changes during a session
+ 
++Desktop async RPC is an exception for plugins: keep the session's admitted
++plugin set until an explicit idle reload or restart. Configuration servers
++still reconcile. A dedicated worker defers the `dfsc.host.json` consumer
++until Desktop authorizes its private lease; Resident declines these plugins.
++
+ A running session picks up MCP changes without a new session, in every host (TUI, print, RPC, and SDK embeddings). Before each prompt (`before_agent_start`) and after each turn that ran tools (`turn_end`), the session re-reads the plugin roots and `config.toml` and reconciles them with its leases:
+ 
+ - a newly declared server is leased from the pool (connecting it, or reusing a connection another session or the host already holds) and its catalog is published;
+diff --git a/packages/coding-agent/docs/rpc.md b/packages/coding-agent/docs/rpc.md
+index 5b09c28c52d35b5674e29191c386a95f406268c4..a06919b602eede5c6a01e0ff0377991574815433 100644
+--- a/packages/coding-agent/docs/rpc.md
++++ b/packages/coding-agent/docs/rpc.md
+@@ -39,6 +39,16 @@ also stop current resident children. `desktop_subagents` is scoped by
+ and `reply` additionally requires `prompt` and a unique `requestId`.
+ Do not retry an uncertain delivery with a new identity.
+ 
++Dedicated Desktop main workers with `DFSC_RUNTIME_HOST_V1=1` accept
++`desktop_plugin_host` after discovery. Async workers also require binding
++and model selection.
++`list` returns native records. `inspect`, `start` and `reject` use their
++session-scoped `requestId`. Only `start` takes a private `dfsc-launch-v1`
++context. Revalidate the installation in Desktop before issuing it. A launch
++is single-use; an unconfirmed rejection requires runtime replacement.
++`desktop_plugin_reload` takes `inspect` or `reload`, `sessionId`, `pluginId`
++and an absolute `root`. Hosted consumers require restart, never hot reload.
++
+ Desktop main endpoints attach an opaque `desktopWebTurn` to `agent_start`.
+ `desktop_interrupt_turn` requires that token as `turn` and the current `sessionId`.
+ The token expires at attempt end or rebinding. Mismatches, queued messages,
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index 39e53e7bf665ef3fbbf07db6434e8301cf393f72..25814d764a8f235fc1b7e626492306d38d3f5fc7 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -755,6 +755,9 @@ export {
+ } from "./features/step-schedule.ts";
+ export {
+ 	builtinStepAgents,
++	desktopSubagentModel,
++	desktopSubagentProfiles,
++	desktopSubagentSlug,
+ 	discoverStepAgents,
+ 	formatBuiltinAgentGuidance,
+ 	formatStepAgentCatalog,
+@@ -1047,6 +1050,7 @@ export {
+ 	type MarketplaceOperationResult,
+ 	type MarketplacePluginEntry,
+ 	type MarketplaceSource,
++	readStepPluginManifest,
+ 	refreshInstalledBuiltinPlugins,
+ 	removeMarketplaceSource,
+ 	uninstallPlugin,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index d00aa3148cf1100b23bcce7d1f425d17ace8a126..962cd7690297e75c26f469fbf206b944732cceff 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -57,6 +57,7 @@ import {
+ } from "../../features/step-cron.ts";
+ import { getStepPlanMode, pendingProposalOf } from "../../features/step-plan.ts";
+ import { getStepGoalStatus } from "../../features/step-schedule.ts";
++import { desktopPluginHostCommand } from "../../step/desktop-plugin-host.ts";
+ import {
+ 	type DesktopStartupIdentity,
+ 	getDesktopStartup,
+@@ -559,7 +560,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		)
+ 			return error(id, command.type, "Desktop requires inline images");
+ 		if (reloading && !["abort", "get_state", "get_desktop_summary", "desktop_plugin_reload"].includes(command.type))
+-			return error(id, command.type, "Resident plugin reload in progress");
++			return error(id, command.type, "Desktop plugin reload in progress");
+ 
+ 		if (
+ 			review.running &&
+@@ -737,10 +738,34 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 				revokePluginRoles(session.sessionManager, roleId);
+ 				return success(id, command.type, { revoked: true });
+ 			}
++			case "desktop_plugin_host": {
++				const startup = getDesktopStartup(session.sessionManager)?.snapshot();
++				if (
++					!desktopMain ||
++					options.immutableSessionBinding ||
++					process.env.DFSC_RUNTIME_HOST_V1 !== "1" ||
++					(startup &&
++						(!startup.targetBound ||
++							!startup.modelReady ||
++							startup.discovery !== "ready" ||
++							startup.sessionId !== session.sessionId ||
++							(command.action === "start" && !startup.cleanupConfirmed)))
++				)
++					return error(id, command.type, "Desktop plugin host unavailable");
++				return success(id, command.type, await desktopPluginHostCommand(session.sessionManager, command));
++			}
+ 			case "desktop_plugin_reload": {
+-				if (!options.immutableSessionBinding || command.sessionId !== session.sessionId)
+-					return error(id, command.type, "Invalid resident plugin session");
+-				if (reloading || session.isStreaming || session.isCompacting || session.pendingMessageCount)
++				if (
++					(!options.immutableSessionBinding && (!desktopMain || !getDesktopStartup(session.sessionManager))) ||
++					command.sessionId !== session.sessionId
++				)
++					return error(id, command.type, "Invalid Desktop plugin session");
++				if (
++					reloading ||
++					(options.immutableSessionBinding && session.isStreaming) ||
++					session.isCompacting ||
++					session.pendingMessageCount
++				)
+ 					return success(id, command.type, { status: "busy" });
+ 				reloading = true;
+ 				try {
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 6a8d1bb397b9f38b0fe5a38a2438a641fcfb35b9..bc5beb9f0b613909fe136817de668d10dc75c267 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -139,6 +139,14 @@ export type RpcCommand =
+ 	| { id?: string; type: "fork"; entryId: string }
+ 	| { id?: string; type: "clone" }
+ 	| ({ id?: string; type: "desktop_plugin_reload" } & import("../../step/mcp.ts").DesktopPluginReloadRequest)
++	| {
++			id?: string;
++			type: "desktop_plugin_host";
++			action: "list" | "inspect" | "start" | "reject";
++			requestId?: string;
++			context?: string;
++			cleanupConfirmed?: boolean;
++	  }
+ 	| { id?: string; type: "desktop_restore_retry"; sessionId: string; leafId: string; expectedLeaf: string | null }
+ 	| { id?: string; type: "get_fork_messages" }
+ 	| { id?: string; type: "get_entries"; since?: string }
+@@ -299,6 +307,13 @@ export type RpcResponse =
+ 			success: true;
+ 			data: { status: import("../../step/mcp.ts").DesktopPluginReloadStatus };
+ 	  }
++	| {
++			id?: string;
++			type: "response";
++			command: "desktop_plugin_host";
++			success: true;
++			data: Awaited<ReturnType<typeof import("../../step/desktop-plugin-host.ts").desktopPluginHostCommand>>;
++	  }
+ 	| {
+ 			id?: string;
+ 			type: "response";
+diff --git a/packages/coding-agent/src/step/desktop-plugin-host.ts b/packages/coding-agent/src/step/desktop-plugin-host.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80d52556a38d871f9df14973cdce4c20f533b2d
+--- /dev/null
++++ b/packages/coding-agent/src/step/desktop-plugin-host.ts
+@@ -0,0 +1,261 @@
++import { createHash, randomUUID } from "node:crypto";
++import { lstat, readFile } from "node:fs/promises";
++import path from "node:path";
++
++export interface DesktopHostCandidate {
++	pluginId?: string;
++	pluginRoot?: string;
++	name: string;
++	hostConflict?: boolean;
++	declaration: {
++		command?: string;
++		args?: string[];
++		cwd?: string;
++		env?: Record<string, string>;
++		url?: string;
++		enabled_tools?: string[];
++		disabled_tools?: string[];
++	};
++}
++interface RecordView {
++	requestId: string;
++	sessionId: string;
++	pluginId: string;
++	consumer: string;
++	root: string;
++	executionHash: string;
++	declarationHash: string;
++	conflict: boolean;
++	phase: "pending" | "starting" | "connected" | "failed";
++}
++interface LaunchRecord {
++	view: RecordView;
++	candidate: DesktopHostCandidate;
++	start(context: string, signal: AbortSignal): Promise<boolean>;
++	connected(): boolean;
++	policy: string;
++	attempt?: AbortController;
++}
++const sessions = new WeakMap<object, DesktopPluginHost>();
++const fail = (): never => {
++	throw new Error("Desktop plugin host launch is unavailable or stale");
++};
++async function sidecar(root: string) {
++	const file = path.join(root, "dfsc.host.json"),
++		info = await lstat(file);
++	if (!info.isFile() || info.isSymbolicLink() || info.size > 65536) return fail();
++	const bytes = await readFile(file);
++	if (bytes.length > 65536) return fail();
++	return { value: JSON.parse(bytes.toString("utf8")), hash: createHash("sha256").update(bytes).digest("hex") };
++}
++
++export async function hasDesktopSidecar(root: string): Promise<boolean> {
++	return lstat(path.join(root, "dfsc.host.json")).then(
++		() => true,
++		(error: NodeJS.ErrnoException) => error.code !== "ENOENT",
++	);
++}
++
++// Also guard non-session callers (warmup and direct server calls) before transport creation.
++export async function needsDesktopLaunch(candidate: DesktopHostCandidate): Promise<boolean> {
++	if (!candidate.pluginRoot || !candidate.pluginId) return false;
++	try {
++		const consumer = (await sidecar(candidate.pluginRoot)).value?.consumer?.server;
++		return typeof consumer !== "string" || candidate.name === `${candidate.pluginId}__${consumer}`;
++	} catch (error) {
++		return (error as NodeJS.ErrnoException).code !== "ENOENT";
++	}
++}
++
++export function desktopHostExecutionHash(candidate: DesktopHostCandidate): string {
++	const declaration = candidate.declaration;
++	return createHash("sha256")
++		.update(
++			JSON.stringify([
++				declaration.command,
++				declaration.args ?? [],
++				declaration.cwd,
++				Object.entries(declaration.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
++			]),
++		)
++		.digest("hex");
++}
++
++// Records originate in native discovery, not plugin tools, PID lookups or public IPC.
++export class DesktopPluginHost {
++	private records = new Map<string, LaunchRecord>();
++	private starting = new Set<Promise<{ started: boolean }>>();
++	private owner: object;
++	private sessionId: () => string;
++	private discover: () => Promise<DesktopHostCandidate[]>;
++	private signal: AbortSignal;
++	private changed?: (name: string, phase: RecordView["phase"], cleanupConfirmed?: boolean) => void;
++	constructor(
++		owner: object,
++		sessionId: () => string,
++		discover: () => Promise<DesktopHostCandidate[]>,
++		signal: AbortSignal,
++		changed?: (name: string, phase: RecordView["phase"], cleanupConfirmed?: boolean) => void,
++	) {
++		this.owner = owner;
++		this.sessionId = sessionId;
++		this.discover = discover;
++		this.signal = signal;
++		this.changed = changed;
++		sessions.set(owner, this);
++		signal.addEventListener(
++			"abort",
++			() => {
++				this.records.clear();
++				if (sessions.get(owner) === this) sessions.delete(owner);
++			},
++			{ once: true },
++		);
++	}
++	async defer(candidate: DesktopHostCandidate, start: LaunchRecord["start"], connected: () => boolean) {
++		if (!candidate.pluginId || !candidate.pluginRoot || this.signal.aborted) return false;
++		let declaration: Awaited<ReturnType<typeof sidecar>>;
++		try {
++			declaration = await sidecar(candidate.pluginRoot);
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
++			return true;
++		}
++		const consumer = declaration.value?.consumer?.server;
++		if (typeof consumer !== "string") return true;
++		if (candidate.name !== `${candidate.pluginId}__${consumer}`) return false;
++		if (this.records.size >= 64 || this.signal.aborted) return true;
++		const view: RecordView = {
++			requestId: randomUUID(),
++			sessionId: this.sessionId(),
++			pluginId: candidate.pluginId,
++			consumer,
++			root: path.resolve(candidate.pluginRoot),
++			executionHash: desktopHostExecutionHash(candidate),
++			declarationHash: declaration.hash,
++			conflict:
++				candidate.hostConflict === true || !candidate.declaration.command || Boolean(candidate.declaration.url),
++			phase: "pending",
++		};
++		this.records.set(view.requestId, {
++			view,
++			candidate,
++			start,
++			connected,
++			policy: JSON.stringify(candidate.declaration),
++		});
++		if (view.conflict) {
++			view.phase = "failed";
++			this.changed?.(candidate.name, "failed");
++		}
++		return true;
++	}
++	private current(requestId: unknown) {
++		const record = typeof requestId === "string" ? this.records.get(requestId) : undefined;
++		if (
++			!record ||
++			this.signal.aborted ||
++			sessions.get(this.owner) !== this ||
++			record.view.sessionId !== this.sessionId()
++		)
++			return fail();
++		return record;
++	}
++	async inspect(requestId: unknown) {
++		const record = this.current(requestId);
++		const fresh = (await this.discover().catch(fail)).filter((item) => item.name === record.candidate.name);
++		if (
++			fresh.length !== 1 ||
++			fresh[0].hostConflict ||
++			fresh[0].declaration.url ||
++			fresh[0].pluginId !== record.view.pluginId ||
++			fresh[0].pluginRoot !== record.candidate.pluginRoot ||
++			desktopHostExecutionHash(fresh[0]) !== record.view.executionHash ||
++			JSON.stringify(fresh[0].declaration) !== record.policy ||
++			(await sidecar(record.view.root).catch(fail)).hash !== record.view.declarationHash ||
++			record.view.conflict ||
++			record.view.phase === "failed" ||
++			(record.view.phase === "connected" && !record.connected())
++		)
++			return fail();
++		this.current(requestId);
++		return { ...record.view };
++	}
++	list() {
++		if (this.signal.aborted || sessions.get(this.owner) !== this) return [];
++		return [...this.records.values()].map((record) => ({ ...record.view }));
++	}
++	start(requestId: unknown, context: unknown) {
++		const operation = this.launch(requestId, context).finally(() => this.starting.delete(operation));
++		this.starting.add(operation);
++		return operation;
++	}
++	async settled() {
++		await Promise.allSettled([...this.starting]);
++	}
++	reject(requestId: unknown, confirmed?: boolean) {
++		const record = this.current(requestId);
++		if (!["pending", "starting", "connected", "failed"].includes(record.view.phase)) return fail();
++		const cleanupConfirmed = confirmed !== false && !["starting", "connected"].includes(record.view.phase);
++		record.view.phase = "failed";
++		record.attempt?.abort();
++		this.changed?.(record.candidate.name, "failed", cleanupConfirmed);
++		return { settled: true };
++	}
++	private async launch(requestId: unknown, context: unknown) {
++		const record = this.current(requestId);
++		await this.inspect(requestId);
++		if (record.view.phase !== "pending" || typeof context !== "string" || Buffer.byteLength(context) > 16384)
++			return fail();
++		let launch: { version?: string; mode?: string; pluginId?: string; consumer?: string; sessionId?: string };
++		try {
++			launch = JSON.parse(context);
++		} catch {
++			return fail();
++		}
++		if (
++			launch?.version !== "dfsc-launch-v1" ||
++			!["follow", "independent"].includes(launch.mode ?? "") ||
++			launch.pluginId !== record.view.pluginId ||
++			launch.consumer !== record.view.consumer ||
++			launch.sessionId !== record.view.sessionId
++		)
++			return fail();
++		record.view.phase = "starting";
++		const attempt = new AbortController();
++		record.attempt = attempt;
++		const signal = AbortSignal.any([this.signal, attempt.signal]);
++		this.changed?.(record.candidate.name, "starting");
++		try {
++			if (!(await record.start(context, signal))) return fail();
++			signal.throwIfAborted();
++			this.current(requestId);
++			if (record.view.phase !== "starting") return fail();
++			record.view.phase = "connected";
++			this.changed?.(record.candidate.name, "connected");
++			return { started: true };
++		} catch {
++			record.view.phase = "failed";
++			this.changed?.(record.candidate.name, "failed");
++			return fail();
++		}
++	}
++}
++
++export async function desktopPluginHostCommand(
++	owner: object,
++	input: {
++		action: string;
++		requestId?: string;
++		context?: string;
++		cleanupConfirmed?: boolean;
++	},
++) {
++	const host = sessions.get(owner);
++	if (!host) return fail();
++	if (input.action === "list") return { records: host.list() };
++	if (input.action === "inspect") return host.inspect(input.requestId);
++	if (input.action === "start") return host.start(input.requestId, input.context);
++	if (input.action === "reject") return host.reject(input.requestId, input.cleanupConfirmed);
++	return fail();
++}
+diff --git a/packages/coding-agent/src/step/desktop-startup.ts b/packages/coding-agent/src/step/desktop-startup.ts
+index d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4..f2427a0b353732bdeda84566c54298c7b7d36252 100644
+--- a/packages/coding-agent/src/step/desktop-startup.ts
++++ b/packages/coding-agent/src/step/desktop-startup.ts
+@@ -204,6 +204,28 @@ export class DesktopStartup {
+ 		this.state.tools = tools.map((tool) => ({ ...tool }));
+ 		this.publish(true);
+ 	}
++	refreshDisabledTools(names: readonly string[]) {
++		if (this.disposed || this.state.discovery !== "ready") return;
++		const active = this.state.tools.filter((tool) => tool.status !== "disabled" || tool.hosted);
++		if (
++			active.length + names.length > 512 ||
++			new Set([...active.map((tool) => tool.name), ...names]).size !== active.length + names.length
++		) {
++			this.discoveryFailed();
++			return;
++		}
++		const previous = new Map(this.state.tools.map((tool) => [tool.name, tool]));
++		const now = Date.now();
++		this.state.tools = [
++			...active,
++			...names.map(
++				(name): DesktopToolStartup =>
++					previous.get(name) ?? { name, status: "disabled", toolCount: 0, startedAt: now, settledAt: now },
++			),
++		];
++		// Disabled declarations never join the executable catalog.
++		this.publish();
++	}
+ 	discoveryFailed() {
+ 		clearTimeout(this.discoveryTimer);
+ 		this.state.discovery = "failed";
+diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
+index 95522f4df62fc980ad95ae717c7183a2bb2a95a3..bf08ce168e430f7404497551c6cda443a41aa40a 100644
+--- a/packages/coding-agent/src/step/mcp.ts
++++ b/packages/coding-agent/src/step/mcp.ts
+@@ -22,8 +22,9 @@ import { requireLegacyRuntime } from "../core/resident-admission.ts";
+ import { theme } from "../theme/theme.ts";
+ import { getResidentProcessOwner, planOwnedSpawn, type ResidentProcessOwner } from "../utils/resident-processes.ts";
+ import { readGlobalStepConfig, readStepConfig, resolveStepConfigPath } from "./config-toml.ts";
++import { DesktopPluginHost, hasDesktopSidecar, needsDesktopLaunch } from "./desktop-plugin-host.ts";
+ import { readDesktopPluginInstallationReceipt } from "./desktop-plugin-installation.ts";
+-import { DesktopStartup, desktopStartupEnabled } from "./desktop-startup.ts";
++import { DesktopStartup, type DesktopToolStartup, desktopStartupEnabled } from "./desktop-startup.ts";
+ import { createMcpToolCaller, listAllMcpTools } from "./mcp-client.ts";
+ import { resolveStepMcpEnvironment } from "./mcp-environment.ts";
+ import {
+@@ -114,6 +115,8 @@ const STEPPAGE_DEPLOY_TOOL_NAME = "page_deploy";
+ const STEPPAGE_MANAGEMENT_URL = "https://platform.stepfun.com/sites";
+ 
+ interface ConnectedServer {
++	retiring?: boolean;
++	activeCalls?: number;
+ 	pluginId?: string;
+ 	readonly name: string;
+ 	readonly client: Client;
+@@ -156,6 +159,7 @@ interface ServerDeclaration {
+ }
+ 
+ interface DiscoveredServer {
++	hostConflict?: boolean;
+ 	pluginDeclaration?: string;
+ 	owner?: ResidentProcessOwner;
+ 	pluginRoot?: string;
+@@ -165,6 +169,9 @@ interface DiscoveredServer {
+ 	provision?: StepPluginProvision;
+ }
+ 
++// A one-shot grant belongs to a private lease, never to discovery, pool keys or status.
++const launchContexts = new WeakMap<DiscoveredServer, string>();
++
+ export interface StepMcpStatus {
+ 	name: string;
+ 	status: "connecting" | "connected" | "failed" | "disabled";
+@@ -655,18 +662,22 @@ interface SessionServer {
+ 	ready: Promise<void>;
+ 	/** Settles, never rejects, once this lease's whole start has ended, including a background recovery. */
+ 	done: Promise<void>;
++	revoked?: Promise<void>;
+ }
+ 
+ /** MCP state owned by one session, from `session_start` until its `session_shutdown`. */
+ interface SessionMcpState {
+ 	owner?: ResidentProcessOwner;
+ 	desktop?: DesktopStartup;
++	host?: DesktopPluginHost;
++	readonly hosted: Map<string, { item: DiscoveredServer; status: DesktopToolStartup }>;
+ 	catalogListed?: boolean;
+ 	readonly controller: AbortController;
+ 	readonly servers: Map<string, SessionServer>;
+ 	/** Tools this session registered, per connection, so it removes exactly what it added. */
+ 	readonly published: Map<ConnectedServer, McpTool[]>;
+ 	readonly owners: Map<string, ConnectedServer>;
++	readonly admittedCalls: Map<string, string>;
+ 	/** The array status readers hold; rewritten in place so its identity stays stable. */
+ 	readonly statuses: StepMcpStatus[];
+ 	disabled: string[];
+@@ -723,7 +734,7 @@ export type DesktopPluginReloadStatus =
+ 	| "unavailable"
+ 	| "applied"
+ 	| "failed";
+-const residentReloaders = new WeakMap<
++const desktopReloaders = new WeakMap<
+ 	object,
+ 	(input: DesktopPluginReloadRequest) => Promise<DesktopPluginReloadStatus>
+ >();
+@@ -739,7 +750,7 @@ export async function desktopPluginReload(manager: object, sessionId: string, in
+ 		!path.isAbsolute(input.root)
+ 	)
+ 		throw new Error("Invalid Desktop plugin reload request");
+-	return (await residentReloaders.get(manager)?.(input)) ?? "unavailable";
++	return (await desktopReloaders.get(manager)?.(input)) ?? "unavailable";
+ }
+ 
+ /**
+@@ -756,21 +767,50 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 	return (pi: ExtensionAPI): void => {
+ 		let session: SessionMcpState | undefined;
+ 
+-		const publishStatuses = (state: SessionMcpState): void => {
++		// The tool wrapper is bound before the permission dialog, earlier than activeCalls.
++		pi.on("tool_execution_start", (event) => {
++			if (!session?.desktop) return;
++			const pluginId = session.owners.get(event.toolName)?.pluginId;
++			if (pluginId) session.admittedCalls.set(event.toolCallId, pluginId);
++		});
++		pi.on("tool_execution_end", (event) => {
++			session?.admittedCalls.delete(event.toolCallId);
++		});
++		pi.on("agent_end", () => {
++			session?.admittedCalls.clear();
++		});
++
++		const publishStatuses = (state: SessionMcpState, disabledOnly = false): void => {
+ 			state.statuses.splice(
+ 				0,
+ 				state.statuses.length,
+ 				...[...state.servers.values()].map((server) => server.status),
++				...[...state.hosted.values()]
++					.filter(({ item }) => !state.servers.has(item.name))
++					.map(
++						({ item }): StepMcpStatus => ({
++							name: item.name,
++							status: "disabled",
++							toolCount: 0,
++						}),
++					),
+ 				...state.disabled.map((name): StepMcpStatus => ({ name, status: "disabled", toolCount: 0 })),
+ 			);
+ 			if (state.desktop && state.catalogListed && !state.controller.signal.aborted) {
++				if (disabledOnly) {
++					state.desktop.refreshDisabledTools(state.disabled);
++					return;
++				}
+ 				const previous = new Map(state.desktop.snapshot().tools.map((tool) => [tool.name, tool]));
+ 				state.desktop.discovered(
+ 					state.statuses.map(({ name, status, toolCount }) => {
++						const hosted = state.hosted.get(name);
++						if (hosted && (!state.servers.has(name) || hosted.status.status === "failed")) return hosted.status;
+ 						const old = previous.get(name);
+ 						const startedAt = state.servers.get(name)?.startedAt ?? old?.startedAt ?? Date.now();
+ 						return {
+ 							name,
++							...(hosted ? { hosted: true } : {}),
+ 							status,
+ 							toolCount,
+ 							startedAt,
+@@ -794,12 +834,27 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			pi.registerTools([], { remove: tools.map((tool) => remoteToolName(connection, tool)) });
+ 		};
+ 
+-		const startServer = (state: SessionMcpState, ctx: ExtensionContext, item: DiscoveredServer): SessionServer => {
++		const startServer = (
++			state: SessionMcpState,
++			ctx: ExtensionContext,
++			item: DiscoveredServer,
++			launch?: { context: string; signal: AbortSignal },
++			hot = false,
++		): SessionServer => {
+ 			const controller = new AbortController();
+ 			const deadline = state.desktop
+-				? AbortSignal.timeout(timeoutMs(item.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC))
++				? AbortSignal.timeout(
++						Math.min(
++							hot ? 30000 : Infinity,
++							timeoutMs(item.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC),
++						),
++					)
+ 				: undefined;
+-			const signal = AbortSignal.any([state.controller.signal, controller.signal]);
++			const signal = AbortSignal.any([
++				state.controller.signal,
++				controller.signal,
++				...(launch ? [launch.signal] : []),
++			]);
+ 			const starting = deadline ? AbortSignal.any([signal, deadline]) : signal;
+ 			const isCurrent = () => state.servers.get(item.name) === entry && !signal.aborted;
+ 			const setStatus = (status: StepMcpStatus) => {
+@@ -810,7 +865,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			};
+ 			// A desktop session owns its descendants until the resident host can prove shared ownership.
+ 			const leasedItem =
+-				state.desktop || state.owner
++				state.desktop || state.owner || launch
+ 					? {
+ 							...item,
+ 							owner: state.owner,
+@@ -818,6 +873,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 							declaration: { ...item.declaration, shared: false },
+ 						}
+ 					: item;
++			if (launch) launchContexts.set(leasedItem, launch.context);
+ 			const lease = stepMcpPool.acquire(leasedItem, {
+ 				onToolsChanged: (tools) => {
+ 					const connection = entry.server;
+@@ -835,7 +891,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				onRefreshFailed: (error) => {
+ 					if (!isCurrent()) return;
+ 					const message = `MCP server '${item.name}' catalog refresh failed; keeping the previous tools: ${
+-						error instanceof Error ? error.message : String(error)
++						launch ? "Hosted MCP catalog unavailable" : error instanceof Error ? error.message : String(error)
+ 					}`;
+ 					// RPC has no transcript notice; settings and connector management read this status.
+ 					if (ctx.mode === "rpc") {
+@@ -867,6 +923,18 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				done: Promise.resolve(),
+ 			};
+ 			state.servers.set(item.name, entry);
++			if (launch)
++				launch.signal.addEventListener(
++					"abort",
++					() => {
++						if (entry.server) unpublish(state, entry.server);
++						setStatus({ name: item.name, status: "failed", toolCount: 0 });
++						entry.revoked = lease
++							.release({ immediate: true })
++							.catch(() => state.desktop?.update(item.name, { cleanupConfirmed: false }));
++					},
++					{ once: true },
++				);
+ 			publishStatuses(state);
+ 			const describe = (error: unknown) =>
+ 				describeMcpStartFailure({
+@@ -880,12 +948,12 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					name: item.name,
+ 					status: "failed",
+ 					toolCount: 0,
+-					error: message,
++					error: launch ? "Hosted MCP startup failed" : message,
+ 					...(isMcpAuthenticationError(error) ? { authRequired: true } : {}),
+ 				});
+-				// RPC hosts render the failure from the server status instead of a transcript
+-				// notice that would stay in the conversation permanently, so this is TUI-only.
+-				if (ctx.mode !== "rpc") ctx.ui.notify(message, "warning");
++				// Hosted children can echo the private grant. Only send a fixed diagnostic.
++				if (launch) ctx.ui.notify("Hosted MCP startup failed", "warning");
++				else if (ctx.mode !== "rpc") ctx.ui.notify(message, "warning");
+ 			};
+ 			let releaseGate: () => void = () => undefined;
+ 			entry.ready = new Promise<void>((resolve) => {
+@@ -915,6 +983,11 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					server.signal.throwIfAborted();
+ 					// Read after the yield: a refresh may have replaced the catalog meanwhile.
+ 					const tools = [...server.tools];
++					if (hot || launch) {
++						const names = new Set(pi.getAllTools().map((tool) => tool.name));
++						if (tools.some((tool) => names.has(remoteToolName(server, tool))))
++							throw new Error("MCP tool name is already registered");
++					}
+ 					pi.registerTools(tools.map((tool) => createRemoteTool(server, tool)));
+ 					publishMcpToolOwners(state.owners, server, tools);
+ 					state.published.set(server, tools);
+@@ -927,7 +1000,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					if (signal.aborted) return;
+ 					await lease.release({ immediate: true });
+ 					// Recovery ended without a connection: keep the failure already reported.
+-					if (!reported) reportFailure(error, describe(error));
++					if (!reported) reportFailure(error, launch ? "Hosted MCP startup failed" : describe(error));
+ 				} finally {
+ 					releaseGate();
+ 				}
+@@ -940,28 +1013,41 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 		 * is gone or changed, so nothing will lease this identity again. A
+ 		 * connection another session or the host still holds stays open.
+ 		 */
+-		const stopServer = async (state: SessionMcpState, entry: SessionServer): Promise<void> => {
++		const stopServer = async (state: SessionMcpState, entry: SessionServer, reload = false): Promise<void> => {
+ 			entry.controller.abort();
+ 			if (entry.server) unpublish(state, entry.server);
+ 			await entry.done;
+-			await entry.lease.release({ immediate: true });
++			try {
++				if (reload && !state.owner && entry.server) await closeDedicatedForReload(entry.server);
++			} finally {
++				await entry.lease.release({ immediate: true });
++			}
+ 			if (state.owner && entry.server) await closeStepMcpServer(entry.server);
+ 		};
+ 
+ 		const reloadPlugin = async (
+ 			state: SessionMcpState,
+ 			ctx: ExtensionContext,
+-			{ action, pluginId, root }: DesktopPluginReloadRequest,
++			{ action, pluginId, root, sessionId }: DesktopPluginReloadRequest,
+ 		): Promise<DesktopPluginReloadStatus> => {
+ 			const owner = state.owner;
+-			const current = () => !state.controller.signal.aborted && session === state;
+-			if (!owner || !current() || !state.desktop?.snapshot().cleanupConfirmed) return "unavailable";
++			const current = () =>
++				!state.controller.signal.aborted &&
++				session === state &&
++				ctx.sessionManager.getSessionId() === sessionId &&
++				state.desktop?.snapshot().sessionId === sessionId;
++			if (!current() || !state.desktop?.snapshot().cleanupConfirmed || !state.catalogListed) return "unavailable";
++			if ([...state.hosted.values()].some(({ item }) => item.pluginId === pluginId)) return "unsupported";
+ 			const previous = [...state.servers.values()].filter((entry) => entry.item.pluginId === pluginId);
+ 			if (!previous.length) return "absent";
+-			const matches = (item: DiscoveredServer) => item.pluginRoot && path.relative(root, item.pluginRoot) === "";
+-			if (!previous.every((entry) => matches(entry.item)) || existsSync(path.join(root, "dfsc.host.json")))
+-				return "unsupported";
+-			if (previous.some((entry) => entry.status.status === "connecting")) return "busy";
++			const matches = (item: DiscoveredServer) =>
++				!item.hostConflict && item.pluginRoot && path.relative(root, item.pluginRoot) === "";
++			if (!previous.every((entry) => matches(entry.item)) || (await hasDesktopSidecar(root))) return "unsupported";
++			const busy = () =>
++				[...state.admittedCalls.values()].includes(pluginId) ||
++				previous.some((entry) => entry.status.status === "connecting" || entry.server?.activeCalls);
++			if (!current()) return "unavailable";
++			if (busy()) return "busy";
+ 			if (action === "inspect") return "ready";
+ 			let fresh: DiscoveredServer[];
+ 			try {
+@@ -973,19 +1059,30 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					!fresh.every((item) => matches(item) && previous.some((entry) => entry.item.name === item.name))
+ 				)
+ 					return "unsupported";
+-				for (const item of fresh) checkResidentServer(item, owner);
++				if (owner) for (const item of fresh) checkResidentServer(item, owner);
++				if (await hasDesktopSidecar(root)) return "unsupported";
+ 			} catch {
+ 				return "unsupported";
+ 			}
+-			if (!current()) return "unavailable";
+-			const stopped = await Promise.allSettled(previous.map((entry) => stopServer(state, entry)));
++			if (!current() || !state.desktop.snapshot().cleanupConfirmed) return "unavailable";
++			if (busy()) return "busy";
++			for (const { server } of previous) {
++				if (
++					server &&
++					state.published.get(server)?.some((tool) => state.owners.get(remoteToolName(server, tool)) !== server)
++				)
++					return "unsupported";
++			}
++			// A model snapshot may still hold a tool wrapper during retirement.
++			for (const { server } of previous) if (server) server.retiring = true;
++			const stopped = await Promise.allSettled(previous.map((entry) => stopServer(state, entry, true)));
+ 			if (!current()) return "unavailable";
+ 			if (stopped.some((result) => result.status === "rejected")) {
+ 				for (const entry of previous)
+ 					state.desktop.update(entry.item.name, { status: "failed", cleanupConfirmed: false });
+ 				return "failed";
+ 			}
+-			const started = fresh.map((item) => startServer(state, ctx, item));
++			const started = fresh.map((item) => startServer(state, ctx, item, undefined, true));
+ 			await settleServers(started);
+ 			if (!current()) return "unavailable";
+ 			return started.every((entry) => entry.status.status === "connected") ? "applied" : "failed";
+@@ -1004,15 +1101,17 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			const next = new Map(discovered.map((item) => [item.name, item]));
+ 			// Desktop owns plugin update admission. A sibling lane's reload must not change this
+ 			// lane's pinned plugin set on the next turn. Plain config servers still reconcile.
+-			if (state.owner) {
++			if (state.desktop || state.owner || state.host) {
+ 				for (const item of discovered) if (item.pluginId) next.delete(item.name);
+ 				for (const { item } of state.servers.values()) if (item.pluginId) next.set(item.name, item);
+-				for (const item of next.values()) checkResidentServer(item, state.owner);
++				for (const name of state.hosted.keys()) if (!state.servers.has(name)) next.delete(name);
++				if (state.owner) for (const item of next.values()) checkResidentServer(item, state.owner);
+ 			}
+ 			const disabled = disabledGlobalServerNames();
+ 			const stopping: SessionServer[] = [];
+ 			const restarting: DiscoveredServer[] = [];
+ 			for (const [name, entry] of state.servers) {
++				if ((state.desktop || state.host) && entry.item.pluginId) continue;
+ 				const item = next.get(name);
+ 				if (!item) {
+ 					stopping.push(entry);
+@@ -1028,7 +1127,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			if (stopping.length === 0 && added.length === 0 && !disabledChanged) return;
+ 			for (const entry of stopping) if (!next.has(entry.item.name)) state.servers.delete(entry.item.name);
+ 			state.disabled = disabled;
+-			publishStatuses(state);
++			publishStatuses(state, stopping.length === 0 && added.length === 0);
+ 			// Withdraw a changed server's tools before its replacement registers the same names.
+ 			await Promise.all(stopping.map((entry) => stopServer(state, entry)));
+ 			if (state.controller.signal.aborted) return;
+@@ -1065,8 +1164,10 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				owner: getResidentProcessOwner(),
+ 				controller: new AbortController(),
+ 				servers: new Map(),
++				hosted: new Map(),
+ 				published: new Map(),
+ 				owners: new Map(),
++				admittedCalls: new Map(),
+ 				statuses: [],
+ 				disabled: [],
+ 				listed: Promise.resolve(),
+@@ -1080,9 +1181,9 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				currentMcpToolOwners.set(ctx.sessionManager, state.owners);
+ 			}
+ 			const signal = state.controller.signal;
+-			if (state.owner) {
++			if (state.owner || desktopStartupEnabled(ctx.mode, ctx.sessionManager)) {
+ 				const manager = ctx.sessionManager;
+-				residentReloaders.set(manager, (input) => {
++				desktopReloaders.set(manager, (input) => {
+ 					const run = state.reconciling.then(() => reloadPlugin(state, ctx, input));
+ 					state.reconciling = run.then(
+ 						() => undefined,
+@@ -1090,7 +1191,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 					);
+ 					return run;
+ 				});
+-				signal.addEventListener("abort", () => residentReloaders.delete(manager), { once: true });
++				signal.addEventListener("abort", () => desktopReloaders.delete(manager), { once: true });
+ 			}
+ 			const discover = async () => {
+ 				// Finish mounting the interactive session before doing discovery or
+@@ -1111,7 +1212,61 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 				const discovered = await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted());
+ 				if (signal.aborted) return;
+ 				state.disabled = disabledGlobalServerNames();
+-				for (const item of discovered) startServer(state, ctx, item);
++				if (
++					ctx.mode === "rpc" &&
++					ctx.sessionManager &&
++					!state.owner &&
++					process.env.DFSC_RUNTIME_HOST_V1 === "1" &&
++					process.env.STEP_CLIENT === "desktop-for-step-code" &&
++					process.env.STEPCODE_SUBAGENT_CHILD !== "1"
++				) {
++					state.host = new DesktopPluginHost(
++						ctx.sessionManager,
++						() => ctx.sessionManager.getSessionId(),
++						() => discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted()),
++						signal,
++						(name, phase, cleanupConfirmed) => {
++							const hosted = state.hosted.get(name);
++							if (!hosted || signal.aborted) return;
++							hosted.status.status = phase === "starting" ? "connecting" : phase;
++							if (cleanupConfirmed === false) hosted.status.cleanupConfirmed = false;
++							if (phase === "failed") hosted.status.settledAt = Date.now();
++							publishStatuses(state);
++						},
++					);
++				}
++				for (const item of discovered) {
++					const deferred = await state.host?.defer(
++						item,
++						async (context, attempt) => {
++							attempt.throwIfAborted();
++							const entry = startServer(state, ctx, item, { context, signal: attempt });
++							await entry.done;
++							return entry.status.status === "connected";
++						},
++						() => state.servers.get(item.name)?.status.status === "connected",
++					);
++					if (signal.aborted) return;
++					if (deferred) {
++						const pending = state.host
++							?.list()
++							.some(
++								(record) =>
++									`${record.pluginId}__${record.consumer}` === item.name && record.phase === "pending",
++							);
++						state.hosted.set(item.name, {
++							item,
++							status: {
++								name: item.name,
++								hosted: true,
++								toolCount: 0,
++								status: pending ? "pending" : "failed",
++								startedAt: Date.now(),
++								...(pending ? {} : { settledAt: Date.now() }),
++							},
++						});
++					} else startServer(state, ctx, item);
++				}
+ 				state.catalogListed = true;
+ 				publishStatuses(state);
+ 			};
+@@ -1163,6 +1318,8 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 			await state.startup;
+ 			await yieldToEventLoop();
+ 			await state.reconciling;
++			await state.host?.settled();
++			await Promise.all([...state.servers.values()].map((server) => server.revoked));
+ 			await Promise.all([...state.servers.values()].map((server) => server.done));
+ 			const releasing = [...state.servers.values()];
+ 			const closing = [...state.published];
+@@ -1188,6 +1345,40 @@ export function createStepMcpExtension(): ExtensionFactory {
+ 
+ const serverCloseTasks = new WeakMap<Client, Promise<void>>();
+ 
++// Retire a private dedicated lease before pool release can close its transport.
++async function closeDedicatedForReload(server: ConnectedServer) {
++	const { transport, client } = server;
++	if (transport instanceof StreamableHTTPClientTransport) {
++		const timeout = new AbortController();
++		try {
++			await Promise.race([
++				transport.terminateSession(),
++				delay(2000, undefined, { signal: timeout.signal, ref: false }).then(() => {
++					throw new Error("MCP session termination timed out");
++				}),
++			]);
++		} catch (error) {
++			if (!(error instanceof StreamableHTTPError && error.code === 404)) throw error;
++		} finally {
++			timeout.abort();
++		}
++	}
++	const pid = transport instanceof StdioClientTransport ? transport.pid : null;
++	await client.close();
++	if (!pid) return;
++	const deadline = Date.now() + 2000;
++	do {
++		try {
++			process.kill(pid, 0);
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
++			throw error;
++		}
++		await delay(50);
++	} while (Date.now() < deadline);
++	throw new Error("MCP child still running");
++}
++
+ function closeStepMcpServer(server: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
+ 	const existing = serverCloseTasks.get(server.client);
+ 	if (existing) return existing;
+@@ -1351,7 +1542,7 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+ 	}
+ 	for (const root of roots) {
+ 		for (const pluginDir of await listStepPluginDirectories(root)) {
+-			if (getResidentProcessOwner() && existsSync(path.join(pluginDir, "dfsc.host.json")))
++			if (getResidentProcessOwner() && (await hasDesktopSidecar(pluginDir)))
+ 				requireLegacyRuntime("Desktop plugin hosting requires a dedicated CLI");
+ 			const parsed = await readStepPluginManifest(pluginDir);
+ 			if (!parsed.manifest) continue;
+@@ -1370,6 +1561,8 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+ 				if (!isRecord(value)) continue;
+ 				const name = `${parsed.manifest.id}${PLUGIN_SERVER_SEPARATOR}${serverName}`;
+ 				if (seen.has(name)) {
++					const previous = result.find((server) => server.name === name);
++					if (previous?.pluginRoot) previous.hostConflict = true;
+ 					const global = globalServers.get(name);
+ 					if (
+ 						name === STEPPAGE_SERVER_NAME &&
+@@ -1625,6 +1818,17 @@ export async function connectStepMcpServer(
+ 	abortSignal?.throwIfAborted();
+ 	const timeout = timeoutMs(input.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC);
+ 	const owner = input.owner ?? getResidentProcessOwner();
++	const launch = launchContexts.get(input);
++	launchContexts.delete(input);
++	const desktop = process.env.STEP_CLIENT === "desktop-for-step-code";
++	if (
++		desktop &&
++		process.env.DFSC_RUNTIME_HOST_V1 === "1" &&
++		!launch &&
++		input.pluginRoot &&
++		(await needsDesktopLaunch(input))
++	)
++		throw new Error("Desktop plugin host authorization required");
+ 	if (owner) {
+ 		if (owner !== getResidentProcessOwner()) throw new Error("Resident MCP owner changed");
+ 		checkResidentServer(input, owner);
+@@ -1636,6 +1840,9 @@ export async function connectStepMcpServer(
+ 	let startupStderr: StartupStderr | undefined;
+ 	if (input.declaration.command) {
+ 		const env = resolveStepMcpEnvironment(input.declaration.env);
++		if (desktop) {
++			for (const key of Object.keys(env)) if (key.toUpperCase() === "DFSC_LAUNCH_CONTEXT") delete env[key];
++		}
+ 		let command = input.declaration.command;
+ 		const args = input.declaration.args;
+ 		if (input.name === STEPPAGE_SERVER_NAME && isManagedStepPageCommand(input.declaration, input.provision)) {
+@@ -1656,6 +1863,8 @@ export async function connectStepMcpServer(
+ 				bundledNodeShim: process.env.STEPCODE_BUNDLED_NODE_SHIM,
+ 			});
+ 		}
++		abortSignal?.throwIfAborted();
++		if (launch) env.DFSC_LAUNCH_CONTEXT = launch;
+ 		const plan = planOwnedSpawn(command, args ?? [], { cwd, env }, owner);
+ 		const params = { command: plan.command, args: plan.args, cwd, env, stderr: "pipe" as const };
+ 		transport =
+@@ -2004,12 +2213,18 @@ function remoteToolDefinition(server: ConnectedServer, remote: McpTool) {
+ 			params: unknown,
+ 			signal: AbortSignal | undefined,
+ 		): Promise<AgentToolResult<unknown>> => {
+-			const result = await call(isRecord(params) ? params : {}, {
+-				timeout: server.callTimeoutMs,
+-				resetTimeoutOnProgress: true,
+-				signal: signal ? AbortSignal.any([signal, server.signal]) : server.signal,
+-			});
+-			return convertMcpCallResult(server.name, remote.name, result);
++			if (server.retiring) throw new Error("MCP plugin is reloading; retry after it is ready");
++			server.activeCalls = (server.activeCalls ?? 0) + 1;
++			try {
++				const result = await call(isRecord(params) ? params : {}, {
++					timeout: server.callTimeoutMs,
++					resetTimeoutOnProgress: true,
++					signal: signal ? AbortSignal.any([signal, server.signal]) : server.signal,
++				});
++				return convertMcpCallResult(server.name, remote.name, result);
++			} finally {
++				server.activeCalls--;
++			}
+ 		},
+ 	};
+ }
+diff --git a/packages/coding-agent/src/step/plugins.ts b/packages/coding-agent/src/step/plugins.ts
+index 638682f9658c686fdda858682a1705f72ef38544..251bcb8d6d82bd804c91e9f6705d71c73931dd78 100644
+--- a/packages/coding-agent/src/step/plugins.ts
++++ b/packages/coding-agent/src/step/plugins.ts
+@@ -23,11 +23,13 @@ import type {
+ 	ExtensionContext,
+ 	ExtensionFactory,
+ } from "../core/extensions/types.ts";
++import { isResidentAdmissionActive } from "../core/resident-admission.ts";
+ import type { SourceInfo } from "../core/source-info.ts";
+ import { execFileText } from "../utils/child-process.ts";
+ import { gitRunEnv } from "../utils/git-env.ts";
+ import { BUILTIN_CREATOR_FILES } from "./builtin-creator-skills.ts";
+-import { readGlobalStepConfig } from "./config-toml.ts";
++import { readGlobalStepConfig, type StepConfigDocument } from "./config-toml.ts";
++import { assertDesktopPluginRemovalSafe, type DesktopPluginInstallation } from "./desktop-plugin-installation.ts";
+ import { resolveStepConfigDir } from "./environment.ts";
+ import { resolveStepMcpEnvironment, STEP_LOGIN_SUPPLIED_ENV } from "./mcp-environment.ts";
+ import { isPathContained } from "./path-containment.ts";
+@@ -641,7 +643,11 @@ function shellQuote(value: string): string {
+ 	return `'${value.replaceAll("'", "'\\''")}'`;
+ }
+ 
+-export async function uninstallPlugin(pluginsDir: string, name: string): Promise<{ removedPath: string }> {
++export async function uninstallPlugin(
++	pluginsDir: string,
++	name: string,
++	options?: { desktopRemoval?: DesktopPluginInstallation },
++): Promise<{ removedPath: string }> {
+ 	if (!isSafeName(name.trim())) throw new Error(`'${name}' is not an installed plugin name.`);
+ 	const root = path.resolve(pluginsDir);
+ 	const target = path.resolve(root, name.trim());
+@@ -655,6 +661,14 @@ export async function uninstallPlugin(pluginsDir: string, name: string): Promise
+ 	)
+ 		throw new Error("StepPage is a built-in plugin and cannot be removed; disable it instead.");
+ 
++	const desktop = process.env.STEP_CLIENT === "desktop-for-step-code";
++	if (desktop) {
++		const storage = process.env.STEPCODE_STORAGE_ROOT_DIR;
++		if (!storage) throw new Error("Desktop plugin storage is unavailable.");
++		const { manifest } = await readStepPluginManifest(target);
++		await assertDesktopPluginRemovalSafe(storage, target, manifest?.id, options?.desktopRemoval);
++	}
++
+ 	// Some managed environments install a safe-delete shim that rejects one
+ 	// recursive removal above a file-count threshold. Rename the plugin out of
+ 	// the discovery root first, then remove files one at a time; a failed cleanup
+@@ -663,7 +677,9 @@ export async function uninstallPlugin(pluginsDir: string, name: string): Promise
+ 	await fs.rename(target, staged);
+ 	try {
+ 		await removePath(staged);
+-	} catch {
++	} catch (error) {
++		// Desktop must retain the revocation and removing receipt on incomplete cleanup.
++		if (desktop) throw error;
+ 		// The plugin is already gone from the discovery root. A hidden staging copy
+ 		// may remain if the environment refuses one of the individual deletions.
+ 	}
+@@ -828,6 +844,8 @@ export function filterEnabledStepPluginResources<T extends { name: string; fileP
+ 
+ export async function discoverStepPluginResourcePaths(input: {
+ 	userDir?: string;
++	/** A scoped read-only catalog must not initialize global config or schemas. */
++	config?: StepConfigDocument;
+ 	projectDir?: string;
+ 	/** Project plugins are read only when the project is trusted, as MCP discovery does. */
+ 	projectTrusted?: boolean;
+@@ -836,7 +854,7 @@ export async function discoverStepPluginResourcePaths(input: {
+ 	/** Metadata-only hosts may list contributions from disabled plugins. */
+ 	includeDisabled?: boolean;
+ }): Promise<{ skillPaths: string[]; promptPaths: string[]; warnings: string[] }> {
+-	const config = readGlobalStepConfig();
++	const config = input.config ?? readGlobalStepConfig();
+ 	const warnings: string[] = [];
+ 	const seenByKind = { skills: new Set<string>(), commands: new Set<string>() };
+ 	const collected = { skills: [] as string[], commands: [] as string[] };
+@@ -891,10 +909,10 @@ export async function discoverStepPluginResourcePaths(input: {
+ }
+ 
+ export async function listInstalledStepPlugins(
+-	input: { userDir?: string; projectDir?: string } = {},
++	input: { userDir?: string; projectDir?: string; config?: StepConfigDocument } = {},
+ ): Promise<{ plugins: InstalledStepPlugin[]; warnings: string[] }> {
+ 	const warnings: string[] = [];
+-	const config = readGlobalStepConfig();
++	const config = input.config ?? readGlobalStepConfig();
+ 	const byId = new Map<string, InstalledStepPlugin>();
+ 	const userDir = input.userDir ?? defaultStepPluginsDir();
+ 	const [userRoot, projectRoot] = await Promise.all([
+@@ -949,7 +967,16 @@ export async function ensureBuiltinMarketplace(
+ ): Promise<{ path: string; warnings: string[] }> {
+ 	const marketplacesDir = input.marketplacesDir ?? defaultStepMarketplacesDir();
+ 	const target = path.join(marketplacesDir, BUILTIN_MARKETPLACE_NAME);
+-	const fingerprint = fingerprintBuiltinFiles();
++	// Desktop reviews and installs the same byte-for-byte snapshot, including the
++	// marker written by refreshInstalledBuiltinPlugin during a native install.
++	const files = { ...BUILTIN_MARKETPLACE_FILES };
++	if (process.env.STEP_CLIENT === "desktop-for-step-code") {
++		for (const name of builtinPluginNames()) {
++			const entries = builtinPluginFiles(name);
++			files[`${name}/${BUILTIN_PLUGIN_MARKER_FILE}`] = builtinMarkerText(entries, fingerprintPluginFiles(entries));
++		}
++	}
++	const fingerprint = fingerprintPluginFiles(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
+ 	try {
+ 		const marker = (await fs.readFile(path.join(target, BUILTIN_FINGERPRINT_FILE), "utf8")).trim();
+ 		if (marker === fingerprint && (await findMarketplaceManifest(target))) return { path: target, warnings: [] };
+@@ -965,7 +992,7 @@ export async function ensureBuiltinMarketplace(
+ 	}
+ 	try {
+ 		await fs.rm(target, { recursive: true, force: true });
+-		for (const [relative, contents] of Object.entries(BUILTIN_MARKETPLACE_FILES)) {
++		for (const [relative, contents] of Object.entries(files)) {
+ 			const resolved = path.resolve(target, relative);
+ 			if (!isPathContained(target, resolved))
+ 				return { path: target, warnings: [`Built-in marketplace entry ${relative} escapes its directory.`] };
+@@ -1156,6 +1183,10 @@ interface BuiltinPluginMarker {
+ 	readonly files: readonly string[];
+ }
+ 
++function builtinMarkerText(files: ReadonlyArray<readonly [string, string]>, fingerprint: string): string {
++	return `${JSON.stringify({ fingerprint, files: files.map(([relative]) => relative) })}\n`;
++}
++
+ async function readBuiltinPluginMarker(pluginDir: string): Promise<BuiltinPluginMarker | undefined> {
+ 	try {
+ 		const parsed = JSON.parse(await fs.readFile(path.join(pluginDir, BUILTIN_PLUGIN_MARKER_FILE), "utf8")) as unknown;
+@@ -1247,7 +1278,9 @@ async function refreshInstalledBuiltinPlugin(
+ 	const stat = await fs.lstat(target).catch(() => undefined);
+ 	if (!stat?.isDirectory()) return { refreshed: false };
+ 	const fingerprint = fingerprintPluginFiles(files);
+-	const marker = await readBuiltinPluginMarker(target);
++	// Never trust a copied marketplace marker to skip refreshing a fresh install
++	// or to supply the list of stale files for deletion.
++	const marker = options.owned ? undefined : await readBuiltinPluginMarker(target);
+ 	if (marker?.fingerprint === fingerprint) return { refreshed: false };
+ 	if (!options.owned && !marker && !(await isUnmarkedBuiltinCopy(target, name))) return { refreshed: false };
+ 	try {
+@@ -1269,10 +1302,7 @@ async function refreshInstalledBuiltinPlugin(
+ 		}
+ 		// Directories those files were the only content of are not part of this build's tree.
+ 		await pruneEmptyDirectories(target);
+-		await replaceFile(
+-			path.join(target, BUILTIN_PLUGIN_MARKER_FILE),
+-			`${JSON.stringify({ fingerprint, files: files.map(([relative]) => relative) })}\n`,
+-		);
++		await replaceFile(path.join(target, BUILTIN_PLUGIN_MARKER_FILE), builtinMarkerText(files, fingerprint));
+ 		return { refreshed: true };
+ 	} catch (error) {
+ 		return { refreshed: false, warning: `Could not refresh the built-in plugin '${name}': ${describe(error)}` };
+@@ -1319,6 +1349,13 @@ export const BUILTIN_MARKETPLACE_FINGERPRINT = fingerprintBuiltinFiles();
+ /** List materialized marketplace checkouts. */
+ export async function listMarketplaceSources(
+ 	marketplacesDir = defaultStepMarketplacesDir(),
++): Promise<MarketplaceSource[]> {
++	return listMarketplaceSourceSnapshots(marketplacesDir, true);
++}
++
++async function listMarketplaceSourceSnapshots(
++	marketplacesDir: string,
++	readOrigins: boolean,
+ ): Promise<MarketplaceSource[]> {
+ 	const entries = await fs.readdir(marketplacesDir, { withFileTypes: true }).catch(() => []);
+ 	const result: MarketplaceSource[] = [];
+@@ -1330,7 +1367,10 @@ export async function listMarketplaceSources(
+ 			name: entry.name,
+ 			path: checkout,
+ 			kind: entry.name === BUILTIN_MARKETPLACE_NAME ? "builtin" : isGitCheckout ? "git" : "local",
+-			origin: entry.name === BUILTIN_MARKETPLACE_NAME || !isGitCheckout ? null : await readGitOrigin(checkout),
++			origin:
++				readOrigins && entry.name !== BUILTIN_MARKETPLACE_NAME && isGitCheckout
++					? await readGitOrigin(checkout)
++					: null,
+ 		});
+ 	}
+ 	return result.sort((left, right) => left.name.localeCompare(right.name));
+@@ -1921,19 +1961,64 @@ export interface PluginInstallEvent {
+ 	readonly sessionId?: string;
+ }
+ 
++async function runResidentPluginQuery(
++	ctx: ExtensionCommandContext,
++	options: InteractivePluginOptions,
++	args: string[],
++	say: PluginNotice,
++): Promise<void> {
++	const action = args[0]?.toLowerCase();
++	if (action === "list") {
++		const listed = await listInstalledStepPlugins({
++			userDir: options.pluginsDir,
++			projectDir: ctx.isProjectTrusted() ? projectPluginsDir(ctx) : undefined,
++		});
++		reportPluginWarnings(say, listed.warnings);
++		say(
++			listed.plugins
++				.map(({ name, version, source }) => `${name}${version ? ` v${version}` : ""} (${source})`)
++				.join("\n") || "No plugins installed.",
++		);
++		return;
++	}
++	if (action === "browse") {
++		const listed = await listMarketplacePlugins(options.marketplaceRoots);
++		reportPluginWarnings(say, listed.warnings);
++		say(
++			listed.entries.map(({ name, marketplace }) => `${name} (${marketplace})`).join("\n") ||
++				"No plugins available.",
++		);
++		return;
++	}
++	if (action === "marketplace" && (args[1] === undefined || args[1].toLowerCase() === "list")) {
++		const sources = await listMarketplaceSourceSnapshots(options.marketplacesDir, false);
++		say(sources.map(({ name, kind }) => `${name} (${kind})`).join("\n") || "No marketplaces configured.");
++		return;
++	}
++	if (action === undefined || action === "help") {
++		say("Usage: /plugin [list|browse|marketplace list]\nUse Desktop Plugin Center to manage plugins.");
++		return;
++	}
++	// The Desktop write lease coordinates mutations across every open session.
++	say("Use Desktop Plugin Center to change plugins or marketplaces in a shared runtime.", "warning");
++}
++
+ /** Register `/plugin` on the Step command surface. */
+ export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginCommandOptions = {}): void {
++	const resident = isResidentAdmissionActive();
+ 	pi.registerCommand("plugin", {
+-		description: "Browse and manage StepCode plugins",
++		description: resident ? "Inspect StepCode plugins and marketplaces" : "Browse and manage StepCode plugins",
+ 		getArgumentCompletions: (prefix) => {
+ 			const words = prefix.trim().split(/\s+/u).filter(Boolean);
+-			const actions = ["list", "browse", "install", "remove", "uninstall", "marketplace"];
++			const actions = resident
++				? ["list", "browse", "marketplace", "help"]
++				: ["list", "browse", "install", "remove", "uninstall", "marketplace"];
+ 			if (words.length <= 1)
+ 				return actions
+ 					.filter((value) => value.startsWith(words[0] ?? ""))
+ 					.map((value) => ({ value, label: value }));
+ 			if (words[0] === "marketplace" && words.length === 2) {
+-				return ["list", "add", "update", "remove"]
++				return (resident ? ["list"] : ["list", "add", "update", "remove"])
+ 					.filter((value) => value.startsWith(words[1] ?? ""))
+ 					.map((value) => ({ value, label: value }));
+ 			}
+@@ -1946,7 +2031,10 @@ export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginC
+ 			const marketplaceRoots =
+ 				options.marketplacesDir || options.storageRootDir
+ 					? [marketplacesDir]
+-					: defaultMarketplaceRoots(process.env, { includeProject: true });
++					: defaultMarketplaceRoots(process.env, {
++							...(resident ? { cwd: ctx.cwd } : {}),
++							includeProject: !resident || ctx.isProjectTrusted(),
++						});
+ 			const interactiveOptions: InteractivePluginOptions = {
+ 				...options,
+ 				pluginsDir,
+@@ -1961,6 +2049,10 @@ export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginC
+ 				trackStepTelemetry(options.telemetry, "slash_command_used", { command: "/plugin", recognized: true });
+ 			}
+ 			try {
++				if (resident) {
++					await runResidentPluginQuery(ctx, interactiveOptions, action, say);
++					return;
++				}
+ 				switch (command) {
+ 					case "menu":
+ 						await openInteractivePluginMenu(ctx, interactiveOptions, say);
+diff --git a/packages/coding-agent/test/desktop-plugin-host.test.ts b/packages/coding-agent/test/desktop-plugin-host.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..deff576e16e04fd6d30e0b44234644e16598678a
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-plugin-host.test.ts
+@@ -0,0 +1,258 @@
++import { mkdtemp, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { afterEach, expect, test } from "vitest";
++import {
++	type DesktopHostCandidate,
++	DesktopPluginHost,
++	desktopPluginHostCommand,
++} from "../src/step/desktop-plugin-host.ts";
++
++const roots: string[] = [];
++afterEach(async () => {
++	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
++});
++async function fixture(sidecar: unknown = { consumer: { server: "example" } }) {
++	const root = await mkdtemp(path.join(tmpdir(), "dfsc-native-host-"));
++	roots.push(root);
++	if (sidecar !== null) await writeFile(path.join(root, "dfsc.host.json"), JSON.stringify(sidecar));
++	const candidate: DesktopHostCandidate = {
++		pluginId: "host-example",
++		pluginRoot: root,
++		name: "host-example__example",
++		declaration: { command: "node", args: ["server.mjs"], cwd: root },
++	};
++	let discovered = [candidate],
++		sessionId = "session-fixture",
++		connected = false,
++		starts = 0;
++	const controller = new AbortController(),
++		owner = {};
++	const host = new DesktopPluginHost(
++		owner,
++		() => sessionId,
++		async () => discovered,
++		controller.signal,
++	);
++	const start = async () => {
++		starts++;
++		connected = true;
++		return true;
++	};
++	const defer = () => host.defer(candidate, start, () => connected);
++	const context = () =>
++		JSON.stringify({
++			version: "dfsc-launch-v1",
++			mode: "follow",
++			pluginId: candidate.pluginId,
++			consumer: "example",
++			sessionId,
++		});
++	return {
++		root,
++		owner,
++		host,
++		candidate,
++		controller,
++		defer,
++		context,
++		starts: () => starts,
++		discover: (items: DesktopHostCandidate[]) => {
++			discovered = items;
++		},
++		session: (value: string) => {
++			sessionId = value;
++		},
++		disconnect: () => {
++			connected = false;
++		},
++	};
++}
++test("only an opted-in plugin consumer is deferred; malformed declarations fail closed", async () => {
++	for (const [declaration, expected, count] of [
++		[null, false, 0],
++		[{}, true, 0],
++		[{ consumer: { server: "other" } }, false, 0],
++		[{ consumer: { server: "example" } }, true, 1],
++	] as const) {
++		const f = await fixture(declaration);
++		expect(await f.defer()).toBe(expected);
++		expect(f.host.list()).toHaveLength(count);
++		expect(f.starts()).toBe(0);
++	}
++});
++test("native records permit a single matching launch, including concurrent replay rejection", async () => {
++	const f = await fixture();
++	await f.defer();
++	const record = f.host.list()[0];
++	await expect(
++		f.host.start(
++			record.requestId,
++			JSON.stringify({
++				version: "dfsc-launch-v1",
++				mode: "follow",
++				pluginId: "wrong",
++				consumer: "example",
++				sessionId: record.sessionId,
++			}),
++		),
++	).rejects.toThrow();
++	const results = await Promise.allSettled([
++		f.host.start(record.requestId, f.context()),
++		f.host.start(record.requestId, f.context()),
++	]);
++	expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
++	expect(f.starts()).toBe(1);
++	expect((await f.host.inspect(record.requestId)).phase).toBe("connected");
++	await expect(f.host.start(record.requestId, f.context())).rejects.toThrow();
++	f.disconnect();
++	await expect(f.host.inspect(record.requestId)).rejects.toThrow();
++});
++test("changed command, plugin root, conflict, removal and global replacement invalidate discovery", async () => {
++	for (const change of [
++		(f: Awaited<ReturnType<typeof fixture>>) => [{ ...f.candidate, declaration: { command: "other" } }],
++		(f: Awaited<ReturnType<typeof fixture>>) => [{ ...f.candidate, pluginRoot: path.join(f.root, "other") }],
++		(f: Awaited<ReturnType<typeof fixture>>) => [{ ...f.candidate, hostConflict: true }],
++		() => [],
++		(f: Awaited<ReturnType<typeof fixture>>) => [{ ...f.candidate, pluginId: undefined, pluginRoot: undefined }],
++		(f: Awaited<ReturnType<typeof fixture>>) => [f.candidate, f.candidate],
++		(f: Awaited<ReturnType<typeof fixture>>) => [
++			{ ...f.candidate, declaration: { ...f.candidate.declaration, disabled_tools: ["restricted"] } },
++		],
++	]) {
++		const f = await fixture();
++		await f.defer();
++		const record = f.host.list()[0];
++		f.discover(change(f));
++		await expect(f.host.start(record.requestId, f.context())).rejects.toThrow();
++		expect(f.starts()).toBe(0);
++	}
++});
++test("changed or removed host declarations invalidate a pending request", async () => {
++	for (const remove of [false, true]) {
++		const f = await fixture();
++		await f.defer();
++		const record = f.host.list()[0],
++			file = path.join(f.root, "dfsc.host.json");
++		if (remove) await rm(file);
++		else await writeFile(file, JSON.stringify({ consumer: { server: "other" } }));
++		await expect(f.host.start(record.requestId, f.context())).rejects.toThrow();
++		expect(f.starts()).toBe(0);
++	}
++});
++test("shutdown settlement waits for an in-flight deferred connection to finish cleanup", async () => {
++	const f = await fixture();
++	let release!: () => void, reached!: () => void;
++	const gate = new Promise<void>((done) => {
++		release = done;
++	});
++	const ready = new Promise<void>((done) => {
++		reached = done;
++	});
++	await f.host.defer(
++		f.candidate,
++		async () => {
++			reached();
++			await gate;
++			return false;
++		},
++		() => false,
++	);
++	const starting = f.host.start(f.host.list()[0].requestId, f.context());
++	const rejected = expect(starting).rejects.toThrow();
++	await ready;
++	f.controller.abort();
++	let settled = false;
++	const stopping = f.host.settled().then(() => {
++		settled = true;
++	});
++	await Promise.resolve();
++	expect(settled).toBe(false);
++	release();
++	await stopping;
++	await rejected;
++});
++test("session changes, abort and replacement invalidate all old private records", async () => {
++	const f = await fixture();
++	await f.defer();
++	const record = f.host.list()[0];
++	f.session("different-session");
++	await expect(f.host.inspect(record.requestId)).rejects.toThrow();
++	f.controller.abort();
++	expect(f.host.list()).toEqual([]);
++	await expect(desktopPluginHostCommand(f.owner, { action: "list" })).rejects.toThrow();
++});
++test("failed startup consumes a record without echoing private launch context", async () => {
++	const f = await fixture();
++	await f.host.defer(
++		f.candidate,
++		async (context) => {
++			throw new Error(context);
++		},
++		() => false,
++	);
++	const record = f.host.list()[0];
++	await expect(f.host.start(record.requestId, f.context())).rejects.toThrow(
++		"Desktop plugin host launch is unavailable or stale",
++	);
++	await expect(f.host.start(record.requestId, f.context())).rejects.toThrow();
++	expect(f.host.list()[0].phase).toBe("failed");
++});
++test("reject aborts the attempt before a delayed catalog can be published", async () => {
++	const f = await fixture();
++	let release!: () => void;
++	let reached!: () => void;
++	const gate = new Promise<void>((resolve) => {
++		release = resolve;
++	});
++	const starting = new Promise<void>((resolve) => {
++		reached = resolve;
++	});
++	let attemptSignal: AbortSignal | undefined;
++	let publications = 0;
++	await f.host.defer(
++		f.candidate,
++		async (_context, signal) => {
++			attemptSignal = signal;
++			reached();
++			await gate;
++			signal.throwIfAborted();
++			publications++;
++			return true;
++		},
++		() => false,
++	);
++	const id = f.host.list()[0].requestId;
++	const operation = expect(f.host.start(id, f.context())).rejects.toThrow();
++	await starting;
++	expect(f.host.reject(id)).toEqual({ settled: true });
++	expect(attemptSignal?.aborted).toBe(true);
++	release();
++	await operation;
++	expect(publications).toBe(0);
++	expect(f.host.list()[0].phase).toBe("failed");
++});
++test("reject also cancels a connected attempt whose acknowledgment was lost", async () => {
++	const f = await fixture();
++	let available = false;
++	await f.host.defer(
++		f.candidate,
++		async (_context, signal) => {
++			available = true;
++			signal.addEventListener(
++				"abort",
++				() => {
++					available = false;
++				},
++				{ once: true },
++			);
++			return true;
++		},
++		() => available,
++	);
++	const id = f.host.list()[0].requestId;
++	await f.host.start(id, f.context());
++	f.host.reject(id);
++	expect(available).toBe(false);
++	expect(f.host.list()[0].phase).toBe("failed");
++});
+diff --git a/packages/coding-agent/test/desktop-plugin-installation.test.ts b/packages/coding-agent/test/desktop-plugin-installation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe5ad0d4c297bf93229856bbb171a785b263923e
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-plugin-installation.test.ts
+@@ -0,0 +1,682 @@
++import { execFileSync } from "node:child_process";
++import { type BinaryToTextEncoding, createHash, randomUUID } from "node:crypto";
++import type { BigIntStats, Dirent, Stats } from "node:fs";
++import {
++	appendFile,
++	cp,
++	link,
++	mkdir,
++	mkdtemp,
++	readFile,
++	realpath,
++	rename,
++	rm,
++	symlink,
++	unlink,
++	writeFile,
++} from "node:fs/promises";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { afterEach, expect, test, vi } from "vitest";
++import type { ExtensionAPI, ExtensionCommandContext, RegisteredCommand } from "../src/core/extensions/types.ts";
++import { verifyDesktopPluginInstallation } from "../src/step/desktop-plugin-installation.ts";
++import { registerStepPluginCommand, uninstallPlugin } from "../src/step/plugins.ts";
++
++const hooks = vi.hoisted(() => ({
++	approvedFingerprint: "b6121b0f8b6d029174fba51bf6e917fdb6961275fbcfb9c13c661c8c5973fd7b",
++	digestOverrides: new Map<string, string>(),
++	sizes: new Map<string, number>(),
++	danglingLinks: new Set<string>(),
++	missingRealpathOnce: new Set<string>(),
++	apfsDirectory: undefined as string | undefined,
++	beforeEntry: undefined as ((directory: string, name: string) => Promise<void>) | undefined,
++	beforeRealpath: undefined as ((file: string) => Promise<void>) | undefined,
++	afterRead: undefined as ((file: string, bytesRead: number) => Promise<void>) | undefined,
++	afterClose: undefined as ((file: string) => Promise<void>) | undefined,
++	closed: [] as string[],
++	repeatDirectory: undefined as { path: string; count: number; yielded: number } | undefined,
++}));
++
++vi.mock("node:crypto", async (importOriginal) => {
++	const actual = await importOriginal<typeof import("node:crypto")>();
++	return {
++		...actual,
++		createHash: (...args: Parameters<typeof actual.createHash>) => {
++			const hash = actual.createHash(...args);
++			const digest = hash.digest;
++			hash.digest = ((encoding?: BinaryToTextEncoding) => {
++				const result = Reflect.apply(digest, hash, encoding ? [encoding] : []) as string | Buffer;
++				return typeof result === "string" ? (hooks.digestOverrides.get(result) ?? result) : result;
++			}) as typeof hash.digest;
++			return hash;
++		},
++	};
++});
++
++vi.mock("node:fs/promises", async (importOriginal) => {
++	const actual = await importOriginal<typeof import("node:fs/promises")>();
++	const withDirectoryEntryCount = async (file: string, info: Stats | BigIntStats) => {
++		if (file === hooks.apfsDirectory && typeof info.nlink === "bigint")
++			info.nlink = BigInt((await actual.readdir(file)).length + 2);
++		return info;
++	};
++	return {
++		...actual,
++		lstat: async (...args: Parameters<typeof actual.lstat>) => {
++			const info = (await Reflect.apply(actual.lstat, actual, args)) as Stats | BigIntStats;
++			const file = String(args[0]);
++			const size = hooks.sizes.get(file);
++			if (size !== undefined && typeof info.size === "number") info.size = size;
++			if (hooks.danglingLinks.has(file)) {
++				info.isFile = () => false;
++				info.isSymbolicLink = () => true;
++			}
++			return withDirectoryEntryCount(file, info);
++		},
++		realpath: async (...args: Parameters<typeof actual.realpath>) => {
++			const file = String(args[0]);
++			await hooks.beforeRealpath?.(file);
++			if (hooks.danglingLinks.has(file) || hooks.missingRealpathOnce.delete(file))
++				throw Object.assign(new Error("Fixture path is missing"), { code: "ENOENT" });
++			return await Reflect.apply(actual.realpath, actual, args);
++		},
++		open: async (...args: Parameters<typeof actual.open>) => {
++			const handle = await actual.open(...args);
++			const file = String(args[0]);
++			return new Proxy(handle, {
++				get(target, property) {
++					if (property === "stat") {
++						return async (...statArgs: unknown[]) =>
++							withDirectoryEntryCount(
++								file,
++								(await Reflect.apply(target.stat, target, statArgs)) as Stats | BigIntStats,
++							);
++					}
++					if (property === "read") {
++						return async (...readArgs: unknown[]) => {
++							const result = (await Reflect.apply(target.read, target, readArgs)) as { bytesRead: number };
++							await hooks.afterRead?.(file, result.bytesRead);
++							return result;
++						};
++					}
++					if (property === "close") {
++						return async () => {
++							await target.close();
++							hooks.closed.push(file);
++							await hooks.afterClose?.(file);
++						};
++					}
++					const value: unknown = Reflect.get(target, property, target);
++					return typeof value === "function" ? value.bind(target) : value;
++				},
++			});
++		},
++		opendir: async (...args: Parameters<typeof actual.opendir>) => {
++			const directory = await actual.opendir(...args);
++			const target = String(args[0]);
++			const repeat = hooks.repeatDirectory;
++			if (repeat?.path === target) {
++				const entries: Dirent<string>[] = [];
++				for await (const entry of directory) entries.push(entry);
++				if (!entries[0]) throw new Error("The repeated test directory must contain a file");
++				return {
++					async *[Symbol.asyncIterator]() {
++						for (let index = 0; index < repeat.count; index++) {
++							repeat.yielded++;
++							yield entries[0];
++						}
++					},
++				} as unknown as Awaited<ReturnType<typeof actual.opendir>>;
++			}
++			return {
++				async *[Symbol.asyncIterator]() {
++					for await (const entry of directory) {
++						await hooks.beforeEntry?.(target, entry.name);
++						yield entry;
++					}
++				},
++			} as unknown as Awaited<ReturnType<typeof actual.opendir>>;
++		},
++	};
++});
++
++const roots: string[] = [];
++const tempRoot = await realpath(tmpdir());
++
++afterEach(async () => {
++	hooks.digestOverrides.clear();
++	hooks.sizes.clear();
++	hooks.danglingLinks.clear();
++	hooks.missingRealpathOnce.clear();
++	hooks.apfsDirectory = undefined;
++	hooks.beforeEntry = undefined;
++	hooks.beforeRealpath = undefined;
++	hooks.afterRead = undefined;
++	hooks.afterClose = undefined;
++	hooks.closed.length = 0;
++	hooks.repeatDirectory = undefined;
++	vi.unstubAllEnvs();
++	for (const root of roots.splice(0)) {
++		if (path.dirname(root) !== tempRoot || !path.basename(root).startsWith("agent-team-install-test-"))
++			throw new Error("Refusing to remove a non-fixture directory");
++		await rm(root, { recursive: true, force: true });
++	}
++});
++
++async function fixture(options: { id?: string; folder?: string; approved?: boolean; source?: string } = {}) {
++	const root = await mkdtemp(path.join(tempRoot, "agent-team-install-test-"));
++	roots.push(root);
++	const id = options.id ?? "agent-team";
++	const folder = options.folder ?? id;
++	const pkg = path.join(root, "plugins", folder);
++	const storage = path.join(root, "desktop-plugins");
++	const receiptPath = path.join(storage, "installations.json");
++	const state = path.join(pkg, "state");
++	await mkdir(storage, { recursive: true });
++	let fingerprint: string;
++	if (options.source) {
++		await cp(options.source, pkg, { recursive: true });
++		fingerprint = hooks.approvedFingerprint;
++	} else {
++		await mkdir(path.join(pkg, "agents"), { recursive: true });
++		const files = [
++			["agents/analyst.md", "---\nname: analyst\ndescription: fixture\n---\nFixture\n"],
++			["step.plugin.json", JSON.stringify({ id, name: "Fixture", version: "2.0.0", agents: ["agents"] })],
++		] as const;
++		const hash = createHash("sha256");
++		for (const [name, value] of files) {
++			await writeFile(path.join(pkg, name), value);
++			hash.update(JSON.stringify([name, Buffer.byteLength(value)])).update(value);
++		}
++		const digest = hash.digest("hex");
++		if (options.approved === false) fingerprint = digest;
++		else {
++			hooks.digestOverrides.set(digest, hooks.approvedFingerprint);
++			fingerprint = hooks.approvedFingerprint;
++		}
++	}
++	const receipt = {
++		id,
++		folder,
++		instance: randomUUID(),
++		source: randomUUID(),
++		state: "installed",
++		fingerprint,
++	};
++	const writeReceipt = async (overrides: Partial<typeof receipt> = {}) =>
++		writeFile(receiptPath, JSON.stringify({ version: 1, installations: [{ ...receipt, ...overrides }] }));
++	const bindingPath = path.join(storage, "bindings", `${folder}.json`);
++	const writeBinding = async (
++		overrides: Partial<{ version: number; instance: string; id: string; revoked: boolean }> = {},
++	) => {
++		await mkdir(path.dirname(bindingPath), { recursive: true });
++		await writeFile(
++			bindingPath,
++			JSON.stringify({ version: 1, instance: receipt.instance, id, revoked: true, ...overrides }),
++		);
++	};
++	const removal = () => ({ instance: receipt.instance, source: receipt.source, fingerprint: receipt.fingerprint });
++	await writeReceipt();
++	const verify = (signal?: AbortSignal) => verifyDesktopPluginInstallation(root, pkg, id, signal);
++	return { root, pkg, storage, receiptPath, bindingPath, state, receipt, writeReceipt, writeBinding, removal, verify };
++}
++
++test.each([false, true])(
++	"Desktop runtime removal preserves the recorded original Agent Team package (state present: %s)",
++	async (withState) => {
++		const f = await fixture({ folder: "team-alias" });
++		if (withState) {
++			await mkdir(f.state);
++			await writeFile(path.join(f.state, "teams.json"), '{"preserve":"team data"}');
++		}
++		const receiptBefore = await readFile(f.receiptPath);
++		vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++		vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++		await expect(uninstallPlugin(path.dirname(f.pkg), "team-alias")).rejects.toThrow(/state.*preserv/iu);
++		expect(await readFile(f.receiptPath)).toEqual(receiptBefore);
++		expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++		if (withState) expect(await readFile(path.join(f.state, "teams.json"), "utf8")).toBe('{"preserve":"team data"}');
++	},
++);
++
++test.each(["remove", "uninstall"])("Desktop /plugin %s cannot bypass the original state protection", async (action) => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), '{"preserve":"team data"}');
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++	const commands = new Map<string, RegisteredCommand>();
++	const registerCommand = (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) =>
++		commands.set(name, { ...command, name, sourceInfo: {} as RegisteredCommand["sourceInfo"] });
++	registerStepPluginCommand({ registerCommand } as unknown as ExtensionAPI, { storageRootDir: f.root });
++	const notify = vi.fn();
++	const ctx = {
++		cwd: f.root,
++		hasUI: true,
++		ui: { confirm: async () => true, notify },
++	} as unknown as ExtensionCommandContext;
++	await commands.get("plugin")!.handler(`${action} agent-team`, ctx);
++	expect(notify).toHaveBeenCalledWith(expect.stringMatching(/state.*preserv/iu), "error");
++	expect(await readFile(path.join(f.state, "teams.json"), "utf8")).toBe('{"preserve":"team data"}');
++});
++
++test.each([
++	["different plugin", { id: "other-plugin" }, "desktop-for-step-code", true],
++	["different revision", { approved: false }, "desktop-for-step-code", true],
++	["non-Desktop client", {}, "step-cli", true],
++	["other plugin outside the storage root", { id: "other-plugin" }, "desktop-for-step-code", false],
++] as const)("removal protection does not extend to %s", async (_case, options, client, ownStorage) => {
++	const f = await fixture(options);
++	vi.stubEnv("STEP_CLIENT", client);
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", ownStorage ? f.root : path.join(f.root, "other-storage"));
++	expect(await uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg))).toEqual({ removedPath: f.pkg });
++	await expect(readFile(path.join(f.pkg, "step.plugin.json"))).rejects.toMatchObject({ code: "ENOENT" });
++});
++
++test("Desktop refuses an Agent Team package outside its recorded storage root", async () => {
++	const f = await fixture();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", path.join(f.root, "other-storage"));
++	await expect(uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg))).rejects.toThrow(/state.*preserv/iu);
++	expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++});
++
++test("Desktop management removes a verified different revision after revoking its matching binding", async () => {
++	const f = await fixture({ approved: false });
++	await f.writeReceipt({ state: "removing" });
++	await f.writeBinding();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++	expect(await uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), { desktopRemoval: f.removal() })).toEqual({
++		removedPath: f.pkg,
++	});
++	await expect(readFile(path.join(f.pkg, "step.plugin.json"))).rejects.toMatchObject({ code: "ENOENT" });
++});
++
++test("a removing receipt and matching revocation cannot make an interactive removal a management call", async () => {
++	const f = await fixture({ approved: false });
++	await f.writeReceipt({ state: "removing" });
++	await f.writeBinding();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++	const commands = new Map<string, RegisteredCommand>();
++	const registerCommand = (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) =>
++		commands.set(name, { ...command, name, sourceInfo: {} as RegisteredCommand["sourceInfo"] });
++	registerStepPluginCommand({ registerCommand } as unknown as ExtensionAPI, { storageRootDir: f.root });
++	const notify = vi.fn();
++	const ctx = {
++		cwd: f.root,
++		hasUI: true,
++		ui: { confirm: async () => true, notify },
++	} as unknown as ExtensionCommandContext;
++	await commands.get("plugin")!.handler("remove agent-team", ctx);
++	expect(notify).toHaveBeenCalledWith(expect.any(String), "error");
++	expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++});
++
++test.each(["instance", "source", "fingerprint"] as const)(
++	"Desktop refuses a management removal with a mismatched %s",
++	async (field) => {
++		const f = await fixture({ approved: false });
++		await f.writeReceipt({ state: "removing" });
++		await f.writeBinding();
++		vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++		vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++		const removal = { ...f.removal(), [field]: field === "fingerprint" ? "a".repeat(64) : randomUUID() };
++		await expect(
++			uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), { desktopRemoval: removal }),
++		).rejects.toThrow();
++		expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++	},
++);
++
++test.each(["missing", "wrong-instance", "wrong-id", "not-revoked"] as const)(
++	"Desktop refuses a removing receipt with a %s binding",
++	async (binding) => {
++		const f = await fixture({ approved: false });
++		await f.writeReceipt({ state: "removing" });
++		if (binding !== "missing")
++			await f.writeBinding({
++				...(binding === "wrong-instance" ? { instance: randomUUID() } : {}),
++				...(binding === "wrong-id" ? { id: "other-plugin" } : {}),
++				...(binding === "not-revoked" ? { revoked: false } : {}),
++			});
++		vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++		vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++		await expect(
++			uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), { desktopRemoval: f.removal() }),
++		).rejects.toThrow();
++		expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++	},
++);
++
++test.each(["missing", "wrong-id", "wrong-fingerprint", "pending"] as const)(
++	"Desktop refuses a management removal with a %s receipt",
++	async (problem) => {
++		const f = await fixture({ approved: false });
++		if (problem === "missing") await unlink(f.receiptPath);
++		else
++			await f.writeReceipt({
++				state: problem === "pending" ? "pending" : "removing",
++				...(problem === "wrong-id" ? { id: "other-plugin" } : {}),
++				...(problem === "wrong-fingerprint" ? { fingerprint: "a".repeat(64) } : {}),
++			});
++		await f.writeBinding();
++		vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++		vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++		await expect(
++			uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), { desktopRemoval: f.removal() }),
++		).rejects.toThrow();
++		expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++	},
++);
++
++test("a forged receipt matching old package contents plus mutable state cannot delete that state", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), '{"preserve":"team data"}');
++	const hash = createHash("sha256");
++	for (const relative of ["agents/analyst.md", "state/teams.json", "step.plugin.json"]) {
++		const bytes = await readFile(path.join(f.pkg, relative));
++		hash.update(JSON.stringify([relative, bytes.length])).update(bytes);
++	}
++	const forgedFingerprint = hash.digest("hex");
++	expect(forgedFingerprint).not.toBe(hooks.approvedFingerprint);
++	await f.writeReceipt({ state: "removing", fingerprint: forgedFingerprint });
++	await f.writeBinding();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++	await expect(
++		uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), {
++			desktopRemoval: { ...f.removal(), fingerprint: forgedFingerprint },
++		}),
++	).rejects.toThrow(/state.*preserv/iu);
++	expect(await readFile(path.join(f.state, "teams.json"), "utf8")).toBe('{"preserve":"team data"}');
++});
++
++test("Desktop rechecks the revoked binding after fingerprinting the package", async () => {
++	const f = await fixture({ approved: false });
++	await f.writeReceipt({ state: "removing" });
++	await f.writeBinding();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", f.root);
++	hooks.afterRead = async (file, bytesRead) => {
++		if (file !== path.join(f.pkg, "step.plugin.json") || !bytesRead) return;
++		hooks.afterRead = undefined;
++		await f.writeBinding({ instance: randomUUID() });
++	};
++	await expect(
++		uninstallPlugin(path.dirname(f.pkg), path.basename(f.pkg), { desktopRemoval: f.removal() }),
++	).rejects.toThrow();
++	expect(await readFile(path.join(f.pkg, "step.plugin.json"), "utf8")).toContain("agent-team");
++});
++
++test("the exact approved package accepts its four mutable state names without changing their contents", async () => {
++	const f = await fixture();
++	expect(await f.verify()).toMatchObject({ fingerprint: hooks.approvedFingerprint });
++	await mkdir(f.state);
++	const files = [
++		["teams.json", '{"version":3}'],
++		["teams.json.lock", '{"pid":123}'],
++		["teams.json.123.tmp", '{"pending":true}'],
++		["teams.json.corrupt-1796450000000", "corrupt backup"],
++	] as const;
++	for (const [name, contents] of files) await writeFile(path.join(f.state, name), contents);
++	expect(await f.verify()).toMatchObject({ fingerprint: hooks.approvedFingerprint });
++	for (const [name, contents] of files) expect(await readFile(path.join(f.state, name), "utf8")).toBe(contents);
++	expect(hooks.closed).toContain(f.state);
++});
++
++test("another plugin cannot use the agent-team state exception even with the approved fingerprint", async () => {
++	const f = await fixture({ id: "other-plugin" });
++	await f.verify();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("another agent-team fingerprint cannot use the state exception", async () => {
++	const f = await fixture({ approved: false });
++	await f.verify();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test.each([
++	"other.json",
++	"teams.json.abc.tmp",
++	"teams.json..tmp",
++	"teams.json.123.tmp.extra",
++	"teams.json.corrupt-latest",
++	"teams.json.corrupt-",
++])("rejects an unapproved state name: %s", async (name) => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, name), "unexpected");
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("the exception does not hide modifications to package files", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	await appendFile(path.join(f.pkg, "agents", "analyst.md"), "changed");
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("a state file must not be a directory or a hard link", async () => {
++	const directory = await fixture();
++	await mkdir(path.join(directory.state, "teams.json"), { recursive: true });
++	await expect(directory.verify()).rejects.toThrow(/changed/u);
++
++	const linked = await fixture();
++	const outside = path.join(linked.root, "outside.json");
++	await mkdir(linked.state);
++	await writeFile(outside, "{}");
++	await link(outside, path.join(linked.state, "teams.json"));
++	await expect(linked.verify()).rejects.toThrow(/changed/u);
++});
++
++test("rejects a symbolic state file", async (context) => {
++	const f = await fixture();
++	const outside = path.join(f.root, "outside.json");
++	await mkdir(f.state);
++	await writeFile(outside, "{}");
++	try {
++		await symlink(outside, path.join(f.state, "teams.json"), "file");
++	} catch (error) {
++		if (["EPERM", "EACCES", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) return context.skip();
++		throw error;
++	}
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("rejects a linked state directory, including Windows junctions", async (context) => {
++	const f = await fixture();
++	const outside = path.join(f.root, "outside-state");
++	await mkdir(outside);
++	try {
++		await symlink(outside, f.state, process.platform === "win32" ? "junction" : "dir");
++	} catch (error) {
++		if (["EPERM", "EACCES", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) return context.skip();
++		throw error;
++	}
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test.skipIf(process.platform === "win32")("rejects a FIFO state file", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	execFileSync("mkfifo", [path.join(f.state, "teams.json")]);
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("bounds both individual state files and their combined size", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	const primary = path.join(f.state, "teams.json");
++	const backup = path.join(f.state, "teams.json.corrupt-123");
++	await writeFile(primary, "{}");
++	await writeFile(backup, "{}");
++	hooks.sizes.set(primary, 128 * 1024 * 1024 + 1);
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++	hooks.sizes.set(primary, 80 * 1024 * 1024);
++	hooks.sizes.set(backup, 60 * 1024 * 1024);
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("bounds state enumeration even when names are otherwise accepted", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	const repeat = { path: f.state, count: 1025, yielded: 0 };
++	hooks.repeatDirectory = repeat;
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++	expect(repeat.yielded).toBe(1025);
++});
++
++test("tolerates atomic state replacement and lock creation during enumeration", async () => {
++	const f = await fixture();
++	hooks.apfsDirectory = f.state;
++	await mkdir(f.state);
++	const stateFile = path.join(f.state, "teams.json");
++	await writeFile(stateFile, '{"old":true}');
++	hooks.beforeEntry = async (directory, name) => {
++		if (directory !== f.state || name !== "teams.json") return;
++		hooks.beforeEntry = undefined;
++		const temporary = path.join(f.state, "teams.json.123.tmp");
++		await writeFile(temporary, '{"new":true}');
++		await rename(temporary, stateFile);
++		await writeFile(path.join(f.state, "teams.json.lock"), "{}");
++	};
++	await f.verify();
++	expect(await readFile(stateFile, "utf8")).toBe('{"new":true}');
++});
++
++test("tolerates a recognized lock disappearing between enumeration and inspection", async () => {
++	const f = await fixture();
++	hooks.apfsDirectory = f.state;
++	await mkdir(f.state);
++	const lock = path.join(f.state, "teams.json.lock");
++	await writeFile(lock, "{}");
++	hooks.beforeEntry = async (directory, name) => {
++		if (directory !== f.state || name !== "teams.json.lock") return;
++		hooks.beforeEntry = undefined;
++		await unlink(lock);
++	};
++	await f.verify();
++});
++
++test("retries a state file that reappears immediately after a missing realpath", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	const stateFile = path.join(f.state, "teams.json");
++	await writeFile(stateFile, "{}");
++	hooks.beforeRealpath = async (file) => {
++		if (file !== stateFile) return;
++		hooks.beforeRealpath = undefined;
++		hooks.missingRealpathOnce.add(file);
++	};
++	await f.verify();
++});
++
++test("rejects a dangling state link substituted during the final scan", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	const stateFile = path.join(f.state, "teams.json");
++	await writeFile(stateFile, "{}");
++	let checks = 0;
++	hooks.beforeRealpath = async (file) => {
++		if (file !== stateFile || ++checks !== 3) return;
++		hooks.beforeRealpath = undefined;
++		hooks.danglingLinks.add(file);
++	};
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++	expect(checks).toBe(3);
++});
++
++test("detects a state directory replaced after enumeration", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	hooks.afterRead = async (file, bytesRead) => {
++		if (file !== path.join(f.pkg, "step.plugin.json") || !bytesRead) return;
++		hooks.afterRead = undefined;
++		await rename(f.state, path.join(f.root, "old-state"));
++		await mkdir(f.state);
++		await writeFile(path.join(f.state, "teams.json"), "{}");
++	};
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++	expect(hooks.closed).toContain(f.state);
++});
++
++test("rechecks state entries after the final receipt read", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	let receiptReads = 0;
++	hooks.afterClose = async (file) => {
++		if (file !== f.receiptPath || ++receiptReads !== 2) return;
++		hooks.afterClose = undefined;
++		await writeFile(path.join(f.state, "unexpected.txt"), "not a state file");
++	};
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++	expect(receiptReads).toBe(2);
++});
++
++test("accepts legitimate state replacement after the final receipt read", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	const stateFile = path.join(f.state, "teams.json");
++	await writeFile(stateFile, "{}");
++	let receiptReads = 0;
++	hooks.afterClose = async (file) => {
++		if (file !== f.receiptPath || ++receiptReads !== 2) return;
++		hooks.afterClose = undefined;
++		const temporary = path.join(f.state, "teams.json.456.tmp");
++		await writeFile(temporary, '{"updated":true}');
++		await rename(temporary, stateFile);
++	};
++	await f.verify();
++	expect(receiptReads).toBe(2);
++	expect(await readFile(stateFile, "utf8")).toBe('{"updated":true}');
++});
++
++test("still rejects receipt replacement while the package is being checked", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	hooks.afterRead = async (file, bytesRead) => {
++		if (file !== path.join(f.pkg, "step.plugin.json") || !bytesRead) return;
++		hooks.afterRead = undefined;
++		await f.writeReceipt({ instance: randomUUID() });
++	};
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
++
++test("cancellation during state enumeration closes the held directory", async () => {
++	const f = await fixture();
++	await mkdir(f.state);
++	await writeFile(path.join(f.state, "teams.json"), "{}");
++	const controller = new AbortController();
++	hooks.beforeEntry = async (directory) => {
++		if (directory === f.state) controller.abort();
++	};
++	await expect(f.verify(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
++	expect(hooks.closed).toContain(f.state);
++});
++
++const approvedSample = process.env.STEP_AGENT_TEAM_APPROVED_SAMPLE;
++test.skipIf(!approvedSample)("verifies a copy of the actual approved package and its mutable state", async () => {
++	if (!approvedSample) throw new Error("The approved sample path must be supplied explicitly");
++	const f = await fixture({ source: approvedSample });
++	await f.verify();
++	await mkdir(f.state);
++	const stateFile = path.join(f.state, "teams.json");
++	await writeFile(stateFile, '{"version":3}');
++	await f.verify();
++	expect(await readFile(stateFile, "utf8")).toBe('{"version":3}');
++	await appendFile(path.join(f.pkg, "agents", "reviewer.md"), "\ntampered\n");
++	await expect(f.verify()).rejects.toThrow(/changed/u);
++});
+diff --git a/packages/coding-agent/test/desktop-startup.test.ts b/packages/coding-agent/test/desktop-startup.test.ts
+index 1babd6431cde737e261ab9641d55fbf375342983..ab7a43eb03a4909d356b7667bb530bc2a736d8e0 100644
+--- a/packages/coding-agent/test/desktop-startup.test.ts
++++ b/packages/coding-agent/test/desktop-startup.test.ts
+@@ -221,6 +221,37 @@ test("actual AgentSession keeps its loop, steering and follow-up usable after op
+ 	expect(f.startup.snapshot().tools[0].status).toBe("failed");
+ 	f.startup.dispose();
+ });
++test("disabled declaration changes preserve an in-flight admission and receipt", () => {
++	const f = fixture();
++	f.startup.bind(f.identity());
++	f.startup.modelReady(f.identity());
++	const optional = { name: "optional", status: "failed" as const, toolCount: 0, startedAt: Date.now() };
++	f.startup.discovered([optional]);
++	const catalogRevision = f.startup.snapshot().catalogRevision;
++	const command = { type: "prompt", message: "queued task" };
++	const receipt = f.startup.authorize({
++		...f.identity(),
++		catalogRevision,
++		submissionId: randomUUID(),
++		digest: startupSubmissionDigest(command.type, command),
++		missing: ["optional"],
++	});
++	const admission = acquireExecutionAdmission(f.owner);
++	f.startup.refreshDisabledTools(["newly_disabled"]);
++	expect(f.startup.snapshot().tools).toEqual([
++		optional,
++		expect.objectContaining({ name: "newly_disabled", status: "disabled" }),
++	]);
++	expect(f.startup.snapshot().catalogRevision).toBe(catalogRevision);
++	expect(() => admission.verify()).not.toThrow();
++	withStartupSubmission({ ...command, startupApproval: receipt }, () => acquireExecutionAdmission(f.owner).verify());
++	f.startup.refreshDisabledTools([]);
++	expect(f.startup.snapshot().tools).toEqual([optional]);
++	expect(() => admission.verify()).not.toThrow();
++	f.startup.refreshDisabledTools(["optional"]);
++	expect(() => admission.verify()).toThrow("STARTUP_NOT_READY");
++	f.startup.dispose();
++});
+ test("catalog changes invalidate an in-flight admission and old epochs cannot authorize the replacement", () => {
+ 	const f = fixture();
+ 	f.startup.bind(f.identity());
+diff --git a/packages/coding-agent/test/step-plugins.test.ts b/packages/coding-agent/test/step-plugins.test.ts
+index 95edb9e71eab11e01790374399c1620ee5f07cc7..5c270b892086ece865e2d0ae6873a007aa65cd5b 100644
+--- a/packages/coding-agent/test/step-plugins.test.ts
++++ b/packages/coding-agent/test/step-plugins.test.ts
+@@ -1,11 +1,12 @@
+ import { execFile } from "node:child_process";
+-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
++import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+-import { join } from "node:path";
++import { basename, join } from "node:path";
+ import { pathToFileURL } from "node:url";
+ import { promisify } from "node:util";
+ import { afterEach, describe, expect, test, vi } from "vitest";
+ import type { ExtensionAPI, ExtensionCommandContext, RegisteredCommand } from "../src/core/extensions/types.ts";
++import { withResidentAdmission } from "../src/core/resident-admission.ts";
+ import { loadSkillsFromDir } from "../src/core/skills.ts";
+ import {
+ 	addMarketplaceSource,
+@@ -39,8 +40,8 @@ afterEach(async () => {
+ describe("Step plugin marketplace facade", () => {
+ 	test("uses the Step namespace for default storage", () => {
+ 		const env = { HOME: "/tmp/step-plugin-home" } as NodeJS.ProcessEnv;
+-		expect(defaultStepPluginsDir(env)).toBe("/tmp/step-plugin-home/.stepcode/plugins");
+-		expect(defaultStepMarketplacesDir(env)).toBe("/tmp/step-plugin-home/.stepcode/marketplaces");
++		expect(defaultStepPluginsDir(env)).toBe(join(env.HOME!, ".stepcode", "plugins"));
++		expect(defaultStepMarketplacesDir(env)).toBe(join(env.HOME!, ".stepcode", "marketplaces"));
+ 	});
+ 
+ 	test("aggregates remote marketplace entries into one diagnostic", async () => {
+@@ -99,6 +100,31 @@ describe("Step plugin marketplace facade", () => {
+ 		expect(listed.entries.every((entry) => entry.sourcePath.startsWith(result.path))).toBe(true);
+ 	});
+ 
++	test("Desktop preinstallation matches the reviewed built-in package including its refresh marker", async () => {
++		const root = await mkdtemp(join(tmpdir(), "step-plugins-desktop-"));
++		roots.push(root);
++		const marketplacesDir = join(root, "marketplaces");
++		const pluginsDir = join(root, "plugins");
++		vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++		vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", root);
++		try {
++			const result = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
++			expect(result.warnings).toEqual([]);
++			const installed = join(pluginsDir, "steppage");
++			const reviewed = join(marketplacesDir, "builtin", "steppage");
++			const paths = await readdir(reviewed, { recursive: true });
++			expect(paths).toContain(".stepcode-builtin.json");
++			expect(paths).toContain(join("skills", "steppage-site", "SKILL.md"));
++			expect((await readdir(installed, { recursive: true })).sort()).toEqual(paths.sort());
++			for (const file of paths) {
++				if ((await stat(join(reviewed, file))).isFile())
++					expect(await readFile(join(installed, file))).toEqual(await readFile(join(reviewed, file)));
++			}
++		} finally {
++			vi.unstubAllEnvs();
++		}
++	});
++
+ 	test("lists each plugin once when the same marketplace is reachable from two roots", async () => {
+ 		const root = await mkdtemp(join(tmpdir(), "step-plugins-twice-"));
+ 		roots.push(root);
+@@ -155,6 +181,48 @@ describe("Step plugin marketplace facade", () => {
+ 		expect(String(notify.mock.calls[0]?.[0])).toContain("It is available from: official");
+ 	});
+ 
++	test("keeps the shared plugin command read-only without materializing built-ins", async () => {
++		const root = await mkdtemp(join(tmpdir(), "step-plugins-resident-"));
++		roots.push(root);
++		const marketplacesDir = join(root, "marketplaces");
++		const pluginsDir = join(root, "plugins");
++		const official = join(marketplacesDir, "official");
++		await writeMarketplace(official, { name: "official", plugins: [{ name: "candidate", source: "candidate" }] });
++		await writePlugin(pluginsDir, "installed", "installed", "Installed fixture");
++		const commands = new Map<string, RegisteredCommand>();
++		const registerCommand = vi.fn((name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
++			commands.set(name, { ...command, name, sourceInfo: {} as RegisteredCommand["sourceInfo"] });
++		});
++		withResidentAdmission({}, () =>
++			registerStepPluginCommand({ registerCommand } as unknown as ExtensionAPI, { marketplacesDir, pluginsDir }),
++		);
++		const command = commands.get("plugin")!;
++		const notify = vi.fn();
++		const ctx = {
++			cwd: root,
++			isProjectTrusted: () => false,
++			ui: { notify },
++		} as unknown as ExtensionCommandContext;
++		expect(command.getArgumentCompletions?.("ins")).toEqual([]);
++		for (const [args, text] of [
++			["list", "Installed fixture"],
++			["browse", "candidate"],
++			["marketplace list", "official"],
++			["help", "Desktop Plugin Center"],
++		]) {
++			await command.handler(args!, ctx);
++			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining(text!), "info");
++		}
++		for (const args of ["install candidate", "uninstall installed", "marketplace remove official"]) {
++			await command.handler(args, ctx);
++			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Desktop Plugin Center"), "warning");
++		}
++		await expect(stat(join(pluginsDir, "candidate"))).rejects.toMatchObject({ code: "ENOENT" });
++		await expect(stat(join(marketplacesDir, BUILTIN_MARKETPLACE_NAME))).rejects.toMatchObject({ code: "ENOENT" });
++		expect((await stat(join(pluginsDir, "installed", "step.plugin.json"))).isFile()).toBe(true);
++		expect((await stat(join(official, ".step-plugin", "marketplace.json"))).isFile()).toBe(true);
++	});
++
+ 	test("streams clone progress so a long add is not silent", async () => {
+ 		const root = await mkdtemp(join(tmpdir(), "step-plugins-progress-"));
+ 		roots.push(root);
+@@ -760,7 +828,7 @@ async function writeMarketplace(
+ /** A plugin exposing one conventional `skills/` directory. */
+ async function writeMarketplacePlaceholder(pluginDir: string, skillName: string): Promise<void> {
+ 	await mkdir(join(pluginDir, "skills", skillName), { recursive: true });
+-	await writeFile(join(pluginDir, "step.plugin.json"), JSON.stringify({ id: pluginDir.split("/").pop() }));
++	await writeFile(join(pluginDir, "step.plugin.json"), JSON.stringify({ id: basename(pluginDir) }));
+ }
+ 
+ async function writePlugin(root: string, directory: string, id: string, name: string): Promise<void> {

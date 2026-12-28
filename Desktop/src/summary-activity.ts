@@ -6,7 +6,7 @@ import { isUserMessage } from './user-message';
 import { cronMessage } from './cron-message';
 
 export type SummaryAgent = {
-  key: string; agent: string; task: string;
+  key: string; agent: string; agentType?: string; task: string;
   status: SubagentDisplayStatus | 'cached';
   carried?: boolean;
   target: { type: 'subagent'; task: SubagentDisplayTask } | { type: 'workflow'; id: string };
@@ -46,7 +46,8 @@ export function summaryAgents(messages: Message[], busy: boolean, activity?: Bac
         const callId = item.call?.id ?? item.result?.toolCallId;
         const carried = (callId ? callOrigins.get(callId) ?? item.index : item.index) < lastTurn;
         if (carried && !(registered && (status === 'running' || status === 'queued'))) return;
-        records.push({ key: `subagent:${item.key}:${index}`, agent: task.displayName || redactSensitiveText(task.agent),
+        const agentType = redactSensitiveText(task.agent);
+        records.push({ key: `subagent:${item.key}:${index}`, agent: task.displayName || agentType, agentType,
           task: redactSensitiveText(task.task), status, carried, target: { type: 'subagent', task } });
       });
     }
@@ -54,7 +55,7 @@ export function summaryAgents(messages: Message[], busy: boolean, activity?: Bac
   for (const flow of workflowsFromMessages(messages, busy)) {
     if ((callOrigins.get(flow.toolCallId) ?? -1) < lastTurn) continue;
     for (const agent of flow.agents) records.push({
-      key: `workflow:${flow.toolCallId}:${agent.id}`, agent: agent.label, task: agent.task, status: agent.status,
+      key: `workflow:${flow.toolCallId}:${agent.id}`, agent: agent.label, agentType: agent.agentType, task: agent.task, status: agent.status,
       target: { type: 'workflow', id: flow.runId ?? flow.toolCallId },
     });
   }

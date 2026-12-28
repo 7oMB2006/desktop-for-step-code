@@ -22,6 +22,40 @@ async function fixture(run: AcpHost['run']) {
   return { rpc, prompt, events, sessionId };
 }
 
+test('ACP exposes authorized routes, allows correction before admission and reports checkpoints', async () => {
+  const routes = [{ id: 'custom', efforts: ['high'] }];
+  const checkpoint = { state: 'needs_decision', reason: 'time' };
+  const acp = new WorkerAcp({ routes: async () => routes, checkDirectory: async () => 'explorer',
+    async run(op) {
+      if (op.route !== 'custom') throw new Error('not-submitted:worker:scope');
+      assert.equal(op.effort, 'high');
+      return { taskId: 'task', attemptId: 'attempt', stopReason: 'end_turn', checkpoint };
+    } }, () => {});
+  const rpc = (id: number, method: string, params: object) => acp.receive({ jsonrpc: '2.0', id, method, params });
+  const init = await rpc(1, 'initialize', { protocolVersion: 1, _meta: { 'dfsc.dev/routes': 1 } }) as any;
+  assert.deepEqual(init.result._meta['dfsc.dev/routes'], routes);
+  const opened = await rpc(2, 'session/new', { cwd: '/repo', mcpServers: [] }) as any;
+  const params = { sessionId: opened.result.sessionId, prompt: [{ type: 'text', text: 'inspect' }] };
+  const refused = await rpc(3, 'session/prompt', params) as any;
+  assert.equal(refused.error.message, 'worker:scope; no task submitted');
+  const result = await rpc(4, 'session/prompt', { ...params,
+    _meta: { 'dfsc.dev/route': 'custom', 'dfsc.dev/effort': 'high' } }) as any;
+  assert.deepEqual(result.result._meta['dfsc.dev/checkpoint'], checkpoint);
+});
+
+test('ACP forwards the first public title separately from prompt text', async () => {
+  let received: unknown;
+  const { rpc, sessionId } = await fixture(async op => {
+    received = op;
+    return { taskId: 'task', attemptId: 'attempt', stopReason: 'end_turn' };
+  });
+  await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'private' }],
+    _meta: { 'dfsc.dev/title': 'Review CI' } }, 4);
+  assert.ok(received && typeof received === 'object' && 'title' in received && 'message' in received);
+  assert.equal(received.title, 'Review CI');
+  assert.equal(received.message, 'private');
+});
+
 test('project creation requires negotiation and a name only, before opening a session', async () => {
   for (const enabled of [false, true]) {
     const calls: string[] = [];

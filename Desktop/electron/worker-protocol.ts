@@ -8,7 +8,8 @@ export function validProjectName(value: unknown): value is string {
 // Private host protocol, not an extension of the v1 connector method list.
 export const workerProtocol = 'dfsc-workers-v1';
 export const workerLimits = Object.freeze({
-  modelRequestsPerTurn: 32, toolCallsPerTurn: 64, checksPerTurn: 8, executionTimeoutMs: 180000,
+  modelRequestsPerTurn: 64, toolCallsPerTurn: 128, checksPerTurn: 8,
+  reportAfterMs: 60 * 60_000, executionTimeoutMs: 71 * 60_000,
   concurrentPerProfile: 4, hourlyRequestsPerProfile: 256, ledgerBytesPerProfile: 32 * 1024 * 1024,
 });
 export function workerTools(worker: string) {
@@ -31,7 +32,7 @@ export type WorkerWorkspace =
 
 export type WorkerOperation =
   | { method: 'create_project'; name: string }
-  | { method: 'review_edit'; taskId: string; attemptId: string; version: string; digest: string; decision: 'allow' | 'deny' | 'escalate' }
+  | { method: 'review_edit'; taskId: string; attemptId: string; version: string; digest: string; fileCount?: number; decision: 'allow' | 'deny' | 'escalate' }
   | { method: 'retention_challenge'; taskId: string; attemptId: string }
   | { method: 'retention_response'; taskId: string; attemptId: string; nonce: string; approve: boolean; signature: string }
   | { method: 'handoff'; taskId: string; attemptId: string; cwd?: string }
@@ -39,16 +40,24 @@ export type WorkerOperation =
   | { method: 'request_access'; key: string; cwd: string; reason: string }
   | { method: 'discover'; afterInstance?: string }
   | { method: 'propose'; key: string; name: string; instructions: string }
-  | { method: 'dispatch'; key: string; worker: string; profileRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
-  | { method: 'send'; key: string; taskId: string; previousAttempt: string; message: string; lease?: 'wait'; intent?: 'rework'; acknowledge?: string }
+  | { method: 'dispatch'; route?: string; effort?: string; key: string; worker: string; title?: string; profileRevision?: string; authorizationRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
+  | { method: 'send'; route?: string; effort?: string; key: string; taskId: string; previousAttempt: string; authorizationRevision?: string; message: string; lease?: 'wait'; intent?: 'rework'; acknowledge?: string }
   | { method: 'status'; taskId: string }
   | { method: 'result'; taskId: string; attemptId?: string }
   | { method: 'wait'; taskId: string; attemptId: string; cursor: number }
   | { method: 'dispose'; taskId: string; attemptId: string; action: WorkerDisposition }
-  | { method: 'accept'; taskId: string; attemptId: string; disposition?: 'archive' | 'retain' | 'recycle' }
+  | { method: 'accept'; taskId: string; attemptId: string; acceptPartial?: true; disposition?: 'archive' | 'retain' | 'recycle' }
   | { method: 'cancel'; taskId: string; attemptId: string };
 
 function invalid(): never { throw new Error('worker:invalid-input'); }
+function selection(p: Record<string, unknown>) {
+  return { ...(p.route !== undefined && { route: id(p.route) }), ...(p.effort !== undefined && { effort: id(p.effort) }) };
+}
+function authorization(p: Record<string, unknown>) {
+  if (p.authorizationRevision === undefined) return {};
+  if (typeof p.authorizationRevision !== 'string' || !/^[0-9a-f-]{36}$/u.test(p.authorizationRevision)) return invalid();
+  return { authorizationRevision: p.authorizationRevision };
+}
 function lease(value: unknown) {
   if (value === undefined) return {};
   if (value !== 'wait') invalid();
@@ -62,6 +71,10 @@ function object(value: unknown, ...keys: string[]) {
 function id(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u.test(value)) invalid();
   return value;
+}
+export function validWorkerTitle(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 80 && !!value.trim()
+    && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value);
 }
 function message(value: unknown): string {
   if (typeof value !== 'string' || !value.trim() || value.length > 32000 || value.includes('\0')) invalid();
@@ -90,10 +103,13 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, name };
     }
     case 'review_edit': {
-      const p = object(params, 'taskId', 'attemptId', 'version', 'digest', 'decision');
+      const p = object(params, 'taskId', 'attemptId', 'version', 'digest', 'decision', 'fileCount');
+      const count = p.fileCount;
+      if (count !== undefined && (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 8)) invalid();
       if (typeof p.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(p.digest)
         || p.decision !== 'allow' && p.decision !== 'deny' && p.decision !== 'escalate') invalid();
-      return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), version: id(p.version), digest: p.digest, decision: p.decision };
+      return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), version: id(p.version), digest: p.digest, decision: p.decision,
+        ...(typeof count === 'number' && { fileCount: count }) };
     }
     case 'retention_challenge': {
       const p = object(params, 'taskId', 'attemptId');
@@ -139,19 +155,21 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, ...(p.afterInstance !== undefined && { afterInstance: id(p.afterInstance) }) };
     }
     case 'dispatch': {
-      const p = object(params, 'key', 'workspace', 'worker', 'message', 'lease', 'profileRevision');
+      const p = object(params, 'key', 'workspace', 'worker', 'message', 'lease', 'profileRevision', 'title', 'route', 'effort', 'authorizationRevision');
+      if (p.title !== undefined && !validWorkerTitle(p.title)) return invalid();
       if (p.profileRevision !== undefined && (typeof p.profileRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(p.profileRevision))) return invalid();
       return { method, ...lease(p.lease), key: id(p.key), worker: p.worker === undefined ? 'default' : id(p.worker),
+        ...(typeof p.title === 'string' && { title: p.title.trim() }),
         ...(typeof p.profileRevision === 'string' && { profileRevision: p.profileRevision }),
-        workspace: workspace(p.workspace), message: message(p.message) };
+        workspace: workspace(p.workspace), message: message(p.message), ...selection(p), ...authorization(p) };
     }
     case 'send': {
-      const p = object(params, 'key', 'taskId', 'previousAttempt', 'message', 'lease', 'intent', 'acknowledge');
+      const p = object(params, 'key', 'taskId', 'previousAttempt', 'message', 'lease', 'intent', 'acknowledge', 'route', 'effort', 'authorizationRevision');
       if (p.acknowledge !== undefined && (typeof p.acknowledge !== 'string' || !/^[a-f0-9]{64}$/u.test(p.acknowledge))) return invalid();
       if (p.intent !== undefined && p.intent !== 'rework') return invalid();
       return { method, ...lease(p.lease), key: id(p.key), taskId: id(p.taskId), previousAttempt: id(p.previousAttempt), message: message(p.message),
         ...(p.acknowledge !== undefined && { acknowledge: p.acknowledge }),
-        ...(p.intent === 'rework' && { intent: 'rework' as const }) };
+        ...(p.intent === 'rework' && { intent: 'rework' as const }), ...selection(p), ...authorization(p) };
     }
     case 'wait': {
       const p = object(params, 'taskId', 'attemptId', 'cursor');
@@ -171,10 +189,12 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), action };
     }
     case 'accept': {
-      const p = object(params, 'taskId', 'attemptId', 'disposition');
+      const p = object(params, 'taskId', 'attemptId', 'disposition', 'acceptPartial');
+      if (p.acceptPartial !== undefined && p.acceptPartial !== true) invalid();
       const disposition = p.disposition;
       if (disposition !== undefined && disposition !== 'archive' && disposition !== 'retain' && disposition !== 'recycle') invalid();
-      return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), ...(disposition && { disposition }) };
+      return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), ...(disposition && { disposition }),
+        ...(p.acceptPartial === true && { acceptPartial: true }) };
     }
     case 'cancel': {
       const p = object(params, 'taskId', 'attemptId');

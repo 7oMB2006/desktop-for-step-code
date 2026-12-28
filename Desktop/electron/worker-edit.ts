@@ -5,10 +5,23 @@ import { createPatch } from 'diff';
 import type { DirectoryIdentity } from './external-connector-gateway';
 import { workerRead } from './worker-read';
 
-export type WorkerEdit = { path: string; identity: string; before: string; after: string };
+export type WorkerEdit = { path: string; identity: string; before: string; after: string; additional?: WorkerEdit[] };
 const denied = () => new Error('worker:scope');
-export const editDigest = (edit: WorkerEdit) => createHash('sha256')
-  .update(JSON.stringify([edit.path, edit.identity, edit.before, edit.after])).digest('hex');
+export const editDigest = (edit: WorkerEdit): string => createHash('sha256')
+  .update(JSON.stringify([edit.path, edit.identity, edit.before, edit.after,
+    ...(edit.additional?.map(e => editDigest(e)) ?? [])])).digest('hex');
+export function editFiles(edit: WorkerEdit) {
+  const { additional = [], ...first } = edit;
+  const files = [first, ...additional];
+  if (files.length > 8 || additional.some(e => e.additional) || JSON.stringify(edit).length > 96000
+    || new Set(files.map(e => e.path.toLowerCase())).size !== files.length) throw denied();
+  return files;
+}
+export function editPatches(edit: WorkerEdit) {
+  const patches = editFiles(edit).map(e => ({ path: e.path, patch: editPatch(e) }));
+  if (patches.length > 1 && Buffer.byteLength(JSON.stringify(patches)) > 64000) throw denied();
+  return patches;
+}
 export const textDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
 function validPath(path: string) {
@@ -51,6 +64,7 @@ export async function proposeWorkerEdit(reader: string, directory: DirectoryIden
 // final permission check. Only a post-flush readback can confirm success.
 export async function applyWorkerEdit(helper: string, root: DirectoryIdentity, edit: WorkerEdit,
   current: () => boolean): Promise<'applied' | 'stale' | 'unknown'> {
+  if (edit.additional) throw denied();
   editPatch(edit);
   if (process.platform !== 'win32' || !current()) return 'stale';
   return new Promise(resolve => {

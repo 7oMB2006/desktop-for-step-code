@@ -63,7 +63,7 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await sources.click();
     const local = page.locator('.pc-source-row').filter({ hasText: 'wallpaper-pilot-local' });
     await local.getByRole('button', { name: '关联目录' }).click();
-    await local.getByRole('checkbox').check();
+    await local.getByRole('switch').check();
     await page.waitForFunction(() => document.querySelector('.pc-local-watch input:checked:not(:disabled)'));
     for (const language of ['zh', 'en']) {
       await page.evaluate(detail => dispatchEvent(new CustomEvent('plugin-center-language', { detail })), language);
@@ -72,7 +72,7 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
         await page.evaluate(value => window.pluginCenterTest.theme(value), theme);
         for (const width of [390, 760, 1440]) {
           await page.setViewportSize({ width, height: 820 });
-          assert.equal(await local.getByRole('checkbox').isChecked(), true);
+          assert.equal(await local.getByRole('switch').isChecked(), true);
           const overflow = await page.locator('.pc-local-actions,.pc-source-row,.pc-local-watch,.pc-local-actions button')
             .evaluateAll(items => items.filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.className));
           assert.deepEqual(overflow, [], `${language}/${theme}/${width}: local source controls fit`);

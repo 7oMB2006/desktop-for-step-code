@@ -18,6 +18,16 @@ export interface WorkerProposal {
   id: string; key: string; name: string; instructions: string; revision: string;
   state: 'pending' | 'approved' | 'rejected';
 }
+export interface WorkerAuthorizationRef { id: string; revision: string; authorizationRevision: string }
+export interface WorkerTemplate {
+  id: string; revision: string; name: string; instructions: string; affected: WorkerAuthorizationRef[];
+}
+export type WorkerProjectAuthorization = { path: string; alias: string; isolated?: boolean; repairs?: boolean };
+export type WorkerAuthorization = {
+  model: string; routes?: string[]; poolDefault?: string; builtins?: WorkerBuiltin[];
+  customTemplates?: string[]; templateRevisions?: Record<string, string>; disabledProposals?: string[];
+  projects: WorkerProjectAuthorization[]; requestLimit?: number; dailyLimit?: number;
+};
 export const workerProjectLimit = 128;
 export const workerCreationLimit = 16;
 export interface WorkerCleanup { days: number; caller: boolean }
@@ -61,11 +71,15 @@ export type WorkerAction =
   | { type: 'profile'; id: string; proposal: string; approve: boolean }
   | { type: 'enable' | 'disable' }
   | { type: 'revoke-other-bindings'; confirmation: string }
-  | { type: 'pair'; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; builtins?: WorkerBuiltin[]; projects: { path: string; alias: string; isolated?: boolean; repairs?: boolean }[]; model: string; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; requestLimit?: number; binding: string }
+  | ({ type: 'authorization'; binding: string } & WorkerAuthorizationRef & WorkerAuthorization)
+  | { type: 'template'; binding: string; id?: string; revision?: string; name: string; instructions: string; affected?: WorkerAuthorizationRef[] }
+  | ({ type: 'pair'; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
   | { type: 'protect-reply'; taskId: string; attemptId: string }
   | { type: 'revoke' | 'rotate' | 'test'; id: string };
 export interface WorkerManagementState {
   firstUse?: boolean;
+  routes?: WorkerRoute[];
+  templates?: WorkerTemplate[];
   enabled: boolean;
   expiryFailure?: boolean;
   summaries: boolean;
@@ -76,18 +90,25 @@ export interface WorkerManagementState {
   projects: string[];
   command: string;
   entry: string;
+  launchFallback?: boolean;
   clients: {
     id: string; name: string; preset: WorkerPreset; model: string; connection: string;
-    revision: string; appearance?: WorkerAppearance; policy?: WorkerPolicy;
+    routes?: WorkerRoute[];
+    routeIds?: string[];
+    poolDefault?: string;
+    revision: string; authorizationRevision?: string; appearance?: WorkerAppearance; policy?: WorkerPolicy;
+    customTemplates?: string[];
+    disabledProposals?: string[];
     createProjects?: boolean;
     retentionKey?: string;
-    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean }[];
+    projects: { id: string; alias?: string; path: string; isolated: boolean; repairs?: boolean; created?: boolean }[];
     listening: boolean; connected: boolean; dispatched: boolean; background: boolean;
     scratch: boolean;
     expireReplies: boolean;
     cleanup?: WorkerCleanup;
     recordConversation?: boolean;
     requestLimit?: number; remainingRequests?: number; builtins?: WorkerBuiltin[];
+    dailyLimit?: number; dailyRemaining?: number;
     onDemand: boolean;
     requests: WorkerAccess[];
     proposals: WorkerProposal[];
@@ -95,12 +116,18 @@ export interface WorkerManagementState {
 }
 export type WorkerSource = 'daily' | 'external' | 'all';
 export interface WorkerRow {
+  authorizationStale?: true;
+  connectionId?: string;
+  avatarKey?: string;
+  title?: string;
+  topic?: 'ci' | 'tests' | 'review' | 'build';
   policy?: SessionPolicy;
   preset?: WorkerPreset;
-  edit?: { digest: string; path: string; before: string; after: string;
+  edit?: { digest: string; path: string; paths?: string[]; before: string; after: string;
     state: 'pending' | 'applying' | 'applied' | 'rejected' | 'stale' | 'unknown' };
   taskId: string; attemptId: string; createdAt: number; caller: string; worker: string;
   project: string; cwd: string; model: string; accepted: boolean;
+  provider?: string; effort?: string; privateModel?: string;
   phase: 'running' | 'unconfirmed' | 'end_turn' | 'cancelled' | 'max_tokens';
   disposition?: 'hibernate' | 'archive' | 'retain' | 'recycle';
   decision?: 'approved' | 'rejected';
@@ -119,6 +146,7 @@ export interface WorkerRow {
   generation?: string;
 }
 export interface WorkerIndex {
+  avatars?: Record<string, string>;
   accountBinding?: string;
   storageBinding?: string;
   enabled: boolean; summaries: boolean; rows: WorkerRow[];
@@ -127,7 +155,7 @@ export interface WorkerIndex {
 }
 export type WorkerTimelineEvent = { seq: number; time: number; kind: 'request' | 'reply' | 'tool' | 'state'; text: string; identity?: WorkerIdentitySnapshot };
 export type WorkerReading = Pick<WorkerDetail, 'attemptId' | 'history' | 'createdAt' | 'phase' | 'summary' | 'tools'
-  | 'control' | 'stopping' | 'accepted' | 'release' | 'decision' | 'disposition'>;
+  | 'control' | 'stopping' | 'accepted' | 'release' | 'decision' | 'disposition' | 'evidence'>;
 export interface WorkerTimelinePage {
   reading?: WorkerReading;
   taskId: string; attemptId: string; cursor: number; more: boolean;
@@ -137,6 +165,7 @@ export interface WorkerDetail extends WorkerRow {
   canClearTimeline?: boolean;
   history: { position: number; total: number; previous?: string; next?: string };
   patch?: string;
+  patches?: { path: string; patch: string }[];
   resources: WorkerResource[];
   privateTurns?: { prompt: string; reply: string; phase: WorkerRow['phase'] }[];
   evidence?: WorkerEvidence;
@@ -157,6 +186,12 @@ export interface WorkerCheck {
   exitCode: 0 | 1; line?: number;
 }
 export interface WorkerEvidence {
+  budget?: {
+    contextWindow: number; maxTokens: number; source: 'catalog' | 'fallback' | 'mixed' | 'configured';
+    forcedFinish?: 'requests' | 'tools' | 'time' | 'repetition';
+    remainingRequests: number; lastOutputCap?: number; projected?: true;
+  };
+  limit?: 'requests' | 'tools' | 'context' | 'output' | 'timeout' | 'stream' | 'timeline';
   cases?: { path: string; sha256: string; casesSha256: string; engine: 'QuickJS/WASM'; total: number; failed: number[] }[];
   checks?: WorkerCheck[];
   requests: number;
@@ -223,6 +258,7 @@ export interface NativeReading {
   messages: import('./contracts').Message[];
   requests: import('./contracts').UIRequest[];
 }
+export type WorkerRoute = { id: string; model: string; provider: string; efforts: string[]; preferred?: boolean };
 export type NativeRef = { binding: string; taskId: string; attemptId: string; generation: string };
 export type PanelRequest =
   | { action: 'context' | 'summary' | 'agents' }

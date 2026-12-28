@@ -10,6 +10,7 @@ import { ScrollThumb } from './ConversationScrollThumb';
 import { DisclosureChevron } from './DisclosureChevron';
 import { scrollKeyIntent, type ScrollIntent } from './conversation-scroll';
 import { WorkerInspector, workerStatus, useWorkerDraft } from './WorkerSidebar';
+import { workerRole } from './worker-sidebar';
 import { groupWorkerLines, mergeWorkerPage, workerLines, type ToolLine } from './worker-transcript';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import type { InterfacePreferences } from './interface-presets';
@@ -125,6 +126,7 @@ function TranscriptTurn({ turn, index, language, settings, revision, row, saved,
   const { detail, page, events } = turn;
   const author = events[0]?.identity;
   const caller = author?.name ?? row.caller;
+  const signature = <><WorkerMark preset={author?.preset ?? row.preset} avatar={author?.avatar}/><bdi>{caller}</bdi></>;
   const zh = language === 'zh', locale = zh ? 0 : 1;
   const lines = useMemo(() => groupWorkerLines(workerLines(events), settings.groupTools || settings.compactProcess),
     [events, settings]);
@@ -144,8 +146,11 @@ function TranscriptTurn({ turn, index, language, settings, revision, row, saved,
         {index === returned && history}
         <div className="worker-event worker-divider" title={new Date(line.time).toLocaleString()}>
           {line.text === 'control:local' && <LockKeyhole size={13}/>}
-          {['accepted', 'rework', 'review:caller', 'review:escalated'].includes(line.text) && <bdi>{caller}</bdi>}
-          {states[line.text]?.[locale] ?? line.text}</div></Fragment>;
+          {['accepted', 'rework', 'review:caller', 'review:escalated'].includes(line.text) &&
+            <span className="worker-divider-caller">{signature}</span>}
+          {line.text === 'end_turn' && detail.evidence?.budget?.forcedFinish
+            ? (zh ? '已提交阶段报告' : 'Partial report submitted')
+            : states[line.text]?.[locale] ?? line.text}</div></Fragment>;
       const key = `${detail.attemptId}:${line.seq}:${revision}`;
       if (line.kind === 'tools') return settings.hideProcess ? null : <WorkerTools
         key={key} items={line.items} running={running} initial={saved.folded.get(key) ?? settings.toolsExpanded}
@@ -154,7 +159,7 @@ function TranscriptTurn({ turn, index, language, settings, revision, row, saved,
       return <div key={line.seq} className={`message ${request ? 'user worker-request' : 'assistant'}`}
         data-border={request ? author?.border : undefined}
         style={request && author ? { '--worker-color': author.color } as React.CSSProperties : undefined}>
-        {request && <span className="worker-signature"><WorkerMark preset={author?.preset ?? row.preset} avatar={author?.avatar}/><bdi>{caller}</bdi></span>}
+        {request && <span className="worker-signature">{signature}</span>}
         <div className="message-body"><Text text={line.text} language={language} openImage={noop} onError={noop}
           streaming={!request && running && index === lines.length - 1}/></div>
       </div>;
@@ -238,6 +243,7 @@ export function WorkerConversation(props: Props) {
   const [failed, setFailed] = useState(false);
   const [epoch, invalidate] = useState(0);
   const [panel, setPanel] = useState<'rail' | 'controls'>();
+  const [takeover, setTakeover] = useState<{ attempt: string; failed: boolean }>();
   useLayoutEffect(() => {
     if (props.tool) setPanel(undefined);
   }, [props.tool]);
@@ -322,8 +328,29 @@ export function WorkerConversation(props: Props) {
   const latest = turns.at(-1);
   const author = latest?.detail.attemptId === attemptId ? latest.events[0]?.identity : undefined;
   const review = row.edit?.state === 'pending' || (!row.decision && ['retain', 'recycle'].includes(row.disposition ?? ''));
-  const actionable = !end && !row.nativePhase && (review || !row.accepted && !row.disposition && row.phase !== 'unconfirmed'
+  const actionable = !row.authorizationStale && !end && !row.nativePhase && (review || !row.accepted && !row.disposition && row.phase !== 'unconfirmed'
     && (!row.control || row.control === 'local') && !['applying', 'unknown'].includes(row.edit?.state ?? ''));
+  const direct = actionable && !review && !row.control && row.phase !== 'running';
+  useLayoutEffect(() => {
+    if (controls && (!actionable || direct)) setPanel(undefined);
+  }, [controls, actionable, direct]);
+  const taking = takeover?.attempt === attemptId && !takeover.failed;
+  useLayoutEffect(() => {
+    if (!taking || row.control !== 'local') return;
+    setTakeover(undefined);
+    scroll.current?.closest('.main-content')?.querySelector<HTMLElement>('.worker-native .composer-input')?.focus();
+  }, [taking, row.control, scroll]);
+  const openAction = () => {
+    if (direct) {
+      setPanel(undefined);
+      setTakeover({ attempt: attemptId, failed: false });
+      void bridge.workerAction({ type: 'takeover', taskId, attemptId, stop: false }).catch(() =>
+        setTakeover(current => current?.attempt === attemptId ? { attempt: attemptId, failed: true } : current));
+      return;
+    }
+    props.closeTool();
+    setPanel(controls ? undefined : 'controls');
+  };
   const jump = () => {
     if (end) {
       saved.end = undefined; setEnd(undefined);
@@ -332,11 +359,13 @@ export function WorkerConversation(props: Props) {
     intent('tail');
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   };
-  const actionLabel = review ? (zh ? '核对申请' : 'Review request') : row.control === 'local'
+  const actionLabel = direct ? (zh ? '本机接管' : 'Take control') : review ? (zh ? '核对申请' : 'Review request') : row.control === 'local'
     ? (zh ? '本机私聊' : 'Private chat') : (zh ? '接管与停止' : 'Task controls');
   const controller = row.control === 'local' ? (zh ? '你' : 'You') : author?.name ?? row.caller;
-  const model = row.nativePhase ? native?.value?.model ?? 'DFSC' : row.model;
-  const mode = row.nativePhase ? (zh ? '原生编程' : 'Coding') : row.worker;
+  const custom = !row.nativePhase && row.control !== 'local' && !!row.provider;
+  const model = row.nativePhase ? native?.value?.model ?? 'DFSC' : custom
+    ? [row.provider, row.model, row.effort].filter(Boolean).join(' · ') : row.privateModel ?? row.model;
+  const mode = row.nativePhase ? (zh ? '原生编程' : 'Coding') : workerRole(row.worker, zh);
   const status = workerStatus(row, zh);
   return <div className="worker-conversation">
     <section className="main-content" aria-label={zh ? '协作会话' : 'Collaborative conversation'}>
@@ -345,13 +374,13 @@ export function WorkerConversation(props: Props) {
         <div className="worker-title" data-tooltip={`${controller} → ${model} · ${mode} · ${status}`}>
           {row.control === 'local' ? <User size={16}/> : <WorkerMark preset={author?.preset ?? row.preset} avatar={author?.avatar}/>}
           <bdi>{controller}</bdi>
-          <span className="worker-title-model"><ArrowRight size={14}/>{(!row.nativePhase || native?.value?.selectedModel?.provider === 'step') &&
+          <span className="worker-title-model"><ArrowRight size={14}/>{!custom && (!row.nativePhase || native?.value?.selectedModel?.provider === 'step') &&
             <img className="worker-mark" src={stepfun} alt=""/>}<bdi>{model}</bdi></span>
           <span className="worker-title-mode">{mode}</span>
           <span className={row.phase === 'running' || native?.value?.busy ? 'worker-live' : ''}>{status}</span>
         </div>
-        {actionable && <button className="icon-button" aria-label={actionLabel} data-tooltip={actionLabel} aria-expanded={controls}
-          onClick={() => setPanel(controls ? undefined : 'controls')}>{review ? <ShieldCheck size={16}/>
+        {actionable && <button className="icon-button" aria-label={actionLabel} data-tooltip={actionLabel} aria-expanded={direct ? undefined : controls}
+          disabled={taking} onClick={openAction}>{review ? <ShieldCheck size={16}/>
             : row.control === 'local' ? <MessagesSquare size={16}/> : <Hand size={16}/>}</button>}
         <SessionInstructions key={`${attemptId}:${row.generation}`} zh={zh} target={{ binding, taskId, attemptId, generation: row.generation }}/>
         <button className="icon-button" aria-label={title} data-tooltip={title} aria-expanded={rail}
@@ -396,14 +425,16 @@ export function WorkerConversation(props: Props) {
         {(paused || end) && <button className="icon-button worker-tail" aria-label={zh ? '回到底部' : 'Jump to bottom'}
           onClick={jump}><ArrowDown size={16}/></button>}
       </CodingViewport>
-      {controls && actionable && <WorkerInspector inline controls draft={draft} key={`controls:${attemptId}`} bridge={bridge} row={row}
-        language={language} close={() => setPanel(undefined)}/>}
-      {!end && (row.control === 'local' || row.control === 'taking' || !row.control && !row.accepted && !row.disposition && row.phase !== 'unconfirmed') &&
+      {direct && takeover?.attempt === attemptId && takeover.failed && <div className="composer-wrap" role="alert">
+        {zh ? '接管未确认，请在任务详情中核对控制权。' : 'Takeover unconfirmed. Check control in task details.'}
+      </div>}
+      {!row.authorizationStale && !end && (row.control === 'local' || row.control === 'taking' || !row.control && !row.accepted && !row.disposition && row.phase !== 'unconfirmed') &&
         <NativeControls key={`${attemptId}:${row.nativePhase === 'review' ? row.generation : 'coding'}`} {...props} reading={native}/>}
-      {!failed && !end && !row.nativePhase && (row.control === 'local' || row.control === 'converting') && row.generation &&
+      {!row.authorizationStale && !failed && !end && !row.nativePhase && (row.control === 'local' || row.control === 'converting') && row.generation &&
         <Conversion key={`conversion:${attemptId}`} {...{ row, turns, bridge, binding, zh }}/>}
     </section>
-    {rail && <WorkerInspector inline draft={draft} key={attemptId} binding={binding} bridge={bridge} row={row} labels={labels} language={language} close={() => setPanel(undefined)}/>}
+    {(rail || controls && actionable && !direct) && <WorkerInspector inline controls={controls && (review || row.control === 'local')}
+      draft={draft} key={`${panel}:${attemptId}`} binding={binding} bridge={bridge} row={row} labels={labels} language={language} close={() => setPanel(undefined)}/>}
   </div>;
 }
 

@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -24,11 +25,11 @@ let app;
 const errors = [];
 const launch = async () => {
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
   const page = await app.firstWindow();
   await app.evaluate(({ BrowserWindow, clipboard, dialog, net, shell }, { currentVersion, nextVersion, feedVersion }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    window.setSize(1280, 900);
     dialog.showMessageBox = async () => ({ response: 1 });
     globalThis.updateFixture = { time: Date.now(), calls: [], opened: [], copied: '', mode: 'available', release: null };
     Date.now = () => globalThis.updateFixture.time;
@@ -132,6 +133,7 @@ try {
     ['29eb460780489801ce8afc8bffc1a2efae7cbded', 'v0.1.7'],
     ['5309624e5deff3d8fee031f0853fe7e07bc68801', 'v0.1.8'],
     ['e1f1f19b2c7196061e989a02bac79f3bef026e60', 'v0.2.0'],
+    ['ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239', 'v0.3.0'],
   ]);
   assert.match(info.runtime?.commit ?? '', /^[a-f0-9]{40}$/);
   assert.equal(info.runtime.baseline, expectedBaselines.get(info.runtime.commit));
@@ -155,7 +157,7 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('.about-site img')]
     .filter(image => image.checkVisibility()).every(image => image.complete && image.naturalWidth > 0));
   await page.locator('.about-settings').screenshot({ path: 'test-results/about-settings-live-light.png' });
-  assert.equal(await updates.getByRole('checkbox', { name: '自动检查更新' }).isChecked(), true);
+  assert.equal(await updates.getByRole('switch', { name: '自动检查更新' }).isChecked(), true);
   const channelTrigger = updates.getByRole('combobox', { name: '更新通道', exact: true });
   assert.equal(await channelTrigger.inputValue(), 'preview');
   assert.equal(await channelTrigger.evaluate(element => getComputedStyle(element).appearance), 'base-select');
@@ -203,13 +205,27 @@ try {
     `https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v${nextVersion}`,
   ]);
   await assert.rejects(page.evaluate(() => window.desktop.openUpdate('https://evil.example')), /No verified update download/);
-  await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();
-  await page.screenshot({ path: 'test-results/app-updates-sidebar-badge.png' });
+  const general = page.getByRole('button', { name: '通用', exact: true });
+  const closeSettings = page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u });
+  await general.click();
+  await closeSettings.click();
+  await page.locator('.settings-dialog').waitFor({ state: 'hidden' });
+  const utilities = page.locator('.sidebar-remote-utilities');
+  const updateButton = utilities.getByRole('button', { name: '更新', exact: true });
+  await updateButton.waitFor();
+  assert.equal(await utilities.locator('.sidebar-settings .update-dot').count(), 0);
+  assert.ok(await updateButton.evaluate(button => {
+    const row = button.parentElement;
+    return row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right - button.getBoundingClientRect().right <= 5;
+  }));
+  await page.screenshot({ path: 'test-results/app-updates-sidebar-button.png' });
+  await utilities.getByRole('button', { name: '设置', exact: true }).click();
+  assert.equal(await general.getAttribute('aria-current'), 'page');
+  await closeSettings.click();
   await mode('network');
   const backgroundFailure = await page.evaluate(() => window.desktop.checkUpdates());
   assert.equal(backgroundFailure.status, 'error');
-  await page.locator('.update-indicator').waitFor();
-  await page.locator('.sidebar-settings').click();
+  await updateButton.click();
   await updates.waitFor();
   assert.equal(await aboutTab.getAttribute('aria-current'), 'page');
 
@@ -260,9 +276,9 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.update-channel-field select')?.matches(':open'));
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await updates.getByRole('checkbox', { name: '自动检查更新' }).click();
+  await updates.getByRole('switch', { name: '自动检查更新' }).click();
   await page.waitForFunction(() => document.querySelector('.update-preferences input')?.checked === false);
-  assert.equal(await updates.getByRole('checkbox', { name: '自动检查更新' }).isChecked(), false);
+  assert.equal(await updates.getByRole('switch', { name: '自动检查更新' }).isChecked(), false);
   await chooseChannel(page, 'stable');
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ updateChannel: 'nightly' })), /Invalid update channel/);
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ autoCheckUpdates: 'true' })), /Invalid automatic update setting/);
@@ -294,5 +310,5 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.updateState())).channel, 'stable');
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.autoCheckUpdates, false);
   assert.deepEqual(errors, []);
-  console.log('About and app updates: build identity, clipboard, external links, search and badge routing, update states, preferences and restart passed.');
+  console.log('About and app updates: build identity, clipboard, external links, search and update button routing, update states, preferences and restart passed.');
 } finally { if (app) await closeDesktopFixtureAndWait(app); }

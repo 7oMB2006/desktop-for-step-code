@@ -1,4 +1,9 @@
-export type SubagentToolProfile = 'read' | 'command' | 'edit';
+export type SubagentToolProfile = 'read' | 'command' | 'edit' | 'selected';
+export type PersonalPolicy = {
+  enabled: boolean; inject: boolean; project?: string; color?: string;
+  effort?: import('./subagent-role-models').SubagentEffort;
+  servers: Record<string, string>;
+};
 export type SubagentDefinitionDraft = {
   slug: string;
   displayName: string;
@@ -6,6 +11,8 @@ export type SubagentDefinitionDraft = {
   prompt: string;
   model: string | null;
   profile: SubagentToolProfile;
+  policy?: PersonalPolicy;
+  tools?: string[];
 };
 
 type Definition = Pick<SubagentDefinitionDraft, 'description' | 'prompt' | 'model'> & {
@@ -21,6 +28,9 @@ export type SubagentDefinition = PersonalSubagent |
     aliases?: string[]; aliasesSource?: PluginNameSource });
 export type SubagentDefinitionCatalog = {
   available: boolean;
+  policyAvailable?: boolean;
+  project?: string;
+  roleTools?: { name: string; server: string }[];
   nameMappingAvailable?: boolean;
   pluginAuthorityAvailable?: boolean;
   roles: SubagentDefinition[];

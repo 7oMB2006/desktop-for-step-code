@@ -109,7 +109,8 @@ export class RpcProcess {
   private stderr = '';
   private pending = new Map<string, { resolve: (data: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   get hasPendingRequests() { return this.pending.size > 0; }
-  constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree: boolean | string = false) {}
+  constructor(private event: (value: any) => void, private maxRecordChars?: number,
+    private containTree: boolean | string = false, private windowsJobVerifier?: () => string | undefined) {}
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args: string[] = [], jobHelper?: string) {
     if (this.child || this.stopping || this.terminationHelper || this.managementStopError) throw new Error('Runtime already started or still stopping');
     this.disconnected = false;
@@ -241,10 +242,20 @@ export class RpcProcess {
     } catch { return false; }
   }
   private async verifyJob(job: { name: string; script: string }) {
+    // The bound Windows runtime ships this query precompiled; do not recompile it during shutdown.
+    const native = this.windowsJobVerifier?.();
+    const args = native ? ['--verify', job.name] : ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', job.script, '-Verify', job.name];
     await new Promise<void>((resolve, reject) => {
-      execFile(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', job.script, '-Verify', job.name], { windowsHide: true, timeout: 15000 },
-      error => error ? reject(new Error('capability:release-unconfirmed')) : resolve());
+      execFile(native ?? powershell(), args, { windowsHide: true, timeout: 15000 },
+      error => {
+        if (!error) return resolve();
+        const reason = error.killed ? 'timeout' : error.code === 30 ? 'job-not-empty'
+          : error.code === 31 ? 'invalid-job-name' : error.code === 32 ? 'job-query-failed'
+          : error.code === 33 ? 'helper-compile-failed' : 'helper-failed';
+        console.warn(`Windows runtime Job release unconfirmed (${reason})`);
+        reject(new Error('capability:release-unconfirmed', { cause: reason }));
+      });
     });
   }
   async stopManagement(timeoutMs = 5000): Promise<void> {

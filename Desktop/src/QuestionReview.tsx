@@ -37,7 +37,8 @@ export function QuestionReview({ question, requestId, open, zh, drafts, onLater,
     if (active) { setVisible(true); return; }
     if (!visible) return;
     const timer = setTimeout(() => {
-      setVisible(false); document.querySelector<HTMLButtonElement>('.question-review-trigger')?.focus({ preventScroll: true });
+      setVisible(false);
+      panel.current?.closest('main')?.querySelector<HTMLButtonElement>('.question-review-trigger')?.focus({ preventScroll: true });
     }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 140);
     return () => clearTimeout(timer);
   }, [active, visible]);

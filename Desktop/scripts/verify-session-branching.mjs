@@ -22,7 +22,11 @@ const server = createServer(async (req, res) => {
   const payload = JSON.parse(body);
   prompts.push(payload.messages);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  if (JSON.stringify(payload.messages.at(-1)).includes('发现错子')) res.flushHeaders();
+  // A hidden runtime reminder may follow the actual user turn.
+  const prompt = payload.messages.filter(message => message.role === 'user')
+    .map(({ content }) => typeof content === 'string' ? content : content.find(block => block.type === 'text')?.text)
+    .findLast(text => text === '发现错子' || text === '发现错字');
+  if (prompt === '发现错子') res.flushHeaders();
   else res.write(chunk({ role: 'assistant', content: '分支的新回复。' }));
   streams.push(res);
 });
@@ -376,8 +380,10 @@ try {
   await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false);
   assert.equal((await snapshot()).state.sessionId, forked.state.sessionId);
   const reopened = (await snapshot()).messages;
-  assert.equal(reopened.filter(message => !(message.role === 'custom'
-    && message.customType === 'ultraloop-discovery' && message.display === false)).length, 4);
+  const history = reopened.filter(message => !(message.role === 'custom' && message.display === false
+    && ['ultraloop-discovery', 'step-runtime-context'].includes(message.customType)));
+  assert.deepEqual(history.map(message => message.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.ok(JSON.stringify(history[2].content).includes('修改后的问题'));
   assert.equal(await page.getByRole('button', { name: 'Branch from here', exact: true }).last().isEnabled(), true);
   assert.equal(await page.getByRole('button', { name: 'Edit and retry', exact: true }).last().isEnabled(), true);
   await capture('reopened-dark-narrow');

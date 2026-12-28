@@ -56,9 +56,9 @@ try {
   };
   await page.goto(base);
   await panel().waitFor();
-  await page.getByRole('checkbox', { name: '启用背景', exact: true }).waitFor();
-  assert.equal(await page.getByRole('checkbox', { name: '启用背景', exact: true }).isDisabled(), true);
-  assert.equal(await page.getByRole('switch').count(), 0, 'Built-in appearance has no MCP service switch');
+  await page.getByRole('switch', { name: '启用背景', exact: true }).waitFor();
+  assert.equal(await page.getByRole('switch', { name: '启用背景', exact: true }).isDisabled(), true);
+  assert.equal(await page.getByRole('switch').count(), 1, 'Only the background toggle is present, not an MCP service switch');
   assert.equal(await page.getByRole('button', { name: '重启当前会话', exact: true }).isVisible(), false);
   await page.evaluate(() => window.backgroundFixture.cancelImport());
   await page.getByRole('button', { name: '导入背景图片', exact: true }).click();
@@ -68,7 +68,7 @@ try {
   await page.getByRole('button', { name: '导入背景图片', exact: true }).click();
   await imageReady(); await saved();
   assert.equal((await state()).options.enabled, true, 'Import enables the custom image');
-  assert.equal(await page.getByRole('checkbox', { name: '启用背景', exact: true }).isDisabled(), false,
+  assert.equal(await page.getByRole('switch', { name: '启用背景', exact: true }).isDisabled(), false,
     'Running an agent does not lock appearance controls');
   results.importWhileAgentBusy = true;
 
@@ -118,7 +118,7 @@ try {
     assert.equal((await state()).options[key], 0);
   }
   results.surfaceControlsPersistAtBothEndpoints = true;
-  await page.getByRole('checkbox', { name: '启用背景', exact: true }).check(); await saved();
+  await page.getByRole('switch', { name: '启用背景', exact: true }).check(); await saved();
   await page.getByRole('button', { name: '适应', exact: true }).click(); await saved();
   assert.equal((await state()).options.fit, 'contain');
   await page.getByRole('slider', { name: '鼠标视差', exact: true }).press('End'); await saved();
@@ -189,7 +189,7 @@ try {
   await page.waitForFunction(() => window.backgroundFixture.readCount() === 2);
   assert.equal(await page.evaluate(() => window.backgroundFixture.pendingStates().at(-1)), true);
   await page.evaluate(() => window.backgroundFixture.resolveRead(0));
-  assert.equal(await page.getByRole('checkbox', { name: '启用背景', exact: true }).count(), 0,
+  assert.equal(await page.getByRole('switch', { name: '启用背景', exact: true }).count(), 0,
     'The unmounted editor cannot install its response');
   assert.equal(await page.evaluate(() => window.backgroundFixture.pendingStates().at(-1)), true);
   await page.evaluate(() => window.backgroundFixture.resolveRead(0));
@@ -201,7 +201,7 @@ try {
   await page.waitForFunction(() => window.backgroundFixture.readCount() === 2);
   assert.equal(await page.evaluate(() => window.backgroundFixture.pendingStates().at(-1)), true);
   await page.evaluate(() => window.backgroundFixture.resolveRead(0));
-  assert.equal(await page.getByRole('checkbox', { name: '启用背景', exact: true }).count(), 0,
+  assert.equal(await page.getByRole('switch', { name: '启用背景', exact: true }).count(), 0,
     'An older bridge response cannot unlock the replacement request');
   assert.equal(await page.evaluate(() => window.backgroundFixture.pendingStates().at(-1)), true);
   await page.evaluate(() => { window.backgroundFixture.deferReads(false); window.backgroundFixture.resolveRead(0); });

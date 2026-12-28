@@ -80,10 +80,10 @@
 }
 .settings-dialog .settings-layout > nav button {
   flex-shrink: 0;
-  min-height: 34px;
-  gap: 11px;
-  padding: 6px 12px;
-  margin-bottom: 1px;
+  min-height: 32px;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-bottom: 0;
   text-align: left;
 }
 .settings-dialog .settings-layout > nav .settings-about-tab { margin-top: auto; margin-bottom: 0; }
@@ -172,7 +172,7 @@
   }
   .settings-dialog .settings-layout > nav { width: 52px; padding: 12px 5px; }
   .settings-dialog .settings-layout > nav button {
-    font-size: 0; gap: 0; justify-content: center; padding: 8px;
+    font-size: 0; gap: 0; justify-content: center; padding: 6px 8px;
   }
   .settings-dialog .settings-content {
     --settings-inset-block: 20px;

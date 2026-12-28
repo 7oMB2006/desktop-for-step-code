@@ -313,8 +313,11 @@ Reads reject mismatched scope, links, malformed metadata, missing and corrupt
 blobs. Desktop main supplies the selected project for cold history, and
 reader requests for different project/profile scopes do not share a result.
 The provider and renderer only see verified inline bytes. Existing inline
-images are still usable. Same-project branches get new scopes; moving a
-reference transcript or importing it from outside the profile requires a
+images are still usable. Same-project branches get new scopes. Desktop's
+Move to Project verifies source images, rebinds the header and image references
+at the same managed path and ID, and verifies the destination before committing
+the project redirect. The original blobs are retained. Moving a transcript
+manually or importing it from outside the profile requires a
 verified inline export. The export never overwrites an existing file, keeps
 record IDs/order/branch/compaction fields, and writes a separate recoverable
 copy. Ordinary migration import remains a reviewed active-path import and

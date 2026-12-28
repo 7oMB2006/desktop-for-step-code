@@ -363,7 +363,7 @@ export function createCapabilitySettings(upstream, options) {
   }
   async function installed() {
     await plainPath(pluginsDir);
-    const list = await upstream.listInstalledStepPlugins({ userDir: pluginsDir });
+    const list = await upstream.listInstalledStepPlugins({ userDir: pluginsDir, config: await readConfig(join(root, 'config.toml')) });
     for (const plugin of list.plugins) {
       await plainPath(plugin.rootPath, pluginsDir);
       await plainPath(join(plugin.rootPath, 'step.plugin.json'), pluginsDir);
@@ -629,7 +629,9 @@ export function createCapabilitySettings(upstream, options) {
     return skills;
   }
   async function pluginSkillEntries(plugins = [], verify = false) {
-    const discovered = await upstream.discoverStepPluginResourcePaths({ userDir: pluginsDir });
+    const discovered = await upstream.discoverStepPluginResourcePaths({
+      userDir: pluginsDir, config: await readConfig(join(root, 'config.toml')),
+    });
     const skills = [];
     for (const path of discovered.skillPaths) {
       try {
@@ -888,6 +890,14 @@ export function createCapabilitySettings(upstream, options) {
       } catch { /* Malformed optional presentation must not block conversations. */ }
     }
     return { plugins, available: [], marketplaces: [], mcp: [], skills: [], warnings: [] };
+  }
+  async function draftSkills() {
+    const [user, plugins] = await Promise.all([userSkills(), pluginSkillEntries()]);
+    const commands = new Map();
+    for (const { enabled, name, description } of [...user, ...plugins.skills]) {
+      if (enabled && name && !commands.has(name)) commands.set(name, { name: `skill:${name}`, description, source: 'skill' });
+    }
+    return [...commands.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
   async function catalog() {
     let recovery;
@@ -1805,7 +1815,7 @@ export function createCapabilitySettings(upstream, options) {
     }
     return results;
   }
-  return { catalog, desktopCatalog, hostDescriptor, githubInstallation, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
+  return { catalog, draftSkills, desktopCatalog, hostDescriptor, githubInstallation, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
     scanSkillMigration, previewSkillMigration, fileSkillMigration, applySkillMigration,
     preflightUpdate: (input, signal) => {
       if (input?.action !== 'plugin-update') throw new CapabilityError('invalid-input');

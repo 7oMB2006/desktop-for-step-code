@@ -1,0 +1,41 @@
+.worker-management-tabs { align-self: flex-start; justify-self: start; max-width: 100%; flex-wrap: wrap; }
+.worker-management-tabs i { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); }
+.worker-panel .worker-heading { justify-content: flex-start; }
+.remote-page .worker-panel .worker-heading h2 { margin: 0; font-size: 13px; }
+.remote-page .worker-panel .worker-heading > .worker-switch { margin-inline-start: auto; white-space: nowrap; }
+.worker-panel button.worker-access-row {
+  display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%;
+  min-height: 40px; padding: 8px 6px; background: transparent; border: 0; border-bottom: 1px solid var(--border);
+  border-radius: 0; font-size: 13px; font-weight: 400; color: var(--ink); overflow-wrap: anywhere;
+}
+.worker-panel button.worker-access-row:hover { background: var(--side); border-radius: 5px; }
+.worker-access-row svg, .worker-access-row bdi, .worker-library small, .worker-access-dialog small { color: var(--muted); }
+.worker-access-row bdi { text-align: end; font-size: 12px; }
+.worker-access-row:hover :is(bdi,svg) { color: var(--primary); }
+.worker-library h3, .worker-access-dialog h3 { margin: 20px 0 8px; font-size: 13px; }
+.worker-library .remote-section-heading { margin: 20px 0 8px; }
+.worker-library .remote-section-heading h3 { margin: 0; }
+dialog.worker-access-dialog { width: min(470px, 94vw); max-height: 90dvh; overflow: auto; padding: 20px; scroll-padding: 10px; }
+.worker-access-dialog header { display: flex; justify-content: space-between; align-items: center; }
+.worker-access-dialog small { display: block; font-size: 12px; }
+.worker-access-dialog fieldset { margin: 16px 0; padding: 0; min-width: 0; border: none; }
+.worker-access-dialog .worker-bulk { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 4px; }
+.worker-bulk h3 { margin: 0; }
+.worker-bulk .remote-text-action {
+  flex: none; min-width: 56px; min-height: 32px; padding: 6px 14px; align-items: center; justify-content: center;
+  border-radius: 6px; color: var(--primary); background: color-mix(in srgb,var(--primary) 10%,transparent); font-size: 12px;
+}
+.worker-bulk .remote-text-action:is(:hover,:focus-visible) { background: color-mix(in srgb,var(--primary) 18%,transparent); }
+.worker-bulk .remote-text-action:active { background: color-mix(in srgb,var(--primary) 25%,transparent); }
+.worker-access-line { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.worker-access-line > :is(.routing-trigger,.cap-switch) { margin-inline-start: auto; }
+.worker-access-line > :is(div,input,bdi) { min-width: 0; }
+.worker-access-dialog label { display: grid; gap: 6px; margin: 12px 0; }
+.worker-access-dialog :is(input,textarea) { width: 100%; resize: vertical; scroll-margin: 6px; }
+.worker-access-dialog .button-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+@container (max-width: 460px) {
+  .worker-panel button.worker-access-row { grid-template-columns: auto minmax(0, 1fr) auto; text-align: start; gap: 5px 8px; }
+  .worker-access-row bdi { grid-area: 2 / 2; text-align: start; }
+  .worker-access-row svg:last-child { grid-area: 1 / 3 / 3; }
+  .worker-access-line:has(.routing-trigger) { flex-wrap: wrap; }
+}

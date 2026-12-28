@@ -12,12 +12,14 @@ const runner = { PATH: '/toolchain', LANG: 'en_US.UTF-8', HOME: '/inherited/home
 test('only packaged macOS verifier gets the native login home', () => {
   const mac = marketplaceEnvironments(runner, scratch, 'darwin', () => loginHome);
   const windows = marketplaceEnvironments(runner, scratch, 'win32', () => assert.fail('Windows needs no native home lookup'));
-  assert.deepEqual(windows.verifier, {
+  const isolated = {
     PATH: runner.PATH, LANG: runner.LANG, HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch,
-  });
-  assert.deepEqual(mac.verifier, { ...windows.verifier, HOME: loginHome });
+  };
+  assert.deepEqual(windows.verifier, { ...isolated, APPDATA: join(scratch, 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(scratch, 'AppData', 'Local') });
+  assert.deepEqual(mac.verifier, { ...isolated, HOME: loginHome });
   assert.deepEqual(mac.git, windows.git);
-  assert.deepEqual(mac.git, { ...windows.verifier, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(scratch, 'gitconfig'),
+  assert.deepEqual(mac.git, { ...isolated, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(scratch, 'gitconfig'),
     GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'https', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
     NETRC: join(scratch, '.netrc') });
 });

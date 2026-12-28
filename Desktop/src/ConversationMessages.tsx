@@ -39,6 +39,7 @@ import { TurnChanges } from './TurnChanges';
 import { turnChanges } from './turn-changes';
 import { MessageLink } from './MessageLink';
 import { ArtifactContext, FileReference, TurnArtifacts } from './TurnArtifacts';
+import { FileOpeningContext } from './FileOpening';
 import { localReference, turnOutputPaths } from './turn-artifacts';
 import { isUserMessage } from './user-message';
 import { approvedPlan, planExecutionResponses } from './plan-execution';
@@ -54,7 +55,8 @@ import { CronMessage } from './CronMessage';
 import { cronMessage } from './cron-message';
 import { AutoResumeMessage } from './AutoResumeMessage';
 import { searchTextMatch, type SearchTextTarget } from './fulltext-search';
-import './auto-resume-message.css';
+import { TimelineNote } from './TimelineNote';
+import './timeline-note.css';
 import { incompleteResponse } from './incomplete-response';
 import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser';
 import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
@@ -72,6 +74,7 @@ type Props = {
   interfaceSettings?: InterfacePreferences;
   interfaceRevision?: number;
   runtimeId?: string;
+  platform?: string;
   mediaSessionId?: string;
   awaitingToolCalls?: string[];
   modelChanges?: ModelChange[];
@@ -93,7 +96,7 @@ type Props = {
   readingAnchor?: ReadingPosition['anchor'];
   startAt?: 'start' | 'end';
 };
-type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'>
+type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget' | 'platform'>
   & { disclosureReset?: string; pastedTextSessionId?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
@@ -616,15 +619,14 @@ function SubagentLane({ item, active, onOpen, background, ...props }: {
 }
 
 export function ModelChangeNote({ change, language }: { change: ModelChange; language: 'zh' | 'en' }) {
-  return <div className="client-event-note client-model-change" role="note" data-model-change-id={change.id}>
-    <ArrowRightLeft size={14} aria-hidden="true"/>
-    <span><strong>{language === 'zh' ? '模型已切换' : 'Model switched'}</strong>{language === 'zh' ? '：' : ':'}</span>
+  return <TimelineNote className="client-model-change" changeId={change.id} icon={ArrowRightLeft}
+    label={language === 'zh' ? '模型已切换' : 'Model switched'}>
     <span className="change-models">
       <span title={`${change.from.provider}/${change.from.id}`}>{change.from.name}</span>
       <ArrowRight size={13} aria-label={language === 'zh' ? '切换为' : 'to'}/>
       <span title={`${change.to.provider}/${change.to.id}`}>{change.to.name}</span>
     </span>
-  </div>;
+  </TimelineNote>;
 }
 function HistoricalAgents({ count, stateKey, language, children, onLayoutChange }: {
   count: number; stateKey?: string; language: 'zh' | 'en'; children: ReactNode; onLayoutChange?: () => void;
@@ -656,6 +658,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     onOpenSubagent: (task: SubagentDisplayTask) => void;
     onOpenWorkflow?: (id: string) => void;
   } & BodyProps) {
+    const remote = useContext(FileOpeningContext).remote;
     const { content, text } = useMemo(() => responsePresentation(items), [items]);
     const savedMessages = useMemo(() => new Map(items.map(item => [item.index, item.message])), [items]);
     const incomplete = incompleteResponse(items.map(item => item.message), active, props.language);
@@ -683,8 +686,9 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
         && (task.status === 'running' || task.status === 'queued'));
     }) : [];
     const historicalKeys = new Set(historicalAgents.map(item => item.key));
-    const changes = useMemo(() => turnChanges(active ? [] : items, window.desktop?.platform ?? 'win32'), [items, active]);
-    const outputPaths = useMemo(() => active ? [] : turnOutputPaths(items, window.desktop?.platform ?? 'win32'), [items, active]);
+    const platform = props.platform ?? window.desktop?.platform ?? 'win32';
+    const changes = useMemo(() => turnChanges(active ? [] : items, platform), [items, active, platform]);
+    const outputPaths = useMemo(() => active || remote ? [] : turnOutputPaths(items, platform), [items, active, platform, remote]);
     const finalItem = [...content].reverse().find(item => item.type === 'text');
     const finalProse = finalItem?.type === 'text' ? finalItem.block.text ?? '' : '';
     const zh = props.language === 'zh';
@@ -718,7 +722,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
         onClick={() => branch(items.at(-1)!.message)}><GitBranch size={15}/></button>
     </MessageActions>;
     const renderItem = (item: ResponseItem, onExpandedChange?: (expanded: boolean) => void): ReactNode => item.type === 'auto-resume'
-      ? <AutoResumeMessage key={item.key} index={item.index} language={props.language}/>
+      ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review'
       ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
       : item.type === 'cron'
@@ -728,7 +732,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
               ? <Tool key={item.key} item={item} active={false} {...props}/>
               : approvedPlan(item.result)
               ? <PlanExecution key={item.key} plan={approvedPlan(item.result)!} state={execution?.state ?? 'interrupted'} note language={props.language}/>
-              : item.call?.name === 'subagent' || item.result?.toolName === 'subagent'
+              : !remote && (item.call?.name === 'subagent' || item.result?.toolName === 'subagent')
               ? <SubagentLane key={item.key} item={item} active={active} background={background} onOpen={onOpenSubagent} {...props}/>
               : (item.call?.name === 'workflow' || item.result?.toolName === 'workflow') && onOpenWorkflow
                 ? (() => {
@@ -783,7 +787,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
       {incomplete && <div className={`client-event-note incomplete-response${active ? '' : ' is-failed'}`} role="status">
         <CircleAlert size={14} aria-hidden="true"/><span>{incomplete}</span>
       </div>}
-      {!active && <TurnArtifacts text={finalProse} outputPaths={outputPaths} language={props.language}/>}
+      {!active && !remote && <TurnArtifacts text={finalProse} outputPaths={outputPaths} language={props.language}/>}
       {!active && <TurnChanges changes={changes} runtimeId={runtimeId} language={props.language} onError={props.onError}/>}
     {actions && (settledStatus || execution) ? <div className="assistant-footer-row working working-idle">{actions}
       {execution && <PlanExecution plan={execution.plan} state={execution.state} language={props.language}/>}
@@ -882,8 +886,8 @@ export function ConversationMessages(props: Props) {
   }), []);
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError, pastedTextSessionId: mediaSessionId,
     onLayoutChange: props.onLayoutChange, onProcessCollapse: props.onProcessCollapse, interfaceSettings, disclosureReset,
-    awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined };
-  const latestUser = useMemo(() => [...props.messages].reverse().find(isUserMessage), [props.messages]);
+    awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined, platform: props.platform };
+  const latestUser = useMemo(() => [...props.messages].reverse().find(message => message.role === 'user' || isUserMessage(message)), [props.messages]);
   const searchEntryId = props.searchTarget?.entryId;
   const searchIndex = useMemo(() => searchEntryId ? props.messages.findIndex(message => message.entryId === searchEntryId) : -1,
     [props.messages, searchEntryId]);

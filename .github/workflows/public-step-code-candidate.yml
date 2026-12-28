@@ -105,11 +105,10 @@ jobs:
           grep -Ex 'true|false' "$EVIDENCE/darwin-virtualization-supported.txt"
       - name: Build isolated v018 control resources
         run: |
-          node scripts/ci-step-code.mjs fetch
           if [[ "$RUNNER_OS" == Windows ]]; then
-            node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v018/step-code-desktop-resident.patch
+            node scripts/ci-step-code.mjs all v018-resident
           else
-            node scripts/ci-step-code.mjs patch
+            node scripts/ci-step-code.mjs all v018
           fi
           cd Step-Code
           corepack pnpm install --frozen-lockfile

@@ -24,9 +24,18 @@ sources, takes a snapshot before confirmation, and plays that snapshot rather
 than reopening the plugin source. The title in the prompt is plugin-provided.
 
 Success returns a `revision`. The owner can request `{ operation: 'restore',
-revision }`; the user can restore from Appearance without the plugin. Framing
-and material changes remain temporary and never change saved personal
-settings. Closing the gallery leaves a committed wallpaper in place. Stopping
+revision }`; the user can restore from Appearance without the plugin. Desktop
+remembers up to 256 recently edited plugin/asset combinations per profile.
+Only fields adjusted in Appearance override personal defaults on a later
+approved application. The key binds the plugin ID and installation instance to the exact snapshot bytes:
+renaming or making a fresh offer preserves adjustments; re-encoding may not.
+The host stores no media, paths, title, activation or consent in this preference
+file. An in-place upgrade keeps adjustments; a new installation cannot inherit
+them. Clear plugin preferences in the plugin's Permissions tab forgets the
+installation's adjustments without changing the active wallpaper. Subsequent
+edits remember only the newly adjusted fields. Plugins cannot read or set
+these adjustments. Personal settings remain
+separate. Closing the gallery leaves a committed wallpaper in place. Stopping
 or replacing its service, removing the plugin, or exiting Desktop revokes it.
 
 PNG and JPEG use the existing 12 MiB and native decode limits and require an

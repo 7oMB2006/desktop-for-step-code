@@ -7,7 +7,7 @@ import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.m
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
-import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory } from './session-history.mjs';
+import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory, stageSessionMove } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
 import { createCompactionConfiguration } from './compaction-configuration.mjs';
@@ -71,8 +71,14 @@ const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name
 async function dispatch(message) {
   switch (message.type) {
     case 'subagent_definitions': return subagentDefinitions.list();
-    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models);
+    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models, message.context);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
+    case 'prepare_resident_plugins': {
+      if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || !upstream.ensureBuiltinPluginsInstalled)
+        throw new Error('Resident plugin preparation requires the bound Windows runtime');
+      await upstream.ensureBuiltinPluginsInstalled();
+      return null;
+    }
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);
@@ -226,10 +232,13 @@ async function dispatch(message) {
         ?? (retired ? undefined : models[0])
         ?? { id, provider, name: id };
       const requested = settings.getDefaultThinkingLevel() ?? 'medium';
+      const defaultsToHigh = model.provider === official && model.id === 'deepseek-v4.1-flash'
+        && model.thinkingLevelMap?.off === 'none' && model.thinkingLevels?.includes('high');
       return {
         models,
         officialModel: model.provider === upstream.STEP_PROVIDER_ID,
-        model, thinkingLevel: model.thinkingLevels?.includes(requested) ? requested : model.thinkingLevels?.[0],
+        model, thinkingLevel: model.thinkingLevels?.includes(requested) ? requested
+          : defaultsToHigh ? 'high' : model.thinkingLevels?.[0],
         permissionPreset: settings.getStepPermissionPreset() ?? upstream.resolveInitialStepPermissionPreset({
           initialPreset: upstream.readGlobalStepConfig().permissionPreset,
         }),
@@ -246,6 +255,14 @@ async function dispatch(message) {
       manager.appendSessionInfo(name);
       return { name: manager.getSessionName() };
     }
+    case 'stage_session_move': {
+      try { return await stageSessionMove(upstream, sessions, message); }
+      catch (error) {
+        const reason = error.reason ?? error.message;
+        return { error: /^attachment-(scope|format|invalid|missing|corrupt|limit)$/.test(reason)
+          ? reason : error instanceof SyntaxError ? 'attachment-invalid' : 'attachment-storage' };
+      }
+    }
     case 'copy_selected_session': return prepareSelectedSessionCopy(upstream, sessions, message);
     case 'copy_session': {
       // Copy before starting an agent: restoring a cold original can append runtime metadata.
@@ -260,10 +277,12 @@ async function dispatch(message) {
       const config = upstream.readGlobalStepConfig();
       const status = await upstream.getStepLoginStatus({ authPath });
       const credential = upstream.readStepLoginCredential(authPath);
-      const userId = status.loggedIn && typeof credential?.uid === 'string' && status.account === credential.uid.trim()
+      // The new CLI reports credential presence separately from the validation verdict.
+      const loggedIn = (status.credentialConfigured ?? status.loggedIn) === true;
+      const userId = loggedIn && typeof credential?.uid === 'string' && status.account === credential.uid.trim()
         ? credential.uid.trim().slice(0, 256) : undefined;
       return {
-        account: { loggedIn: status.loggedIn, validity: status.validity, profile: status.profile, ...(userId ? { userId } : {}) },
+        account: { loggedIn, validity: status.validity, profile: status.profile, ...(userId ? { userId } : {}) },
         profiles: upstream.resolveStepLoginProfiles().map(({ id, title, description, credentialSource }) => ({ id, title, description, credentialSource })),
         mcp: safeMcp(config.mcp_servers ?? {}),
         skills: upstream.loadSkills({ cwd: message.cwd, agentDir, skillPaths: [], includeDefaults: true, configDirName: '.stepcode' }).skills.map(({ name, description, source }) => ({ name, description, source })),

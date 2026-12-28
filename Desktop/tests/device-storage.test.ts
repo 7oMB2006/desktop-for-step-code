@@ -53,7 +53,7 @@ async function fixture(t: TestContext, packaged = true) {
 }
 
 test('app, bundled runtime and profile areas use distinct logical bytes', async t => {
-  const { storage, file } = await fixture(t);
+  const { storage, file, root, profileRoot } = await fixture(t);
   await Promise.all([
     file('install/app.exe', 2),
     file('install/resources/runtime/node.exe', 3),
@@ -62,19 +62,24 @@ test('app, bundled runtime and profile areas use distinct logical bytes', async 
     file('profile/step-runtime/marketplaces/catalog.json', 11),
     file('profile/workspaces/independent/code.ts', 13),
     file('profile/task-worktrees/project/task/code.ts', 37),
+    file('profile/workers-v1/tasks.sqlite', 41),
+    file('profile/workers-v1/tasks.sqlite-wal', 3),
+    file('profile/workers-v1/worktrees/example/code.ts', 5),
     file('profile/step-runtime/compile-cache/cache', 17),
     file('profile/app-updates/download-cache/installer.exe', 19),
     file('profile/step-runtime/auth.json', 23),
     file('profile/cache/image-previews/image-preview.png', 29),
     file('profile/preferences.json', 31),
   ]);
+  await mkdir(join(profileRoot, 'worker-launch-v1'));
+  await symlink(join(root, 'install/resources'), join(profileRoot, 'worker-launch-v1/resources'), directoryLink);
   const scan = storage.snapshot();
   assert.equal(storage.snapshot(), scan, 'a refresh joins the in-flight disk scan');
   const result = await scan;
   assert.equal(result.scannedAt, now);
   assert.deepEqual(result.areas, {
     app: measure(2), runtime: measure(3), sessions: measure(5), plugins: measure(18),
-    workspaces: measure(13), worktrees: measure(37), 'runtime-cache': measure(17), updates: measure(19), other: measure(83),
+    workspaces: measure(13), worktrees: measure(37), workers: measure(49), 'runtime-cache': measure(17), updates: measure(19), other: measure(83),
   });
   assert.deepEqual(result.cleanups, {
     'image-previews': measure(29), 'browser-personal': measure(23), 'browser-agent': measure(29), 'crash-logs': measure(0),

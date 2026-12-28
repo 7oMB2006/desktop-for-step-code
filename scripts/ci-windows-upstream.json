@@ -1,0 +1,41 @@
+{
+  "upstream_plan": [
+    "test/step-plan-extension.test.ts", "test/plan-mode-extension.test.ts",
+    "test/plan-mode-utils.test.ts", "test/plan-review-dialog.test.ts"
+  ],
+  "upstream_shell": [
+    "test/shell-discovery.test.ts", "test/resolve-config-value.test.ts",
+    "test/workflow-ultraloop-opt-in.test.ts", "test/suite/ultracode-discovery.test.ts"
+  ],
+  "upstream_compatibility": [
+    "test/step-then-run-command-parity.test.ts", "test/step-permissions.test.ts", "test/step-extension.test.ts",
+    "test/suite/agent-session-prompt.test.ts", "test/shell-process-tree.test.ts", "test/step-subagent-events.test.ts",
+    "test/desktop-background-replies.test.ts", "test/subagent-exit-drain.test.ts",
+    "test/step-usage-lifecycle.test.ts", "test/step-cron.test.ts"
+  ],
+  "upstream_clm": [
+    "test/auto-clm-runtime.test.ts", "test/context-projection.test.ts", "test/suite/agent-session-auto-clm.test.ts",
+    "test/suite/agent-session-clm-completion.test.ts", "test/agent-session-stats.test.ts",
+    "test/session-import.test.ts", "test/session-manager/build-context.test.ts", "test/compaction-serialization.test.ts"
+  ],
+  "native": [
+    "test/desktop-plugin-host.test.ts", "src/step/mcp.test.ts", "test/desktop-ultra.test.ts"
+  ],
+  "upstream_workflow": [
+    "test/workflow-runtime.test.ts", "test/workflow-extension.test.ts", "test/workflow-agent-runner.test.ts",
+    "test/workflow-vm.test.ts", "test/workflow-registration.test.ts"
+  ],
+  "upstream_v016": [
+    "test/subagent-lane-notifications.test.ts", "test/subagent-background-tui.test.ts", "test/step-search-web.test.ts",
+    "test/suite/regressions/plan-mode-prompt-cache-prefix.test.ts", "test/suite/regressions/6647-compaction-retries-transient-stream-drop.test.ts",
+    "test/suite/regressions/subagent-lane-progress-backlog.test.ts"
+  ],
+  "upstream_v017": [
+    "test/suite/plan-approval-gate.test.ts", "test/suite/plan-barrier.test.ts", "test/suite/plan-storage.test.ts",
+    "test/plan-handoff.test.ts", "test/extension-plan-review-surface.test.ts", "test/step-plan-mode-prompt.test.ts",
+    "test/compaction-trigger-policy.test.ts", "test/suite/agent-session-compaction-trigger.test.ts",
+    "test/suite/incomplete-turn-recovery.test.ts", "test/command-outcome.test.ts",
+    "test/compaction-summary-reasoning.test.ts", "test/compaction.test.ts", "test/branch-summary-extensions.test.ts",
+    "test/suite/regressions/find-removed-host-cwd.test.ts"
+  ]
+}

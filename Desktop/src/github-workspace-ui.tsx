@@ -42,6 +42,10 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
   const text = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
   const code = text.match(/(?:^|github:)([A-Z][A-Z_]{2,48})(?:$|\b)/u)?.[1];
   switch (code) {
+    case 'READ_ONLY': return t('此连接只读，请在集成设置中选择开发权限并重新连接。', 'Read-only connection. Reconnect with development access in Integrations.');
+    case 'ORIGIN_EXISTS': return t('已有 origin，不会覆盖。请在 Git 工作台核对远端。', 'An origin already exists. Check the remote in Git.');
+    case 'PUSH_FORBIDDEN': return t('推送被拒绝。请检查令牌是否覆盖此仓库并允许 Contents 写入，以及工作流权限和组织策略。', 'Push denied. Check token repository selection, Contents write, workflow access and organization policies.');
+    case 'PUSH_REJECTED': return t('远端拒绝更新，请核对分支历史和保护规则。', 'Check branch history and protection rules.');
     case 'BAD_INPUT': return t('请核对输入的分支、编号和完整提交 SHA。', 'Check the branches, numbers, and full commit SHA.');
     case 'BUSY': return t('此目标已有操作正在处理。', 'An operation is in progress for this target.');
     case 'UNAVAILABLE': return t('GitHub 或当前目标暂不可用。', 'GitHub or the current target is unavailable.');
@@ -78,6 +82,7 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'MERGE_NOT_READY': return t('GitHub 目前未将此 PR 标记为可合并。', 'GitHub has not marked this PR as mergeable.');
     case 'REVIEW_UNVERIFIED': return t('未能核实 GitHub 的评审要求。', 'Could not verify GitHub review requirements.');
     case 'ALREADY_EXISTS': return t('同一目标已有记录。请刷新并检查。', 'A record already exists for this target. Refresh to inspect it.');
+    case 'REPOSITORY_EXISTS': return t('该账户下已存在同名仓库。', 'A repository with this name already exists under the selected account.');
     case 'ASSET_CHANGED': return t('附件已变化或选择已过期。请重新选择文件。', 'The asset changed or the selection expired. Choose the file again.');
     case 'ASSET_NAME_UNSUPPORTED': return t('附件名称不符合上传要求。请用字母、数字、空格、点、下划线或连字符。', 'The asset name is unsupported. Use letters, numbers, spaces, dots, underscores, or hyphens.');
     case 'RATE_LIMITED': return t('GitHub 请求已达到限制。请稍后重新读取。', 'GitHub rate-limited the request. Refresh later.');

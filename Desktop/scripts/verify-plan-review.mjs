@@ -1,4 +1,6 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { captureAccount as captureHiddenWindow } from './account-capture.mjs';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
@@ -12,11 +14,13 @@ import { closeDesktopFixture, closeDesktopFixtureAndWait } from './close-desktop
 import { settleLayout } from './settle-layout.mjs';
 import { assertFocusVisible } from './assert-focus-visible.mjs';
 import { planContext, planPath as planFilePath } from './plan-context.mjs';
+import { usesPublicReviewProtocol } from './acceptance-runtime-pin.mjs';
 
 const text = value => typeof value === 'string' ? value : value?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? '';
 const requests = [];
 const anchorChecks = [];
 const dragChecks = [];
+let rereadExistingPlan = false;
 const initialProposal = process.env.DESKTOP_VERIFY_PLAN_FILE
   ? await readFile(process.env.DESKTOP_VERIFY_PLAN_FILE, 'utf8')
   : '# Proposal\n\nCreate approved.txt after approval.\n\nValidation: inspect the file.\nEND OF PROPOSAL';
@@ -24,6 +28,7 @@ let stage = 0;
 let planPath;
 let refining = false;
 let checkedRestriction = false;
+let previousPlan;
 let finishExecution;
 let holdExecution = true;
 const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ id: 'plan-fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -37,13 +42,24 @@ const server = createServer(async (req, res) => {
   if (stage === 0) {
     assert.match(mode, /# Plan Mode/);
     assert.ok(!payload.tools.some(tool => tool.function.name === 'enter_plan_mode'), 'Only the user can enter Plan');
-    planPath = planFilePath(mode);
-    assert.ok(planPath);
+    const path = planFilePath(mode);
+    assert.ok(path);
+    if (path === planPath && previousPlan && rereadExistingPlan) {
+      stage = 'reread';
+      tool('read_file', { path });
+      return;
+    }
+    planPath = path;
     if (!checkedRestriction) {
       checkedRestriction = true;
       tool('write_file', { path: 'must-not-write.txt', content: 'Unapproved implementation' });
       return;
     }
+    stage = 1; tool('write_file', { path: planPath, content: initialProposal });
+  } else if (stage === 'reread') {
+    assert.match(mode, /# Plan Mode/);
+    assert.ok(text(payload.messages.findLast(m => m.role === 'tool')?.content).includes(previousPlan));
+    previousPlan = undefined;
     stage = 1; tool('write_file', { path: planPath, content: initialProposal });
   } else if (stage === 1) {
     assert.match(mode, /# Plan Mode/); stage = 2; tool('exit_plan_mode', {});
@@ -72,8 +88,8 @@ await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' }; delete env.ELECTRON_RUN_AS_NODE;
 const launchOptions = { ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : {}),
   args: [...(process.env.DESKTOP_VERIFY_EXE ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
-    '--disable-renderer-backgrounding'], env, timeout: 60000 };
-let app = await electron.launch(launchOptions);
+    '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 };
+let app = await launchDesktopAcceptance(electron, launchOptions);
 const errors = [];
 const waitForIdle = (page, label, match = () => true) => waitForSessionFixtureSnapshot(page, snapshot =>
   snapshot.state?.isStreaming === false && !snapshot.requests?.length
@@ -88,9 +104,16 @@ try {
       BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_sessions_changed' }));
     await page.waitForFunction(theme => document.documentElement.dataset.palette === theme, theme);
   };
-  await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.setOpacity(0); w.setIgnoreMouseEvents(true); w.showInactive(); w.setSize(1360, 900); });
+  await app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      w.setOpacity(0); w.setIgnoreMouseEvents(true); w.showInactive();
+    }
+    w.setSize(1360, 900);
+  });
   await page.waitForFunction(() => !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input')?.disabled, undefined, { timeout: 60000 });
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
+  rereadExistingPlan = await usesPublicReviewProtocol(page);
   if (process.env.DESKTOP_VERIFY_FULL_ACCESS) {
     await page.evaluate(() => window.desktop.command('set_permission_preset', { preset: 'full-access' }));
   }
@@ -212,17 +235,17 @@ try {
   await page.getByRole('button', { name: '批阅计划', exact: true }).click();
   await dialog.waitFor();
   await settleLayout(dialog);
-  await page.screenshot({ path: 'test-results/plan-review-dark.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-review-dark.png');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 620));
   await page.waitForFunction(() => innerWidth === 640 && innerHeight === 620);
   await settleLayout(dialog);
   const bounds = await dialog.boundingBox();
   const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= viewport.width && bounds.y + bounds.height <= viewport.height);
-  await page.screenshot({ path: 'test-results/plan-review-narrow.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-review-narrow.png');
   await setTheme('light');
   await settleLayout(dialog);
-  await page.screenshot({ path: 'test-results/plan-review-light.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-review-light.png');
   await dialog.locator('.approval-drawer-grip').press('Home');
   await dragDown(dialog, 110);
   await dialog.waitFor({ state: 'hidden' });
@@ -250,14 +273,15 @@ try {
   assert.equal(await approvalNote.count(), 1, 'A confirmed approval produces exactly one inline note');
   await approvalNote.locator('button').click();
   await approvalNote.locator('.plan-approved-snapshot h1').waitFor();
-  await writeFile(planPath, '# Changed after approval');
+  previousPlan = '# Changed after approval';
+  await writeFile(planPath, previousPlan);
   assert.doesNotMatch(await approvalNote.textContent(), /Changed after approval/, 'Disclosure uses the approved snapshot, not the mutable file');
-  await page.screenshot({ path: 'test-results/plan-execution-running-light.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-running-light.png');
   await approvalNote.locator('button').click();
   await page.waitForTimeout(220);
   await setTheme('dark');
   await settleLayout(runningPlan);
-  await page.screenshot({ path: 'test-results/plan-execution-running-dark.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-running-dark.png');
   const anchorPosition = async locator => {
     const measured = await locator.evaluate(el => {
       const button = el.getBoundingClientRect(), row = el.closest('.working');
@@ -300,13 +324,13 @@ try {
   await page.getByRole('region', { name: '已批准的计划快照', exact: true }).last().waitFor();
   await settleDisclosure(runningPlan);
   await assertAnchor(runningPlan, runningAnchor, 'Running disclosure does not move the status trigger onto a new line');
-  await page.screenshot({ path: 'test-results/plan-execution-running-anchored.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-running-anchored.png');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 620));
   await page.waitForTimeout(220);
   const executionBounds = await page.locator('.working:not(.working-idle) .plan-approved-snapshot').boundingBox();
   const executionViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   assert.ok(executionBounds.x >= 0 && executionBounds.x + executionBounds.width <= executionViewport.width + 1);
-  await page.screenshot({ path: 'test-results/plan-execution-running-narrow.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-running-narrow.png');
   await runningPlan.click();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 900));
   await page.waitForFunction(() => document.querySelector('.plan-approval-note'));
@@ -328,13 +352,13 @@ try {
   await page.locator('.message.assistant').last().hover();
   await page.waitForTimeout(200);
   assert.equal(await executedPlan.evaluate(el => getComputedStyle(el).opacity), '1');
-  await page.screenshot({ path: 'test-results/plan-execution-completed-dark.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-completed-dark.png');
   await settleDisclosure(executedPlan);
   const settledAnchor = await anchorPosition(executedPlan);
   await executedPlan.click();
   await settleDisclosure(executedPlan);
   await assertAnchor(executedPlan, settledAnchor, 'Settled disclosure stays beside the response actions');
-  await page.screenshot({ path: 'test-results/plan-execution-completed-anchored.png' });
+  await captureHiddenWindow(app, page, 'test-results/plan-execution-completed-anchored.png');
   await executedPlan.click();
   await settleDisclosure(executedPlan);
   await assertAnchor(executedPlan, settledAnchor, 'Closing restores the same settled anchor');
@@ -406,7 +430,8 @@ try {
   stage = 0;
   await page.getByRole('button', { name: '重新批阅计划', exact: true }).click();
   await dialog.waitFor({ timeout: 60000 });
-  await writeFile(planPath, 'Externally changed proposal');
+  previousPlan = 'Externally changed proposal';
+  await writeFile(planPath, previousPlan);
   const staleCalls = requests.length;
   await dialog.getByRole('button', { name: '批准并执行', exact: true }).click();
   await waitForIdle(page, 'the rejected stale approval to settle');
@@ -415,7 +440,7 @@ try {
   assert.deepEqual(errors, []);
   const sessionId = (await page.evaluate(() => window.desktop.snapshot())).state.sessionId;
   await closeDesktopFixtureAndWait(app);
-  app = await electron.launch(launchOptions);
+  app = await launchDesktopAcceptance(electron, launchOptions);
   const restored = await app.firstWindow();
   restored.setDefaultTimeout(30000);
   const waitForRestoredComposer = () => restored.waitForFunction(() =>
@@ -450,11 +475,11 @@ try {
   assert.equal(expiredSnapshot.requests.length, 0);
   assert.match(text(expiredSnapshot.messages.findLast(m => m.toolName === 'exit_plan_mode').content), /may have expired or been cancelled/);
   assert.equal(requests.length, expiryCalls, 'Expiry never starts another provider call or grants execution');
-  await restored.screenshot({ path: 'test-results/plan-review-expired-reentry.png' });
+  await captureHiddenWindow(app, restored, 'test-results/plan-review-expired-reentry.png');
   stage = 0;
   await restored.getByRole('button', { name: '重新批阅计划', exact: true }).click();
   await restoredDialog.waitFor({ timeout: 60000 });
-  await restored.screenshot({ path: 'test-results/plan-review-fresh-resubmission.png' });
+  await captureHiddenWindow(app, restored, 'test-results/plan-review-fresh-resubmission.png');
   await restoredDialog.getByRole('button', { name: '取消', exact: true }).click();
   await waitForIdle(restored, 'the reopened review cancellation to settle');
   console.log('Plan context, approval, stale-snapshot protection, expiry and durable fresh-review reentry passed');
@@ -462,7 +487,7 @@ try {
   console.error('Plan acceptance error:', error.stack ?? String(error));
   const page = await app.firstWindow().catch(() => undefined);
   if (page) {
-    await page.screenshot({ path: 'test-results/plan-review-failure.png' }).catch(() => {});
+    await captureHiddenWindow(app, page, 'test-results/plan-review-failure.png').catch(() => {});
     const snapshot = await page.evaluate(() => window.desktop.snapshot()).catch(() => undefined);
     const drawer = await page.locator('.plan-review-drawer').evaluate(element => ({
       height: element.getBoundingClientRect().height, styleHeight: element.style.height,

@@ -18,7 +18,8 @@ export async function inventoryFiles(directory, prefix = '') {
   return files;
 }
 
-export async function sha256Tree(directory) {
+export async function sha256Tree(directory, { excludeManifest = false } = {}) {
   const files = await inventoryFiles(directory);
+  if (excludeManifest) delete files['manifest.json'];
   return sha256(JSON.stringify(Object.keys(files).sort().map(path => [path, files[path]])));
 }

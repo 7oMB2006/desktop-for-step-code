@@ -17,6 +17,7 @@
 .worker-project span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .worker-project svg { flex-shrink: 0; }
 .worker-group .session-row > button:first-child { width: 100%; }
+.worker-group .session-row .worker-task-ref { flex: none; margin: 0; font-family: Consolas, monospace; }
 .worker-caller-mark {
   position: absolute; left: -16px; top: 50%; transform: translateY(-50%);
   width: 16px; height: 16px; display: grid; place-items: center;
@@ -63,13 +64,14 @@
 .worker-rail footer, .worker-rail .worker-attempts { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px; }
 .worker-rail footer { border-top: 1px solid var(--border); }
 .worker-rail footer button { display: inline-flex; gap: 5px; align-items: center; }
-.worker-conversation .worker-control-dock {
-  position: static; flex: none; width: 100%; max-height: 48%; border: 0; border-top: 1px solid var(--border);
+.worker-transfer {
+  flex: none; align-self: center; width: 100%; max-width: var(--conversation-width);
+  padding: 4px var(--conversation-gutter) 8px; font-size: 12px; max-height: 25%; overflow: auto; overflow-wrap: anywhere;
 }
-.worker-control-dock .worker-content { padding: 4px 20px; }
-.worker-control-dock .worker-private { margin: 0; padding: 4px; border: 0; }
-.worker-control-dock .worker-private textarea { box-sizing: border-box; }
-.worker-transfer { flex: none; padding: 8px 20px; font-size: 12px; max-height: 25%; overflow: auto; overflow-wrap: anywhere; }
+.worker-transfer > button:only-child {
+  border: 0; background: transparent; color: var(--muted); min-height: 26px; padding: 4px 6px;
+}
+.worker-transfer > button:only-child:hover { color: var(--ink); background: var(--surface); }
 .worker-transfer label { display: flex; gap: 6px; padding-block: 5px; }
 .worker-transfer button + button { margin-left: 8px; }
 .worker-native { box-sizing: border-box; overflow-wrap: anywhere; font-size: 13px; }
@@ -101,6 +103,8 @@
 .worker-request[data-border="stripe"] .message-body { border-inline-start: 3px solid var(--worker-color); }
 .worker-request .worker-signature { color: color-mix(in srgb, var(--worker-color) 42%, var(--ink)); }
 .worker-divider { justify-content: center; gap: 10px; margin-block: 18px; }
+.worker-divider-caller { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.worker-divider-caller :is(.worker-mark, svg) { flex: none; width: 14px; height: 14px; }
 .worker-divider::before, .worker-divider::after { content: ''; height: 1px; background: var(--border); flex: 1; }
 .worker-turn + .worker-turn { margin-top: 24px; }
 .worker-disclose { background: transparent; border: none; color: var(--muted); }

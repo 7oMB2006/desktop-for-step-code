@@ -23,6 +23,8 @@ type PanelProps = {
   dropIssues?: FilePreviewDropIssue[]; clearDropIssues: () => void;
   width: 'standard' | 'wide'; onWidthChange: (value: 'standard' | 'wide') => void;
   onClose: () => void; onToggleExpanded: () => void; onError: (error: string) => void;
+  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void>; picker?: ReactNode;
+    memory: { readings: Map<string, FilePreviewReading>; zoom: number } };
 };
 type Translate = (cn: string, en: string) => string;
 
@@ -45,13 +47,14 @@ export function FilePreviewPanel(props: PanelProps) {
 }
 
 function FilePreviewSurface({ file, tabs, active, open, present, replaced, expanded, language, width, chooseWidth,
-  onClose, onToggleExpanded, onError, onSelectTab, onCloseTab, loading, loadError, dropIssues, clearDropIssues }:
+  onClose, onToggleExpanded, onError, onSelectTab, onCloseTab, loading, loadError, dropIssues, clearDropIssues, remote }:
   PanelProps & { present: boolean; chooseWidth: (value: RightPanelWidth) => void }) {
   const [busy, setBusy] = useState(false);
-  const [zoom, setZoom] = useState(100);
+  const [zoom, setZoom] = useState(remote?.memory.zoom ?? 100);
+  useLayoutEffect(() => { if (remote) remote.memory.zoom = zoom; }, [remote?.memory, zoom]);
   const [dragging, setDragging] = useState(false);
   const [svgSource, setSvgSource] = useState(false);
-  const readings = useRef(new Map<string, FilePreviewReading>());
+  const readings = useRef(remote?.memory.readings ?? new Map<string, FilePreviewReading>());
   const panelRef = useRef<HTMLElement>(null);
   const chooser = useRef<HTMLButtonElement>(null);
   const tabPanelId = useId();
@@ -82,7 +85,9 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     event.stopPropagation();
     zoomBy(action);
   };
-  const fileDrag = (event: DragEvent) => event.nativeEvent.isTrusted && event.dataTransfer.types.includes('Files');
+  const browse = () => remote ? remote.browse() : void run(() => openFile());
+  const openLabel = remote ? t('打开远端文件', 'Open remote file') : t('打开文件', 'Open file');
+  const fileDrag = (event: DragEvent) => !remote && event.nativeEvent.isTrusted && event.dataTransfer.types.includes('Files');
   useEffect(() => {
     if (!open) setDragging(false);
   }, [open]);
@@ -136,7 +141,7 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     unreadable: t('无法读取为预览', 'Could not read the preview'), context: t('预览已切换，请重试', 'Preview changed. Try again.'),
   }[reason]);
   const { privateOwner } = useContext(FileOpeningContext);
-  return <aside id="file-panel" data-private-owner={privateOwner} ref={panelRef} className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
+  return <aside id={remote ? 'ssh-file-panel' : 'file-panel'} data-private-owner={privateOwner} ref={panelRef} className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
     style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('文件预览', 'File preview')}
     aria-hidden={!open} inert={!open} data-preview-text-zoom={canZoom || undefined} onKeyDownCapture={handleZoom}
     onDragEnter={event => { if (fileDrag(event)) { event.preventDefault(); setDragging(true); } }}
@@ -144,12 +149,13 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     onDragLeave={event => { if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDragging(false); }}
     onDrop={event => { event.preventDefault(); event.stopPropagation(); setDragging(false); }}>
     <header className="right-panel-header"><h2>{t('文件预览', 'File preview')}</h2>
-      <button className="icon-button" {...label('打开文件', 'Open file')} disabled={busy} onClick={() => void run(() => openFile())}><FolderOpen size={16}/></button>
+      <button className="icon-button" aria-label={openLabel} data-tooltip={openLabel} disabled={busy} onClick={browse}><FolderOpen size={16}/></button>
       <RightPanelWidthControl panel="file" language={language} value={expanded ? 'fullscreen' : width} onChange={chooseWidth} onError={onError}/>
       <RightPanelExpandButton expanded={expanded} language={language} onToggle={onToggleExpanded}/>
       <button className="icon-button" {...label('关闭文件预览', 'Close file preview')} onClick={onClose}><X size={16}/></button>
     </header>
-    {hasStrip && <div ref={tabList} className="file-preview-tabs" role="tablist" aria-label={t('已打开的文件', 'Open files')}>
+    {remote?.picker}
+    {!remote?.picker && hasStrip && <div ref={tabList} className="file-preview-tabs" role="tablist" aria-label={t('已打开的文件', 'Open files')}>
       {tabs.map((tab, index) => {
         const name = displayName(tab);
         const hint = previewTabPathHint(tab, tabs);
@@ -172,24 +178,25 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
       </div>
       <button type="button" className="icon-button" {...label('关闭提示', 'Dismiss notice')} onClick={clearDropIssues}><X size={14}/></button>
     </div> : null}
-    {tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
+    {remote?.picker ? null : tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
       aria-labelledby={hasStrip && activeIndex >= 0 ? `${tabPanelId}-${activeIndex}` : undefined} tabIndex={-1}>
       {file && reading && present && !replaced ? <FilePreviewBody key={active} file={file} reading={reading} language={language} t={t}
-        zoom={zoom} wheelZoom={wheelZoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle}/>
+        zoom={zoom} wheelZoom={wheelZoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle} remote={remote}/>
         : loading || loadError ? <><div className="file-preview-identity"><div><strong>{activeIndex >= 0 && displayName(tabs[activeIndex])}</strong></div>{closeSingle}</div><div className="file-preview-document-state" role="status">
           {loading ? t('正在读取文件…', 'Loading file\u2026') : loadError}
           {loadError && <button onClick={() => void onSelectTab(tabs[activeIndex])}>{t('重试', 'Retry')}</button>}
         </div></> : null}
     </div> : <div className="file-preview-empty"><FileText size={32} strokeWidth={1.2}/>
-      <button ref={chooser} disabled={busy} onClick={() => void run(() => openFile())}><FolderOpen size={16}/>{t('打开文件', 'Open file')}</button></div>}
+      <button ref={chooser} disabled={busy} onClick={browse}><FolderOpen size={16}/>{openLabel}</button></div>}
     {open && dragging && <div className="file-preview-drop-target" role="status"><span><FileText size={16}/>{t('松开以预览文件', 'Drop to preview files')}</span></div>}
   </aside>;
 }
 
-function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSource, zoomBy, busy, run, onError, closeSingle }: {
+function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSource, zoomBy, busy, run, onError, closeSingle, remote }: {
   file: FilePreviewData; reading: FilePreviewReading; language: 'zh' | 'en'; t: Translate; zoom: number; wheelZoom: boolean;
   setSvgSource: (value: boolean) => void; zoomBy: (action: 'in' | 'out' | 'reset') => void;
   busy: boolean; run: (operation: () => Promise<unknown>) => Promise<void>; onError: (error: string) => void; closeSingle: ReactNode;
+  remote?: PanelProps['remote'];
 }) {
   const [source, setSource] = useState(reading.source);
   const [actualSize, setActualSize] = useState(reading.actualSize);
@@ -221,12 +228,12 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
   const label = (cn: string, en: string) => ({ 'aria-label': t(cn, en), 'data-tooltip': t(cn, en) });
   const changeSource = (value: boolean) => { reading.source = value; setSource(value); };
   const refresh = file && !file.pastedText && <button className="icon-button" {...label('刷新文件', 'Refresh file')} disabled={busy}
-    onClick={() => void run(() => openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
+    onClick={() => void run(() => remote ? remote.refresh(file) : openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
   const ModeIcon = file?.mode === 'image' ? ImageIcon : file?.mode === 'table' ? Table2 : FileText;
   return <>
         <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.pastedText ? undefined : file.name}>
           {file.pastedText ? pastedTextName(language) : file.name}</strong>{!file.pastedText && <span title={file.path}>{file.path}</span>}</div>
-          {!file.pastedText && !privateOwner && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}
+          {!file.pastedText && !remote && !privateOwner && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}
           {closeSingle}</div>
         {file.mode === 'pdf' ? <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
           <FilePreviewPdf bytes={file.bytes} language={language} refresh={refresh} reading={reading.pdf}/>

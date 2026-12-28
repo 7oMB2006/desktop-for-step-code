@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sessionMoveError } from '../src/session-move-error';
 
+test('wrapped image failures do not blame queued work or expose paths', () => {
+  for (const [reason, label] of Object.entries({ missing: '缺失', corrupt: '损坏', scope: '归属', limit: '限制',
+    storage: '写入', conflict: '变化', format: '格式', invalid: '格式' })) {
+    const error = new Error(`Error invoking remote method: Session image: attachment-${reason} /private`);
+    assert.ok(sessionMoveError(error, true).includes(label));
+    assert.doesNotMatch(sessionMoveError(error, false), /private|queued/);
+  }
+});
+
 test('Move errors distinguish live hosts, associated tasks and unavailable ownership', () => {
   const wrapped = (code: string) => new Error(`Error invoking remote method 'desktop': Error: ${code}`);
   assert.match(sessionMoveError(wrapped('MOVE_CRON_HOST: job-1, job_2'), true), /正在承载.*job-1, job_2/);

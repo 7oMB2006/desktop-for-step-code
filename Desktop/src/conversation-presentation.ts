@@ -2,7 +2,7 @@ import type { Content, Message } from './contracts';
 import { visibleInputBlocks } from './ultracode-input';
 import { isUserMessage } from './user-message';
 import { cronMessage, type CronNotice } from './cron-message';
-import { isAutoResumeMessage } from './auto-resume-message';
+import { isAutoResumeMessage, isGuardRequest } from './auto-resume-message';
 import { safeSubagentDisplayName, subagentDisplayCall, subagentDisplayMessage } from './subagent-redact';
 import { isReviewInput, reviewResult, type CompletionReview } from './completion-review';
 import { commandOutcomePresentation, readCommandOutcome } from './command-outcome';
@@ -51,7 +51,7 @@ export function createConversationEntriesReader() {
 
 export type ResponseItem =
   | { type: 'completion-review'; result?: CompletionReview; index: number; key: string }
-  | { type: 'auto-resume'; index: number; key: string }
+  | { type: 'auto-resume'; manual?: true; index: number; key: string }
   | { type: 'cron'; notice: CronNotice; index: number; key: string }
   | { type: 'thinking' | 'text' | 'image'; block: Content; index: number; key: string }
   | { type: 'tool'; call?: Content; result?: Message; index: number; key: string };
@@ -63,6 +63,10 @@ export function responsePresentation(items: IndexedMessage[]) {
     if (message.display === false) continue;
     if (isReviewInput(message) || reviewResult(message)) {
       content.push({ type: 'completion-review', result: reviewResult(message), index, key: `${index}:completion-review` });
+      continue;
+    }
+    if (isGuardRequest(message)) {
+      content.push({ type: 'auto-resume', manual: true, index, key: `${index}:guard-request` });
       continue;
     }
     if (isAutoResumeMessage(message)) {
@@ -99,7 +103,7 @@ export function responsePresentation(items: IndexedMessage[]) {
     lastTextIndex: content.reduce((last, item, position) =>
       item.type === 'text' && item.block.text?.trim() ? position : last, -1),
     text: items.filter(item => item.message.display !== false && item.message.role !== 'toolResult'
-      && !isAutoResumeMessage(item.message) && !isReviewInput(item.message) && !reviewResult(item.message))
+      && !isAutoResumeMessage(item.message) && !isGuardRequest(item.message) && !isReviewInput(item.message) && !reviewResult(item.message))
       .map(item => messageText(item.message)).filter(Boolean).join('\n\n'),
   };
 }

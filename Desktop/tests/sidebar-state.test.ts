@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { parseHTML } from 'linkedom';
 import { SidebarTree, type SidebarPreferences } from '../src/SidebarTree';
 import { sessionAge } from '../src/AppTooltip';
-import { createSidebarActivityReader, updateSidebarSessionNames } from '../src/sidebar-state';
+import { createActivityHintsReader, createSidebarActivityReader, updateSidebarSessionNames } from '../src/sidebar-state';
 import type { RuntimeSummary, Session } from '../src/contracts';
 
 const session = (id: string, patch: Partial<Session> = {}): Session => ({
@@ -75,6 +75,27 @@ function render(sessions: Session[], patch: Partial<Parameters<typeof SidebarTre
   }));
   return parseHTML(`<html><body>${markup}</body></html>`).document;
 }
+test('the session tooltip explains guard stops, background delivery and approval without adding a dot tooltip', () => {
+  const hints = createActivityHintsReader();
+  const guardStop = { id: 's', reason: 'repeated_tool_calls' as const };
+  const live = runtime('a', 'running', { guardStop, backgroundCount: 1,
+    background: { status: 'known', lanes: [{ id: 'lane_12345678', status: 'settling' }] } });
+  const detail = hints([live], true);
+  assert.equal(hints([{ ...live, name: 'renamed' }], true), detail);
+  assert.match(detail.get('a')!, /反复调用工具.*1 个后台任务正在收尾/);
+  const row = render([session('a')], { activities: new Map([['a', 'running']]), activityHints: detail,
+    preferences: { ...preferences, language: 'zh' } }).querySelector('.session-row > button')!;
+  assert.equal(row.getAttribute('data-session-activity'), detail.get('a'));
+  assert.equal(row.querySelector('.session-activity')?.getAttribute('aria-label'), detail.get('a'));
+  assert.equal(row.querySelector('.session-activity[data-tooltip]'), null);
+  assert.equal(hints([runtime('a', 'waiting', { guardStop }), live], true).size, 0);
+  assert.match(hints([runtime('a', 'interrupted', { guardStop })], false).get('a')!, /repeated tool calls/);
+  assert.equal(hints([], true).size, 0);
+  const labels = (['waiting', 'interrupted', 'failed', 'idle'] as const).map(status =>
+    render([session('a')], { activities: new Map([['a', status]]) }).querySelector('.session-row > button')?.getAttribute('data-session-activity'));
+  assert.equal(new Set(labels).size, 4);
+  assert.equal(labels[3], null);
+});
 test('session age uses completed units and never shows an invalid or negative duration', () => {
   const now = Date.parse('2026-12-20T01:00:00Z');
   const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();

@@ -5,8 +5,9 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { prepareSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { isSessionFixtureReminder, prepareSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'desktop-init-electron-'));
 const root = join(profile, 'step-runtime');
@@ -37,7 +38,7 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 let app;
 try {
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
     env, timeout: 60000,
   });
@@ -45,7 +46,10 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1300, 900);
+    window.setSize(1300, 900);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
   });
   await page.waitForFunction(() => Boolean(document.querySelector('.composer > .composer-input') &&
     !document.querySelector('.composer > .composer-input').disabled));
@@ -96,8 +100,10 @@ try {
   await send();
   assert.equal(requests.length, 1);
   assert.match(JSON.stringify(requests[0].messages.filter(message => message.role === 'system')), /Mode: review, read-only/);
-  assert.deepEqual(requests[0].messages.findLast(message => message.role === 'user').content,
-    [{ type: 'text', text: '/init' }]);
+  const userMessages = requests[0].messages.filter(({ role, content }) => role === 'user'
+    && !(Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+      && typeof content[0].text === 'string' && isSessionFixtureReminder(content[0].text)));
+  assert.deepEqual(userMessages.map(message => message.content), [[{ type: 'text', text: '/init' }]]);
   assert.ok(!requests[0].tools.some(tool => ['write_file', 'run_command', 'subagent', 'desktop_create_project_instructions'].includes(tool.function.name)));
   assert.equal(await readFile(file, 'utf8'), original);
   const afterInit = await page.evaluate(() => window.desktop.snapshot());

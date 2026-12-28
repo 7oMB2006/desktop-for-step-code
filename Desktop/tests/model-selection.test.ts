@@ -9,6 +9,19 @@ import type { Model } from '../src/contracts';
 
 const a: Model = { id: 'a', provider: 'fixture', name: 'Original Model', reasoning: true, thinkingLevels: ['off', 'low', 'high'] };
 const b: Model = { id: 'b', provider: 'fixture', name: 'Next Model', thinkingLevels: ['off', 'high'] };
+test('Step Plan DeepSeek defaults to high without replacing an explicit off selection', async () => {
+  const deepseek: Model = { id: 'deepseek-v4.1-flash', provider: 'step', name: 'DeepSeek', reasoning: true,
+    thinkingLevelMap: { off: 'none', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max', ultra: null } };
+  assert.deepEqual(modelThinkingLevels(deepseek), ['off', 'low', 'high', 'max']);
+  const f = await fixture();
+  try {
+    f.worker.models.push(deepseek);
+    f.selections.select(f.worker, deepseek, 'medium');
+    assert.equal(f.worker.pendingModel?.thinkingLevel, 'high');
+    f.selections.selectEffort(f.worker, 'off');
+    assert.equal(f.worker.pendingModel?.thinkingLevel, 'off');
+  } finally { await f.close(); }
+});
 test('Ultra is opt-in for raw runtime models and remains distinct during pending selection', async () => {
   const raw = { id: 'ultra', provider: 'fixture', name: 'Ultra', reasoning: true, thinkingLevelMap: { max: 'max', ultra: 'ultra' } };
   assert.deepEqual(modelThinkingLevels(raw).slice(-2), ['max', 'ultra']);

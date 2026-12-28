@@ -15,6 +15,7 @@ interface Attempt {
 }
 interface Entry extends PendingMessage {
   payload: Record<string, unknown>; files: string[]; bytes: number; source: Source;
+  localInput: boolean;
   dispatched?: boolean; attempt?: Attempt;
 }
 const sameAttemptOwner = (worker: SessionRuntime, attempt: Attempt) =>
@@ -37,7 +38,7 @@ export class PendingMessages {
     private beforePrompt: (worker: SessionRuntime, message: string) => Promise<void> = async () => {},
     private receipt: (worker: SessionRuntime, id: string, event: QueueReceiptEvent) => void = () => {},
     private submit: (worker: SessionRuntime, payload: Record<string, unknown>, valid: () => boolean,
-      dispatched: () => void, source: Source, attempt: string) => Promise<unknown>
+      dispatched: () => void, source: Source, attempt: string, localInput: boolean) => Promise<unknown>
       = (worker, payload, _valid, dispatched) => { dispatched(); return worker.rpc.request('prompt', payload, 600000); },
   ) {}
   list(worker: SessionRuntime): PendingMessage[] {
@@ -52,13 +53,15 @@ export class PendingMessages {
     worker.queued = Boolean(this.entries.get(worker)?.length);
     this.changed(worker);
   }
-  enqueue(worker: SessionRuntime, message: string, payload: Record<string, unknown>, files: string[] = [], source: Source = 'queue') {
+  enqueue(worker: SessionRuntime, message: string, payload: Record<string, unknown>, files: string[] = [], source: Source = 'queue',
+    localInput = false) {
     this.assertQueueable(message, payload, files);
     const entries = this.entries.get(worker) ?? [];
     const bytes = Buffer.byteLength(JSON.stringify(payload));
     if (entries.length >= 20 || entries.reduce((sum, entry) => sum + entry.bytes, 0) + bytes > 32 * 1024 * 1024)
       throw new Error('Pending messages exceed the queue limit (20 messages / 32 MiB)');
-    const entry: Entry = { id: randomUUID(), message, payload, files, source, attachmentCount: files.length + (Array.isArray(payload.images) ? payload.images.length : 0), version: 0, bytes };
+    const entry: Entry = { id: randomUUID(), message, payload, files, source, localInput,
+      attachmentCount: files.length + (Array.isArray(payload.images) ? payload.images.length : 0), version: 0, bytes };
     entries.push(entry); this.entries.set(worker, entries); this.publish(worker);
     return entry.id;
   }
@@ -226,7 +229,7 @@ export class PendingMessages {
           attempt.issued = true;
           entry.dispatched = true;
           this.receipt(worker, entry.id, 'dispatching');
-        }, entry.source, attempt.id);
+        }, entry.source, attempt.id, entry.localInput && !entry.attachmentCount && entry.source === 'queue' && !steer);
       if (!current()) throw new Error('Session runtime changed before delivery settled');
       // RPC success means accepted for delivery, not consumed by the agent.
       // Only the authoritative user message event releases the pending receipt.

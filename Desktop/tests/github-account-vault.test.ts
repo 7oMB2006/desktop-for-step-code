@@ -75,6 +75,25 @@ test('links distinct synthetic accounts; persists encrypted; revision-safe rotat
     await restarted.disconnect(a.accountKey, updated.revision);
     assert.equal(await restarted.resolveCredential(a.accountKey), undefined);
     assert.equal((await restarted.resolveCredential(b.accountKey))?.token, beta);
+    const renewal = { clientId: 'fixtureClientID', refreshToken: 'fixture-refresh-token', expiresAt: 1 };
+    let refreshed = 0;
+    const rotating = createGitHubAccountVault({ ...options, async refresh(previous) {
+      assert.deepEqual(previous, renewal);
+      refreshed++;
+      return { token: alpha2, renewal: { ...previous, refreshToken: 'fixture-refresh-token-2', expiresAt: Date.now() + 3600000 } };
+    } });
+    const linked = await rotating.connect(alpha, '', undefined, 'read', renewal);
+    assert.ok(!('renewal' in linked) && !(await readFile(file)).includes(renewal.refreshToken));
+    const pair = await Promise.all([rotating.resolveCredential(linked.accountKey), rotating.resolveCredential(linked.accountKey)]);
+    assert.equal(refreshed, 1);
+    for (const item of pair) {
+      assert.ok(item && !('renewal' in item));
+      assert.equal(item.token, alpha2);
+      assert.equal(item.mode, 'read');
+      assert.equal(item.revision, linked.revision);
+    }
+    await rotating.reconnect(linked.accountKey, linked.revision, alpha);
+    assert.ok(!storage.decryptString(await readFile(file)).includes('refreshToken'));
     enabled = false;
     await assert.rejects(restarted.list(), { code: 'UNAVAILABLE' });
     enabled = true;

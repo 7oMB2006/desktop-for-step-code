@@ -18,7 +18,7 @@ function answer(response: ServerResponse) {
   response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
 }
 
-test('v018 JSONL Cron keeps owners isolated, fences recovery and preserves legacy rows', { timeout: 90000 }, async t => {
+test('JSONL Cron keeps owners isolated, fences recovery and preserves legacy rows', { timeout: 90000 }, async t => {
   const runtime = resolve(candidate ?? 'runtime');
   const manifest = await readFile(join(runtime, 'manifest.json'), 'utf8').then(JSON.parse, error => {
     if (!candidate && error.code === 'ENOENT') return null;
@@ -80,6 +80,8 @@ test('v018 JSONL Cron keeps owners isolated, fences recovery and preserves legac
   try {
     await mkdir(join(project, '.stepcode', 'cron'), { recursive: true });
     await mkdir(join(profile, 'agent'), { recursive: true });
+    await mkdir(join(profile, 'plugins'));
+    await writeFile(join(profile, 'plugins/.stepcode-preinstalled'), '["steppage"]');
     await mkdir(home);
     await writeFile(clock, String(baseline));
     // An active pre-ownership record and a v017 paused schema-2 row are both parked.
@@ -91,7 +93,7 @@ test('v018 JSONL Cron keeps owners isolated, fences recovery and preserves legac
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     const env = { ...isolatedEnvironment(profile), HOME: home, USERPROFILE: home, DESKTOP_CRON_STATE: '1',
       DESKTOP_CRON_TEST_CLOCK: clock, DESKTOP_CRON_TEST_ORIGIN: origin,
-      NODE_OPTIONS: `--require="${resolve('tests/fixtures/cron-clock.cjs').replaceAll('\\', '/')}"` };
+      NODE_OPTIONS: `--require="${join(import.meta.dirname, 'fixtures/cron-clock.cjs').replaceAll('\\', '/')}"` };
     await writeFile(join(profile, 'agent/trust.json'), JSON.stringify({ [await realpath(project)]: true }));
     await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n'
       + '[telemetry]\nenabled = false\n[retry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
@@ -139,6 +141,15 @@ test('v018 JSONL Cron keeps owners isolated, fences recovery and preserves legac
     assert.equal((await manage(a, 'delete', { jobId: calendar.id, expected: edited.revision })).result.found, true);
 
     await pool.remove(a);
+    const original = await readFile(store, 'utf8');
+    const moved = (await records()).map(row => row.id === once.id ? { ...row, sessionFile: bState.sessionFile } : row);
+    await writeFile(store, moved.map(row => JSON.stringify(row)).join('\n') + '\n');
+    a = await pool.open(node, entry, project, { ...env, DESKTOP_CRON_RECOVERY: '1' }, aState.sessionFile);
+    assert.deepEqual(await list(a), []);
+    await assert.rejects(a.rpc.request('desktop_cron_resume', { sessionId: aState.sessionId, revisions: [once.revision] }),
+      /changed|review/i);
+    await pool.remove(a);
+    await writeFile(store, original);
     a = await pool.open(node, entry, project, { ...env, DESKTOP_CRON_RECOVERY: '1' }, aState.sessionFile);
     assert.equal(a.state?.sessionId, aState.sessionId);
     const [pending] = await list(a);
@@ -149,12 +160,17 @@ test('v018 JSONL Cron keeps owners isolated, fences recovery and preserves legac
     await assert.rejects(create(a), /waiting for approval/i);
     assert.equal(arrivals, 0);
     await a.rpc.request('desktop_cron_resume', { before: exactTime, sessionId: aState.sessionId, revisions: [pending.revision] });
+    await assert.rejects(a.rpc.request('desktop_cron_resume', { sessionId: aState.sessionId, revisions: [pending.revision] }),
+      /no gated|not pending/i);
     await writeFile(clock, String(exactTime + 1));
     await wait('exact owner model delivery', () => arrivals === 1);
     await assert.rejects(create(a), /idle|execut/i);
     assert.ok(!b.messages.some(message => message.customType === 'step-cron'));
     answer(delivery!);
     await wait('settled owner run', () => a.messages.some(message => message.customType === 'step-cron') && !pool.isBusy(a));
+    await pool.remove(a);
+    a = await pool.open(node, entry, project, env, aState.sessionFile);
+    assert.equal(a.state?.sessionId, aState.sessionId);
     await delay(1100);
     assert.equal(arrivals, 1);
     assert.ok(!b.messages.some(message => message.customType === 'step-cron'));

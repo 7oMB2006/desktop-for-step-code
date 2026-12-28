@@ -3,24 +3,26 @@ import { parseWorkerOperation, workerProtocol, type WorkerOperation, type Worker
 
 type RpcId = string | number;
 type Prompt = Extract<WorkerOperation, { method: 'dispatch' | 'send' }>;
-type Result = { taskId: string; attemptId: string; stopReason: 'end_turn' | 'cancelled' | 'max_tokens' };
+type Result = { taskId: string; attemptId: string; checkpoint?: object; stopReason: 'end_turn' | 'cancelled' | 'max_tokens' };
 export interface AcpHost {
+  routes?(): Promise<unknown[]>;
   accept?(op: Extract<WorkerOperation, { method: 'accept' }>, signal: AbortSignal): Promise<unknown>;
   createProject?(op: Extract<WorkerOperation, { method: 'create_project' }>, signal: AbortSignal): Promise<unknown>;
   repair?(op: Extract<WorkerOperation, { method: 'review_edit' | 'status' }>, signal: AbortSignal): Promise<unknown>;
   retention?(op: Extract<WorkerOperation, { method: 'retention_challenge' | 'retention_response' }>, signal: AbortSignal): Promise<unknown>;
   isolatedProject?(cwd: string, repair?: boolean): Promise<string>;
+  openDirectory?(cwd: string, isolated: boolean, repair: boolean): Promise<{ worker: string; project?: string; authorizationRevision?: string }>;
   handoff?(taskId: string, attemptId: string, cwd: string): Promise<{
-    worker: string; resumeFrom: string; acknowledge: string; summary: string; changes: unknown[];
+    worker: string; resumeFrom: string; acknowledge: string; summary: string; changes: unknown[]; authorizationRevision?: string;
   }>;
-  restore?(taskId: string, attemptId: string, cwd: string): Promise<{ worker: string; resumeFrom: string }>;
+  restore?(taskId: string, attemptId: string, cwd: string): Promise<{ worker: string; resumeFrom: string; authorizationRevision?: string }>;
   checkDirectory(cwd: string): Promise<string>;
   run(input: Prompt, signal: AbortSignal, emit: (text: string) => void, progress: (event: WorkerProgress) => void,
     policy?: (value: object) => void): Promise<Result>;
 }
 type Pending = { id: RpcId; controller: AbortController };
 type Session = { id: string; cwd: string; worker: string; previous?: Pick<Result, 'taskId' | 'attemptId'>; resumeFrom?: string; pending?: Pending; uncertain?: boolean;
-  project?: string; acknowledge?: string };
+  project?: string; acknowledge?: string; authorizationRevision?: string };
 const resumeKey = 'dfsc.dev/worker-resume';
 const handoffKey = 'dfsc.dev/worker-handoff';
 const approvalKey = 'dfsc.dev/retention-approval';
@@ -79,14 +81,17 @@ export class WorkerAcp {
       if (this.initialized || params.protocolVersion !== 1) return invalid();
       this.initialized = true;
       this.negotiated = !!this.host.restore && record(params._meta) && params._meta[resumeKey] === 1;
-      this.handoffs = this.negotiated && !!this.host.handoff && !!this.host.isolatedProject
+      this.handoffs = this.negotiated && !!this.host.handoff && !!(this.host.openDirectory || this.host.isolatedProject)
         && record(params._meta) && params._meta[handoffKey] === 1;
       this.approvals = !!this.host.retention && record(params._meta) && params._meta[approvalKey] === 1;
       this.repairs = this.handoffs && !!this.host.repair && record(params._meta) && params._meta[repairKey] === 1;
       this.creation = !!this.host.createProject && record(params._meta) && params._meta[creationKey] === 1;
       this.acceptance = this.negotiated && !!this.host.accept && record(params._meta) && params._meta[acceptanceKey] === 1;
+      const routes = this.host.routes && record(params._meta) && params._meta['dfsc.dev/routes'] === 1
+        ? await this.host.routes().catch(() => []) : undefined;
       return result({ protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: {} }, authMethods: [],
-        ...((this.negotiated || this.approvals || this.creation) && { _meta: { ...(this.negotiated && { [resumeKey]: 1 }),
+        ...((this.negotiated || this.approvals || this.creation || routes) && { _meta: { ...(this.negotiated && { [resumeKey]: 1 }),
+          ...(routes && { 'dfsc.dev/routes': routes }),
           ...(this.creation && { [creationKey]: 1 }),
           ...(this.acceptance && { [acceptanceKey]: 1 }),
           ...(this.repairs && { [repairKey]: 1 }), ...(this.handoffs && { [handoffKey]: 1 }), ...(this.approvals && { [approvalKey]: 1 }) } }) });
@@ -160,18 +165,18 @@ export class WorkerAcp {
       this.opening = true;
       try {
         if (method === '_dfsc/handoff') {
-          const { worker, resumeFrom, acknowledge, summary, changes } = await this.host.handoff!(taskId, attemptId, cwd);
+          const { worker, resumeFrom, acknowledge, summary, changes, authorizationRevision } = await this.host.handoff!(taskId, attemptId, cwd);
           if (this.closed || !resumeFrom || !acknowledge || original && original.worker !== worker) return unavailable();
           const same = original?.resumeFrom === resumeFrom && original.acknowledge === acknowledge;
           this.session = { id: same ? original.id : randomUUID(), worker, cwd, previous: { taskId, attemptId },
-            resumeFrom, acknowledge };
+            resumeFrom, acknowledge, authorizationRevision };
           return result({ sessionId: this.session.id, resumeFrom, acknowledge, summary, changes });
         }
-        const { worker, resumeFrom } = await this.host.restore(taskId, attemptId, cwd);
+        const { worker, resumeFrom, authorizationRevision } = await this.host.restore(taskId, attemptId, cwd);
         if (this.closed || !resumeFrom || original && original.worker !== worker) return unavailable();
         if (original?.resumeFrom === resumeFrom) return result({ sessionId: original.id });
         if (original?.resumeFrom) return unavailable();
-        this.session = { id: randomUUID(), worker, cwd, previous: { taskId, attemptId }, resumeFrom };
+        this.session = { id: randomUUID(), worker, cwd, previous: { taskId, attemptId }, resumeFrom, authorizationRevision };
         return result({ sessionId: this.session.id });
       } catch { return error(id, -32000, 'DFSC resume unavailable; no task submitted'); }
       finally { this.opening = false; }
@@ -186,11 +191,14 @@ export class WorkerAcp {
       if (mode !== undefined && (!this.handoffs || mode !== 'isolated')) return invalid();
       this.opening = true;
       try {
-        const worker = repair ? 'repair' : await this.host.checkDirectory(params.cwd);
-        const project = mode === 'isolated' ? await this.host.isolatedProject!(params.cwd, !!repair) : undefined;
+        const { worker, project, authorizationRevision } = this.host.openDirectory
+          ? await this.host.openDirectory(params.cwd, mode === 'isolated', !!repair)
+          : { worker: repair ? 'repair' : await this.host.checkDirectory(params.cwd),
+            project: mode === 'isolated' ? await this.host.isolatedProject!(params.cwd, !!repair) : undefined,
+            authorizationRevision: undefined };
         if (mode === 'isolated' && !project) return unavailable();
         if (this.closed) return unavailable();
-        this.session = { id: randomUUID(), cwd: params.cwd, worker, project };
+        this.session = { id: randomUUID(), cwd: params.cwd, worker, project, authorizationRevision };
         return result({ sessionId: this.session.id });
       } catch { return unavailable(); }
       finally { this.opening = false; }
@@ -204,13 +212,16 @@ export class WorkerAcp {
     const acknowledge = record(params._meta) ? params._meta[handoffKey] : undefined;
     if (acknowledge !== session.acknowledge) return error(id, -32602, 'Check the latest handoff before sending; no task submitted');
     const key = randomUUID();
+    const selection = record(params._meta) ? { route: params._meta['dfsc.dev/route'], effort: params._meta['dfsc.dev/effort'] } : {};
     let input: WorkerOperation;
     try {
       input = parseWorkerOperation(session.previous
         ? { protocol: workerProtocol, method: 'send', params: { key, taskId: session.previous.taskId,
-          previousAttempt: session.resumeFrom ?? session.previous.attemptId, message,
+          previousAttempt: session.resumeFrom ?? session.previous.attemptId, message, ...selection,
+          authorizationRevision: session.authorizationRevision,
           ...(typeof acknowledge === 'string' && { acknowledge }) } }
-        : { protocol: workerProtocol, method: 'dispatch', params: { key, worker: session.worker, workspace: session.project
+        : { protocol: workerProtocol, method: 'dispatch', params: { key, worker: session.worker, ...selection, authorizationRevision: session.authorizationRevision,
+          title: record(params._meta) ? params._meta['dfsc.dev/title'] : undefined, workspace: session.project
           ? { mode: 'isolated', project: session.project } : { mode: 'direct', cwd: session.cwd }, message } });
     } catch { return invalid(); }
     if (input.method !== 'dispatch' && input.method !== 'send') return invalid();
@@ -244,10 +255,15 @@ export class WorkerAcp {
       session.previous = end;
       delete session.resumeFrom;
       delete session.acknowledge;
-      return result({ stopReason: end.stopReason, ...(this.negotiated && {
-        _meta: { [resumeKey]: { taskId: end.taskId, attemptId: end.attemptId } },
+      return result({ stopReason: end.stopReason, ...((this.negotiated || end.checkpoint) && {
+        _meta: { ...(this.negotiated && { [resumeKey]: { taskId: end.taskId, attemptId: end.attemptId } }),
+          ...(end.checkpoint && { 'dfsc.dev/checkpoint': end.checkpoint }) },
       }) });
     } catch (reason) {
+      if (reason instanceof Error && reason.message === 'worker:authorization-changed')
+        return error(id, -32000, 'Worker authorization changed; no task submitted. Reopen the ACP session.');
+      if (reason instanceof Error && /^not-submitted:worker:(scope|limit|isolation-unavailable)$/u.test(reason.message))
+        return error(id, -32000, `${reason.message.slice(14)}; no task submitted`);
       if (input.method === 'send' && reason instanceof Error && reason.message === 'worker:resume-required')
         return error(id, -32000, this.negotiated ? 'Check task status and explicitly resume after handback; do not replay'
           : 'Original session unavailable; resume not negotiated. Check task status; do not replay');

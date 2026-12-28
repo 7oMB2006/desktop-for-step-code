@@ -1,5 +1,6 @@
 import { _electron as electron } from 'playwright';
-import { prepareSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { prepareSessionFixture, submitSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { createServer } from 'node:http';
 import { mkdir, writeFile, readFile, symlink } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -43,11 +44,15 @@ const server = createServer(async (req, res) => {
   res.on('close', () => { clearInterval(timer); stopped.add(label); });
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const profile = await mkdtemp(join(tmpdir(), 'desktop-concurrent-'));
+const fixture = await mkdtemp(join(tmpdir(), 'desktop-concurrent-'));
+const profile = join(fixture, 'profile');
+await mkdir(profile);
 const root = join(profile, 'step-runtime');
-const projectADirectory = join(profile, 'project-a');
-const projectA = join(profile, 'project-a-alias');
-const projectB = join(profile, 'project-b');
+const projects = join(fixture, 'projects');
+await mkdir(projects);
+const projectADirectory = join(projects, 'project-a');
+const projectA = join(projects, 'project-a-alias');
+const projectB = join(projects, 'project-b');
 await mkdir(projectADirectory); await mkdir(projectB);
 await symlink(projectADirectory, projectA, process.platform === 'win32' ? 'junction' : 'dir');
 await mkdir(join(root, 'sessions'), { recursive: true });
@@ -63,14 +68,16 @@ await writeFile(join(root, 'models.json'), await readFile(config));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+const app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
 const errors = [];
 try {
   const page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
   });
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
   const initialEmpty = await prepareSessionFixture(page);
@@ -90,6 +97,7 @@ try {
     assert.equal(reused.runtimes.length, initialEmpty.runtimes.length);
     assert.equal(reused.sessions.length, initialEmpty.sessions.length);
   }
+  await waitForSessionFixtureTools(page, initialEmpty.runtimeId);
   assert.equal(await input.evaluate(element => element.value), '');
   await input.fill('RUN-A');
   await input.press('Enter');
@@ -103,7 +111,7 @@ try {
   await input.fill('Draft A');
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await input.fill('RUN-B');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await submitSessionFixture(page, () => page.getByRole('button', { name: '发送', exact: true }).click());
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-B output'));
   const b = await page.evaluate(() => window.desktop.snapshot());
   assert.notEqual(a.runtimeId, b.runtimeId);
@@ -246,6 +254,7 @@ try {
   assert.equal(decodedSound.playing, true);
 
   // Shared-directory concurrency must send directly, with collaboration rules in system context.
+  await waitForSessionFixtureTools(page, a.runtimeId);
   await input.fill('RUN-C');
   await input.press('Enter');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-C output'));
@@ -265,6 +274,7 @@ try {
       return globalThis.originalMessageBox(_window, options);
     };
   });
+  await waitForSessionFixtureTools(page, resident.runtimeId);
   await input.fill('RUN-D');
   await input.press('Enter');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('RUN-D output'));
@@ -289,7 +299,8 @@ try {
   assert.equal(await page.locator('.session-activity.completed').count(), 1);
   assert.equal(await page.locator('.session-activity.completed').evaluate(dot => getComputedStyle(dot).animationName), 'none');
   await page.screenshot({ path: 'test-results/concurrent-completion-status.png' });
-  await page.locator('.independent-group').screenshot({ path: 'test-results/session-status-gutter.png' });
+  await page.locator('.independent-group').waitFor({ state: 'visible' });
+  await page.screenshot({ path: 'test-results/session-status-gutter.png' });
   // More than two idle background workers are recycled; drafts follow sessions,
   // not process identities, and restored history still comes from upstream.
   await app.evaluate(() => { process.getBuiltinModule('os').freemem = () => 1024 ** 3; });

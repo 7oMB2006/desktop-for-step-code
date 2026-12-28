@@ -1,6 +1,6 @@
 import { assertDirectory, directoryIdentity, type DirectoryIdentity } from './external-connector-gateway';
 import { validProjectName, type WorkerWorkspace } from './worker-protocol';
-import { mkdir, readdir } from 'node:fs/promises';
+import { lstat, mkdir, readdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { workerCreationLimit } from '../src/worker-management';
 import { join } from 'node:path';
@@ -26,6 +26,20 @@ export interface ProjectGrant {
 }
 
 const denied = (): never => { throw new Error('worker:scope'); };
+
+// Discovery must not start Git or create a workspace. A local .git directory
+// is necessary, not sufficient: creation still verifies HEAD and Git ownership.
+export async function isolationReadiness(directory: DirectoryIdentity) {
+  try {
+    await assertDirectory(directory);
+    const info = await lstat(join(directory.path, '.git')).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    await assertDirectory(directory);
+    if (!info) return 'not-git-root';
+    return info.isDirectory() && !info.isSymbolicLink() ? 'candidate' : 'unsupported-git-layout';
+  } catch { return 'unavailable'; }
+}
 
 export async function createWorkerProject(service: TaskWorkspaces, root: string, client: string,
   name: string, current: () => boolean): Promise<WorkerProject> {

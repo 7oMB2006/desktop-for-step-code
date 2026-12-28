@@ -1,0 +1,66 @@
+{
+  "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
+  "baseTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
+  "tree": "b135d8b5a9b446a627aabf8c262ee001f5f32689",
+  "sourceManifestSha256": "7a12a9c47025c508ef85de384c878ed3528e5e62436c691e156b4cdbfd573c15",
+  "sourcesSha256": "c384ce5f4d1fbb6a4bdfc7842e6310dc9df33404bab3bead8dcde0c5c9e616fc",
+  "patchIds": [
+    "desktop-async-startup", "desktop-hooks-bridge", "desktop-resident-executor-v1",
+    "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",
+    "desktop-custom-subagents", "desktop-subagent-display-names", "desktop-plugin-subagent-authority",
+    "desktop-background-reply", "desktop-background-command-state", "desktop-background-task-rpc-v1",
+    "desktop-task-resources-v1", "desktop-cli-task-jobs-v1", "desktop-cron-state",
+    "desktop-cron-session-ownership-v1", "desktop-cron-management-beta", "desktop-cron-recovery",
+    "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
+    "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
+    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload",
+    "desktop-personal-policy", "desktop-project-memory"
+  ],
+  "personalPolicy": {
+    "tree": "92e63ff4999b726b82dc5b37a01ba3b8ab5cd494",
+    "patchFile": "desktop-personal-policy.patch",
+    "patchSha256": "2c4ed680948e209d657178f103312e0ff92be98295f0bc602346ee0c6cafbd13",
+    "patchedSources": {
+      "apps/cli/src/main.ts": "524ade2454b044cc3164c788a63a803f6b7a9cea",
+      "packages/coding-agent/src/core/agent-session.ts": "df5b8e3605710d9396811c82324f4c59eae5599d",
+      "packages/coding-agent/src/core/delegated-tool-host.ts": "1ae5208064c4702c298011dbcfc6119daa8e1ff0",
+      "packages/coding-agent/src/core/desktop-hooks.ts": "c0c103253cdef1921f9f6b554f29439d9e23e61d",
+      "packages/coding-agent/src/core/resident-subagent-scope.ts": "e7a04a45d15fb15f054131f1a4393dc5bbd165e9",
+      "packages/coding-agent/src/features/step-runtime-context.ts": "9289197e8c5376119a7b864b8b1e76c3dbd3d971",
+      "packages/coding-agent/src/features/step-runtime-git-observation.ts": "ba4ade1b770ad8894dd121e19fb23f8118ef57b2",
+      "packages/coding-agent/src/features/step-subagent-agents.ts": "7638e5588785f2dc05f72c7203c1f2c8d2c8f707",
+      "packages/coding-agent/src/features/step-subagent.ts": "9aa3052ba533e43ad85b2195bcd92eef40aec362",
+      "packages/coding-agent/src/features/subagent/desktop-role-names.ts": "449adebe37543d0baa326f9b97d4ec72dbaf4f6f",
+      "packages/coding-agent/src/features/subagent/execute.ts": "541a9b8667fb66c7cb0f63eb52a53a625d89d4d8",
+      "packages/coding-agent/src/features/subagent/plugin-role-authority.ts": "a402f2b52e64a19ea5b321930fef6735fc8f9eab",
+      "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "8b8c8e05b3b2620e9c330df6e0633c7aa2892992",
+      "packages/coding-agent/src/features/subagent/preview.ts": "361f7bc50439ff920c025354a77d9970ced37915",
+      "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "5e3ab8161b0f6579ca63440fe0e8e6bd1e032a6e",
+      "packages/coding-agent/src/features/subagent/tool-description.ts": "7ef3780ecea7b7dabbe99d0f1195725ea16f3dd7",
+      "packages/coding-agent/src/index.ts": "8f9f941ef06be3a9f9922f953b9f0a3bc61a3e5f",
+      "packages/coding-agent/src/main.ts": "4ee2a1e37efbba104275f781b97c326df8e3f71c",
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "bda8f3d5de73c1cf986e1dfbbcec27f23a284579",
+      "packages/coding-agent/src/server/desktop-resident.ts": "c0edb7f5844336f70f8e4110ceef7ca6d95d3196",
+      "packages/coding-agent/src/server/resident-subagents.ts": "ef89f2364bf19644df6ed5926932404555b67e22",
+      "packages/coding-agent/src/step/desktop-plugin-host.ts": "93d3263ff47953f7c98921ccd64fdfd35e94e6f2",
+      "packages/coding-agent/src/step/mcp.ts": "3d223bfd120ffefea0441ec2b112519e28d11f23",
+      "packages/coding-agent/test/desktop-subagent-display-names.test.ts": "4d68eb683f74d03371ba33ad64c07a3871f8b3ea",
+      "packages/coding-agent/test/resident-desktop-hooks.test.ts": "1e6237c2f2aa7145e22ab7675fd5731898273aea",
+      "packages/coding-agent/test/step-runtime-git-observation.test.ts": "4aa079f70b292665659f5615d672ad261801a93a",
+      "packages/coding-agent/test/step-subagent-description.test.ts": "d5b22df0764ba086cbe37d4a7d8921bc81809ab3",
+      "packages/providers/src/step-provider/index.ts": "fd581b8394d95ad29267c6190a4093cea7ff3260",
+      "packages/providers/test/step-plan-deepseek.test.ts": "06afc86554aa8706e7911247c4a62bf8e8ab85fe"
+    }
+  },
+  "projectMemory": {
+    "patchFile": "desktop-project-memory.patch",
+    "patchSha256": "f4c6c65fdd2084591a39b0df33e558ccc3a404636d06243686f9eb480b205a76",
+    "patchedSources": {
+      "packages/coding-agent/src/core/agent-session.ts": "249588a643289c21869b3c94ee7648ee2df32258",
+      "packages/coding-agent/src/core/extensions/runner.ts": "3d68897183e89890dadf9fe0650ecef151adf653",
+      "packages/coding-agent/src/core/sdk.ts": "1bfae7fa175347f63340bc77d683abccd008faff",
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "95ac127f65ac4d0ce2a573e53d8b0834edb71c79",
+      "packages/coding-agent/src/modes/rpc/rpc-types.ts": "3d6472dd9c8b0898ff3456e1e8a9dbb72ad75197"
+    }
+  }
+}

@@ -184,7 +184,7 @@ async function verifyWorkspace() {
   await page.getByText('收到。这是一条本地模拟回复', { exact: false }).waitFor();
   await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: '外观', exact: true }).click();
-  const taskMapToggle = page.getByRole('checkbox', { name: '推进清单星图', exact: true });
+  const taskMapToggle = page.getByRole('switch', { name: '推进清单星图', exact: true });
   const closeSettings = page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u });
   assert.equal(await taskMapToggle.isChecked(), true);
   await page.getByLabel('背景亮度').fill('70');

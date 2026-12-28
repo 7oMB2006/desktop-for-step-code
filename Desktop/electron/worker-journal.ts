@@ -9,6 +9,8 @@ import { workerLimits } from './worker-protocol';
 
 type Cipher = { encrypt(text: string): Buffer; decrypt(value: Buffer): string };
 const reservationBytes = 512 * 1024;
+const hour = 3600000;
+const day = 24 * hour;
 type TimelineKind = WorkerTimelineEvent['kind'];
 export type TimelineRecord = Pick<WorkerTimelineEvent, 'kind' | 'text' | 'identity'>;
 const timelineBytes = `(SELECT coalesce(sum(length(t.payload)+64),0) FROM worker_timeline t WHERE t.attempt=a.id)`;
@@ -45,14 +47,17 @@ export class WorkerJournal implements WorkerTaskStore {
     }
     const db = new DatabaseSync(path, { allowExtension: false });
     try {
+      const version = db.prepare('PRAGMA user_version').get()?.user_version;
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4)
+        throw new Error('worker:storage');
       db.exec(`PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA max_page_count=32768;
         CREATE TABLE IF NOT EXISTS request_budget (
           id TEXT PRIMARY KEY, caller TEXT NOT NULL, worker TEXT NOT NULL,
           started INTEGER NOT NULL, requests INTEGER NOT NULL CHECK(requests BETWEEN 0 AND 32)
         ) STRICT;
-        CREATE TABLE IF NOT EXISTS connection_limits (
-          caller TEXT PRIMARY KEY, ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 1 AND 1000000),
-          remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ceiling)
+        CREATE TABLE IF NOT EXISTS daily_budget (
+          id TEXT PRIMARY KEY, caller TEXT NOT NULL, touched INTEGER NOT NULL,
+          requests INTEGER NOT NULL CHECK(requests BETWEEN 0 AND 64)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS private_context (
           id TEXT PRIMARY KEY, payload BLOB NOT NULL
@@ -66,18 +71,37 @@ export class WorkerJournal implements WorkerTaskStore {
           answer BLOB, UNIQUE(caller,request)
         ) STRICT;`);
       const journal = new WorkerJournal(db, cipher);
-      const version = db.prepare('PRAGMA user_version').get()?.user_version;
-      if (version === 0) {
-        const legacy = await new ConnectorJsonStore(root, 'tasks.json').load();
-        db.exec('BEGIN IMMEDIATE');
-        if (legacy !== undefined) {
-          if (!legacy || typeof legacy !== 'object' || !('version' in legacy) || legacy.version !== 1
-            || !('attempts' in legacy) || !Array.isArray(legacy.attempts) || legacy.attempts.length > 500)
-            throw new Error('worker:storage');
-          for (const a of legacy.attempts) journal.write(a, undefined, true);
-        }
-        db.exec('PRAGMA user_version=1; COMMIT');
-      } else if (version !== 1 && version !== 2 && version !== 3) throw new Error('worker:storage');
+      if (version !== 4) {
+        const legacy = version === 0 ? await new ConnectorJsonStore(root, 'tasks.json').load() : undefined;
+        journal.accountBudget(() => {
+          if (legacy !== undefined) {
+            if (!legacy || typeof legacy !== 'object' || !('version' in legacy) || legacy.version !== 1
+              || !('attempts' in legacy) || !Array.isArray(legacy.attempts) || legacy.attempts.length > 500)
+              throw new Error('worker:storage');
+            for (const a of legacy.attempts) journal.write(a, undefined, true);
+          }
+          db.exec(`CREATE TABLE connection_usage (
+            caller TEXT PRIMARY KEY, charged INTEGER NOT NULL CHECK(charged BETWEEN 0 AND 9007199254740991)
+          ) STRICT;`);
+          if (version !== 0) {
+            // Preserve legacy charges, including any outstanding or forfeited reservation.
+            db.exec(`INSERT INTO connection_usage SELECT caller, ceiling-remaining FROM connection_limits;`);
+            // For previously uncapped connections, retain the known rolling usage.
+            // Older requests that were never recorded cannot be reconstructed.
+            const now = Date.now();
+            db.prepare(`INSERT INTO daily_budget
+              SELECT CASE WHEN substr(id,-6)=':extra' THEN substr(id,1,length(id)-6) ELSE id END AS turn,
+                caller, max(started), sum(requests)
+              FROM request_budget WHERE started>=? GROUP BY turn, caller
+              ON CONFLICT(id) DO NOTHING`).run(now - day);
+            db.prepare(`INSERT INTO connection_usage
+              SELECT caller, sum(requests) FROM daily_budget WHERE touched>=? GROUP BY caller
+              ON CONFLICT(caller) DO NOTHING`).run(now - day);
+          }
+          db.exec('PRAGMA user_version=4');
+        });
+      }
+      db.prepare('SELECT charged FROM connection_usage WHERE caller=?');
       return journal;
     } catch (error) { db.close(); throw error; }
   }
@@ -110,49 +134,81 @@ export class WorkerJournal implements WorkerTaskStore {
       && Number(usage.scoped) + (workerSlots + 1) * reservationBytes <= workerLimits.ledgerBytesPerProfile;
   }
 
-  createLimit(caller: string, ceiling: number) {
-    this.db.prepare('INSERT INTO connection_limits VALUES(?,?,?)').run(caller, ceiling, ceiling);
+  createLimit(caller: string, _ceiling: number) {
+    this.db.prepare('INSERT INTO connection_usage VALUES(?,0)').run(caller);
   }
 
   remaining(caller: string, ceiling: number) {
-    const row = this.db.prepare('SELECT remaining FROM connection_limits WHERE caller=? AND ceiling=?').get(caller, ceiling);
-    if (!row) throw new Error('worker:storage');
-    return Number(row.remaining);
+    const row = this.db.prepare('SELECT charged FROM connection_usage WHERE caller=?').get(caller);
+    return Math.max(0, ceiling - Number(row?.charged ?? 0));
   }
 
-  reserveLimit(caller: string, ceiling: number) {
-    const count = Math.min(workerLimits.modelRequestsPerTurn, this.remaining(caller, ceiling));
-    if (!count || this.db.prepare(`UPDATE connection_limits SET remaining=remaining-?
-      WHERE caller=? AND ceiling=? AND remaining>=?`).run(count, caller, ceiling, count).changes !== 1)
-      throw new Error('worker:limit');
-    // An interrupted turn forfeits unused credits, even after the hourly window.
+  private accountBudget<T>(operation: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  dailyRemaining(caller: string, daily: number) {
+    const used = this.db.prepare('SELECT sum(requests) AS total FROM daily_budget WHERE caller=? AND touched>=?')
+      .get(caller, Date.now() - day)!;
+    return Math.max(0, daily - Number(used.total));
+  }
+
+  reserveBudget(id: string, caller: string, worker: string, ceiling?: number, daily?: number) {
+    const extra = `${id}:extra`;
+    const reserved = this.accountBudget(() => {
+      const now = Date.now();
+      // Interrupted reservations expire from rolling limits only. Their lifetime charge remains.
+      this.db.prepare('DELETE FROM request_budget WHERE started < ?').run(now - hour);
+      this.db.prepare('DELETE FROM daily_budget WHERE touched < ?').run(now - day);
+      const usage = this.db.prepare(`SELECT sum(requests) AS total,
+        sum(requests) FILTER (WHERE caller=?) AS scoped,
+        sum(requests) FILTER (WHERE caller=? AND worker=?) AS profile FROM request_budget`).get(caller, caller, worker)!;
+      const count = Math.min(workerLimits.modelRequestsPerTurn, 1024 - Number(usage.total),
+        512 - Number(usage.scoped), workerLimits.hourlyRequestsPerProfile - Number(usage.profile),
+        daily === undefined ? Infinity : this.dailyRemaining(caller, daily),
+        ceiling === undefined ? Infinity : this.remaining(caller, ceiling));
+      if (count <= 0) throw new Error('worker:limit');
+      // The existing hourly table caps each row at 32.
+      if (count <= 32) this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,?)').run(id, caller, worker, now, count);
+      else this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,32),(?,?,?,?,?)')
+        .run(id, caller, worker, now, extra, caller, worker, now, count - 32);
+      this.db.prepare('INSERT INTO daily_budget VALUES(?,?,?,?)').run(id, caller, now, count);
+      this.db.prepare(`INSERT INTO connection_usage VALUES(?,?)
+        ON CONFLICT(caller) DO UPDATE SET charged=charged+excluded.charged`).run(caller, count);
+      return count;
+    });
+    // A long turn must not spend credits already released to a different turn.
+    const touch = () => this.accountBudget(() => {
+      const at = Date.now();
+      if (this.db.prepare('UPDATE request_budget SET started=max(started,?) WHERE id IN (?,?)')
+        .run(at, id, extra).changes !== (reserved > 32 ? 2 : 1)) throw new Error('worker:limit');
+      if (this.db.prepare('UPDATE daily_budget SET touched=max(touched,?) WHERE id=?')
+        .run(at, id).changes !== 1) throw new Error('worker:limit');
+    });
     let settled = false;
-    return { count, finish: (used: number) => {
-      if (settled || !Number.isInteger(used) || used < 0 || used > count) throw new Error('worker:storage');
+    const finish = (requests: number) => {
+      if (settled || !Number.isInteger(requests) || requests < 0 || requests > reserved) throw new Error('worker:storage');
+      this.accountBudget(() => {
+        this.db.prepare(`UPDATE request_budget SET requests=CASE WHEN id=? THEN ? ELSE ? END WHERE id IN (?,?)`)
+          .run(id, Math.min(requests, 32), Math.max(0, requests - 32), id, extra);
+        this.db.prepare('DELETE FROM request_budget WHERE id IN (?,?) AND requests=0').run(id, extra);
+        if (requests) this.db.prepare('UPDATE daily_budget SET requests=? WHERE id=?').run(requests, id);
+        else this.db.prepare('DELETE FROM daily_budget WHERE id=?').run(id);
+        const refund = reserved - requests;
+        if (this.db.prepare('UPDATE connection_usage SET charged=charged-? WHERE caller=? AND charged>=?')
+          .run(refund, caller, refund).changes !== 1) throw new Error('worker:storage');
+      });
       settled = true;
-      if (this.db.prepare(`UPDATE connection_limits SET remaining=remaining+?
-        WHERE caller=? AND ceiling=?`).run(count - used, caller, ceiling).changes !== 1) throw new Error('worker:storage');
-    } };
-  }
-
-  reserveBudget(id: string, caller: string, worker: string) {
-    const now = Date.now();
-    // Orphan reservations retain their full weight until the rolling window
-    // expires. This table is not the retry index or the billing record.
-    const cutoff = now - 3600000;
-    this.db.prepare('DELETE FROM request_budget WHERE started < ?').run(cutoff);
-    const usage = this.db.prepare(`SELECT sum(requests) AS total,
-      sum(requests) FILTER (WHERE caller=?) AS scoped,
-      sum(requests) FILTER (WHERE caller=? AND worker=?) AS profile FROM request_budget`).get(caller, caller, worker)!;
-    const reserved = workerLimits.modelRequestsPerTurn;
-    if (Number(usage.total) + reserved > 1024 || Number(usage.scoped) + reserved > 512
-      || Number(usage.profile) + reserved > workerLimits.hourlyRequestsPerProfile)
-      throw new Error('worker:limit');
-    this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,?)').run(id, caller, worker, now, reserved);
-    return (requests: number) => {
-      if (requests === 0) this.db.prepare('DELETE FROM request_budget WHERE id=?').run(id);
-      else this.db.prepare('UPDATE request_budget SET requests=? WHERE id=?').run(requests, id);
     };
+    return { count: reserved, finish, touch };
   }
 
   private write(a: Attempt, answer?: string, importing = false) {
@@ -174,11 +230,6 @@ export class WorkerJournal implements WorkerTaskStore {
         this.savePrivate(`handoff:${changed.generation}`, material);
       } else if (material) this.savePrivate(`edit:${changed.attemptId}`, JSON.stringify(material));
       const old = changed.recorded && this.db.prepare('SELECT metadata FROM attempts WHERE id=?').get(changed.attemptId);
-      // Old hosts cannot recycle timeline copies. Fence downgrade only on first opt-in write.
-      // A v2 host would treat a native reservation as ordinary local chat.
-      if (changed.native) this.db.exec('PRAGMA user_version=3');
-      else if (changed.recorded && !old && this.db.prepare('PRAGMA user_version').get()?.user_version === 1)
-        this.db.exec('PRAGMA user_version=2');
       this.write(changed, answer);
       for (const event of events) this.appendEvent(changed.attemptId, event);
       if (old) {

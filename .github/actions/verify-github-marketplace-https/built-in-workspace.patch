@@ -47,14 +47,14 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
 +    await page.getByRole('button', { name: '设置', exact: true }).click();
 +    const settings = page.getByRole('dialog', { name: '设置', exact: true });
 +    await settings.getByRole('button', { name: '集成', exact: true }).click();
-+    const toggle = settings.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked });
++    const toggle = settings.getByRole('switch', { name: '启用 GitHub 工作区', exact: true, checked });
 +    await toggle.waitFor();
 +    return toggle;
 +  };
 +  const toggle = await openWorkspaceToggle(false);
    await toggle.click();
 -  await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled);
-+  await page.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked: true, disabled: false }).waitFor();
++  await page.getByRole('switch', { name: '启用 GitHub 工作区', exact: true, checked: true, disabled: false }).waitFor();
    screenshots.githubSettings = await captureScreenshot('github-settings.png');
    await closeDesktopFixtureAndWait(application);
    application = undefined;
@@ -71,7 +71,7 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
    assert.deepEqual((await catalog()).plugins.map(plugin => plugin.id).sort(), baseline);
 +  const enabledToggle = await openWorkspaceToggle(true);
 +  await enabledToggle.click();
-+  await page.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked: false, disabled: false }).waitFor();
++  await page.getByRole('switch', { name: '启用 GitHub 工作区', exact: true, checked: false, disabled: false }).waitFor();
 +  await assertWorkspace(false, 'The built-in workspace can be disabled after uninstalling the market package');
    assert.deepEqual(pageErrors, []);
    if (httpsRevision) {

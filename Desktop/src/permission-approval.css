@@ -34,7 +34,7 @@
 .permission-approval-content::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 .permission-approval-target { display: flex; gap: 12px; margin: 0 0 10px; font-size: 12px; }
 .permission-approval-target span { flex-shrink: 0; color: var(--muted); }
-.permission-approval-target code { color: var(--ink); font-size: 12px; }
+.permission-approval-target code { min-width: 0; overflow-wrap: anywhere; color: var(--ink); font-size: 12px; }
 .permission-approval-agent-note { margin-bottom: 12px; }
 .permission-approval-agent-note > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: 11px; }
 .permission-approval-agent-note p { margin: 0; white-space: pre-wrap; font-size: 13px; line-height: 1.65; }

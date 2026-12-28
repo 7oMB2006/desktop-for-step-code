@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { CircleDot, GitPullRequest, History, RotateCw, Tag } from 'lucide-react';
+import { CircleDot, GitPullRequest, History, RotateCw, Tag, Upload, Link2 } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import { CollaborationWorkspace, RepositoryTabs } from './CollaborationWorkspace';
-import type { GitHubBridge, GitHubMutation, GitHubOutcome, GitHubPreview, GitHubScope, GitHubStatus } from './github-contract';
+import type { GitHubBridge, GitHubConnection, GitHubMutation, GitHubOutcome, GitHubPreview, GitHubScope, GitHubStatus } from './github-contract';
 import { GitHubRequiredChecksView, requiredChecksAllowMerge } from './GitHubRequiredChecks';
 import { GitHubIssues, GitHubPulls, GitHubReleases, type GitHubFormProps } from './GitHubWorkflow';
 import { gitHubError, GitHubFacts, GitHubLink, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
@@ -35,6 +35,8 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
   const [changing, setChanging] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [identityOpen, setIdentityOpen] = useState(false);
+  const [destination, setDestination] = useState('');
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState<unknown>();
   const scope = { ...target.scope, remote: remote || undefined };
   const key = JSON.stringify(scope);
@@ -71,7 +73,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
             {t('项目默认账户', 'Project default account')}
             <DisclosureSelect value={status.projectConnectionId ?? ''} disabled={disabled || status.storageUnavailable} onChange={event =>
               void selectConnection({ workspace: scope.workspace }, event.currentTarget.value)}>
-              <option value="">{t('未选账户', 'No account selected')}</option>
+              <option value="">{t('沿用全局设置', 'Use global settings')}</option>
               {disconnected(status.projectConnectionId) && <option value={status.projectConnectionId} disabled>{t('已断开的账户', 'Disconnected account')}</option>}
               {status.connections.map(connection => <option key={connection.id} value={connection.id}>{connection.label} — @{connection.login}</option>)}
             </DisclosureSelect>
@@ -109,11 +111,81 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
         </div>
         {!account && <p className="github-muted" role="status">{t('请添加并选择 GitHub API 账户。', 'Add and select a GitHub API account.')}</p>}
         {!status.remotes.length && <p className="github-muted" role="status">{t('当前项目未发现 GitHub.com 远端。', 'This project has no GitHub.com remote.')}</p>}
+        {account && account.mode === 'read' && <p className="github-muted">{t('只读连接，写入已禁用。', 'Read-only connection. Writes are blocked.')}</p>}
+        {!status.remotes.length && account && account.mode !== 'read' && !status.storageUnavailable && <CreateGitHubRepository
+          onCreated={setDestination}
+          key={`${key}:${account.id}:${account.revision}`} bridge={bridge} scope={scope} account={account} t={t} disabled={disabled}
+          onBusy={busy => { locks.current.mutation = busy; setMutating(busy); }}/>}
+        {account && account.mode !== 'read' && status.branch && status.headSha && (status.repository || !status.remotes.length) && <div className="github-row">
+          {!status.repository && <label className="github-field github-grow">{t('已有仓库', 'Existing repository')}
+            <input placeholder="owner/repository" value={destination} disabled={disabled} onChange={e => setDestination(e.target.value)}/></label>}
+          <button className="github-button" type="button" disabled={disabled || (!status.repository && !destination.trim())}
+            onClick={async () => {
+              if (locks.current.mutation || !status.headSha || !status.branch) return;
+              locks.current.mutation = true; setMutating(true); setError(undefined); setNotice('');
+              try {
+                const result = await bridge.githubPublish({ scope, connectionId: account.id, revision: account.revision,
+                  branch: status.branch, headSha: status.headSha, repository: status.repository ?? destination.trim(),
+                  action: status.repository ? 'push' : 'add-origin' });
+                if (result === 'unknown') setNotice(t('结果未确认，请先核对远端。', 'Unconfirmed. Check the remote first.'));
+                if (result === 'succeeded') setNotice(status.repository ? t(`已推送 ${status.branch}`, `Pushed ${status.branch}`) : t('已添加 origin', 'Added origin'));
+              } catch (cause) { setError(cause); }
+              finally { locks.current.mutation = false; setMutating(false); repository.reload(); }
+            }}>{status.repository ? <><Upload size={14}/>{t('推送分支', 'Push branch')}</> : <><Link2 size={14}/>{t('添加 origin', 'Add origin')}</>} · @{account.login}</button>
+          {notice && <span role="status">{notice}</span>}
+        </div>}
         {status.repository && account && <GitHubRepository key={`${key}:${status.repository}:${account.id}:${account.revision}`} bridge={bridge}
           scope={scope} status={status} language={language} initialPull={target.pull} resolvePullTemplate={resolvePullTemplate}
           onBusy={busy => { locks.current.mutation = busy; setMutating(busy); }}/>}
       </>}
   </CollaborationWorkspace>;
+}
+
+function CreateGitHubRepository({ bridge, scope, account, t, disabled, onBusy, onCreated }: {
+  onCreated(repository: string): void;
+  bridge: GitHubBridge; scope: GitHubScope; account: GitHubConnection; t: GitHubTranslate;
+  disabled: boolean; onBusy(value: boolean): void;
+}) {
+  const lock = useRef(false);
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [visibility, setVisibility] = useState<'private' | 'public'>('private');
+  const [result, setResult] = useState<Awaited<ReturnType<GitHubBridge['githubCreateRepository']>>>();
+  const [error, setError] = useState<unknown>();
+  const title = t('创建 GitHub 仓库', 'Create GitHub repository');
+  if (!open) return <button type="button" className="github-button" disabled={disabled} onClick={() => setOpen(true)}>{title}</button>;
+  const submit = async () => {
+    if (lock.current || disabled || !name || result?.status === 'unknown') return;
+    lock.current = true; onBusy(true); setError(undefined); setResult(undefined);
+    try {
+      const outcome = await bridge.githubCreateRepository({ scope, connectionId: account.id, revision: account.revision, name, visibility });
+      if (outcome.status !== 'cancelled') setResult(outcome);
+      if (outcome.status === 'succeeded') onCreated(outcome.repository);
+    } catch (cause) { setError(cause); }
+    finally { lock.current = false; onBusy(false); }
+  };
+  return <form className="github-stack github-section" aria-label={title} onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <label className="github-field">{t('仓库名', 'Repository name')}
+      <input autoFocus required maxLength={100} value={name} disabled={disabled}
+        onChange={event => { setName(event.target.value); setError(undefined); }}/>
+    </label>
+    <label className="github-field">{t('可见性', 'Visibility')}
+      <DisclosureSelect value={visibility} disabled={disabled} onChange={event => setVisibility(event.currentTarget.value === 'public' ? 'public' : 'private')}>
+        <option value="private">{t('私有', 'Private')}</option>
+        <option value="public">{t('公开', 'Public')}</option>
+      </DisclosureSelect>
+    </label>
+    {error !== undefined && <p className="github-error" role="alert">{gitHubError(error, t)}</p>}
+    {result?.status === 'unknown' && <p className="github-error" role="alert">{t(
+      `${result.repository} 的创建结果未确认，请先在 GitHub 核对。`, `Creation of ${result.repository} is unconfirmed. Check GitHub first.`)}</p>}
+    {result?.status === 'succeeded' && <p role="status"><GitHubLink url={result.url}>{result.repository}</GitHubLink></p>}
+    <div className="github-row">
+      <button type="submit" className="github-button" disabled={disabled || Boolean(result)}>{t('预览创建', 'Review creation')}</button>
+      <button type="button" className="github-button" disabled={disabled} onClick={() => {
+        if (result?.status !== 'unknown') { setOpen(false); setResult(undefined); setError(undefined); setName(''); setVisibility('private'); }
+      }} hidden={result?.status === 'unknown'}>{t('关闭', 'Close')}</button>
+    </div>
+  </form>;
 }
 
 type WorkTab = 'issues' | 'pulls' | 'releases' | 'activity';

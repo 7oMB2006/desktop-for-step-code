@@ -17,6 +17,9 @@ export interface RunMetrics {
   measuredOutputMs?: number;
 }
 
+export type RunPerformance = Pick<RunMetrics, 'startedAt' | 'finishedAt' | 'usage' | 'usageReported' | 'liveUsage'
+  | 'measuredOutputTokens' | 'measuredOutputMs'>;
+
 const emptyUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 const amount = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 
@@ -29,7 +32,7 @@ export function addUsage(total: Usage, value: Usage): Usage {
   };
 }
 
-export function displayedUsage(run: RunMetrics): Usage {
+export function displayedUsage(run: RunPerformance): Usage {
   return run.liveUsage ? addUsage(run.usage, run.liveUsage) : run.usage;
 }
 
@@ -40,7 +43,7 @@ export function cacheHitRate(usage: Usage): number | undefined {
   return read + written > 0 && total > 0 ? read / total : undefined;
 }
 
-export function outputTokensPerSecond(run: RunMetrics | null): number | undefined {
+export function outputTokensPerSecond(run: RunPerformance | null): number | undefined {
   const tokens = run?.measuredOutputTokens;
   const ms = run?.measuredOutputMs;
   return tokens !== undefined && ms !== undefined && tokens > 0 && ms >= 100

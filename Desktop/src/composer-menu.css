@@ -9,7 +9,7 @@
 .composer-discovery button > svg { color: var(--muted); }
 .composer-discovery button > .context-command-icon { color:var(--muted); }
 .composer-discovery-title { flex-shrink: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-discovery code { color: var(--muted); font-size: 11px; }
+.composer-discovery code { color: var(--muted); font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-discovery-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: auto; min-width: 0; }
 .composer-discovery-empty { padding: 20px 8px; color: var(--muted); font-size: 12px; }
 @keyframes composer-discovery-in { from { opacity: 0; transform: translateY(5px) scaleY(.97); } to { opacity: 1; transform: none; } }

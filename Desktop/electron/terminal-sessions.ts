@@ -79,10 +79,14 @@ export class TerminalSessions {
   private stopping = false;
   private closing = new Set<Promise<void>>();
   constructor(private node: string, private host: string, private emit: (event: TerminalEvent) => void,
-    private terminate = terminateTerminalHost, private job?: TerminalJob) {}
+    private terminate = terminateTerminalHost, private job?: TerminalJob, private isolated = false) {}
   list(cwd?: string): TerminalSnapshot[] {
     return [...this.entries.values()].filter(entry => cwd === undefined || key(entry.info.cwd) === key(cwd))
       .map(entry => ({ ...entry.info, chunks: [...entry.chunks] }));
+  }
+  owns(cwd: string, id: string) {
+    const entry = this.entries.get(id);
+    return Boolean(entry && key(entry.info.cwd) === key(cwd));
   }
   async create(cwd: string, cols = 80, rows = 24): Promise<TerminalSnapshot> {
     if (this.stopping) throw new Error('Terminals are shutting down');
@@ -92,8 +96,11 @@ export class TerminalSessions {
     const number = (this.numbers.get(directory) ?? 0) + 1;
     this.numbers.set(directory, number);
     const pwsh = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe');
-    const shell = process.platform === 'darwin' ? '/bin/zsh' : existsSync(pwsh) ? pwsh : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const entry: Entry = { info: { id: randomUUID(), cwd, title: `${process.platform === 'darwin' ? 'zsh' : 'PowerShell'} ${number}`, status: 'starting', cols, rows }, chunks: [], bytes: 0, seq: 0 };
+    const shell = process.platform === 'darwin' ? '/bin/zsh'
+      : process.platform === 'linux' ? existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
+      : existsSync(pwsh) ? pwsh : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const title = process.platform === 'win32' ? 'PowerShell' : shell.split('/').at(-1)!;
+    const entry: Entry = { info: { id: randomUUID(), cwd, title: `${title} ${number}`, status: 'starting', cols, rows }, chunks: [], bytes: 0, seq: 0 };
     const child = this.job ? new JobTerminal(this.job, this.node, this.host, cwd)
       : spawn(this.node, [this.host], { cwd, env: terminalEnvironment(process.env),
       windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
@@ -142,7 +149,7 @@ export class TerminalSessions {
         // Retain the Job until stop() has independently verified its descendants.
         if (!(child instanceof JobTerminal)) entry.child = undefined;
       });
-      child.send({ type: 'start', shell, cwd, cols, rows, ...(this.job && { directory: this.job.directory }) });
+      child.send({ type: 'start', shell, cwd, cols, rows, isolated: this.isolated, ...(this.job && { directory: this.job.directory }) });
     });
   }
   private require(id: string) {

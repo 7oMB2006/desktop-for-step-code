@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { captureAccount as captureHiddenWindow } from './account-capture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -138,7 +139,9 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1440, 960);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE === 'background') window.webContents.setBackgroundThrottling(false);
+    else { window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); }
+    window.setSize(1440, 960);
   });
   ownerPid = await app.evaluate(() => process.pid);
   assert.equal(resolve(await app.evaluate(({ app }) => app.getPath('userData'))), resolve(profile));
@@ -229,7 +232,9 @@ try {
   await panel.locator('summary').click();
   await panel.getByText('Plugin in use', { exact: true }).waitFor();
   await settleLayout(panel);
-  await page.screenshot({ path: join(output, 'occupied.png'), animations: 'disabled' });
+  if (process.env.DESKTOP_ACCEPTANCE_MODE === 'background')
+    await captureHiddenWindow(app, page, join(output, 'occupied.png'));
+  else await page.screenshot({ path: join(output, 'occupied.png'), animations: 'disabled' });
   await panel.getByRole('button', { name: 'Close reload details', exact: true }).click();
   await trigger.click();
   await panel.getByRole('button', { name: 'Cancel waiting', exact: true }).click();

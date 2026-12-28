@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
@@ -44,6 +44,8 @@ async function checkReadingSurfaces(page, renderer) {
     const surface = page.locator(`#conversation-scroll ${selector}`);
     await surface.waitFor();
     colors[selector] = await surface.evaluate(node => getComputedStyle(node).backgroundColor);
+    if (selector === '.messages') assert.match(await page.locator('#conversation-scroll')
+      .evaluate(node => getComputedStyle(node).maskImage), /linear-gradient.*72px/, `${renderer} transcript fades`);
   }
   await history([]);
   assert.deepEqual(colors, { '.new-session': 'rgba(0, 0, 0, 0)', '.messages': 'rgba(0, 0, 0, 0)' },
@@ -157,15 +159,28 @@ try {
   const decoded = await main.evaluate(revision => window.desktop.pluginBackgroundImage(revision), image.revision);
   assert.ok(decoded.width > 0 && decoded.height > 0 && decoded.dataUrl.startsWith('data:image/png;base64,'));
   await checkReadingSurfaces(main, 'image-v1');
+  await main.evaluate(pluginRevision => window.desktop.customBackgroundSave({ pluginRevision, patch: { brightness: 62 } }), image.revision);
   await guest.getByRole('button', { name: 'Restore', exact: true }).click();
   await guest.locator('#status').getByText('Original background restored', { exact: true }).waitFor();
+  const prompts = () => desktop.evaluate(() => globalThis.backgroundFixture.prompts.length);
+  const beforeReapply = await prompts();
+  await apply.click();
+  await guest.locator('#status').getByText('Background applied', { exact: true }).waitFor();
+  const recalled = (await previouslyActive()).plugin;
+  assert.equal(await prompts(), beforeReapply + 1);
+  assert.notEqual(recalled.revision, image.revision);
+  assert.equal(recalled.options.brightness, 62);
+  assert.deepEqual(await readFile(statePath), before);
+  observed.push('Reapplying the same image requires fresh approval and recalls Appearance edits');
   observed.push('Exact native approval mapping, static application and scoped restore');
 
   await videos.first().click();
   await apply.click();
+  await until(async () => (await previouslyActive()).plugin?.kind === 'video', 'video replaces the recalled image');
   await guest.locator('#status').getByText('Background applied', { exact: true }).waitFor();
   const video = (await previouslyActive()).plugin;
   assert.equal(video.kind, 'video');
+  assert.equal(video.options.brightness, personalState.options.brightness);
   assert.ok(await guest.evaluate(revision =>
     fetch(`dfsc-workspace-media://active/${revision}`).then(() => false, () => true), video.revision));
   const setVisibility = async (page, visible) => {
@@ -204,6 +219,16 @@ try {
   observed.push('Real MP4 decode and advancing playback on both surfaces; plugin media denial, hidden and reduced-motion policy');
   await main.evaluate(revision => window.desktop.customBackgroundSave({ pluginRevision: revision, patch: { zoom: 125 } }), video.revision);
   assert.equal((await previouslyActive()).plugin.options.zoom, 125);
+  await guest.getByRole('button', { name: 'Restore', exact: true }).click();
+  await guest.locator('#status').getByText('Original background restored', { exact: true }).waitFor();
+  const beforeVideo = await prompts();
+  await apply.click();
+  await guest.locator('#status').getByText('Background applied', { exact: true }).waitFor();
+  const replay = (await previouslyActive()).plugin;
+  assert.equal(await prompts(), beforeVideo + 1);
+  assert.notEqual(replay.revision, video.revision);
+  assert.equal(replay.options.zoom, 125);
+  observed.push('MP4 zoom survives restore and fresh approval');
   assert.deepEqual(await readFile(statePath), before);
   const stillInstalled = await main.evaluate(async id =>
     (await window.desktop.capabilityCatalog()).plugins.find(item => item.id === id).package, plugin);
@@ -212,13 +237,72 @@ try {
   await until(async () => (await readdir(join(profile, 'plugin-background-cache-v1'))).length === 0, 'released video snapshot');
   assert.deepEqual((await previouslyActive()).image, personalState.image);
   assert.deepEqual(await readFile(statePath), before);
+  observed.push('Service stop releases the video snapshot and restores exact personal settings');
+
+  const ipc = (method, ...args) => main.evaluate(({ method, args }) => window.desktop[method](...args), { method, args });
+  const installedPlugin = async () => (await ipc('capabilityCatalog')).plugins.find(item => item.id === plugin);
+  const reopen = async ref => {
+    const prior = new Set(desktop.windows());
+    await ipc('pluginWebuiOpen', { ref, context: (await ipc('pluginSidebarList')).context });
+    guest = await until(() => desktop.windows().find(page => !prior.has(page) && page.url().startsWith(origin)), 'reopened gallery');
+    guest.on('pageerror', error => errors.push(error.message));
+    await ipc('pluginSidebarLayout', bounds, (await ipc('pluginSidebarList')).context);
+    await guest.locator('#items button').filter({ hasText: /\((image|cover)\)$/u }).first().click();
+    await guest.locator('#preview').waitFor();
+  };
+  const applyImage = async () => {
+    const count = await prompts();
+    await guest.getByRole('button', { name: 'Set as background', exact: true }).click();
+    await guest.locator('#status').getByText('Background applied', { exact: true }).waitFor();
+    assert.equal(await prompts(), count + 1);
+    return (await previouslyActive()).plugin;
+  };
+  // Change only the isolated marketplace copy; the gallery and its media stay untouched.
+  const path = join(root, 'marketplaces', basename(market), plugin, 'step.plugin.json');
+  assert.equal(await realpath(path), path);
+  const manifest = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(manifest.id, plugin);
+  await writeFile(path, JSON.stringify({ ...manifest, version: '1.1.0' }));
+  const candidate = await installedPlugin();
+  assert.equal(candidate.update?.status, 'available');
+  const upgrade = await ipc('pluginUpdatePreflight', { id: plugin, ref: candidate.package.ref, candidate: candidate.update.ref });
+  assert.ok(['ready', 'needs-release'].includes(upgrade.readiness), upgrade.readiness);
+  await ipc('pluginUpdateApply', { token: upgrade.token, release: upgrade.readiness === 'needs-release' });
+  const ref = (await installedPlugin()).package.ref;
+  await reopen(ref);
+  const upgraded = await applyImage();
+  assert.equal(upgraded.options.brightness, 62);
+  observed.push('In-place upgrade retains wallpaper adjustments with fresh approval');
+  const permission = await ipc('pluginPermissions', { ref, action: 'read' });
+  assert.equal(permission.backgroundAdjustments, true);
+  assert.equal(permission.storage, false);
+  await ipc('pluginPermissions', { ref, action: 'clear', revision: permission.revision });
+  assert.deepEqual((await previouslyActive()).plugin, upgraded);
+  await guest.getByRole('button', { name: 'Restore', exact: true }).click();
+  await guest.locator('#status').getByText('Original background restored', { exact: true }).waitFor();
+  const reset = await applyImage();
+  assert.equal(reset.options.brightness, personalState.options.brightness);
+  observed.push('Clear preferences keeps the active wallpaper and forgets adjustments on next application');
+  await ipc('customBackgroundSave', { pluginRevision: reset.revision, patch: { brightness: 71 } });
+  assert.equal((await previouslyActive()).plugin.options.brightness, 71);
+  await ipc('pluginWebuiService', { ref, action: 'stop' });
+  const removal = await ipc('pluginRemovalPreflight', { id: plugin, ref });
+  assert.ok(['ready', 'needs-release'].includes(removal.readiness), removal.readiness);
+  await ipc('pluginRemovalApply', { token: removal.token, release: removal.readiness === 'needs-release' });
+  const item = (await ipc('capabilityCatalog')).available.find(entry => entry.name === plugin);
+  await ipc('capabilityMutate', { action: 'plugin-install', name: plugin, marketplace: item.marketplace, ref: item.package.ref });
+  const freshRef = (await installedPlugin()).package.ref;
+  await reopen(freshRef);
+  assert.equal((await applyImage()).options.brightness, personalState.options.brightness);
+  await ipc('pluginWebuiService', { ref: freshRef, action: 'stop' });
+  assert.deepEqual(await readFile(statePath), before);
+  observed.push('Reinstall starts without adjustments from the previous installation');
   assert.deepEqual(errors, []);
   assert.ok(await desktop.evaluate(({ BrowserWindow }) => {
     const fixture = globalThis.backgroundFixture;
     return BrowserWindow.getAllWindows().every(window => !window.isFocused()
       && !(window === fixture.window ? fixture.visible() : window.isVisible()));
   }));
-  observed.push('Service stop releases the video snapshot and restores exact personal settings after temporary Appearance edits');
   observed.push('Native windows never shown or focused');
   report.status = 'passed';
 } catch (error) {

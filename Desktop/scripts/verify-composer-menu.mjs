@@ -357,7 +357,8 @@ try {
     const bounds = element.getBoundingClientRect();
     element.scrollTop = element.scrollHeight;
     return element.scrollHeight > element.clientHeight && element.scrollTop > 0
-      && element.scrollWidth <= element.clientWidth && bounds.height <= 181 && bounds.right <= window.innerWidth;
+      && element.scrollWidth <= element.clientWidth && Math.abs(bounds.height - Math.min(320, window.innerHeight * .36)) <= 1
+      && bounds.right <= window.innerWidth;
   }), true, 'Many references wrap and scroll vertically within the narrow composer');
   const row = await input.boundingBox();
   const tools = await page.locator('.composer-tools').boundingBox();

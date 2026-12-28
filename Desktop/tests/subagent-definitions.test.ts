@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { conflictingSubagentNames } from '../src/subagent-definitions';
+import { importRole, exportRole } from '../src/personal-role';
 
 const { createSubagentDefinitions } = await import(new URL('../electron/subagent-definitions.mjs', import.meta.url).href);
 const readTools = ['read_file', 'find_files', 'search_files', 'list_directory'];
@@ -49,6 +51,52 @@ const draft = {
   slug: 'reviewer', displayName: '代码审查员', description: 'Inspect changes', prompt: 'Check correctness.',
   model: null, profile: 'read', revision: null,
 };
+
+test('staged runtime exports allow the Desktop store to save and remove a personal role', async t => {
+  const bundle = resolve(process.env.DESKTOP_SUBAGENT_TEST_RUNTIME ?? 'runtime', 'step/dist/bundle/index.js');
+  const upstream = await import(pathToFileURL(bundle).href);
+  const { root } = await fixture(t);
+  const store = createSubagentDefinitions(upstream, root, join(root, 'agent'));
+  const input = { ...draft, model: 'openai/gpt-5' };
+  const saved = await store.save(input, [input.model]);
+  assert.equal(saved.id, 'custom:reviewer');
+  assert.equal(saved.model, input.model);
+  assert.ok(saved.tools.includes('read_file'));
+  await store.remove({ slug: input.slug, revision: saved.revision });
+  assert.deepEqual(await readdir(join(root, 'subagent-roles')), []);
+});
+
+test('personal selections preserve zero tools and validate live server, project and effort', async t => {
+  const { store, root } = await fixture(t);
+  const policy = { enabled: false, inject: false, servers: {}, project: root };
+  const input = { ...draft, profile: 'selected', tools: [], policy };
+  const context = { project: root, levels: ['low'], roleTools: [{ name: 'demo__ping', server: 'demo' }] };
+  const role = await store.save(input, [], context);
+  assert.deepEqual((await store.list())[0].tools, []);
+  assert.equal(role.policy.enabled, false);
+  const update = { ...role, model: 'provider/model', tools: ['demo__ping'], policy: { ...policy, servers: { demo__ping: 'demo' }, effort: 'low' } };
+  const models = [update.model];
+  await assert.rejects(store.save(update, models, { ...context, roleTools: [] }), /tools-unavailable/);
+  await assert.rejects(store.save(update, models, { ...context, levels: [] }), /model-unavailable/);
+  await assert.rejects(store.save({ ...update, policy: { ...update.policy, project: join(root, 'other') } }, models, context), /tools-unavailable/);
+  await assert.rejects(store.save({ ...update, tools: ['bash'] }, models, context), /invalid/);
+  const saved = await store.save(update, models, context);
+  const text = exportRole(saved);
+  assert.ok(!text.includes('dfsc-policy') && !text.includes('project:'));
+  const preview = importRole(text);
+  assert.deepEqual(preview.requested, update.tools);
+  assert.deepEqual(preview.tools, []);
+  assert.equal(preview.policy.enabled, false);
+  assert.deepEqual(preview.policy.servers, {});
+  assert.equal(preview.prompt, draft.prompt);
+});
+
+test('Markdown imports ignore executable configuration and do not inherit permissions', () => {
+  const role = importRole('---\nname: demo\ndescription: Example\ntools: read_file, run_command\nenv: { TOKEN: secret }\n---\nInspect');
+  assert.deepEqual(role.requested, ['read_file', 'run_command']);
+  assert.ok(!JSON.stringify(role).includes('secret'));
+  assert.throws(() => importRole('---\nname: demo\nname: other\ndescription: Example\n---\nInspect'));
+});
 
 test('personal display names persist across rename and older clients without changing the ID', async t => {
   const { store, directory } = await fixture(t);

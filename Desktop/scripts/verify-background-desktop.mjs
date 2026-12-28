@@ -11,11 +11,17 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance, prepareDesktopAcceptance } from './desktop-acceptance.mjs';
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
+import { candidateRuntimeBaseline, defaultRuntimeBaseline, readRuntimeBaseline, windowsReleaseBaseline } from './runtime-baseline.mjs';
 
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const profile = await mkdtemp(join(tmpdir(), 'dfsc-hidden-'));
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
 const target = executablePath ? 'package' : 'source';
+const candidate = process.argv.includes('--runtime-candidate');
+const releaseRehearsal = process.argv.includes('--rehearse-v030');
+const shipping = !candidate && !releaseRehearsal && defaultRuntimeBaseline === windowsReleaseBaseline;
+assert.ok(!candidate || !releaseRehearsal, 'Choose a single runtime identity');
+if (candidate || releaseRehearsal) assert.ok(executablePath, 'Build identity requires the packaged executable');
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? join(root, 'test-results/background-desktop', target));
 await mkdir(output, { recursive: true });
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', autoCheckUpdates: false, workspaces: [] }));
@@ -55,6 +61,21 @@ try {
     await page.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
     await page.getByRole('tab', { name: 'Marketplaces', exact: true }).click();
     await page.getByRole('button', { name: 'Add marketplace', exact: true }).waitFor();
+
+    if ((candidate || releaseRehearsal || shipping) && index === 1) {
+      const { manifest } = await readRuntimeBaseline(candidate ? candidateRuntimeBaseline : windowsReleaseBaseline,
+        { allowCandidate: candidate, releaseRehearsal });
+      const info = await page.evaluate(() => window.desktop.appBuildInfo());
+      assert.deepEqual(info.runtime, { commit: manifest.commit,
+        baseline: shipping ? 'v0.3.0' : releaseRehearsal ? 'v0.3.0-rehearsal' : 'v0.3.0-candidate' });
+      await page.locator('.sidebar-settings').click();
+      await page.getByRole('button', { name: 'About', exact: true }).click();
+      const versions = page.locator('.about-versions');
+      await versions.getByText(info.runtime.baseline, { exact: true }).waitFor();
+      await versions.getByRole('button', { name: 'Copy build commit', exact: true })
+        .getByText(manifest.commit.slice(0, 7), { exact: true }).waitFor();
+      report.runtime = info.runtime;
+    }
 
     if (index === 0) {
       await app.evaluate(({ app }) => {

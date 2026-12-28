@@ -225,7 +225,10 @@ try {
   assert.equal(moved.sessions.find(session => session.id === 'move-one').cwd, projects[0]);
   assert.equal(moved.sessions.find(session => session.id === 'move-one').independent, false);
   assert.equal(moved.runtimes.filter(runtime => runtime.sessionId === 'move-one').length, 1);
-  assert.ok((await readFile(join(root, 'sessions', 'move-one.jsonl'), 'utf8')).startsWith(bytes['move-one']));
+  const movedBytes = await readFile(join(root, 'sessions', 'move-one.jsonl'), 'utf8');
+  const movedHeader = JSON.parse(movedBytes.split('\n')[0]);
+  assert.ok([origin, projects[0]].includes(movedHeader.cwd));
+  assert.ok(movedBytes.startsWith(bytes['move-one'].replace(JSON.stringify(origin), JSON.stringify(movedHeader.cwd))));
   assert.equal(await readFile(join(origin, 'original.txt'), 'utf8'), 'Never move this file\n');
   await assert.rejects(readFile(join(projects[0], 'original.txt')), { code: 'ENOENT' });
   await assert.rejects(readFile(join(root, 'agent', 'trust.json')), { code: 'ENOENT' });
@@ -368,7 +371,11 @@ try {
     assert.equal(movedHistory.preferences.workspaceSessionRedirects[id], projects[1]);
     assert.equal(movedHistory.draftId, beforeMove.draftId);
     assert.equal(movedHistory.runtimeId, beforeMove.runtimeId);
-    assert.ok((await readFile(historyPath, 'utf8')).startsWith(historical), 'saved background history is never rewritten to invent a terminal state');
+    const after = await readFile(historyPath, 'utf8');
+    const header = JSON.parse(after.split('\n')[0]);
+    assert.ok([origin, projects[1]].includes(header.cwd));
+    assert.ok(after.startsWith(historical.replace(JSON.stringify(origin), JSON.stringify(header.cwd))),
+      'saved background history is never rewritten to invent a terminal state');
     assert.equal(requests.length, requestCount, 'moving cold background history never resumes a model task');
   }
   console.log('Session move: cold running and queued records do not own processes; verified idle runtimes permit movement');

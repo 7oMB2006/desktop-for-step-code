@@ -65,12 +65,12 @@ try {
       await page.getByRole('combobox', { name: '会话排序', exact: true }).waitFor();
       await page.setViewportSize({ width, height: 960 });
       await read('general', ['.settings-backdrop', '.settings-dialog', '.settings-dialog > header', '.settings-layout > nav',
-        '.settings-layout > nav .selected', '.settings-content > h3', '.settings-content > label > select']);
+        '.settings-layout > nav .selected', '.settings-content > h3', '[data-settings-anchor="session-order"] select']);
       assert.equal(await focus(page.getByRole('combobox', { name: '会话排序', exact: true }), undefined, 1), 1);
       await shot('general');
       const notifications = page.getByRole('region', { name: '通知与声音', exact: true });
       for (const name of ['审批请求通知', '任务完成通知', '完成提示音']) {
-        const input = notifications.getByRole('checkbox', { name, exact: true });
+        const input = notifications.getByRole('switch', { name, exact: true });
         const checked = await input.isChecked();
         await focus(input);
         await input.press('Space');

@@ -2,12 +2,14 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { usePanelServices } from './CodingPanelServices';
 import { ArrowUpRight, Bot, Check, FileDiff, GitBranch, Layers3, ListTodo, Settings2, X } from 'lucide-react';
 import { SummaryMcp } from './SummaryMcp';
-import type { Message, RepositoryDiff, SessionSummary, SummaryPlan, SummaryTask } from './contracts';
+import type { SshSessionState, SshSummary, SshSummarySection } from './ssh-workspace';
+import type { Message, RepositoryDiff, SummaryPlan, SummaryTask } from './contracts';
 import type { SubagentDisplayTask } from './conversation-presentation';
 import { summaryActivity, summaryAgents } from './summary-activity';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DiffCount } from './DiffCount';
 import { SubagentStatusIcon } from './SubagentStatusIcon';
+import { AgentRoleIcon } from './AgentRole';
 import { TaskProgress } from './TaskProgress';
 import { summaryTasks } from './summary-tasks';
 import { StellarTaskRoute } from './StellarTaskRoute';
@@ -66,7 +68,7 @@ export function TaskHistory({ plans, partial, language }: { plans: SummaryPlan[]
   </div>;
 }
 
-export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, messages = [], backgroundActivity, busy = false, showTaskMap = false, onOpenSubagent, onOpenWorkflow, onClose,
+export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, messages = [], backgroundActivity, busy = false, showTaskMap = false, onOpenSubagent, onOpenWorkflow, onClose, remoteRepository, remoteSummary, remoteSection, remoteState,
   mcpBusy = busy, capabilityRevision, onMcpChanged, onRestart, onManageMcp, onManageSkills, tasksRequest, onTasksRequestHandled, reading }: {
   runtimeId?: string; sessionId?: string; language: 'zh' | 'en'; onOpenChanges: () => void;
   tasksRequest?: number; onTasksRequestHandled?: (sequence: number) => void;
@@ -75,8 +77,10 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
   onManageSkills?: () => void;
   showTaskMap?: boolean;
   reading?: 'available' | 'loading' | 'unavailable';
+  remoteRepository?: () => Promise<RepositoryDiff>;
+  remoteSummary?: () => Promise<SshSummary>; remoteSection?: { name: SshSummarySection }; remoteState?: SshSessionState;
 }) {
-  const [model, setModel] = useState<SessionSummary>();
+  const [model, setModel] = useState<SshSummary>();
   const service = usePanelServices();
   const [repository, setRepository] = useState<RepositoryDiff>();
   const [failed, setFailed] = useState(false);
@@ -86,6 +90,14 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
   const previous = useRef(new Map<string, string>());
   const hasSnapshot = useRef(false);
   const taskHeading = useRef<HTMLHeadingElement>(null);
+  const agentsHeading = useRef<HTMLHeadingElement>(null);
+  const statusHeading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (!remoteSection || remoteSection.name === 'mcp') return;
+    const target = remoteSection.name === 'todos' ? taskHeading : remoteSection.name === 'subagents' ? agentsHeading : statusHeading;
+    target.current?.focus({ preventScroll: true });
+    target.current?.scrollIntoView({ block: 'nearest' });
+  }, [remoteSection]);
   const taskView = useMemo(() => summaryTasks(model, messages), [model, messages]);
   const tasks = taskView.tasks;
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
@@ -96,7 +108,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
     onTasksRequestHandled?.(tasksRequest);
   }, [tasksRequest, onTasksRequestHandled]);
   useEffect(() => {
-    if (!runtimeId || !sessionId || !service) return;
+    if (!sessionId || !remoteSummary && (!runtimeId || !service)) return;
     let live = true;
     let reading = false;
     let queued = false;
@@ -107,35 +119,35 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
       reading = true;
       clearTimeout(timer);
       try {
-        const value = await service.summary(runtimeId);
+        const value = await (remoteSummary ? remoteSummary() : service!.summary(runtimeId!));
         if (live && value.sessionId === sessionId) { setModel(value); setFailed(false); }
       } catch { if (live) setFailed(true); }
       reading = false;
       if (live) {
-        const delay = queued ? 0 : 1200;
+        const delay = queued ? 0 : remoteSummary ? 3000 : 1200;
         queued = false;
         timer = setTimeout(read, delay);
       }
     };
     void read();
-    const unsubscribe = service.onEvent?.(event => {
+    const unsubscribe = remoteSummary ? undefined : service?.onEvent?.(event => {
       if (event.runtimeId === runtimeId && (!event.sessionId || event.sessionId === sessionId)
         && ['tool_execution_end', 'agent_end'].includes(event.type)) void read();
     });
     return () => { live = false; clearTimeout(timer); unsubscribe?.(); };
-  }, [runtimeId, sessionId, service]);
+  }, [runtimeId, sessionId, service, remoteSummary]);
   useEffect(() => {
-    if (!runtimeId || !service) return;
+    if (!remoteRepository && (!runtimeId || !service)) { setRepository(undefined); return; }
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
-      try { const value = await service.repositoryDiff(runtimeId); if (live) setRepository(value); }
+      try { const value = await (remoteRepository ? remoteRepository() : service!.repositoryDiff(runtimeId!)); if (live) setRepository(value); }
       catch { if (live) setRepository(undefined); }
       if (live) timer = setTimeout(read, 5000);
     };
     void read();
     return () => { live = false; clearTimeout(timer); };
-  }, [runtimeId, service]);
+  }, [runtimeId, service, remoteRepository]);
   useLayoutEffect(() => {
     const key = (task: SummaryTask) => `${model?.plan?.id ?? ''}:${task.id}`;
     const newlyCompleted = tasks.filter(task => {
@@ -188,8 +200,9 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         partial={!!tasks.length && taskView.history.some(plan => plan.id === (model?.plan?.id ?? 'legacy-plan'))} language={language}/>}
       {!!tasks.length && model?.plan && <p className="sb-plan-title">{model.plan.title}</p>}
       {failed && <p className="sb-state" role="status">{t('暂时无法读取，正在重试', 'Could not refresh. Retrying.')}</p>}
-      {!tasks.length && <p className="sb-state">{reading ? t('连接后可查看实时任务清单', 'Live task plan unavailable until connected')
-        : !runtimeId || !sessionId ? t('请先打开一个会话', 'Open a session first') : model ? t('本轮暂无任务清单', 'No task plan this turn') : t('读取中', 'Loading')}</p>}
+      {!tasks.length && !failed && <p className="sb-state">{remoteRepository && !remoteSummary ? t('远端未提供实时任务清单', 'Live task plan unavailable on this host')
+        : reading && !remoteSummary ? t('连接后可查看实时任务清单', 'Live task plan unavailable until connected')
+        : !runtimeId && !remoteSummary || !sessionId ? t('请先打开一个会话', 'Open a session first') : model ? t('本轮暂无任务清单', 'No task plan this turn') : t('读取中', 'Loading')}</p>}
       {!!done.length && <button className="sb-completed-trigger" type="button" aria-expanded={completedOpen} onClick={() => setCompletedOpen(!completedOpen)}>
         <Check size={13}/><span>{t(`已完成 ${done.length} 项`, `${done.length} completed`)}</span><span className={`sb-fold-icon${completedOpen ? ' is-open' : ''}`}><DisclosureChevron/></span>
       </button>}
@@ -202,7 +215,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         runtimeId={runtimeId} sessionId={sessionId} total={tasks.length} completed={done.length} busy={busy} language={language}/>}
     </section>
     <section className="sb-agents" aria-label={t('代理记录', 'Agent records')}>
-      <div className="sb-section-heading"><h4>{t('代理记录', 'Agent records')}</h4><span className="sb-step-count">{reading && reading !== 'available' ? '--' : agents.length}</span></div>
+      <div className="sb-section-heading"><h4 ref={agentsHeading} tabIndex={-1}>{t('代理记录', 'Agent records')}</h4><span className="sb-step-count">{reading && reading !== 'available' ? '--' : agents.length}</span></div>
       <ul>{agents.map(agent => {
         const state = ({ queued: 'pending', running: 'running', completed: 'done', failed: 'failed', aborted: 'stopped', skipped: 'skipped', cached: 'done', unknown: 'unknown' } as const)[agent.status];
         const statusLabel = { queued: t('待执行', 'Queued'), running: t('进行中', 'Running'), completed: t('已完成', 'Completed'),
@@ -212,7 +225,9 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
           disabled={agent.target.type === 'subagent' ? !onOpenSubagent : !onOpenWorkflow}
           aria-label={`${t('查看代理记录', 'Open agent record')}: ${label}, ${agent.task || agent.agent}`}
           onClick={() => agent.target.type === 'subagent' ? onOpenSubagent?.(agent.target.task) : onOpenWorkflow?.(agent.target.id)}>
-          <Bot size={14}/><SubagentStatusIcon state={state} language={language}/>
+          <AgentRoleIcon agent={agent.agentType} language={language}
+            displayName={agent.target.type === 'subagent' ? agent.target.task.displayName : undefined}/>
+          <SubagentStatusIcon state={state} language={language}/>
           <span className="sb-agent-text"><span><strong>{agent.agent || t('子代理', 'Subagent')}</strong><small>{label}</small></span>
             <span>{agent.task || t('无任务描述', 'No task description')}</span></span>
           <span className="sb-agent-chevron"><DisclosureChevron/></span>
@@ -222,7 +237,15 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         : reading === 'unavailable' ? t('会话记录暂不可用', 'Conversation history unavailable')
           : t(sessionId ? '本轮暂无代理记录' : '请先打开一个会话', sessionId ? 'No agent records this turn' : 'Open a session first')}</p>}
     </section>
-    {!reading && service === window.desktop && <><SummaryMcp servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
+    {remoteSummary && remoteState && <section className="sb-agents">
+      <h4 ref={statusHeading} tabIndex={-1}>{t('会话状态', 'Session status')}</h4>
+      <p>{remoteState.model?.id ?? '--'} · {remoteState.permission === 'full-access' ? t('完全访问', 'Full Access')
+        : remoteState.permission === 'approve-for-me' ? t('代我批准', 'Approve for Me') : t('请求批准', 'Ask')}</p>
+      <p className="muted">{t('累计用量', 'Total usage')} · {model?.totalTokens?.toLocaleString() ?? '--'} tokens</p>
+      {remoteState.contextUsage && <p className="muted">{t('上下文', 'Context')} · {remoteState.contextUsage.tokens?.toLocaleString() ?? '--'} / {remoteState.contextUsage.contextWindow.toLocaleString()}</p>}
+    </section>}
+    {(!reading && service === window.desktop || remoteSummary) && <><SummaryMcp remote={!!remoteSummary} reveal={remoteSection?.name === 'mcp' ? remoteSection : undefined}
+      servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
       onChanged={onMcpChanged} onRestart={onRestart} onManage={onManageMcp}/>
     <section className="sb-skills">
       <Layers3 size={14}/><span>{t('可用 Skills', 'Available Skills')}</span><strong>{model?.skillCount ?? '--'}</strong>

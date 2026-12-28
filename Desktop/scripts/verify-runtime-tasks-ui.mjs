@@ -7,7 +7,7 @@ import { _electron as electron } from 'playwright';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
-import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { assertFocusVisible } from './assert-focus-visible.mjs';
 
 const scratch = await mkdtemp(join(tmpdir(), 'dfsc-runtime-tasks-ui-'));
@@ -69,7 +69,7 @@ try {
   console.log('Starting background Electron.');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture)$/i.test(key)));
-  Object.assign(env, { DESKTOP_TEST_USER_DATA: profile, HOME: scratch, USERPROFILE: scratch,
+  Object.assign(env, { DESKTOP_TEST_USER_DATA: profile, HOME: scratch,
     LOCALAPPDATA: local, APPDATA: roaming, TMP: scratch, TEMP: scratch,
     HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1' });
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
@@ -89,6 +89,7 @@ try {
   await wait(s => !s.providerSettingsPending, 'initial provider');
   console.log('Provider ready; starting fixture task.');
   const session = await page.evaluate(() => window.desktop.newIndependentSession());
+  await waitForSessionFixtureTools(page, session.runtimeId);
   await page.evaluate(async ({ id, provider }) => {
     await window.desktop.command('set_model', { provider, modelId: 'fixture' }, id);
     await window.desktop.command('set_permission_preset', { preset: 'approve-for-me' }, id);

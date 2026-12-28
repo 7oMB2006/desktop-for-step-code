@@ -37,7 +37,7 @@ assert.ok(!executablePath || basename(executablePath).toLowerCase() === 'electro
   'The fixture needs the source Electron binary, not an installed app');
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
 const useResident = baseline === residentRuntimeBaseline;
-assert.ok(useResident || baseline === defaultRuntimeBaseline, 'Choose v018 or v018-resident for LAN acceptance');
+assert.ok(useResident || baseline === defaultRuntimeBaseline, `Choose ${defaultRuntimeBaseline} or ${residentRuntimeBaseline} for LAN acceptance`);
 const platformPin = pin.platforms?.win32;
 const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
 const sha256 = async file => createHash('sha256').update(await readFile(file)).digest('hex');

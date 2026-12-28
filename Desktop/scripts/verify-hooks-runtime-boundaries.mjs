@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { readAcceptanceRuntime } from './acceptance-runtime-pin.mjs';
 
 // Use the versioned RPC gates with a fixture host and real child processes.
 // Legacy mode instead probes the native surface with a trusted extension.
@@ -26,9 +27,8 @@ const agentDir = join(profile, 'step', 'agent');
 const executable = process.env.DESKTOP_VERIFY_EXE ? resolve(process.env.DESKTOP_VERIFY_EXE) : undefined;
 const runtime = executable ? join(dirname(executable), ...(process.platform === 'darwin' ? ['..', 'Resources'] : ['resources']), 'runtime')
   : resolve(process.env.DESKTOP_VERIFY_RUNTIME ?? join(desktop, 'runtime'));
-const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
+const manifest = await readAcceptanceRuntime(runtime, executable);
 const node = join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
-assert.equal(manifest.commit, '5309624e5deff3d8fee031f0853fe7e07bc68801');
 if (bridgeMode) assert.ok(manifest.patches.includes('desktop-hooks-bridge'), 'The staged runtime must contain the Hook bridge');
 for (const directory of [project, join(agentDir, 'extensions'), join(profile, 'tmp'), join(profile, 'step', 'plugins')])
   await mkdir(directory, { recursive: true });

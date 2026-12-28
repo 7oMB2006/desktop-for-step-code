@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { prepareAgentPreviewFixture } from './agent-preview-fixture.mjs';
 import { waitForBrowserFixtureSnapshot } from './browser-fixture.mjs';
 import { submitSessionFixture } from './session-fixture.mjs';
@@ -32,7 +33,8 @@ const server = createServer(async (request, response) => {
     let body = '';
     for await (const part of request) body += part;
     const payload = JSON.parse(body);
-    const prompt = text(payload.messages.findLast(message => message.role === 'user')?.content);
+    const prompt = text(payload.messages.findLast(message =>
+      message.role === 'user' && /^PREVIEW \w+$/.test(text(message.content)))?.content);
     const scenario = /^PREVIEW (\w+)$/.exec(prompt)?.[1];
     const last = payload.messages.at(-1);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -57,7 +59,9 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 const base = `http://127.0.0.1:${port}`;
 const outside = `http://localhost:${port}/outside`;
-const profile = await mkdtemp(join(tmpdir(), 'step-agent-preview-'));
+const fixture = await mkdtemp(join(tmpdir(), 'step-agent-preview-'));
+const profile = join(fixture, 'profile');
+await mkdir(profile);
 let app;
 try {
   const root = join(profile, 'step-runtime');
@@ -70,7 +74,7 @@ try {
   for (const id of ['preview-a', 'preview-b']) {
     const timestamp = new Date().toISOString();
     await writeFile(join(sessions, `${id}.jsonl`), [
-      { type: 'session', version: 3, id, cwd: profile, timestamp },
+      { type: 'session', version: 3, id, cwd: fixture, timestamp },
       { type: 'message', id: 'message-1', parentId: null, timestamp,
         message: { role: 'user', content: [{ type: 'text', text: id }], timestamp: Date.parse(timestamp) } },
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
@@ -78,16 +82,18 @@ try {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  if (!executablePath) await prepareAgentPreviewFixture(profile);
-  app = await electron.launch({ ...(executablePath ? { executablePath, args: [] } : { args: [resolve('.')] }),
-    cwd: executablePath ? process.env.DESKTOP_VERIFY_CWD : profile, env, timeout: 60000 });
+  if (!executablePath) await prepareAgentPreviewFixture(fixture);
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath, args: [] } : { args: [resolve('.')] }),
+    cwd: executablePath ? process.env.DESKTOP_VERIFY_CWD : fixture, env, timeout: 60000 });
   const page = await app.firstWindow();
   page.setDefaultTimeout(15000);
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0);
-    window.setIgnoreMouseEvents(true);
-    window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0);
+      window.setIgnoreMouseEvents(true);
+      window.showInactive();
+    }
     window.setSize(1500, 960);
   });
   await page.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60000 });

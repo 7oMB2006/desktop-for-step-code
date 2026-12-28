@@ -18,7 +18,7 @@ export class UsageEstimates {
   private sessions = new Map<string, Map<string, Entry>>();
   private rules = new Map<string, EstimateRules>();
   private contexts = new Map<string, EstimateContext | undefined>();
-  private requests = new Map<string, { context: EstimateContext; at: number }>();
+  private requests = new Map<string, { context: EstimateContext; at: number; sessionId: string; provider: string }>();
   private writes: Promise<void> = Promise.resolve();
   private ruleUpdates: Promise<unknown> = Promise.resolve();
   private storageError = false;
@@ -76,31 +76,35 @@ export class UsageEstimates {
     this.sessions.set(id, new Map([...entries.map(e => [e.id, e] as const), ...this.sessions.get(id) ?? []]));
   }
   attach(worker: Worker) { this.contexts.set(worker.id, this.context()); }
-  private messageId(message: Message) {
-    return hash(JSON.stringify([message.timestamp, message.provider, message.model, message.content]));
+  private messageId(message: Message, sessionId?: string) {
+    const legacy = hash(JSON.stringify([message.timestamp, message.provider, message.model, message.content]));
+    return sessionId ? hash(JSON.stringify([sessionId, legacy])) : legacy;
   }
   event(worker: Worker, event: RuntimeEvent, now = Date.now()) {
     const sessionId = worker.state?.sessionId;
     if (!sessionId) return;
     const message = event.message as Message | undefined;
     if (message?.role !== 'assistant' || !['message_start', 'message_end'].includes(event.type)) return;
-    const id = this.messageId(message);
     // Timestamp identifies a response while its content is still streaming.
     const requestId = `${worker.id}:${message.timestamp}`;
     if (event.type === 'message_start') {
       const attached = this.contexts.get(worker.id), current = this.context();
       const context = attached && current?.account === attached.account && current.mode === attached.mode
         ? { ...attached, rules: { ...current.rules } } : undefined;
-      if (context && message.provider === 'step' && Number.isFinite(message.timestamp))
-        this.requests.set(requestId, { context, at: now });
+      this.requests.delete(requestId);
+      if (context && Number.isFinite(message.timestamp)
+        && (message.provider === 'step' || (message.provider === 'step-api' && context.mode === 'api')))
+        this.requests.set(requestId, { context, at: now, sessionId, provider: message.provider });
       return;
     }
     const request = this.requests.get(requestId);
     this.requests.delete(requestId);
-    if (!request || message.provider !== 'step' || !message.usage) return;
+    if (!request || request.sessionId !== sessionId || request.provider !== message.provider || !message.usage) return;
     const entries = this.sessions.get(sessionId) ?? new Map<string, Entry>();
     this.sessions.set(sessionId, entries);
-    if (entries.has(id)) return;
+    // Old sidecars identify only the response. New IDs also distinguish simultaneous sessions.
+    const id = this.messageId(message, sessionId);
+    if (entries.has(id) || entries.has(this.messageId(message))) return;
     entries.set(id, { id, account: request.context.account, mode: request.context.mode, region: request.context.region,
       amount: estimateResponse(request.context, message.model ?? '', message.usage, request.at),
       at: request.at, rules: request.context.rules, priceVersion: PRICE_VERSION });
@@ -124,8 +128,8 @@ export class UsageEstimates {
     return { settings, active: context ? groups.get(groupId(context.account, context.mode, context.region)) : undefined,
       groups: [...groups.values()], storageError: this.storageError,
       historicalUnknown: Boolean(worker?.messages.some(message => message.role === 'assistant'
-        && (message.provider === 'step' || message.provider === undefined) && message.usage
-        && !entries?.has(this.messageId(message)))) };
+        && (message.provider === 'step' || message.provider === 'step-api' || message.provider === undefined) && message.usage
+        && !entries?.has(this.messageId(message, worker.state?.sessionId)) && !entries?.has(this.messageId(message)))) };
   }
   detach(worker: Worker) {
     this.contexts.delete(worker.id);

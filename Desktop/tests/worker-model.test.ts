@@ -75,6 +75,86 @@ test('Explorer literal search bounds snippets, counts lines and distinguishes mi
 });
 
 const frame = 'data: {"usage":{"prompt_tokens":23,"completion_tokens":0}}\r\n\r\n';
+const done = 'data: [DONE]\n\n';
+const stepFrame = (input: number | null, output: number, finish = '', extra: object = {}) =>
+  'data: ' + JSON.stringify({ id: 'reply', model: 'step-5', object: 'chat.completion.chunk',
+    choices: [{ index: 0, delta: { content: finish ? '' : '字' }, finish_reason: finish }],
+    usage: input === null ? null : { prompt_tokens: input, completion_tokens: output, total_tokens: input + output },
+    ...extra }) + '\n\n';
+const progress = stepFrame(0, 0) + stepFrame(23, 1) + stepFrame(23, 2);
+const finished = stepFrame(23, 5, 'stop');
+const trailer = stepFrame(23, 5, '', { choices: [] });
+
+test('only Step routes can settle cumulative top-level snapshots, once at the final total', () => {
+  for (const channel of ['plan', 'api'] as const) {
+    for (const [end, output] of [[finished, 5], [finished + trailer, 5], [stepFrame(null, 0, 'stop') + trailer, 5],
+      [stepFrame(23, 2, 'length'), 2], [stepFrame(23, 5, 'tool_calls'), 5]] as const) {
+      const meter = observeUsage(channel);
+      for (const byte of Buffer.from(progress + end)) meter.push(Uint8Array.of(byte));
+      assert.equal(meter.terminal, false);
+      assert.equal(meter.result(), undefined);
+      meter.push(Buffer.from(done + stepFrame(23, 99)));
+      assert.equal(meter.terminal, true);
+      assert.equal(meter.failure(), undefined);
+      assert.deepEqual(meter.result(), { input: 23, output });
+    }
+  }
+  for (const channel of ['custom', 'fixture'] as const) {
+    const meter = observeUsage(channel);
+    meter.push(Buffer.from(progress + finished + done));
+    assert.equal(meter.failure(), 'ambiguous');
+    assert.equal(meter.result(), undefined);
+  }
+});
+
+test('Step single summaries remain valid, but a lone progress snapshot is never a total', () => {
+  const nested = stepFrame(null, 0, '', { choices: [{ index: 0, finish_reason: 'stop',
+    usage: { prompt_tokens: 23, completion_tokens: 5 } }] });
+  for (const stream of [finished, trailer, nested, stepFrame(null, 0, 'stop') + trailer]) {
+    const meter = observeUsage('plan');
+    meter.push(Buffer.from(stream));
+    assert.deepEqual(meter.result(), { input: 23, output: 5 });
+  }
+  const initialZero = observeUsage('api');
+  initialZero.push(Buffer.from(stepFrame(0, 0) + stepFrame(null, 0, 'stop') + trailer + done));
+  assert.deepEqual(initialZero.result(), { input: 23, output: 5 });
+  const bare = observeUsage('api');
+  bare.push(Buffer.from(frame));
+  assert.deepEqual(bare.result(), { input: 23, output: 0 });
+  for (const tail of ['', done, stepFrame(null, 0, 'stop') + done]) {
+    const meter = observeUsage('plan');
+    meter.push(Buffer.from(stepFrame(23, 2) + tail));
+    assert.equal(meter.failure(), 'unsettled');
+    assert.equal(meter.result(), undefined);
+  }
+});
+
+test('Step snapshots reject incomplete, conflicting, or mixed streams even on frames without usage', () => {
+  const choice = { index: 0, delta: {}, finish_reason: '' };
+  for (const stream of [
+    progress + done, progress + finished, progress + stepFrame(null, 0, 'stop') + done,
+    progress + stepFrame(24, 5, 'stop') + done, progress + stepFrame(23, 1, 'stop') + done,
+    progress + stepFrame(0, 0) + finished + done, progress + trailer + done,
+    progress + finished + stepFrame(23, 6, '', { choices: [] }) + done,
+    progress + finished + stepFrame(null, 0) + done, progress + finished + finished + done,
+    progress + finished + trailer + trailer + done, stepFrame(0, 0, 'stop') + stepFrame(23, 0, '', { choices: [] }) + done,
+    progress + finished + 'data: {"error":{"message":"fake"}}\n\n' + done,
+    progress + stepFrame(null, 0, '', { id: 'other' }) + finished + done,
+    progress + stepFrame(null, 0, '', { model: 'other' }) + finished + done,
+    progress + stepFrame(null, 0, '', { choices: [choice, { ...choice, index: 1 }] }) + finished + done,
+    progress + stepFrame(null, 0, '', { choices: [{ ...choice, index: 1 }] }) + finished + done,
+    progress + stepFrame(23, 5, 'stop', { usage: { prompt_tokens: 23, completion_tokens: 5, total_tokens: 99 } }) + done,
+    progress + stepFrame(null, 0, '', { choices: [{ ...choice, finish_reason: 'stop',
+      usage: { prompt_tokens: 23, completion_tokens: 5 } }] }) + done,
+    frame + frame + done, frame.replace('{"usage"', '{"id":0,"object":null,"model":false,"usage"') + done,
+  ]) {
+    const meter = observeUsage('plan');
+    meter.push(Buffer.from(stream));
+    assert.equal(meter.result(), undefined, stream);
+    assert.ok(meter.failure(), stream);
+  }
+});
+
 test('worker budgets use the exact official model, keep safety ceilings, and never borrow preview limits', async () => {
   const account = { id: 'test', channel: 'plan' as const, endpoint: 'https://fixture.invalid/v1', key: 'fake' };
   const resolve = (data: object[]) => workerModelLimits('step-5', account, async (url, init) => {
@@ -240,11 +320,97 @@ test('usage is read only from a complete top-level event, across arbitrary chunk
   assert.deepEqual(meter.result(), { input: 23, output: 0 });
 });
 
+test('usage recognizes CR, LF, CRLF and mixed SSE delimiters without splitting a CRLF twice', () => {
+  for (const boundary of ['\r\r', '\r\n\r', '\n\r', '\r\n\n', '\n\r\n', '\r\n\r\n']) {
+    const meter = observeUsage();
+    const stream = 'data: {"usage":\r\ndata: {"prompt_tokens":23,"completion_tokens":0}}' + boundary;
+    for (const byte of Buffer.from(stream)) meter.push(Uint8Array.of(byte));
+    assert.deepEqual(meter.result(), { input: 23, output: 0 }, JSON.stringify(boundary));
+  }
+  const partial = observeUsage();
+  for (const byte of Buffer.from(frame.trimEnd() + '\r\n')) partial.push(Uint8Array.of(byte));
+  assert.equal(partial.result(), undefined);
+});
+
+for (const [kind, data, expected, channel] of [
+  ['valid', frame, { input: 23, output: 0 }, 'fixture'],
+  ['missing', '', 'missing', 'fixture'],
+  ['invalid', frame.replace('23', '-1'), 'invalid', 'fixture'],
+  ['ambiguous', frame + frame, 'ambiguous', 'fixture'],
+  ['Step Plan', progress + finished + trailer, { input: 23, output: 5 }, 'plan'],
+  ['Step API', stepFrame(83, 1) + stepFrame(83, 3) + stepFrame(83, 150, 'stop'), { input: 83, output: 150 }, 'api'],
+  ['incomplete Step', progress + stepFrame(null, 0, 'stop'), 'unsettled', 'plan'],
+  ['conflicting Step', progress + stepFrame(24, 5, 'stop'), 'ambiguous', 'api'],
+  ['custom', progress + finished, 'ambiguous', 'custom'],
+] as const) test(`${kind} usage settles once before the SDK can end its turn at [DONE] even if upstream EOF is late`, async () => {
+  const reports: unknown[] = [];
+  let upstream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = data + 'data: [DONE]\n\n';
+  const lease = await workerModelLease('step-5',
+    () => ({ id: 'fake', channel, endpoint: 'https://fixture.invalid', key: 'fake' }),
+    async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { upstream = controller; controller.enqueue(Buffer.from(body)); },
+    })));
+  const end = lease.begin({ taskId: 'a', caller: 'fixture', attemptId: 'b', worker: 'default', project: { mode: 'scratch' },
+    continuation: false, message: 'test', publish() {}, progress() {}, signal: new AbortController().signal,
+    current: () => true, modelUsage: (input, output) => reports.push({ input, output }),
+    modelUsageGap: gap => reports.push(gap) });
+  let closed = false;
+  try {
+    const response = await fetch(`${lease.model.baseUrl}/chat/completions`, { method: 'POST',
+      headers: { authorization: `Bearer ${lease.model.token}` }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ model: 'step-5', stream: true, messages: [], tools: [] }) });
+    const reader = response.body!.getReader();
+    let received = '';
+    while (!received.includes('[DONE]')) {
+      const chunk = await reader.read();
+      assert.ok(!chunk.done);
+      received += Buffer.from(chunk.value).toString();
+    }
+    assert.deepEqual(reports, [expected]);
+    upstream.close(); closed = true;
+    assert.equal((await reader.read()).done, true);
+    assert.equal(received, body);
+    assert.equal(reports.length, 1);
+  } finally {
+    end();
+    if (!closed) upstream?.close();
+    await lease.close();
+  }
+});
+
 test('absent, malformed, duplicate and incomplete usage never imply free requests', () => {
   for (const stream of ['', frame + frame, frame + 'data: {', frame.replace('23', '-1'),
     frame.replace('23', '"1"'), 'data: {"choices":[{"usage":{}}]}\n\n', frame + 'data: malformed\n\n']) {
     const meter = observeUsage();
     meter.push(Buffer.from(stream));
     assert.equal(meter.result(), undefined);
+  }
+});
+
+test('one nonempty SDK choice report counts once, never from text or past the stream sentinel', () => {
+  const usage = { prompt_tokens: 133, completion_tokens: 21, prompt_tokens_details: { cached_tokens: 100 } };
+  const data = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
+  const choice = data({ usage: null, choices: [{ index: 0, usage, finish_reason: 'stop' }] });
+  for (const tail of ['', 'data: [DONE]', 'data: [DONE]\r\n', `data: [DONE]\n\n${frame}`]) {
+    const meter = observeUsage();
+    for (const byte of Buffer.from(choice + tail)) meter.push(Uint8Array.of(byte));
+    assert.deepEqual(meter.result(), { input: 133, output: 21 });
+    assert.equal(meter.failure(), undefined);
+  }
+  for (const [stream, reason] of [
+    [data({ choices: [{ delta: { content: choice } }] }), 'missing'],
+    ['data: [DONE]\n\n' + choice, 'missing'],
+    [data({ usage: { prompt_tokens: 0, completion_tokens: 0 } }), 'zero'],
+    [data({ choices: [{ usage: { prompt_tokens: 43 } }] }), 'invalid'],
+    [data({ choices: [{ usage }, {}] }), 'ambiguous'],
+    [data({ usage, choices: [{ usage }] }), 'ambiguous'],
+    [choice + frame, 'ambiguous'], [choice + 'data: {', 'invalid'],
+    [data({ usage: { ...usage, completion_tokens: 1.2 } }), 'invalid'],
+  ]) {
+    const meter = observeUsage();
+    meter.push(Buffer.from(stream));
+    assert.equal(meter.result(), undefined);
+    assert.equal(meter.failure(), reason);
   }
 });

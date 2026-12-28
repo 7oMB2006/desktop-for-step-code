@@ -7,7 +7,7 @@ const responseLimit = 256 * 1024;
 const error = (code: string) => new Error(`worker:${code}`);
 const publicErrors = new Set(['invalid-input', 'partial-result', 'unsupported-method', 'unsupported-version', 'control-command', 'isolation-unavailable',
   'unavailable', 'scope', 'busy', 'key-conflict', 'unconfirmed', 'stale', 'expired', 'limit', 'revoked', 'unsupported',
-  'authorization-changed']);
+  'authorization-changed', 'session-changed', 'inspect-required', 'image-unsupported', 'attachment-unavailable']);
 
 function encode(value: unknown, limit: number) {
   const frame = Buffer.from(JSON.stringify(value) + '\n');

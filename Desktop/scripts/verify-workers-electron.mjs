@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -13,21 +13,33 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { assertFocusVisible } from './assert-focus-visible.mjs';
 import { verifyCodex } from './worker-codex-fixture.mjs';
+import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 
-const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT || 'test-results/workers-electron');
+const existingOnly = process.argv.includes('--existing-only');
+const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ||
+  (existingOnly ? 'test-results/worker-existing-electron' : 'test-results/workers-electron'));
 await mkdir(output, { recursive: true });
 const root = await mkdtemp(join(output, 'fixture-'));
 const profile = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-workers-'));
 const repo = join(root, 'repo'), other = join(root, 'other');
 await mkdir(repo);
 await mkdir(other);
+const extra = existingOnly ? Array.from({ length: 11 }, (_, i) => join(root, `extra-${i}`)) : [];
+for (const path of extra) await mkdir(path);
 await writeFile(join(repo, 'note.txt'), 'worker-local-evidence');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
-  language: 'zh', workspace: repo, workspaces: [repo, other], autoCheckUpdates: false,
+  language: 'zh', workspace: repo, workspaces: [repo, other, ...extra], autoCheckUpdates: false,
 }));
 const checks = [], errors = [];
 const nativeOnly = process.argv.includes('--native-only');
+const directOnly = process.argv.includes('--direct-only');
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100"><title>Pelican on a bicycle</title><g fill="none" stroke="black" stroke-width="3"><circle cx="34" cy="74" r="22"/><circle cx="123" cy="74" r="22"/><path d="M34 74L62 42L80 74H34M80 74L111 42L123 74M62 42H111L105 32H117"/><ellipse cx="65" cy="33" rx="23" ry="12" fill="white"/><path d="M79 33Q93 27 86 16"/><circle cx="86" cy="14" r="9" fill="white"/><path d="M95 14H132Q111 35 95 14" fill="orange"/></g></svg>';
+const turns = [];
+const svgReply = '```svg\n' + svg + '\n```';
+const sessionOutput = '<!doctype html><title>Post</title><main>Ready</main>\n';
+let releaseTurn;
 const editedPage = 'export const title = ready => ready ? "After" : "Loading"; // approved-page';
+const replayText = 'worker stream: ' + '完整回放'.repeat(4800);
 const pageCases = JSON.stringify([true, false].map(ready => ({
   name: 'title', args: [ready], expected: ready ? 'After' : 'Loading',
 })));
@@ -43,6 +55,48 @@ const model = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
+    if (existingOnly) {
+      const last = JSON.stringify(body.messages.findLast(m => m.role === 'user' && /SESSION-/.test(JSON.stringify(m.content)))?.content);
+      const label = /SESSION-[A-Z]+/.exec(last)?.[0];
+      turns.push({ label, model: body.model, context: raw.includes('SESSION-SEED') });
+      if (label === 'SESSION-MEDIA') {
+        assert.match(last, /image_url/);
+        assert.match(last, /data:image\/png;base64,/);
+        assert.match(last, /fixture-report\.txt/);
+      }
+      const chunk = (delta, finish_reason = null, usage, choiceUsage) => `data: ${JSON.stringify({ id: 'session', object: 'chat.completion.chunk',
+        created: 1, model: body.model, usage, choices: [{ index: 0, delta, finish_reason, usage: choiceUsage }] })}\n\n`;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (label === 'SESSION-REPLAY') {
+        assert.equal(body.model, 'step-5');
+        assert.equal(body.stream_options?.include_usage, true);
+        assert.doesNotMatch(raw, /SESSION-SEED|SESSION-LOCAL/);
+        res.write(chunk({ role: 'assistant', content: '' }));
+        for (let i = 0; i < replayText.length; i += 3000) res.write(chunk({ content: replayText.slice(i, i + 3000) }));
+        res.end(chunk({}, 'stop', undefined, { prompt_tokens: 223, completion_tokens: 9600, total_tokens: 9823 }) + 'data: [DONE]\n\n');
+        return;
+      }
+      if (label === 'SESSION-WRITE' || label === 'SESSION-DENY') {
+        const id = `write-${label}`;
+        if (!body.messages.some(m => m.role === 'tool' && m.tool_call_id === id)) {
+          assert.ok(body.tools.some(t => t.function.name === 'write_file'));
+          res.write(chunk({ role: 'assistant', content: '' }));
+          res.end(chunk({ tool_calls: [{ index: 0, id, type: 'function', function: {
+            name: 'write_file', arguments: JSON.stringify({ path: 'post.html', content: sessionOutput }),
+          } }] }, 'tool_calls') + 'data: [DONE]\n\n');
+          return;
+        }
+      }
+      res.write(chunk({ role: 'assistant', content: label === 'SESSION-SVG' ? svgReply : `reply:${label}` }));
+      // An early length stop triggers native compact-and-retry. Report the actual
+      // fixture model's output cap here to exercise a terminal length stop instead.
+      const finish = () => res.end((label === 'SESSION-LIMIT'
+        ? chunk({}, 'length', { prompt_tokens: 123, completion_tokens: 2048, total_tokens: 2171 })
+        : chunk({}, 'stop')) + 'data: [DONE]\n\n');
+      if (label === 'SESSION-HOLD' || label === 'SESSION-STOP' || label === 'SESSION-RESUME') releaseTurn = finish;
+      else finish();
+      return;
+    }
     if (body.model === 'native-fixture' && raw.includes('native-private-side-question')) {
       sideCalls++;
       assert.ok(!body.tools?.length);
@@ -103,7 +157,7 @@ const model = createServer(async (req, res) => {
     assert.doesNotMatch(raw, /native-private-|secret-local-file/u);
     assert.doesNotMatch(raw, /data:image\//u);
     assert.equal(body.model, 'step-5');
-    if (!nativeOnly && calls < 2) assert.ok(raw.includes('fixture-profile-brief'));
+    if (!nativeOnly && !directOnly && calls < 2) assert.ok(raw.includes('fixture-profile-brief'));
     const validation = raw.includes('verify-js-fixture') || raw.includes('recheck-native') || raw.includes('native-validator');
     const repair = raw.includes('repair-js-fixture');
     const explorer = raw.includes('codex-fixture-probe');
@@ -182,7 +236,7 @@ const model = createServer(async (req, res) => {
 });
 model.listen(0, '127.0.0.1');
 await once(model, 'listening');
-const nativeRoot = join(profile, 'native-fixture');
+const nativeRoot = join(profile, existingOnly ? 'step-runtime' : 'native-fixture');
 const takeFirst = nativeOnly && process.argv.includes('--take-first');
 await mkdir(nativeRoot);
 await writeFile(join(nativeRoot, 'config.toml'),
@@ -372,6 +426,563 @@ async function assertWorkerTitlebar(page) {
         getComputedStyle(button).getPropertyValue('-webkit-app-region') === 'no-drag'
         && button.getBoundingClientRect().right <= bounds.right + 1);
   }), 'worker title, drag space and controls fit inside WindowBar');
+}
+
+async function directAcceptance(initial) {
+  const file = join(repo, 'broken.cjs');
+  const source = 'const value = ;\n';
+  await writeFile(file, source);
+  await action({ type: 'enable' });
+  const paired = await action({ type: 'pair', binding: initial.binding, name: 'Codex', preset: 'Codex',
+    projects: [{ path: repo, alias: 'demo' }], model: 'step-5', background: false, recordConversation: true });
+  const original = paired.clients[0];
+  const run = (method, params = {}, ok = true) => cli(original.connection, method, params, ok);
+  const dispatch = { key: 'direct-repair', workspace: { mode: 'direct', project: 'demo' },
+    message: 'repair-js-fixture', worker: 'repair' };
+  assert.equal(await run('dispatch', dispatch, false), 'worker:scope');
+  assert.equal(calls, 0);
+  await page.locator('.worker-entry').click();
+  await page.locator('.worker-client').click();
+  const open = () => page.locator('.worker-access-row').getByText('项目权限', { exact: true }).click();
+  let editor = page.locator('dialog.worker-access-dialog');
+  const save = async () => {
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await editor.waitFor({ state: 'detached' });
+  };
+  await open();
+  await editor.getByText('允许开发', { exact: true }).click();
+  await editor.getByRole('button', { name: '审批人: 我自己' }).click();
+  await editor.getByRole('menu', { name: '审批人' }).getByText('Codex', { exact: true }).click();
+  await save();
+  const client = (await state()).clients[0];
+  assert.deepEqual(client.execution, { workspace: 'direct', readOnly: false, preset: 'ask', reviewer: 'caller', createProjects: false });
+  assert.notEqual(client.authorizationRevision, original.authorizationRevision);
+  const catalog = await run('discover');
+  assert.equal(catalog.projects[0].directRepairs, true);
+  assert.equal(catalog.projects[0].isolated, false);
+  assert.equal(catalog.profiles.find(p => p.id === 'repair').isolatedOnly, false);
+  assert.equal(catalog.existing, undefined);
+  assert.equal(await run('dispatch', { ...dispatch, workspace: { mode: 'isolated', project: 'demo' } }, false), 'worker:scope');
+  const finish = async item => {
+    for (let i = 0, cursor = 0; i < 16; i++) {
+      const update = await run('wait', { ...item, cursor });
+      cursor = update.cursor;
+      if (update.stopReason) return run('result', item);
+    }
+    assert.fail('no final repair result');
+  };
+  const item = await run('dispatch', dispatch);
+  const staged = await finish(item);
+  assert.equal(staged.edit.state, 'pending');
+  assert.equal(staged.review.mode, 'direct');
+  assert.equal(staged.review.projectId, catalog.projects[0].id);
+  assert.equal(await readFile(file, 'utf8'), source);
+  const decision = { ...item, version: staged.policy.version, digest: staged.review.digest, decision: 'allow' };
+  assert.equal(await run('review_edit', { ...decision, digest: '0'.repeat(64) }, false), 'worker:stale');
+  const applied = await run('review_edit', decision);
+  assert.equal(applied.edit.state, 'applied');
+  assert.equal(await readFile(file, 'utf8'), 'const value = 42;\n');
+  const follow = await run('send', { taskId: item.taskId, previousAttempt: item.attemptId,
+    key: 'direct-recheck', message: 'verify-repaired-file' });
+  const checked = await finish(follow);
+  assert.equal(checked.evidence.checks[0].exitCode, 0);
+  assert.equal(checked.evidence.checks[0].sha256, applied.edit.after);
+  assert.equal((await run('accept', follow)).accepted, true);
+  checks.push('original project: explicit UI grant, CLI repair, caller approval, native guarded write, recheck and acceptance');
+  await writeFile(file, source);
+  const conflict = await run('dispatch', { ...dispatch, key: 'direct-conflict', message: 'repair-js-fixture concurrent edit' });
+  const pending = await finish(conflict);
+  await writeFile(file, 'const value = "local";\n');
+  const refused = await run('review_edit', { ...conflict, version: pending.policy.version, digest: pending.review.digest, decision: 'allow' });
+  assert.equal(refused.edit.state, 'stale');
+  assert.equal(await readFile(file, 'utf8'), 'const value = "local";\n');
+  const workspace = async name => {
+    await editor.getByRole('button', { name: /^工作方式:/u }).click();
+    await editor.getByRole('menu', { name: '工作方式' }).getByText(name, { exact: true }).click();
+  };
+  await open();
+  await editor.getByText('完全信任', { exact: true }).click();
+  await workspace('由 Codex 决定');
+  await editor.getByText(/新项目和同路径重建的项目也允许直接修改原文件/u).waitFor();
+  await save();
+  await close();
+  const added = await addFixtureWorkspace('new-trusted');
+  await launch();
+  editor = page.locator('dialog.worker-access-dialog');
+  const expanded = await run('discover');
+  assert.equal(expanded.projects.length, 3);
+  assert.ok(expanded.projects.some(p => p.cwd === added));
+  assert.ok(expanded.projects.every(p => p.directRepairs && p.repairs && p.isolated));
+  assert.equal((await state()).clients[0].existing, undefined);
+  await page.locator('.worker-entry').click();
+  await page.locator('.worker-client').click();
+  await open();
+  await workspace('独立工作树');
+  await save();
+  const restricted = await run('discover');
+  assert.ok(restricted.projects.every(p => p.direct === false && !p.directRepairs && p.repairs));
+  for (const worker of ['default', 'repair'])
+    assert.equal(await run('dispatch', { ...dispatch, worker, key: `isolated-only-${worker}`, message: `blocked ${worker}` }, false), 'worker:scope');
+  assert.equal(await readFile(file, 'utf8'), 'const value = "local";\n');
+  checks.push('caller choice, automatic future projects without session access, isolated-only rejects original reads and edits');
+  await open();
+  await workspace('原项目');
+  await editor.getByText('只读探索', { exact: true }).click();
+  await save();
+  assert.equal((await run('discover')).projects[0].directRepairs, undefined);
+  assert.equal(await run('dispatch', { ...dispatch, key: 'blocked-direct', message: 'blocked' }, false), 'worker:scope');
+  await close();
+  await launch();
+  assert.equal((await state()).clients[0].execution.readOnly, true);
+  assert.equal((await run('discover')).workers.includes('repair'), false);
+  checks.push('concurrent changes preserved, direct permission revoked, settings and journal reopened');
+}
+
+async function addFixtureWorkspace(name) {
+  const path = join(root, name);
+  await mkdir(path);
+  const file = join(profile, 'preferences.json');
+  const prefs = JSON.parse(await readFile(file, 'utf8'));
+  prefs.workspaces.push(path);
+  await writeFile(file, JSON.stringify(prefs));
+  return path;
+}
+
+function checkProbes(path, mcp, cli, acp) {
+  const probe = resolve('../skills/dfsc-worker/scripts/probe.mjs');
+  for (const [launch, stage] of [[mcp, 'dfsc_discover'], [cli, 'discover'], [acp, 'session/new']]) {
+    const diagnostics = execFileSync(process.execPath, [probe], {
+      cwd: repo, input: JSON.stringify(launch), windowsHide: true, encoding: 'utf8', timeout: 40000,
+    });
+    assert.ok(diagnostics.includes(`OK ${stage}`));
+    assert.ok(!diagnostics.includes(path) && !diagnostics.includes(repo));
+  }
+}
+
+async function existingAcceptance(initial) {
+  const snapshot = () => page.evaluate(() => window.desktop.snapshot());
+  const start = async cwd => {
+    const opened = await page.evaluate(async path => {
+      const draft = await window.desktop.beginSession(path, false);
+      return draft.draftId ? window.desktop.createDraftSession(draft.draftId) : draft;
+    }, cwd);
+    await page.reload();
+    return waitForSessionFixtureTools(page, opened.runtimeId);
+  };
+  const local = (runtime, message) => page.evaluate(([id, message]) => window.desktop.command('prompt', { message }, id), [runtime, message]);
+  const seed = await start(repo);
+  const id = seed.state.sessionId;
+  await local(seed.runtimeId, 'SESSION-SEED');
+  await waitForSessionFixtureSnapshot(page, s => !s.state.isStreaming && s.messages.some(m => m.role === 'assistant'), 'seed reply');
+  await action({ type: 'enable' });
+  const projects = [{ path: repo, alias: 'demo', isolated: false },
+    ...extra.map((path, i) => ({ path, alias: `extra-${i}`, isolated: true, repairs: true }))];
+  const paired = await action({ type: 'pair', binding: initial.binding, name: 'Codex', preset: 'Codex',
+    projects, model: 'step-5', background: false });
+  const client = paired.clients[0], path = client.connection;
+  const session = `stepcode-desktop://sessions/${id}`;
+  const call = (args, ok = true) => cli(path, 'session', { session, ...args }, ok);
+  const config = (...args) => ({ command: initial.command, args: [initial.entry, ...args, '--connection', path] });
+  const launchInput = JSON.stringify(config('mcp'));
+  const previousTurns = turns.length;
+  checkProbes(path, config('mcp'), config('run', '--json'), config('acp'));
+  assert.equal(turns.length, previousTurns);
+  checks.push('MCP, CLI and ACP local probes do not prompt or disclose project and pairing paths');
+  const transferBytes = (...args) => JSON.parse(execFileSync(process.execPath,
+    [resolve('../skills/dfsc-worker/scripts/session-transfer.mjs'), ...args],
+    { input: launchInput, windowsHide: true, encoding: 'utf8', timeout: 35000, stdio: 'pipe' }));
+  const transfer = (action, ...args) => transferBytes(action, session, ...args);
+  assert.equal(await call({ action: 'inspect' }, false), 'worker:scope');
+  await page.locator('.worker-entry').click();
+  await page.locator('.worker-client').click();
+  const editor = page.locator('dialog.worker-access-dialog');
+  const open = () => page.locator('.worker-access-row').getByText('已有会话', { exact: true }).click();
+  const save = () => editor.getByRole('button', { name: '保存', exact: true }).click();
+  await open();
+  await editor.locator('select').selectOption('all');
+  await editor.getByText('全部允许').click();
+  await save();
+  await editor.waitFor({ state: 'detached' });
+  const granted = (await state()).clients[0];
+  assert.deepEqual(granted.existing, { projects: client.projects.map(p => p.id), sessions: [],
+    send: true, results: true, history: true, control: true, native: true, attachments: true });
+  assert.deepEqual(granted.projects, client.projects);
+  const ref = { type: 'session-grant', id: client.id, revision: client.revision, binding: initial.binding };
+  await assert.rejects(action({ ...ref, authorizationRevision: client.authorizationRevision }), /worker:stale/);
+  await open();
+  const changed = await realpath(extra[0]);
+  assert.equal(changed, join(await realpath(root), 'extra-0'));
+  await rename(changed, join(root, 'original-0'));
+  await mkdir(changed);
+  await save();
+  await editor.getByRole('alert').filter({ hasText: changed }).waitFor();
+  assert.equal((await state()).clients[0].authorizationRevision, granted.authorizationRevision);
+  await editor.getByRole('switch', { name: changed, exact: true }).click();
+  await save();
+  await editor.waitFor({ state: 'detached' });
+  const reduced = (await state()).clients[0];
+  assert.equal(reduced.existing.projects.length, 11);
+  assert.ok(!reduced.existing.projects.includes(client.projects[1].id));
+  await page.locator('.worker-access-row').getByText('项目权限', { exact: true }).click();
+  await editor.getByText('完全信任', { exact: true }).click();
+  await editor.getByRole('switch', { name: '已有会话同步授权' }).click();
+  await save();
+  await editor.waitFor({ state: 'detached' });
+  const trusted = (await state()).clients[0];
+  assert.equal(trusted.follow, true);
+  assert.equal(trusted.existing.projects.length, 13);
+  assert.ok(!trusted.existing.projects.includes(client.projects[1].id));
+  await action({ type: 'test', id: client.id });
+  const addAfterRestart = async name => {
+    await close();
+    const path = await addFixtureWorkspace(name);
+    await launch();
+    return path;
+  };
+  const added = await addAfterRestart('added');
+  const updated = await state();
+  const extraId = updated.clients[0].projects.find(p => p.path === added).id;
+  assert.ok(updated.clients[0].existing.projects.includes(extraId));
+  await page.evaluate(path => window.desktop.removeWorkspace(path), added);
+  const removed = await state();
+  assert.equal(removed.clients[0].existing.projects.length, 13);
+  assert.ok(!removed.clients[0].projects.some(p => p.id === extraId));
+  const freeze = { ...ref, binding: removed.binding, type: 'project-scope', mode: 'current', access: 'read',
+    paths: removed.projects, follow: false, authorizationRevision: removed.clients[0].authorizationRevision };
+  await assert.rejects(action(freeze), /worker:invalid-input/);
+  await action({ ...freeze, execution: removed.clients[0].execution });
+  const excluded = await addAfterRestart('excluded');
+  const frozen = await state();
+  assert.ok(frozen.projects.includes(excluded));
+  assert.ok(!frozen.clients[0].projects.some(p => p.path === excluded));
+  assert.ok(!frozen.clients[0].trustedAccess);
+  checks.push('full trust, session opt-in, rebuild, restart, removal and frozen current scope');
+  await action({ ...ref, binding: frozen.binding, authorizationRevision: frozen.clients[0].authorizationRevision });
+  assert.equal(await call({ action: 'inspect' }, false), 'worker:scope');
+  checks.push('12-project session grant UI, stale revision, replaced directory, explicit exclusion and revocation');
+  const grant = { projects: [client.projects[0].id], sessions: [id], send: true, results: true, history: false, native: false, control: true };
+  const authorize = async existing => {
+    const s = await state(), c = s.clients[0];
+    return action({ type: 'authorization', id: c.id, revision: c.revision, binding: s.binding, manual: true, execution: c.execution,
+      authorizationRevision: c.authorizationRevision, model: c.model, projects: projects.slice(0, 1), ...(existing && { existing }) });
+  };
+  await authorize(grant);
+  const sample = { action: 'upload', key: 'media', upload: randomUUID(), name: 'fixture-report.txt',
+    offset: 0, size: 4, data: Buffer.from('test').toString('base64') };
+  assert.equal(await call(sample, false), 'worker:scope');
+  await authorize({ ...grant, attachments: true });
+  assert.equal(await call({ action: 'history' }, false), 'worker:scope');
+  assert.equal(await call({ action: 'inspect', session: 'unrelated' }, false), 'worker:scope');
+  checks.push('default denial, scoped grant, history and unrelated session denial');
+  await close();
+  await launch();
+  const front = await start(other);
+  assert.ok(!front.runtimes.some(r => r.sessionId === id), 'target must be cold');
+  const input = page.locator('.composer > .composer-input');
+  await input.fill('local unsent draft');
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  const info = await call({ action: 'inspect' });
+  assert.ok(info.idle);
+  assert.ok(['unknown', 'under-16k'].includes(info.contextSize));
+  const alternate = info.models.find(m => m.name === 'Alternate fixture');
+  assert.ok(alternate);
+  assert.equal((await call({ action: 'model', model: alternate.id, version: info.version })).applied, true);
+  const inspected = await call({ action: 'inspect' });
+  assert.equal(inspected.capabilities.images, false);
+  assert.equal(inspected.capabilities.modelImages, false);
+  assert.equal(inspected.capabilities.canSend, true);
+  const request = { session, action: 'send', version: inspected.version, key: 'svg', message: 'SESSION-SVG 用 SVG 画一个鹈鹕骑自行车。' };
+  assert.equal(await call({ ...request, version: info.version }, false), 'worker:session-changed');
+  await withPeer(path, 'mcp', async ({ send, read }) => {
+    send(1, 'initialize', { protocolVersion: '2025-11-25' });
+    assert.ok((await read()).result);
+    send(undefined, 'notifications/initialized', {});
+    send(2, 'tools/list', {});
+    assert.ok((await read()).result.tools.some(t => t.name === 'dfsc_session'));
+    send(3, 'tools/call', { name: 'dfsc_session', arguments: request });
+    const reply = (await read()).result;
+    assert.ok(!reply.isError, JSON.stringify(reply));
+  });
+  const poll = async (key, expected) => {
+    for (let i = 0; i < 30; i++) {
+      const value = await call({ action: 'result', key });
+      if (value.phase === expected) return value;
+      assert.ok(['submitted', 'running', 'unknown'].includes(value.phase), JSON.stringify(value));
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.fail(`Missing ${key} ${expected}`);
+  };
+  const generated = await poll('svg', 'completed');
+  assert.equal(generated.text, svgReply);
+  assert.equal(generated.evidence.usage, undefined);
+  assert.equal(generated.artifacts?.[0].source, 'code-block');
+  assert.equal(generated.artifacts[0].sha256, createHash('sha256').update(svg).digest('hex'));
+  const sidebarRow = `.session-row[data-reorder-id="${id}"]`;
+  const callerMark = '.worker-caller-mark [data-preset="Codex"]';
+  await page.locator(sidebarRow).locator(callerMark).waitFor({ timeout: 8000 });
+  await page.locator(sidebarRow).locator('.worker-live').waitFor({ state: 'detached', timeout: 8000 });
+  assert.equal((await call(request)).phase, 'completed');
+  assert.deepEqual(turns.filter(t => t.label === 'SESSION-SVG'), [{ label: 'SESSION-SVG', model: 'alternate', context: true }]);
+  assert.equal((await snapshot()).runtimeId, front.runtimeId);
+  assert.equal(await input.evaluate(el => el.value ?? el.innerText), 'local unsent draft');
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  checks.push('cold restore, native model change, MCP SVG, retry, foreground and draft preserved');
+  const media = await call({ action: 'inspect', previousKey: 'svg' });
+  assert.equal(media.changedSince, false);
+  const vision = media.models.find(m => m.name === 'Native fixture');
+  assert.equal(vision.images, true);
+  await call({ action: 'model', model: vision.id, version: media.version });
+  const enabled = await call({ action: 'inspect' });
+  assert.equal(enabled.capabilities.images, true);
+  const png = Buffer.from(await page.evaluate(() => {
+    const image = document.createElement('canvas');
+    image.width = image.height = 32;
+    const paint = image.getContext('2d');
+    paint.fillStyle = '#185ad3';
+    paint.fillRect(0, 0, 32, 32);
+    return image.toDataURL('image/png').split(',')[1];
+  }), 'base64');
+  const source = join(await realpath(root), 'image.png'), report = join(await realpath(root), sample.name);
+  await writeFile(source, png);
+  const bytes = Buffer.from('a'.repeat(61439) + '测试');
+  await writeFile(report, bytes);
+  const picture = transfer('image', 'media', source), uploaded = transfer('file', 'media', report);
+  assert.equal(picture.sha256, createHash('sha256').update(png).digest('hex'));
+  assert.equal(uploaded.sha256, createHash('sha256').update(bytes).digest('hex'));
+  const mediaSend = { action: 'send', message: 'SESSION-MEDIA', key: 'media', version: enabled.version, attachments: [picture.upload, uploaded.upload] };
+  await call(mediaSend);
+  assert.equal((await poll('media', 'completed')).text, 'reply:SESSION-MEDIA');
+  assert.equal((await call(mediaSend)).phase, 'completed');
+  assert.equal(turns.filter(t => t.label === 'SESSION-MEDIA').length, 1);
+  assert.equal((await snapshot()).runtimeId, front.runtimeId);
+  assert.equal(await input.evaluate(el => el.value ?? el.innerText), 'local unsent draft');
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  const brief = await cli(path, 'discover', { view: 'brief' });
+  assert.ok(brief.existing.versionRequired && !brief.profiles && !brief.instances);
+  const batch = await cli(path, 'batch_status', { items: [{ session, key: 'svg' }, { session, key: 'media' }, { taskId: 'absent' }] });
+  assert.deepEqual(batch.items.map(item => item.phase), ['completed', 'completed', 'unavailable']);
+  assert.doesNotMatch(JSON.stringify(batch), /SESSION-|fixture-report|base64/);
+  checks.push('explicit attachment grant, version, image and file at provider, one-shot replay, bounded mixed batch');
+  await close();
+  await launch();
+  await withPeer(path, 'acp', async ({ send, read }) => {
+    send(1, 'initialize', { protocolVersion: 1, _meta: { 'dfsc.dev/session': 1, 'dfsc.dev/batch-status': 1 } });
+    assert.equal((await read()).result._meta['dfsc.dev/session'], 1);
+    send(4, '_dfsc/batch_status', { items: [{ session, key: 'media' }] });
+    assert.equal((await read()).result.items[0].phase, 'completed');
+    send(5, '_dfsc/session', { session, action: 'recent' });
+    assert.deepEqual((await read()).result.items.map(i => i.key), ['media', 'svg']);
+    send(2, '_dfsc/session', { session, action: 'result', key: 'svg' });
+    assert.equal((await read()).result?.text, svgReply);
+    send(6, '_dfsc/session', { session, action: 'artifact', key: 'svg', artifact: generated.artifacts[0].id, offset: 0 });
+    assert.equal(Buffer.from((await read()).result.data, 'base64').toString(), svg);
+    send(3, '_dfsc/session', { session, action: 'result', key: 'media' });
+    assert.equal((await read()).result?.text, 'reply:SESSION-MEDIA');
+  });
+  checks.push('ACP negotiated result after desktop restart');
+  const destination = join(await realpath(root), 'downloaded.svg');
+  const args = ['get', 'svg', destination, generated.artifacts[0].id];
+  assert.equal(transfer(...args).sha256, generated.artifacts[0].sha256);
+  assert.equal(await readFile(destination, 'utf8'), svg);
+  await writeFile(destination, 'newer local version');
+  assert.throws(() => transfer(...args), /FAILED new destination file/);
+  assert.equal(await readFile(destination, 'utf8'), 'newer local version');
+  checks.push('trusted MCP transfer: native image, multi-chunk selected file, verified code and no overwrite');
+  await page.evaluate(id => window.desktop.switchSession(id), id);
+  await page.reload();
+  const target = await waitForSessionFixtureTools(page);
+  assert.equal(target.state.sessionId, id);
+  const sender = page.locator('.messages article.worker-request');
+  await sender.getByText('Codex', { exact: true }).first().waitFor({ timeout: 8000 });
+  const row = page.locator(sidebarRow);
+  await row.locator(callerMark).waitFor({ timeout: 8000 });
+  assert.equal(await row.locator('.worker-live').count(), 0, 'History must not replay live motion');
+  assert.equal(await sender.count(), 2);
+  const mediaRow = sender.filter({ hasText: 'SESSION-MEDIA' });
+  await mediaRow.locator('.sent-attachment[data-tooltip*="临时附件"]').getByText('fixture-report.txt').waitFor();
+  await mediaRow.locator('img[src^="data:image/png"]').first().waitFor();
+  const received = (await snapshot()).messages.find(m => m.desktopSender?.temporaryFiles);
+  assert.deepEqual(received.desktopSender.temporaryFiles, ['fixture-report.txt']);
+  assert.equal(received.content[0].text, mediaSend.message);
+  assert.equal(await mediaRow.locator('.sent-paste').count(), 0);
+  assert.doesNotMatch((await sender.allInnerTexts()).join('\n'), /DFSC external/);
+  await capture('session-sender.png');
+  const beforeHold = await call({ action: 'inspect', previousKey: 'media' });
+  await call({ action: 'send', key: 'hold', message: 'SESSION-HOLD', version: beforeHold.version });
+  await poll('hold', 'running');
+  const holding = await call({ action: 'wait', key: 'hold' });
+  assert.equal(holding.phase, 'running');
+  assert.equal(holding.activity, 'model');
+  await waitForSessionFixtureSnapshot(page, s => s.state.isStreaming && releaseTurn, 'hold');
+  await page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'none' });
+  await row.locator('.worker-caller-mark .session-activity.running').waitFor({ timeout: 8000 });
+  const title = row.locator('.session-title-text.worker-live');
+  const sweep = await title.evaluate(async el => {
+    // A hidden window can deliver several frames before the compositor starts
+    // the CSS animation. Require movement on the same running animation.
+    const deadline = performance.now() + 4000;
+    let active, start;
+    do {
+      const animation = el.getAnimations().find(a => a.animationName === 'worker-sweep');
+      const style = getComputedStyle(el);
+      const next = style.backgroundPositionX;
+      if (!animation || animation.playState !== 'running') active = undefined;
+      else if (animation !== active) {
+        active = animation;
+        start = next;
+      } else if (start !== next) {
+        const sample = { start, next, gradient: style.backgroundImage, clip: style.backgroundClip };
+        // Freeze only after observing real motion, for the captured frame.
+        animation.pause();
+        animation.currentTime = animation.effect.getTiming().duration * (50 / 170);
+        return sample;
+      }
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    } while (performance.now() < deadline);
+    throw new Error(`No live sweep: ${getComputedStyle(el).animationName}, ${active?.playState}, ${start}`);
+  });
+  assert.ok(sweep && sweep.start !== sweep.next, 'The live title sweep must actually move');
+  assert.match(sweep.gradient, /linear-gradient/);
+  assert.equal(sweep.clip, 'text');
+  await capture('session-sidebar-live.png');
+  await title.evaluate(el => el.getAnimations().find(a => a.animationName === 'worker-sweep')?.play());
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await title.evaluate(el => getComputedStyle(el).animationName), 'none');
+  await page.emulateMedia({ reducedMotion: null, forcedColors: null });
+  const composer = page.locator('.composer > .composer-input');
+  await composer.fill('SESSION-LOCAL');
+  await composer.press('Enter');
+  await waitForSessionFixtureSnapshot(page, s => s.pendingMessages?.some(m => m.message === 'SESSION-LOCAL'), 'native queued input');
+  assert.equal((await call({ action: 'wait', key: 'hold', cursor: holding.cursor, timeoutMs: 2000 })).queued, true);
+  assert.equal(await call({ action: 'stop', key: 'hold' }, false), 'worker:stale');
+  await page.evaluate(id => window.desktop.command('queue_steer_first', {}, id), target.runtimeId);
+  releaseTurn();
+  const resumed = await waitForSessionFixtureSnapshot(page, s => !s.state.isStreaming && s.messages.some(m => JSON.stringify(m.content).includes('reply:SESSION-LOCAL')), 'local reply');
+  const localMessages = resumed.messages.filter(m => m.role === 'user' && JSON.stringify(m.content).includes('SESSION-LOCAL'));
+  assert.equal(localMessages.length, 1);
+  assert.equal(localMessages[0].desktopSender, undefined);
+  for (const label of ['SESSION-HOLD', 'SESSION-LOCAL']) assert.equal(turns.filter(t => t.label === label).length, 1);
+  await row.locator('.worker-caller-mark, .worker-live').first().waitFor({ state: 'detached', timeout: 8000 });
+  assert.equal(await row.count(), 1);
+  checks.push('existing session sidebar: background caller, restored identity, live sweep, reduced motion and local handback');
+  const outcome = await call({ action: 'result', key: 'hold' });
+  assert.doesNotMatch(JSON.stringify(outcome), /SESSION-LOCAL/);
+  assert.ok(['intervened', 'completed'].includes(outcome.phase));
+  checks.push('native signature, queue ownership and user intervention');
+  const afterLocal = await call({ action: 'inspect', previousKey: 'hold' });
+  assert.equal(afterLocal.changedSince, true);
+  assert.ok(afterLocal.reviewRequired && afterLocal.idle);
+  const refreshed = await call({ action: 'inspect' });
+  assert.ok(refreshed.changedSince && refreshed.reviewRequired);
+  for (const review of [{ version: beforeHold.version }, { version: refreshed.version },
+    { version: refreshed.version, reviewedKey: 'hold' }, { version: afterLocal.version, reviewedKey: 'media' }])
+    assert.equal(await call({ action: 'send', key: 'stale', message: 'SESSION-STALE', ...review }, false), 'worker:session-changed');
+  assert.equal(turns.some(t => t.label === 'SESSION-STALE'), false);
+  await call({ action: 'send', key: 'stop', message: 'SESSION-STOP', version: afterLocal.version, reviewedKey: 'hold' });
+  await poll('stop', 'running');
+  assert.equal((await call({ action: 'stop', key: 'stop' })).phase, 'stop-requested');
+  await poll('stop', 'stopped');
+  const stoppedTurn = await call({ action: 'inspect', previousKey: 'stop' });
+  assert.ok(stoppedTurn.reviewRequired);
+  releaseTurn = undefined;
+  await call({ action: 'send', key: 'resume', message: 'SESSION-RESUME', version: stoppedTurn.version, reviewedKey: 'stop' });
+  await waitForSessionFixtureSnapshot(page, s => s.state.isStreaming && releaseTurn, 'resumed turn after stop');
+  await composer.fill('SESSION-QUEUED');
+  await composer.press('Enter');
+  await waitForSessionFixtureSnapshot(page, s => s.pendingMessages?.some(m => m.message === 'SESSION-QUEUED'), 'queued after stop');
+  releaseTurn();
+  const drained = await waitForSessionFixtureSnapshot(page, s => !s.state.isStreaming && !s.pendingMessages?.length
+    && s.messages.some(m => JSON.stringify(m.content).includes('reply:SESSION-QUEUED')), 'automatic local delivery after stop');
+  assert.equal(drained.messages.filter(m => m.role === 'user' && JSON.stringify(m.content).includes('SESSION-QUEUED')).length, 1);
+  assert.equal(turns.filter(t => t.label === 'SESSION-QUEUED').length, 1);
+  assert.equal((await poll('resume', 'completed')).text, 'reply:SESSION-RESUME');
+  const afterQueue = await call({ action: 'inspect', previousKey: 'resume' });
+  assert.ok(afterQueue.reviewRequired && afterQueue.capabilities.canSend);
+  checks.push('native composer intervention once, no stale continuation, automatic local delivery after a reviewed restart');
+  const outputFile = join(repo, 'post.html');
+  for (const key of ['deny', 'write']) {
+    const message = `SESSION-${key.toUpperCase()}`;
+    await call({ action: 'send', key, message, ...(key === 'deny'
+      ? { version: afterQueue.version, reviewedKey: 'resume' } : { version: (await call({ action: 'inspect' })).version }) });
+    const approve = page.getByRole('button', { name: '批准本次操作' });
+    await approve.waitFor({ timeout: 12000 });
+    const pending = await call({ action: 'wait', key });
+    assert.deepEqual(pending.waiting, { owner: 'user', reason: 'confirmation' });
+    assert.doesNotMatch(JSON.stringify(pending), /post\.html|Ready|SESSION-/);
+    await assert.rejects(readFile(outputFile), { code: 'ENOENT' });
+    if (key === 'deny') {
+      await approve.click({ trial: true });
+      await page.evaluate(() => Promise.all(document.getAnimations().filter(a =>
+        a.effect?.getComputedTiming().endTime <= 1000).map(a => a.finished.catch(() => {}))));
+      await capture('session-local-approval.png');
+      await page.getByRole('button', { name: '拒绝本次操作' }).click();
+    } else await approve.click();
+    const done = await poll(key, 'completed');
+    if (key === 'deny') {
+      assert.equal(done.artifacts, undefined);
+      await assert.rejects(readFile(outputFile), { code: 'ENOENT' });
+    } else {
+      assert.equal(await readFile(outputFile, 'utf8'), sessionOutput);
+      assert.equal(done.artifacts?.length, 1);
+      const [artifact] = done.artifacts;
+      assert.equal(artifact.source, 'write-input');
+      assert.equal(artifact.name, 'post.html');
+      assert.equal(artifact.sha256, createHash('sha256').update(sessionOutput).digest('hex'));
+      const part = await call({ action: 'artifact', key, artifact: artifact.id, offset: 0 });
+      assert.equal(Buffer.from(part.data, 'base64').toString(), sessionOutput);
+      assert.equal(done.evidence.tools.completed, 1);
+      assert.deepEqual(done.evidence.byCategory.write, { completed: 1, failed: 0 });
+    }
+  }
+  checks.push('native Ask approval stays local, denied write is inert, successful output matches the signed tool call');
+  await call({ action: 'send', key: 'limit', message: 'SESSION-LIMIT', version: (await call({ action: 'inspect' })).version });
+  const failure = await poll('limit', 'failed');
+  assert.equal(failure.evidence.failure, 'length');
+  assert.equal(failure.evidence.usage.output, 2048);
+  assert.equal(failure.text, undefined);
+  const retry = await call({ action: 'inspect', previousKey: 'limit' });
+  assert.equal(retry.previousPhase, 'failed');
+  assert.equal(retry.changedSince, false);
+  assert.equal(retry.capabilities.canSend, true);
+  assert.ok(retry.reviewRequired);
+  await call({ action: 'send', key: 'recover', message: 'SESSION-RECOVER', version: retry.version, reviewedKey: 'limit' });
+  assert.equal((await poll('recover', 'completed')).text, 'reply:SESSION-RECOVER');
+  checks.push('native length cutoff does not report a completed answer or strand a settled runtime');
+  await authorize();
+  assert.equal(await call({ action: 'result', key: 'svg' }, false), 'worker:scope');
+  checks.push('own turn cancellation and revocation');
+  assert.equal((await cli(path, 'discover', { view: 'brief' })).existing, undefined);
+  const baseline = turns.length;
+  const job = await cli(path, 'dispatch', { key: 'replay', worker: 'default', message: 'SESSION-REPLAY',
+    workspace: { mode: 'direct', project: 'demo' } });
+  let cursor = 0, stopped;
+  for (let i = 0; i < 12 && !stopped; i++) {
+    const page = await cli(path, 'wait', { ...job, cursor });
+    cursor = page.cursor;
+    stopped = page.stopReason;
+  }
+  assert.equal(stopped, 'end_turn');
+  const clipped = await cli(path, 'result', job);
+  assert.equal(clipped.summary, replayText.slice(0, 16000));
+  assert.equal(clipped.replay.end, cursor);
+  assert.equal(clipped.evidence.requests, 1);
+  assert.equal(clipped.evidence.reported, 1);
+  assert.equal(clipped.evidence.inputTokens, 223);
+  assert.equal(clipped.evidence.outputTokens, 9600);
+  assert.equal(clipped.evidence.usageGaps, undefined);
+  const file = join(await realpath(root), 'replayed.txt');
+  const replay = () => transferBytes('replay', job.taskId, job.attemptId, file);
+  assert.deepEqual(replay(), { ...job, streamVerified: true, bytes: Buffer.byteLength(replayText),
+    sha256: createHash('sha256').update(replayText).digest('hex') });
+  assert.equal(await readFile(file, 'utf8'), replayText);
+  await writeFile(file, 'user changes');
+  assert.throws(replay, /FAILED new destination file/);
+  assert.equal(await readFile(file, 'utf8'), 'user changes');
+  assert.equal(turns.length, baseline + 1);
+  assert.equal((await cli(path, 'status', { taskId: job.taskId })).accepted, false);
+  assert.equal((await cli(path, 'accept', job)).accepted, true);
+  checks.push('independent worker replay without session permission: verified UTF-8, no extra turn, overwrite or implicit acceptance');
+  await action({ type: 'disable' });
 }
 
 async function fullAcceptance(initial) {
@@ -678,14 +1289,7 @@ async function fullAcceptance(initial) {
   assert.equal(config.command, initial.command);
   await panel.getByRole('button', { name: 'ACP · 原生成员' }).click();
   const acpConfig = JSON.parse(await panel.locator('code').innerText());
-  const probe = resolve('../skills/dfsc-worker/scripts/probe.mjs');
-  for (const [launch, stage] of [[wrapped, 'dfsc_discover'], [config, 'discover'], [acpConfig, 'session/new']]) {
-    const diagnostics = execFileSync(process.execPath, [probe], {
-      cwd: repo, input: JSON.stringify(launch), windowsHide: true, encoding: 'utf8', timeout: 40000,
-    });
-    assert.ok(diagnostics.includes(`OK ${stage}`));
-    assert.ok(!diagnostics.includes(path) && !diagnostics.includes(repo));
-  }
+  checkProbes(path, wrapped, config, acpConfig);
   assert.equal(calls, 0);
   checks.push('local MCP, CLI and ACP diagnostics use exported configs without dispatch or path disclosure');
   await panel.getByRole('button', { name: 'MCP · 工具调用' }).click();
@@ -752,13 +1356,11 @@ async function fullAcceptance(initial) {
   await page.getByRole('button', { name: '侧栏', exact: true, expanded: false }).click();
   await page.locator('.sidebar').getByRole('button', { name: '模板待审批 · 1' }).click();
   await action({ type: 'summaries', enabled: true });
-  await panel.getByRole('button', { name: /Worker test.*待审批/u, expanded: false }).click();
-  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).waitFor();
-  await panel.getByRole('button', { name: 'Worker 管理' }).click();
-  await openGrant('Evidence');
-  await editor.getByRole('button', { name: '批准只读模板' }).click();
-  await editor.waitFor({ state: 'detached' });
-  await panel.getByRole('button', { name: '外部 Agent', exact: true }).click();
+  await panel.getByRole('button', { name: /Evidence · 模板待审批/u, expanded: true }).waitFor();
+  await panel.getByRole('button', { name: '批准只读模板' }).click();
+  await panel.getByText('没有待审批申请。').waitFor();
+  await panel.getByRole('button', { name: '全部连接' }).click();
+  await panel.locator('.worker-client').filter({ hasText: 'Worker test' }).click();
   await panel.getByRole('button', { name: /Evidence · 已批准/u }).waitFor();
   const updatedCatalog = await cli(path, 'discover');
   assert.ok(updatedCatalog.workers.includes(proposed.id));
@@ -953,11 +1555,22 @@ async function fullAcceptance(initial) {
   await page.waitForFunction(id => window.desktop.workerIndex().then(index =>
     index.rows.find(row => row.taskId === id)?.label === 'reference'), refs[0].taskId, { polling: 200 });
   assert.equal(held.size, 4);
+  const order = [refs[3], refs[1], refs[0], refs[2]];
+  const batch = () => cli(background.connection, 'batch_status', {
+    items: order.map(({ taskId }) => ({ taskId })),
+  });
+  const active = await batch();
+  assert.deepEqual(active.items, order.map(ref => ({ ...ref, phase: 'running', accepted: false, resultAvailable: false })));
   await capture('inspection.png');
   await dialog.getByRole('button', { name: '停止任务' }).click();
   await dialog.getByText(/已停止/u).waitFor();
   assert.equal('label' in await cli(background.connection, 'result', refs[0]), false);
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  const interrupted = await batch();
+  assert.deepEqual(interrupted.items, order.map(ref => ({
+    ...ref, phase: ref === refs[0] ? 'cancelled' : 'running', accepted: false, resultAvailable: ref === refs[0],
+  })));
+  checks.push('four concurrent receipts: ordered status only, one cancellation leaves the other three running');
   for (const ref of refs.slice(1)) {
     assert.equal((await cli(background.connection, 'status', { taskId: ref.taskId })).phase, 'running');
   }
@@ -1230,7 +1843,10 @@ async function fullAcceptance(initial) {
   await dialog.getByText(/其他引用包含当前提交/u).waitFor();
   assert.equal(calls, 17);
   checks.push('desktop checks the authorized isolated checkout without a model call');
-  await dialog.getByRole('button', { name: '允许长期保留' }).click();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  await page.locator('.worker-reply-decision').getByRole('button', { name: '允许长期保留' }).click();
+  await page.getByText('已允许长期保留', { exact: true }).waitFor();
+  await details.click();
   await dialog.getByText(/长期保留 · 受原连接/u).waitFor();
   await dialog.getByRole('button', { name: '关闭任务详情' }).click();
   const kept = await cli(isolated.connection, 'status', { taskId: ref.taskId });
@@ -1947,7 +2563,9 @@ try {
   assert.equal(initial.enabled, false);
   assert.equal(initial.available, true);
   assert.equal(initial.channel, 'fixture');
-  if (nativeOnly) {
+  if (directOnly) await directAcceptance(initial);
+  else if (existingOnly) await existingAcceptance(initial);
+  else if (nativeOnly) {
     page.setDefaultTimeout(20000);
     await page.evaluate(async () => {
       const { modules, revision } = await window.desktop.instructionModules();
@@ -1982,7 +2600,7 @@ try {
   model.closeAllConnections();
   model.close();
   await writeFile(join(output, 'verification.json'), JSON.stringify({
-    passed, checks, errors, calls, nativeCalls, sideCalls, simulatedModel: true, realAccount: false,
+    passed, checks, errors, calls, nativeCalls, sideCalls, ...(existingOnly && { turns }), simulatedModel: true, realAccount: false,
   }, null, 2) + '\n');
 }
 console.log(`Workers Electron acceptance passed (${checks.length} groups): ${output}`);

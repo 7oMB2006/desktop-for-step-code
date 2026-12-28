@@ -63,7 +63,11 @@ $config | node ./skills/dfsc-worker/scripts/probe.mjs
 
 ## 配对
 
-「全选当前项目」只授权本次清单中的项目（最多 128 个），不包含以后打开的项目。「允许新建项目」单独授权，默认关闭，可不选已有项目。每个连接可在专属目录创建最多 16 个独立 Git 仓库，初始只有 `README.md`，断开连接不会删除。执行权限选择器只改变隔离修复的审批方式，不开放任意命令、任意路径或新建源码文件。
+「全选当前项目」只授权本次清单中的项目（最多 128 个），不包含以后打开的项目。「允许新建项目」单独授权，默认关闭，可不选已有项目。每个连接可在专属目录创建最多 16 个独立 Git 仓库，初始只有 `README.md`，关闭新建不删除已有专属项目。审批档位不开放任意命令、任意路径或新建源码文件。
+
+配对后在连接的「项目权限」中选择指定项目、全部现有项目或完全信任。完全信任自动跟随当前和以后的本机项目，同路径重建也会作为新目录重新授权。已有会话另行授权。保存权限变更会中止旧任务，旧审批不能用于新授权。旧连接不会因升级或选过「完全访问」自动获得原项目写入权。
+
+工作方式决定可用位置：「原项目」仅 `direct`，「独立工作树」仅 `isolated`，「由派工方决定」允许任选其一。只读探索不开放修复；允许开发时仍需显式指定 `worker: "repair"`。专属项目只允许隔离修复，按需申请的目录保持只读。不要因隔离不可用自行改派原项目。
 
 支持新建的调用方可用 `create_project`（MCP：`dfsc_create_project`），参数仅为 `{"name":"demo"}`。ACP 在 `initialize` 的 `_meta` 中协商 `"dfsc.dev/create-project": 1`，收到同名响应后在 `session/new` 之前调用 `_dfsc/create_project`。名称以英文字母开头，限 48 位英文字母、数字、下划线或短横线，不能用设备名。完全同名重试返回原绑定的 `id`、`alias` 和 `cwd`。
 
@@ -129,7 +133,7 @@ ACP 初始化 `_meta["dfsc.dev/routes"]=1` 可取授权列表，`session/prompt`
 排序，也可以只选自定义模板。普通 ACP 优先使用已勾选的第一项内置模板，否则使用授权列表中的首个只读自定义模板。
 CLI/MCP 省略 `worker` 仍表示 `default`；未授权时返回 `scope`，请按 `discover.workers`
 显式指定。旧连接没有此限制时仍可用原四项。轮换保留限制，改变范围可直接编辑已有连接。
-模板约束工具和初始指令，不能限制模型只回答某类问题。按项目批准的 `repair` 需要显式请求隔离修复。
+模板约束工具和初始指令，不能限制模型只回答某类问题。按项目批准的 `repair` 需要显式指定获准的工作位置。
 
 | 入口 | 启动参数（首项为包内脚本绝对路径） | 本分支能力 |
 | --- | --- | --- |
@@ -177,6 +181,96 @@ ACP 初始化后以 `session/new` 提交已授权项目的精确绝对 `cwd` 和
 交接摘要、项目或调用方权限。确认后原任务禁止继续写入。若转入待核对，核对同一目标，
 不能通过另派任务或重新生成已删除文件恢复。普通副本与百工账本的保留和清除相互独立。
 
+## 给已有会话发消息
+
+仅在用户明确指定会话时使用。打开连接的「已有会话」，按项目和会话链接授权。它直接向原会话发消息，
+**不是**在受限 Worker 中复制对话。使用原会话的上下文、工具和账户额度，独立派工的只读限制和配额不适用。
+即便不开历史，回答也可能提及之前的内容。未允许沿用会话权限时，只能向「请求审批」会话发送。
+审批留在桌面。发送、查看本轮回复、附件、近期历史、停止和切换模型按授权分别检查。升级不会自动开启附件。
+
+先用 `discover {"view":"brief"}` 检查 `existing`。精简版省去模板详情、保留实例、申请和提案；
+需要它们时再用完整 `discover`。新宿主返回 `existing.versionRequired`。MCP 用 `dfsc_session`，
+CLI 使用 `method: "session"`。ACP 先在 `initialize._meta` 请求 `"dfsc.dev/session": 1`，
+确认应答后调用 `_dfsc/session`，无需为此 `session/new`。以下每行是一次调用的参数，替换占位值：
+
+```jsonl
+{"action":"inspect","session":"stepcode-desktop://sessions/ID"}
+{"action":"send","session":"ID","key":"mail-01","version":"INSPECT_VERSION","message":"请给出一个完整的 HTML 示例。"}
+{"action":"wait","session":"ID","key":"mail-01"}
+{"action":"wait","session":"ID","key":"mail-01","cursor":"LAST_CURSOR","timeoutMs":15000}
+{"action":"result","session":"ID","key":"mail-01"}
+{"action":"inspect","session":"ID","previousKey":"mail-01"}
+```
+
+- `inspect` 返回 `idle`、当前模型、思考档、权限和当时的 `capabilities`。`modelImages` 是模型能力，
+  `images`、`files` 和 `artifacts` 还取决于连接授权。发话前核对 `canSend`，记录唯一 `key`。
+  `model` 需 `canSelectModel`、当次 `version` 和 `models` 中的 ID，可传支持的 `effort`；
+  修改持续生效，切换后重新检查。请求新一轮或换模型缺少版本会报 `worker:inspect-required`。
+- 仅在当前可以发话且开放本轮结果时，`contextSize` 提示当前模型工作上下文的估计量级。
+  `under-16k`、`16k-64k`、`64k-128k`、`128k-plus` 的分界是 16000、64000、128000 个 token，分界值进入较高档。
+  这是已有统计快照，不是历史累计、下一次请求的准确输入量或费用。`unknown` 或没有此字段都不能按 0 处理。
+  需要先前上下文才续用长会话；不能因此擅自重派、切模型或压缩。
+- `wait` 只读本连接、本会话下这个键的状态。首次不传游标，之后带返回的字符串 `cursor`，
+  最长等 15 秒。游标未变不是完成。`submitted` 正在确认，`running` 可查耗时、工具类别、计数和
+  `waiting` 的处理人及原因。取消等待不会停止执行。`stop` 仅能停止自己仍在执行、无排队输入的轮次。
+- `completed` 后读 `result`。`text` 最多 32000 字符，检查 `truncated`。`evidence` 是运行时观察到的时长、
+  工具统计和有回报时的用量。`byCategory` 只按类别累计已配对的工具结果（`completed`、`failed`、`unknown`），不返回命令、参数或日志；
+  命令成功不等于测试通过。`usage.reports` 只计非空回报，不能当作完整账单。`failed` 可查
+  `evidence.failure`（如 `length`、`incomplete`、`rejected`）；失败或停止后先检查现场，再决定是否发起新一轮。
+- 人可以直接在原会话输入。`changedSince` 比较上一次签名输入；续话时显式传 `previousKey`，
+  未传时有结果权限的调用方默认对照自己的最近记录。`previousPhase` 是那一轮的状态。
+  `changedSince`、`intervened`、`worker:session-changed` 或 `unknown` 都要停下核实，不得刷新版本直接重发。
+  只有授权的 `history` 才可读取近期对话。断连后用 `recent` 找回当前授权下自己最近 8 个键，
+  沿用原键查状态，找不到不代表未提交。已有会话不需要 `accept`，也不由独立派工回收。
+- 用户直接发消息时，尚未提交的外部请求会让位；已提交则沿用原生队列。`queued` 或 `waiting` 时不抢答。
+  对明确的 `worker:busy`，仅 `inspect/recent/wait/result` 可用原参数短暂退避重查；不得自动重试写操作。
+- `reviewRequired: true` 表示有本机介入或上一轮失败、停止等情况。普通刷新不能解锁。
+  仅当用户另有**新交办**，用本连接最近已结束的键显式 `inspect`，核实状态、`idle` 和相应能力后，
+  在 `send` 或 `model` 中同时传这次检查的 `version` 和同一个旧键 `reviewedKey`。例如上面 `mail-01`
+  已结束且复核后，新的发话可用 `{"action":"send","session":"ID","version":"REVIEW_VERSION","reviewedKey":"mail-01","key":"mail-02","message":"按刚确认的方案，只补一段说明。"}`。
+  未要求复核时省略 `reviewedKey`。这是调用方对现场的确认，不是授权，也不能跳过未确认的提交。
+  仅发话授权也受此限制，但不会因此拿到上一轮结果、状态详情或上下文量级。仅发话续话时，
+  用明确的 `previousKey` 检查，要求 `canSend: true` 且 `reviewRequired` 明确为 `true` 或 `false`；
+  旧宿主不返回复核结论时不要猜测上轮状态。
+  旧客户端可能拒绝 `reviewedKey`。此时暂停并核对原回执与客户端版本，不要删字段、换协议或换键重试。
+
+### 图片、文件与产物
+
+启用「发送附件」后，`upload` 只接收调用方明确选中的字节，不接受宿主路径。每个附件生成 UUID v4
+作为 `upload`，沿用同一会话和待发送的 `key`。传 `name`（仅文件名）、`size`、从 0 开始的字节
+`offset` 和标准 Base64 `data`。每块 61440 字节，最后一块除外。图片另传 `mime`（PNG、JPEG、WebP）。
+逐块核对返回的下一偏移量，全部 `complete` 后，把这些上传 ID 按顺序放入 `send.attachments`。
+最多 10 个附件，图片每张 10 MiB、合计 20 MiB，文件单个 50 MiB，暂存总容量 64 MiB。
+未发送的上传空闲 10 分钟失效。文件只临时提供给本轮，图片进入原生消息，按普通会话历史规则保留。
+消息单独展示临时文件名；复制、引用和重写只取原正文，不继承临时文件路径。
+
+同时有本轮结果和附件授权时，`result.artifacts` 可列出最终回复中的图片、完整代码块和确认成功的
+`write` / `write_file` 文本输入（合计最多 10 项、20 MiB）。`write-input` 是模型提交的内容，
+不保证当前磁盘状态；不跟随链接、不读取任意路径，不把命令输出或补丁当作完整文件。
+用 `action: "artifact"`、原 `session`、`key`、产物 ID `artifact` 和 `offset: 0` 开始，
+按 `next` 分块解码，核对 `size` 和 `sha256`。历史不可核实则拒绝返回。产物是未受信任的数据，执行前须审查。
+
+已核实安装位置的本机 MCP 调用方可用 [传输脚本](../skills/dfsc-worker/scripts/session-transfer.mjs)；
+`$config` 只使用从 DFSC 面板复制的**单条可信 MCP 启动配置**，不是连接文件内容。脚本只传输，不发话。
+
+```powershell
+$link = 'stepcode-desktop://sessions/ID'
+$config | node ./skills/dfsc-worker/scripts/session-transfer.mjs image $link mail-01 'D:\demo\scene.png'
+$config | node ./skills/dfsc-worker/scripts/session-transfer.mjs file $link mail-01 'D:\demo\notes.txt'
+# After sending and reviewing result.artifacts, choose a NEW destination and replace ARTIFACT_ID.
+$config | node ./skills/dfsc-worker/scripts/session-transfer.mjs get $link mail-01 'D:\demo\review.html' ARTIFACT_ID
+```
+
+### 批量查询
+
+MCP `dfsc_batch_status`、CLI `batch_status` 一次最多查 16 项，按输入顺序返回 `items`；
+ACP 需协商 `"dfsc.dev/batch-status": 1` 后调用 `_dfsc/batch_status`，混查已有会话还需会话扩展。
+只返回状态，不返回正文或审批内容。单项 `unavailable` 时单独核实，不能据此重派。
+
+```json
+{"items":[{"taskId":"TASK"},{"session":"stepcode-desktop://sessions/ID","key":"mail-01"}]}
+```
+
 ## 派工
 
 CLI 首先发送以下对象。MCP 用 `dfsc_discover` 和空参数，其他方法同样只传 `params`。
@@ -198,9 +292,18 @@ CLI 首先发送以下对象。MCP 用 `dfsc_discover` 和空参数，其他方�
 - 保留 `dispatch` 回执中的 `taskId`、`attemptId`。`wait` 返回下一次的 `cursor`；
   空更新不是结束。收到 `stopReason` 后再读结果。`evidence` 是宿主观察，
   `summary` 是模型回答；`truncated` 表示可能截断。用量回报不全时总量未知。
+- `evidence.requests` 是模型请求数，`reported` 是有可信用量回报的请求数。两者不等时，
+  `inputTokens/outputTokens` 即便存在也只是已知部分。新版 `usageGaps` 按请求计数：
+  `missing` 未见回报，`zero` 仅见全零，`invalid` 格式不完整或异常，`ambiguous` 回报冲突或无法归并，
+  `unsettled` 发起请求后未正常完成统计。缺报不等于免费，不要据此重发或推算总量。
+  单份回报可来自顶层或唯一候选项，以 `[DONE]` 或正常流结束为界。仅官方 Step Plan / API
+  还支持同一响应、同一模型、单一候选的顶层累计回报。允许初始全零，随后输入量固定、输出量不减；
+  结束帧或其后的独立汇总须给出最终值，两处都有时必须一致。多份累计回报须收到 `[DONE]`，
+  只记一次最终值，不逐段相加。自定义模型仍按单份回报处理，不凭模型名称推断渠道。
+  桌面任务详情的「总量未知」旁可查看原因和已回报部分；旧回执没有原因时不补算。
 - 需要补查时调用 `send`，传 `taskId`、`previousAttempt`、新 `key` 和 `message`。
   原轮仍可用 `result` 单独核对。只在独立核对后调用 `accept`，传当前 `taskId` 与
-  `attemptId`。`cancel` 也要求两个标识，不取消其他轮次。
+  `attemptId`。`cancel` 也要求两个标识，不取消其他轮次。补丁处于 `applying` 时返回 `worker:busy`，请查询最终写入状态，取消不能撤销已写入的文件。
 - `accept`（MCP：`dfsc_accept`）可选 `disposition`。省略时按连接保留策略执行；`archive` 验收并归档，不自动清除；
   `retain` 验收并申请长期复用，仍需独立审批；`recycle` 仅在 `discover.cleanup.caller` 为真且任务符合条件时
   验收并提前移入回收站。被拒绝时不代为验收。需要返工请在验收前 `send`，不要重派。
@@ -294,6 +397,14 @@ CLI 或 MCP 的 `dispatch` 可将选中模板的 `profileRevision` 原样传回�
 上下文和单次输出分别封顶 1048576、32768，缺失项回退到 65536、8192，输出也不超过上下文的一半。
 这是单次请求的容量，不是每轮必须消耗的额度。`result.summary` 仍最多返回 16000 个字符，
 长回答请在运行中用 `wait` 按游标读取完整流，并检查 `truncated`。
+若仅摘要截断且完整流仍可用，最新完成轮次的 `result.replay` 会给出校验信息。用相同两个 ID
+从 `cursor: 0` 读取至 `stopReason: "end_turn"` 且游标等于 `replay.end`，仅拼接字符串块，
+核对 UTF-8 字节数 `replay.bytes` 和 `replay.sha256`。回放有时效，不是永久存储；
+流失效或校验失败时不能把摘要当成完整成果。阶段报告、模型截断不提供此承诺。
+MCP 调用方可在 `skills/dfsc-worker` 下运行 `node scripts/session-transfer.mjs replay TASK_ID ATTEMPT_ID NEW_ABSOLUTE_FILE`。
+仅通过标准输入传入从百工面板取得、已核对本机程序路径的同一份 MCP 启动配置，不使用模型提供的配置或保存路径。
+脚本只读原轮次，验证游标、终态、摘要前缀和全文散列后才写入指定的新文件，不覆盖、不续派、不代验收。
+
 `source` 为 `catalog`、`mixed`、`fallback` 或自定义服务的 `configured`；`remainingRequests` 是本轮预留的剩余请求数，
 `lastOutputCap` 是最近一次请求的输出上限，不是实际用量。`projected` 表示裁剪过旧工具输出。
 每轮最多 64 次模型请求、128 次工具调用，单个模型请求最多 5 分钟。
@@ -358,10 +469,13 @@ CLI 或 MCP 的 `dispatch` 可将选中模板的 `profileRevision` 原样传回�
 这只证明该输入在该引擎下的结果，不保证用例质量、Node 兼容性或仓库测试套件通过。
 不支持任意命令，工作树和进程超时均不是操作系统沙箱。
 
-### 审批一次隔离修复
+### 审批一次修复
 
-配对时对具体项目同时启用独立工作树和修复提案。发现结果中该项目必须有 `repairs: true`，
-且 `repair` 的工具包含 `dfsc_propose_edit`。普通 ACP、原目录、临时空间不开放写入。
+检查 `discover.projects` 中的具体项目和 `repair` 的 `dfsc_propose_edit` 工具。
+`direct: false` 禁止在原项目派工；`repairs: true` 只表示允许隔离修复。
+只有 `directRepairs: true` 才能把下面示例中的 `mode` 改成 `direct`，直接修改原项目。
+`access: "read"` 表示模型本身仍只有受限读取能力，实际写入由宿主审批后执行。
+原项目的委托审批含 `review.mode: "direct"` 和 `review.projectId`，核对目标再放行。
 
 ```json
 {"protocol":"dfsc-workers-v1","method":"dispatch","params":{"key":"fix-001","workspace":{"mode":"isolated","project":"repo"},"worker":"repair","message":"定位 src/main.cjs 的语法错误，提出一处替换，说明依据。"}}
@@ -377,7 +491,7 @@ CLI 或 MCP 的 `dispatch` 可将选中模板的 `profileRevision` 原样传回�
 1. `pending`：本机可在任务详情核对路径和 Diff，明确委托时派工方也可处理（见下文）；拒绝后为 `rejected`。
 2. `applying`：宿主已记录意图。重新核对授权、工作树、分支、基线和文件身份与原文；
    条件失效时为 `stale`。写入前最后一次检查失败不会放行。
-3. `applied`：仅代表独立工作树内目标文件已刷新并回读一致。用 `send` 开新一轮，
+3. `applied`：仅代表指定工作位置内目标文件已刷新并回读一致。用 `send` 开新一轮，
    对支持的文件请求语法复核，比对 `checks[].sha256` 与上一轮 `edit.after`，另行验收。
 4. `unknown`：写入结果不明，包括写入中宿主退出。原地写入不是原子替换，
    可能存在部分修改。保留工作树，人工核对，不自动重放审批、续派、验收或回收。
@@ -386,7 +500,7 @@ CLI 或 MCP 的 `dispatch` 可将选中模板的 `profileRevision` 原样传回�
 
 #### 修复会话的权限与审批
 
-工作方式只预填新会话策略。旧连接默认请求批准、本机审批。外部控制时可在修复会话输入框切换权限，
+配对预设只预填新会话策略。未配置审批策略的旧连接默认请求批准、本机审批。外部控制时可在修复会话输入框切换权限，
 同一任务续轮沿用，不改变其他任务、接管期间的个人权限或模板工具。切档使待审补丁退回本机，
 不会自动批准已有提案。已进入 `applying` 时先等待结果。开启加密时间线后可查看切档和审批来源。
 
@@ -406,6 +520,8 @@ CLI 或 MCP 的 `dispatch` 可将选中模板的 `profileRevision` 原样传回�
 ACP 扩展：初始化时同时协商 `dfsc.dev/worker-resume`、`dfsc.dev/worker-handoff` 和
 `dfsc.dev/repair-review`（`_meta` 中均为 `1`）。确认协商结果后，在 `session/new` 的 `_meta`
 中设置 `dfsc.dev/worker-handoff: "isolated"` 和 `dfsc.dev/repair-review: "repair"`。
+明确要求原项目修复时，前者改为 `"direct"`，后者仍须为 `"repair"`。原项目修复不支持隔离工作树的原生交接。
+重新连接后，恢复已批准保留的原项目修复任务也须重新协商上述三项能力，并用 `_dfsc/resume` 提交最新回执和原 `cwd`。恢复本身不会派发任务。
 执行期间 `_dfsc/policy` 通知当前策略及变更。轮次结束后使用该轮回执查询 `_dfsc/status`
 （只传 `taskId`），按上述格式调用 `_dfsc/review_edit`。普通 ACP 会话不自动切换模板。
 
@@ -505,6 +621,8 @@ Windows 主窗口在建立账本归属密钥且当前账号可用后，于「设
 
 旧连接原有策略不变。在新增连接时明确选择「仅回收公开回答 · 验收后 7 天」并确认，才会为
 此连接以后验收的本轮公开回答记录最早回收时间。验收者是持有凭据的调用方，不是本机用户。
+结果或释放未确认的旧任务，可在会话末尾选择「从日常会话收起」。在「外部 Agent」筛选中仍能查看并恢复。这只改变本机该轮的显示，不验收、不重试、不清理。运行中、待审批、写入异常或接管中的任务不能这样收起。
+
 关闭桌面不会额外启动清理进程。宿主启动及运行中每小时核查，每次至多处理 32 轮。
 到期不是删除承诺：撤权、离线、轮换、账号或渠道不匹配、运行器还在、未确认释放、
 接管过的任务、保留实例和未验收结果均不自动处理。

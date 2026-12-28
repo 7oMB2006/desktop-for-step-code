@@ -17,6 +17,8 @@ const sharedAcceptanceGroups = {
     'verify-speech.mjs',
     'verify-interface-preferences.mjs',
     'verify-question-tool-layout.mjs',
+    'verify-worker-reply-decision.mjs',
+    'verify-worker-session.mjs',
     'verify-disclosure-summary.mjs',
     'verify-context-virtualization.mjs',
     'verify-conversation-scroll.mjs',
@@ -174,6 +176,7 @@ const sharedAcceptanceGroups = {
     'verify-crash-log.mjs',
     'verify-steppage-registration.mjs',
     'verify-workers-electron.mjs',
+    'verify-worker-existing-electron.mjs',
   ],
 };
 
@@ -429,6 +432,7 @@ export const macosExclusions = {
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
   'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',
   'verify-workers-electron.mjs': 'Requires Windows DPAPI, local named pipes and the NTFS worker helper.',
+  'verify-worker-existing-electron.mjs': 'Existing-session dispatch uses the Windows worker pairing, DPAPI and named pipe transport.',
 };
 // Append moved fixtures after each group's existing work (notably native RPC).
 // Weights are source + packaged seconds from macOS receipts; see docs/CI.md.

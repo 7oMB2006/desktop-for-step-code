@@ -73,7 +73,9 @@ export function SettingsModelPicker({ models, label, value, choices, language, o
       <span className="model-picker-check">{ref === value && <Check size={14} aria-hidden="true"/>}</span>
     </button>;
   };
-  const strategyLabel = language === 'zh' ? '路由策略' : 'Routing policy';
+  const builtin = strategies.length > 0 && strategies.every(id => ['step', 'step-5', 'step-3.7-flash'].includes(id));
+  const strategyLabel = builtin ? (language === 'zh' ? '百工内置模型' : 'Built-in worker models')
+    : (language === 'zh' ? '路由策略' : 'Routing policy');
   const serviceLabel = language === 'zh' ? '专用服务' : 'Dedicated services';
   useLayoutEffect(() => {
     if (!open) return;
@@ -132,13 +134,14 @@ export function SettingsModelPicker({ models, label, value, choices, language, o
         }
       }}>
       <ModelPickerList language={language} models={models} selected={current} hideNoticeOnSearch {...favorites}
+        emptyLabel={builtin ? (language === 'zh' ? '尚无可选的池内模型' : 'No pool models available') : undefined}
         onBack={close} onSelect={async model => {
           const target = models.find(m => m.provider === model.provider && m.id === model.id);
           if (target) choose(target.ref);
         }}
         notice={<>
           {strategies.length > 0 && <div className="routing-modes" role="group" aria-label={strategyLabel}>
-            {strategies.length > 1 && <div className="model-picker-section" aria-hidden="true">{strategyLabel}</div>}
+            {(builtin || strategies.length > 1) && <div className="model-picker-section" aria-hidden="true">{strategyLabel}</div>}
             {strategies.map(choice)}
           </div>}
           {choices[JEV_MODEL_REF] && <div className="routing-modes routing-services" role="group" aria-label={serviceLabel}>
@@ -330,8 +333,8 @@ export function ModelRoutingSettings({ bridge, language, onProviders, onReady, l
           }}><Trash2 size={15}/></button>}
       </div>}
       </>)}
-      {poolSection('workerPool', <p className="muted">{t('在百工配对时选择默认派工模型和备选模型。移出后，已有连接也不能再调用该模型。',
-        'Choose the default and alternatives when pairing each agent. Removing a model revokes access for existing connections.')}</p>)}
+      {poolSection('workerPool', <p className="muted">{t('此池只列出兼容的自定义供应商模型。Step 5 和 Step 3.7 Flash 是百工内置选项，无需入池。移出池内模型会撤销已有连接对该模型的授权。',
+        'This pool lists compatible custom provider models. Built-in Step 5 and Step 3.7 Flash do not need to be added. Removing a pool model revokes existing access to it.')}</p>)}
     </fieldset>
     <div className="button-row">
       {pending && <small role="status">{pending}</small>}

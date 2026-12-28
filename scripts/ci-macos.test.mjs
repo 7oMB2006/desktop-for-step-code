@@ -16,7 +16,9 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
   validateMacosInventory(files);
   assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-resident-session-isolation.mjs',
     'verify-worker-package.mjs', 'verify-windows-commands.mjs',
-    'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs', 'verify-workers-electron.mjs']);
+    'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs', 'verify-workers-electron.mjs',
+    'verify-worker-existing-electron.mjs']);
+  assert.match(macosExclusions['verify-worker-existing-electron.mjs'], /Windows worker pairing, DPAPI/);
   assert.ok(acceptanceGroups.runtime.includes('verify-workers-electron.mjs'));
   assert.match(macosExclusions['verify-workers-electron.mjs'], /Windows DPAPI/);
   assert.ok(acceptanceGroups.sessions.includes('verify-cold-submission-electron.mjs'));

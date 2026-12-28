@@ -104,6 +104,57 @@ test('acceptance is negotiated and bound to the last completed prompt', async ()
   }
 });
 
+test('original ACP repairs require negotiation and an explicit workspace, never an isolation fallback', async () => {
+  const key = 'dfsc.dev/repair-review', handoff = 'dfsc.dev/worker-handoff';
+  for (const negotiated of [false, true]) {
+    let dispatched = false;
+    const acp = new WorkerAcp({
+      async checkDirectory() { throw Error(); }, async restore() { throw Error(); }, async handoff() { throw Error(); },
+      async repair() { return {}; },
+      async openDirectory(cwd, isolated, repair) {
+        assert.equal(cwd, '/repo');
+        assert.equal(isolated, false);
+        assert.equal(repair, true);
+        return { worker: 'repair' };
+      },
+      async run(op) {
+        if (op.method === 'dispatch') {
+          assert.equal(op.worker, 'repair');
+          assert.deepEqual(op.workspace, { mode: 'direct', cwd: '/repo' });
+          dispatched = true;
+        }
+        return { taskId: 'task', attemptId: 'turn', stopReason: 'end_turn' };
+      },
+    }, () => {});
+    const rpc = (method: string, params: object) => acp.receive({ jsonrpc: '2.0', id: 1, method, params });
+    await rpc('initialize', { protocolVersion: 1, _meta: { 'dfsc.dev/worker-resume': 1, [handoff]: 1, [key]: Number(negotiated) } });
+    const opened = await rpc('session/new', { cwd: '/repo', mcpServers: [], _meta: { [key]: 'repair', [handoff]: 'direct' } });
+    if (!negotiated) expectError(opened, -32602);
+    else {
+      assert.ok(opened && 'result' in opened && 'sessionId' in opened.result);
+      await rpc('session/prompt', { sessionId: opened.result.sessionId, prompt: [{ type: 'text', text: 'fix' }] });
+    }
+    assert.equal(dispatched, negotiated);
+  }
+});
+
+test('restoring a repair requires a new repair negotiation, not just a resume receipt', async () => {
+  for (const negotiated of [false, true]) {
+    const acp = new WorkerAcp({
+      async checkDirectory() { throw Error(); }, async openDirectory() { throw Error(); },
+      async restore() { return { worker: 'repair', resumeFrom: 'generation' }; },
+      async handoff() { throw Error(); }, async repair() { return {}; },
+      async run() { throw Error(); },
+    }, () => {});
+    const rpc = (method: string, params: object) => acp.receive({ jsonrpc: '2.0', id: 1, method, params });
+    await rpc('initialize', { protocolVersion: 1, _meta: { 'dfsc.dev/worker-resume': 1,
+      'dfsc.dev/worker-handoff': 1, 'dfsc.dev/repair-review': Number(negotiated) } });
+    const response = await rpc('_dfsc/resume', { taskId: 'task', attemptId: 'turn', cwd: '/repo' });
+    if (negotiated) assert.ok(response && 'result' in response && 'sessionId' in response.result);
+    else expectError(response, -32000);
+  }
+});
+
 test('repair review requires explicit isolated ACP negotiation and matches the session receipt', async () => {
   const key = 'dfsc.dev/repair-review', handoff = 'dfsc.dev/worker-handoff';
   const events: object[] = [];

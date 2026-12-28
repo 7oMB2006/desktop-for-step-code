@@ -271,6 +271,9 @@ export class SessionRuntimes {
   private snapshotEpochs = new WeakMap<SessionRuntime, number>();
   private transcriptMetadataRevisions = new WeakMap<SessionRuntime, number>();
   private statsVersions = new WeakMap<SessionRuntime, number>();
+  private contextSamples = new WeakMap<SessionRuntime, {
+    rpc: SessionRuntime['rpc']; sessionId: string; model: string; provider: string; version: number; tokens: number;
+  }>();
   private statsReads = new WeakMap<SessionRuntime, {
     rpc: WorkerTransport; sessionId: string; dirty: boolean; reading?: Promise<void>;
   }>();
@@ -1371,7 +1374,11 @@ export class SessionRuntimes {
         history: feedbackHistory(history.entries ?? [], history.leafId ?? null, state.sessionId, decorated) });
     }
     worker.models = this.hooks.stepPlan?.() ? models.filter((model: Model) => !isStepPreview(model)) : models;
-    if (this.statsVersions.get(worker) === statsVersion) worker.stats = stats;
+    if (this.statsVersions.get(worker) === statsVersion) {
+      worker.stats = stats;
+      if (transcriptRevision === this.transcriptRevision(worker))
+        this.recordContext(worker, statsVersion, state, stats);
+    }
     worker.touched = Date.now();
     if (!worker.backgroundActive && !worker.backgroundLanes && !this.backgroundObservations.has(worker)
       && !this.isBusy(worker) && this.hooks.backgroundAvailable?.() !== false
@@ -1383,6 +1390,23 @@ export class SessionRuntimes {
     const version = (this.statsVersions.get(worker) ?? 0) + 1;
     this.statsVersions.set(worker, version);
     return version;
+  }
+  // Sharing an occupancy estimate must not cause another RPC or fall back to
+  // cumulative usage. A pending/failed refresh invalidates the previous sample.
+  private recordContext(worker: SessionRuntime, version: number, state: SessionRuntime['state'], stats: SessionStats) {
+    const model = state?.model, usage = stats?.contextUsage;
+    if (!state?.sessionId || !model || !usage || usage.tokens == null || !Number.isSafeInteger(usage.tokens)
+      || usage.tokens < 0 || !Number.isSafeInteger(usage.contextWindow) || usage.contextWindow <= 0
+      || model.contextWindow !== undefined && model.contextWindow !== usage.contextWindow) return;
+    this.contextSamples.set(worker, { rpc: worker.rpc, sessionId: state.sessionId, model: model.id,
+      provider: model.provider, version, tokens: usage.tokens });
+  }
+  contextTokens(worker: SessionRuntime) {
+    const sample = this.contextSamples.get(worker), model = worker.state?.model;
+    if (sample && sample.rpc === worker.rpc && sample.sessionId === worker.state?.sessionId
+      && sample.version === this.statsVersions.get(worker) && model && sample.model === model.id
+      && sample.provider === model.provider && worker.status === 'connected' && !this.isBusy(worker)
+      && !worker.runActive && !worker.pendingModel) return sample.tokens;
   }
   private async refreshStats(worker: SessionRuntime) {
     if (worker.status !== 'connected' || !worker.state?.sessionId) return;
@@ -1404,6 +1428,7 @@ export class SessionRuntimes {
             || worker.state?.sessionId !== sessionId) return;
           pending.dirty = false;
           const version = this.nextStatsVersion(worker);
+          const state = worker.state;
           let stats: SessionStats;
           try {
             // Upstream owns both its working-context estimate and cumulative usage.
@@ -1416,6 +1441,7 @@ export class SessionRuntimes {
             || worker.state?.sessionId !== sessionId) return;
           if (this.statsVersions.get(worker) !== version) continue;
           worker.stats = stats;
+          this.recordContext(worker, version, state, stats);
           this.emit({ type: 'desktop_stats', runtimeId: worker.id, sessionId, stats });
         }
       } finally {

@@ -76,6 +76,7 @@ interface BridgeRun {
   started: boolean;
   interrupted?: true;
   settled?: number;
+  localSessionApproval?: string;
 }
 interface Permit {
   request: HookRequest;
@@ -85,6 +86,7 @@ interface Permit {
   expires: number;
   approvedDigest?: string;
   localGoalApproval?: string;
+  localSessionApproval?: string;
 }
 interface BridgeSession {
   ref: string;
@@ -114,6 +116,7 @@ interface Options {
   requiredWorkspace?(worker: SessionRuntime): boolean;
   interactive(worker: SessionRuntime): boolean;
   externalApprovalOwner(worker: SessionRuntime): boolean;
+  localSessionApproval?(worker: SessionRuntime, submitting: boolean): string | undefined;
   approve(worker: SessionRuntime, request: {
     id: string; title: string; message: string; localOnly: boolean; preformatted: boolean;
   }, signal: AbortSignal): Promise<boolean>;
@@ -584,6 +587,9 @@ export class DesktopHookBridge {
     // An ordinary run may finish independently after explicit removal, but
     // neither it nor a managed task can inherit another workspace's policy.
     if (!run || run.settled || project && run.workspace !== binding || request.phase === 'before-tool' && !run.started) return blocked;
+    if (request.phase === 'before-prompt' && !run.started && session.ownerKey === 'local'
+      && request.source === 'external' && request.unattended && !request.parentRunId && !request.relatedSources.length)
+      run.localSessionApproval ??= this.options.localSessionApproval?.(session.worker, true);
     const valid = () => active() && this.workspaceCurrent(session, workspace) && !run.settled
       && session.runs.get(request.runId) === run && !run.lifetime.signal.aborted;
     const stillBound = async () => valid() && await this.sameWorkspace(session, workspace) && valid();
@@ -596,16 +602,17 @@ export class DesktopHookBridge {
         || !sameScope(permit.request, request)
         || permit.request.callId !== request.callId || permit.request.toolName !== request.toolName) return blocked;
       session.permits.delete(request.ticket!);
-      const goalApprovalCurrent = () => permit.localGoalApproval === undefined
+      const localApprovalCurrent = () => !permit.localGoalApproval && !permit.localSessionApproval
         || !!permit.approvedDigest && permit.expires > Date.now() && valid()
-          && this.localGoalApprovalCurrent(session, permit.localGoalApproval);
+          && (permit.localSessionApproval ? this.options.localSessionApproval?.(session.worker, false) === permit.localSessionApproval
+            : this.localGoalApprovalCurrent(session, permit.localGoalApproval));
       const expectedDigest = permit.approvedDigest ?? (permit.policy?.path ? undefined : permit.request.candidateDigest);
       if (permit.policy?.requireConfirmation && !permit.approvedDigest
-        || !goalApprovalCurrent()
+        || !localApprovalCurrent()
         || request.path !== (permit.policy?.path ?? permit.request.path)
         || expectedDigest && request.candidateDigest !== expectedDigest) return blocked;
       if (owner && (!permit.policy || !await this.options.service.revalidate(owner, permit.policy))) return blocked;
-      if (!goalApprovalCurrent() || !await stillBound() || !goalApprovalCurrent()) return blocked;
+      if (!localApprovalCurrent() || !await stillBound() || !localApprovalCurrent()) return blocked;
       return { kind: 'continue' };
     }
     if (session.permits.size >= limit) return blocked;
@@ -652,12 +659,16 @@ export class DesktopHookBridge {
     const nativeExternal = () => !hookChanged && raw.nativeApproval === true && scope?.source === 'external'
       && !scope.parentRunId && !scope.relatedSources.some(source => source === 'cron' || source === 'goal')
       && session.ownerKey === 'external' && this.options.externalApprovalOwner(worker);
+    const nativeSession = () => !hookChanged && raw.nativeApproval === true && scope?.source === 'external'
+      && !scope.parentRunId && !scope.relatedSources.length && session.ownerKey === 'local'
+      && permit?.request.phase === 'before-tool' && !!permit.run.localSessionApproval
+      && permit.run.localSessionApproval === this.options.localSessionApproval?.(worker, false);
     const nativeGoal = () => !hookChanged && raw.nativeApproval === true && scope?.source === 'goal'
       && !scope.parentRunId && scope.relatedSources.length === 0 && permit?.request.phase === 'before-tool'
       && this.localGoalApprovalCurrent(session, raw.localGoalApproval);
     const localGoal = nativeGoal();
-    const localOnly = hookChanged || localGoal;
-    const valid = () => !!scope && !!permit && (!scope.unattended || nativeExternal() || nativeGoal()) && !worker.stopping
+    const localOnly = hookChanged || localGoal || nativeSession();
+    const valid = () => !!scope && !!permit && (!scope.unattended || nativeExternal() || nativeGoal() || nativeSession()) && !worker.stopping
       && !permit.run.settled && !permit.run.lifetime.signal.aborted
       && session.permits.get(raw.ticket as string) === permit && permit.expires > Date.now() && this.current(session)
       && this.workspaceCurrent(session, permit.workspace)
@@ -665,8 +676,9 @@ export class DesktopHookBridge {
     if (!scope || !permit || !valid() || !sameScope(permit.request, scope) || raw.callId !== permit.request.callId
       || path !== (permit.policy?.path ?? permit.request.path)
       || !permit.policy?.path && raw.candidateDigest !== permit.request.candidateDigest
-      || permit.approvedDigest || permit.localGoalApproval || session.active.has(id) || session.active.size >= limit) { respond(false); return; }
+      || permit.approvedDigest || permit.localGoalApproval || permit.localSessionApproval || session.active.has(id) || session.active.size >= limit) { respond(false); return; }
     if (localGoal) permit.localGoalApproval = raw.localGoalApproval as string;
+    if (nativeSession()) permit.localSessionApproval = permit.run.localSessionApproval;
     const active = new AbortController();
     session.active.set(id, active);
     const signal = AbortSignal.any([active.signal, permit.run.lifetime.signal, session.lifetime.signal, this.options.service.signal,

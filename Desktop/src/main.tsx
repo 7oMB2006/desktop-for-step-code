@@ -98,7 +98,7 @@ import { prepareHistoryMarkdown } from './markdown-preparation';
 import type { PreparedMarkdown } from './markdown-parser';
 import { messageBlocks, messageText } from './conversation-presentation';
 import { ComposerAction } from './ConversationFrame';
-import { CodingAttachments, CodingComposer, CodingViewport, SessionInstructions } from './CodingSurface';
+import { CodingAttachments, CodingComposer, CodingViewport } from './CodingSurface';
 import { ComposerMenu } from './ComposerMenu';
 import { CommandCatalog } from './CommandReference';
 import { CommandContextUsage } from './ContextCommandIcon';
@@ -116,6 +116,7 @@ import { SessionReferenceTitles } from './SessionReferenceLabel';
 import { moveSession, reconcileSessionOrder } from './sidebar-order';
 import { SidebarTree, type SidebarContextMenu, type SidebarPreferences } from './SidebarTree';
 import { useWorkerIndex, WorkerInspector, WorkerSidebar } from './WorkerSidebar';
+import { sidebarCallerMarks } from './WorkerIdentity';
 import { WorkerConversation } from './WorkerConversation';
 import { localText, useNativeDrafts, useNativeReading } from './WorkerNative';
 import { CodingPanelServices, takeoverServices } from './CodingPanelServices';
@@ -607,6 +608,8 @@ function App() {
   const githubTarget = typeof pluginPage === 'object' ? pluginPage : undefined;
   const workersAvailable = !isMini && bridge?.platform === 'win32';
   const [workerReviewRequest, setWorkerReviewRequest] = useState(0);
+  const [workerReviewKind, setWorkerReviewKind] = useState<'access' | 'profiles'>();
+  const [workerApprovalVisit, setWorkerApprovalVisit] = useState(0);
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
   const [githubWorkbenchRemote, setGitHubWorkbenchRemote] = useState<GitHubScope>();
@@ -1185,6 +1188,7 @@ function App() {
     data.preferences.archivedSessionIds, data.preferences.sessionSort, data.preferences.sessionOrder,
     data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces, data.preferences.sessionLabels]);
   const readSidebarActivities = useMemo(createSidebarActivityReader, []);
+  const sidebarCallers = useMemo(() => sidebarCallerMarks(data.runtimes ?? []), [data.runtimes]);
   const sidebarActivities = useMemo(() => readSidebarActivities(data.runtimes ?? [], sessionActivity.current, data.unreadSessionIds ?? []),
     [data.runtimes, data.unreadSessionIds, readSidebarActivities]);
   const [name, setName] = useState('');
@@ -1528,7 +1532,8 @@ function App() {
     && (!startup || (startup.targetBound && startup.runtimeId === data.runtimeId
       && startup.sessionId === data.state.sessionId && startup.discovery !== 'failed')));
   const anyBusy = data.runtimes?.some(runtime => runtime.status === 'running' || runtime.status === 'waiting') ?? busy;
-  const composerBusy = busy || Boolean(data.state?.isCompacting);
+  const composerBusy = busy || Boolean(data.state?.isCompacting || data.runtimes?.some(runtime =>
+    runtime.runtimeId === data.runtimeId && runtime.sessionId === data.state?.sessionId && runtime.awaitingCallerInput));
   const action = composerAction(composerBusy, draft, attachments.length + quotes.length, speechActive);
   const pasteOwner: ComposerOwner | undefined = navigationTarget ? { sessionId: navigationTarget.session.id } : composer.client.active?.owner;
   const pasteRecovery = pastedText.find(pasteOwner);
@@ -2365,7 +2370,9 @@ function App() {
     setFulltextOpen(false); setUtilityView(null); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
-  const openRemote = (pluginSessionId?: string, workers = false, taskId?: string) => {
+  const openRemote = (pluginSessionId?: string, workers = false, taskId?: string, target?: 'access' | 'profiles' | 'task') => {
+    setWorkerReviewKind(target === 'task' ? undefined : target);
+    setWorkerApprovalVisit(n => target === 'task' ? n + 1 : 0);
     setSshOpen(false); setSitesOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false); setPluginsOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId);
@@ -3720,15 +3727,15 @@ function App() {
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         workerRows={workerIndex.enabled && bridge ? <WorkerSidebar index={workerIndex}
           source={workerSource} onSource={setWorkerSource} language={data.preferences.language}
-          selected={workerRow?.taskId} open={taskId => openRemote(undefined, false, taskId)} query={sessionQuery} label={sessionLabelFilter}
-          review={() => {
+          selected={workerRow?.taskId} open={(taskId, approval) => openRemote(undefined, false, taskId, approval ? 'task' : undefined)} query={sessionQuery} label={sessionLabelFilter}
+          review={kind => {
             // A sidebar request can arrive while the previous management snapshot is still open.
             setWorkerReviewRequest(value => value + 1);
-            openRemote(undefined, true);
+            openRemote(undefined, true, undefined, kind);
           }}/> : undefined}
         externalOnly={workerIndex.enabled && workerSource === 'external'}
         sshMount={sshBridge ? setSshMount : undefined}
-        activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
+        activities={sidebarActivities} callers={sidebarCallers} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || sshOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
@@ -3867,7 +3874,8 @@ function App() {
     {remoteOpen && bridge && <main inert={settingsOpen || Boolean(removeProject) || inspectorExpanded}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
         <button onClick={() => { setRemoteOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
-      {collaboration ? workerRow ? <WorkerConversation key={`${collaboration.binding}:${workerRow.taskId}`}
+      {collaboration ? workerRow ? <WorkerConversation approvalVisit={workerApprovalVisit} key={`${collaboration.binding}:${workerRow.taskId}`}
+        callerAvatar={workerRow.avatarKey ? workerIndex.avatars?.[workerRow.avatarKey] : undefined}
         titleHost={workerTitleHost}
         composerOptions={{ models: data.models, preferred: data.models.find(model =>
           model.provider === data.preferences.preferredModel?.provider && model.id === data.preferences.preferredModel.id)
@@ -3887,7 +3895,7 @@ function App() {
         language={data.preferences.language} close={() => setRemoteOpen(false)}/>
         : <div className="approval-notice" role="alert"><span>{t('任务或授权已变化', 'Task or access changed')}</span>
           <button onClick={() => setRemoteOpen(false)}>{t('返回', 'Back')}</button></div>
-        : remoteView === 'workers' ? <WorkerWorkbench key={workerReviewRequest} bridge={bridge} language={data.preferences.language}
+        : remoteView === 'workers' ? <WorkerWorkbench reviewKind={workerReviewKind} key={`${workerReviewRequest}:${workerReviewKind}`} bridge={bridge} language={data.preferences.language}
           index={workerIndex} onStorage={workerIndex.storageBinding ? () => openDeviceStorage(true) : undefined} onBack={() => setRemoteOpen(false)}/>
         : <RemoteAccessPanel
         bridge={bridge} language={data.preferences.language} focusSessionId={remotePluginSession}
@@ -4250,8 +4258,6 @@ function App() {
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
               onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {!isMini && !navigationTarget && data.runtimeId && data.state?.sessionId && <SessionInstructions key={`instructions-${data.runtimeId}:${data.state.sessionId}`}
-              zh={zh} target={{ runtimeId: data.runtimeId, sessionId: data.state.sessionId }}/>}
             {!navigationTarget && (reviewPlan || planFeedback) && <AttentionHighlight variant="content">
               <button className="permission-trigger plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>
             </AttentionHighlight>}

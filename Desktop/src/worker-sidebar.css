@@ -13,6 +13,10 @@
 .worker-counts i { width: 5px; height: 5px; border-radius: 50%; background: var(--primary); }
 .worker-count-pending { color: var(--ink); font-weight: 550; }
 .worker-count-pending i { background: #d5a523; }
+.worker-review-link { flex: none; white-space: nowrap; font-size: 11px; background: transparent; border: none; }
+.worker-review-link::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-inline-end: 4px; border-radius: 50%; background: #d5a523; vertical-align: middle; }
+.worker-reply-decision { display: grid; gap: 7px; padding: 10px 12px; margin-block: 12px; border-inline-start: 2px solid var(--primary); }
+.worker-reply-decision small { color: var(--muted); }
 .worker-project { display: flex; gap: 7px; align-items: center; padding: 5px; color: var(--muted); font-size: 12px; }
 .worker-project span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .worker-project svg { flex-shrink: 0; }
@@ -22,8 +26,9 @@
   position: absolute; left: -16px; top: 50%; transform: translateY(-50%);
   width: 16px; height: 16px; display: grid; place-items: center;
 }
-.worker-group .worker-caller-mark :is(.worker-mark, svg) { width: 16px; height: 16px; margin: 0; }
-.worker-group .worker-caller-mark > .session-activity {
+.worker-caller-mark.inline { position: static; transform: none; flex: none; }
+.session-row > button:first-child .worker-caller-mark :is(.worker-mark, svg) { width: 16px; height: 16px; margin: 0; }
+.session-row .worker-caller-mark > .session-activity {
   inset: -2px -2px auto auto; width: 6px; height: 6px; box-shadow: 0 0 0 1.5px var(--side);
 }
 .worker-group button[aria-current="page"] { background: var(--hover); color: var(--ink); }
@@ -91,6 +96,7 @@
 .worker-native[data-review] .checkbox { display: flex; gap: 6px; align-items: center; padding-block: 5px; }
 .worker-event, .worker-signature { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .worker-event { margin: 12px 0; flex-wrap: wrap; }
+.worker-notice .remote-text-action { display: inline-flex; align-items: center; gap: 5px; }
 .worker-event time { font-size: 11px; font-variant-numeric: tabular-nums; }
 .worker-tool.failed { color: var(--danger); }
 .worker-signature { margin-bottom: 6px; max-width: 100%; }
@@ -119,6 +125,10 @@
 .worker-attempts { display: flex; align-items: center; gap: 6px; padding: 4px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .worker-content { padding: 4px 16px 4px 4px; overflow-wrap: anywhere; user-select: text; font-size: 13px; }
 .worker-content p { color: var(--muted); margin: 8px 0; font-size: 12px; }
+:is(.worker-panel, .worker-content) .icon-button.worker-tip { width: 22px; height: 22px; min-height: 22px; padding: 0; color: var(--muted); }
+:is(.worker-panel, .worker-content) .worker-tip:is(:hover,:focus-visible) { color: var(--ink); }
+.worker-usage { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 4px; }
+.worker-usage > span { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
 .worker-private { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); white-space: pre-wrap; }
 .worker-private textarea { width: 100%; min-height: 72px; resize: vertical; }
 .worker-answer { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); white-space: pre-wrap; line-height: 1.65; }

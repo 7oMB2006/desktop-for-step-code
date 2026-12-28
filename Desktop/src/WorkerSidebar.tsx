@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, ChevronsRight, Folder, FolderSearch, Hand, Send, Square, Undo2, X } from 'lucide-react';
-import type { WorkerAction, WorkerBridge, WorkerCheckoutReport, WorkerDetail, WorkerIndex, WorkerRow, WorkerSource } from './worker-management';
-import { needsReview, projectWorkerRows, workerContext, workerRole, workerTitle } from './worker-sidebar';
+import { ChevronLeft, ChevronRight, ChevronsRight, Folder, FolderSearch, Hand, Info, Send, Square, Undo2, X } from 'lucide-react';
+import type { WorkerAction, WorkerBridge, WorkerCheckoutReport, WorkerDetail, WorkerEvidence, WorkerIndex, WorkerRow, WorkerSource, WorkerUsageGap } from './worker-management';
+import { approvalBlock, awaitsDecision, needsReview, projectWorkerRows, workerContext, workerRole, workerTitle } from './worker-sidebar';
 import { WorkerMark } from './WorkerIdentity';
 import { SessionSearchText } from './SessionSearchText';
 import { DisclosureSelect } from './DisclosureSelect';
@@ -13,6 +13,28 @@ import { parseToolPatch } from './turn-changes';
 import './worker-sidebar.css';
 
 type Language = 'zh' | 'en';
+export function WorkerTip({ label, text }: { label: string; text: string }) {
+  return <button type="button" className="icon-button worker-tip" aria-label={label} aria-description={text}
+    data-tooltip={text}><Info size={13}/></button>;
+}
+
+function WorkerUsage({ evidence, zh }: { evidence: WorkerEvidence; zh: boolean }) {
+  const { reported, requests, inputTokens, outputTokens, usageGaps } = evidence;
+  const known = reported > 0 && inputTokens !== undefined && outputTokens !== undefined
+    ? zh ? `输入 ${inputTokens} · 输出 ${outputTokens} tokens` : `Input ${inputTokens} · Output ${outputTokens} tokens` : undefined;
+  const labels: Record<WorkerUsageGap, string> = zh
+    ? { missing: '未返回用量', zero: '仅返回全零', invalid: '格式异常', ambiguous: '回报重复或冲突', unsettled: '统计未完成' }
+    : { missing: 'No usage returned', zero: 'Only zeros', invalid: 'Invalid format', ambiguous: 'Duplicate or conflicting reports', unsettled: 'Unsettled' };
+  const reasons = (Object.keys(labels) as WorkerUsageGap[]).flatMap(k =>
+    usageGaps?.[k] ? [`${labels[k]} × ${usageGaps[k]}`] : []);
+  if (known) reasons.push((zh ? '已回报部分：' : 'Reported only: ') + known);
+  reasons.push(zh ? '缺少用量回报不代表免费。' : 'Missing usage does not imply a free request.');
+  return <p className="worker-usage">{zh ? '用量回报' : 'Usage reports'} {reported}/{requests} · {reported === requests && known ? known :
+    <span>{zh ? '总量未知' : 'Total unknown'}
+      <WorkerTip label={zh ? '用量回报详情' : 'Usage report details'} text={reasons.join('\n')}/>
+    </span>}</p>;
+}
+
 function CheckoutInspection({ bridge, row, zh }: { bridge: WorkerBridge; row: WorkerRow; zh: boolean }) {
   const [report, setReport] = useState<WorkerCheckoutReport | 'pending' | 'failed'>();
   const inspect = async () => {
@@ -77,7 +99,11 @@ export function workerStatus(row: WorkerRow, zh: boolean) {
     converting: zh ? '转入待核对' : 'Transfer pending', converted: zh ? '已转普通会话' : 'Transferred',
   })[row.control];
   if (row.stopping) return zh ? '停止中' : 'Stopping';
-  if (needsReview(row)) return zh ? '待核对' : 'Review required';
+  if (awaitsDecision(row)) return zh ? '待审批' : 'Awaiting approval';
+  if (row.edit?.state === 'applying') return zh ? '正在应用修复' : 'Applying repair';
+  if (row.edit?.state === 'unknown') return zh ? '修复写入未确认' : 'Repair write unconfirmed';
+  if (row.phase === 'unconfirmed') return zh ? '结果未确认' : 'Result unconfirmed';
+  if (row.release === 'unknown') return zh ? '释放未确认' : 'Release unconfirmed';
   if (row.accepted && row.release === 'confirmed') return zh ? '已验收 · 已释放' : 'Accepted · Released';
   if (row.accepted) return zh ? '已验收' : 'Accepted';
   return ({ running: zh ? '运行中' : 'Running', cancelled: zh ? '已停止' : 'Stopped',
@@ -198,7 +224,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
     </nav>}
     {detail && <div className="workbench-scroll-frame">
       <div className="workbench-scroll" id="worker-detail-scroll" ref={scroll}><div className="worker-content">
-        {!controls && <><strong>{detail.caller} · {workerRole(detail.worker, zh)} · {detail.model}</strong>
+        {!controls && <><strong>{detail.caller} · {workerRole(detail.worker, zh, detail.directRepair)} · {detail.model}</strong>
         <p>{detail.project} · {detail.cwd}</p>
         {detail.branch && <p>{detail.branch} · {detail.base}</p>}
         <p>{new Date(detail.createdAt).toLocaleString()} · {workerStatus(detail, zh)}</p>
@@ -239,10 +265,13 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
           ? (zh ? '允许原连接以后带本轮公开回答继续任务。不保留运行进程。' : 'Allow the original connection to resume with this public reply, without keeping a process alive.')
           : (zh ? '仅清除百工账本中本轮回答，不可撤销。保留请求记录、用量和工程文件。' : 'Permanently remove only this reply from the worker journal. Keep receipts, usage and project files.')}</p>}
         {proposal && <>
-          <strong>{zh ? '隔离修复' : 'Isolated repair'} · <bdi>{proposal.paths?.join(', ') ?? proposal.path}</bdi></strong>
+          <strong>{workerRole('repair', zh, detail.directRepair)} · <bdi>{proposal.paths?.join(', ') ?? proposal.path}</bdi></strong>
+          {detail.directRepair && <p><bdi>{detail.cwd}</bdi></p>}
           {proposal.paths && <p>{zh ? '整组审批，逐文件写入。中断时可能只写入部分文件。' : 'Reviewed together, written individually. Interruption can leave partial changes.'}</p>}
-          <p role="status">{zh ? ({ pending: '等待本机核对，尚未写入', applying: '正在应用修复', applied: '已写入隔离工作树并回读确认',
-            rejected: '已拒绝修复', stale: '原文件或授权已变化，未写入', unknown: '写入未确认，请人工核对工作树' })[proposal.state] : proposal.state}</p>
+          <p role="status">{zh ? ({ pending: detail.callerReview
+            ? `等待 ${detail.caller} 或本机核对，尚未写入` : '等待本机核对，尚未写入', applying: '正在应用修复', applied: detail.directRepair ? '已写入原项目并回读确认' : '已写入隔离工作树并回读确认',
+            rejected: '已拒绝修复', stale: '原文件或授权已变化，未写入', unknown: '写入未确认，请人工核对文件' })[proposal.state]
+            : proposal.state === 'pending' ? (detail.callerReview ? `Awaiting ${detail.caller} or local review` : 'Awaiting local review') : proposal.state}</p>
           {!current && proposal.paths ? null : !current ? <>
             <p>{zh ? '修复前' : 'Before'} SHA-256 · <code>{proposal.before}</code></p>
             <p>{zh ? '提案' : 'Proposed'} SHA-256 · <code>{proposal.after}</code></p>
@@ -252,7 +281,8 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
         {!controls && <>{detail.tools.map(tool => <p key={tool.id}>{zh ? (tool.action === 'search' ? '搜索文件' : tool.action === 'cases' ? '函数回归' : tool.action === 'propose' ? '提出修复' : tool.action === 'check' ? '语法检查' : tool.action === 'read' ? '读取文件' : '列出目录') : tool.action}
           {' · '}{zh ? (tool.status === 'completed' ? '完成' : tool.status === 'failed' ? '失败' : '执行中') : tool.status}</p>)}
         {evidence && <>
-          <strong>{zh ? '宿主记录 · 受限只读' : 'Host observations · Restricted read'}</strong>
+          <strong>{zh ? '宿主记录' : 'Host observations'} · {detail.worker === 'repair'
+            ? workerRole(detail.worker, zh, detail.directRepair) : zh ? '受限只读' : 'Restricted read'}</strong>
           {evidence.cases?.map((run, i) => <div key={i}>
             <p><bdi dir="ltr">{run.path}</bdi> · {run.engine} · {zh ? '函数用例通过' : 'Function cases passed'} {run.total - run.failed.length}/{run.total}</p>
             {!!run.failed.length && <p>{zh ? '失败编号' : 'Failed cases'} · {run.failed.join(', ')}</p>}
@@ -268,9 +298,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
           {!!evidence.searches && <p>{zh ? '搜索文件' : 'File searches'} · {evidence.searches}</p>}
           <p>{zh ? `读取 ${evidence.reads} · 列目录 ${evidence.lists} · 工具失败 ${evidence.failedTools}`
             : `Reads ${evidence.reads} · Listings ${evidence.lists} · Tool failures ${evidence.failedTools}`} · {(evidence.elapsedMs / 1000).toFixed(1)} s</p>
-          <p>{zh ? '用量回报' : 'Usage reports'} {evidence.reported}/{evidence.requests} · {evidence.reported === evidence.requests && evidence.inputTokens !== undefined && evidence.outputTokens !== undefined
-            ? (zh ? `输入 ${evidence.inputTokens} · 输出 ${evidence.outputTokens} tokens` : `Input ${evidence.inputTokens} · Output ${evidence.outputTokens} tokens`)
-            : (zh ? '总量未知' : 'Total unknown')}</p>
+          <WorkerUsage evidence={evidence} zh={zh}/>
         </>}
         <strong>{zh ? '模型回答' : 'Model reply'}</strong>
         <div className="worker-answer">{detail.summary || (detail.phase === 'running'
@@ -314,8 +342,9 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
     {stop === 'error' && <p role="alert">{zh ? '停止未确认' : 'Stop unconfirmed'}</p>}
     {failure && <p role="alert">{zh ? '操作未确认，请核对控制权和授权。' : 'Action unconfirmed. Check control and access.'}</p>}
     {current && detail && request && !detail.decision && <footer>
+      {approvalBlock(detail, zh) && <small>{approvalBlock(detail, zh)}</small>}
       <button disabled={pending} onClick={() => void act({ ...ref, type: 'decide', request, approve: false })}>{zh ? '拒绝申请' : 'Decline'}</button>
-      <button disabled={pending || detail.release !== 'confirmed' || detail.phase !== 'end_turn' || !detail.summary}
+      <button disabled={pending || !!approvalBlock(detail, zh)}
         onClick={() => void act({ ...ref, type: 'decide', request, approve: true })}>
         {request === 'retain' ? (zh ? '允许长期保留' : 'Allow retention') : (zh ? '确认清除本轮回答' : 'Remove this reply')}</button>
     </footer>}
@@ -323,7 +352,7 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
       <button disabled={pending} onClick={() => void act({ ...ref, type: 'edit', digest: proposal.digest, approve: false })}>
         {zh ? '拒绝修复' : 'Reject repair'}</button>
       <button disabled={pending || !changes} onClick={() => void act({ ...ref, type: 'edit', digest: proposal.digest, approve: true })}>
-        {zh ? '应用到隔离工作树' : 'Apply to isolated worktree'}</button>
+        {detail?.directRepair ? (zh ? '应用到原项目' : 'Apply to original project') : (zh ? '应用到隔离工作树' : 'Apply to isolated worktree')}</button>
     </footer>}
     {current && detail && !editing && !detail.accepted && !detail.disposition && detail.phase !== 'unconfirmed' && <footer>
       {!detail.control && <>
@@ -357,15 +386,15 @@ export function WorkerInspector({ bridge, row, language, close, labels, initialA
 }
 
 export function WorkerSidebar({ index, source, onSource, language, query, label, review, selected, open }: {
-  review(): void;
-  selected?: string; open(taskId: string): void;
+  review(kind: 'access' | 'profiles'): void;
+  selected?: string; open(taskId: string, approval?: boolean): void;
   index: WorkerIndex; source: WorkerSource; onSource(value: WorkerSource): void;
   language: Language; query: string; label: string;
 }) {
   const zh = language === 'zh', daily = source === 'daily';
   const [limit, setLimit] = useState(25);
   useEffect(() => setLimit(25), [source, query, label]);
-  const { rows, active, pending } = useMemo(() => projectWorkerRows(index, source, query, label), [index, source, query, label]);
+  const { rows, running, pending } = useMemo(() => projectWorkerRows(index, source, query, label), [index, source, query, label]);
   const groups = new Map<string, WorkerRow[]>();
   const titleCounts = new Map<string, number>();
   for (const row of rows.slice(0, limit)) {
@@ -376,10 +405,8 @@ export function WorkerSidebar({ index, source, onSource, language, query, label,
     groups.get(key)!.push(row);
   }
   const title = zh ? '外部 Agent' : 'External agents';
-  // A running task awaiting review already has a waiting marker in the list.
-  const running = active - pending;
   const runningText = zh ? `${running} 运行中` : `${running} running`;
-  const pendingText = zh ? `${pending} 待处理` : `${pending} pending`;
+  const pendingText = zh ? `${pending} 项待审批` : `${pending} awaiting approval`;
   const heading = [title, running && runningText, pending && pendingText].filter(Boolean).join(' · ');
   const show = !daily || rows.length > 0 || pending > 0 || !!index.pendingProfiles || !!index.pendingAccess;
   return <>
@@ -390,14 +417,17 @@ export function WorkerSidebar({ index, source, onSource, language, query, label,
         <span className="worker-group-heading">{title}
           {daily ? <span className="worker-counts">
             {running > 0 && <span><i aria-hidden="true"/>{runningText}</span>}
-            {pending > 0 && <span className="worker-count-pending"><i aria-hidden="true"/>{pendingText}</span>}
           </span> : <small>{zh ? `${rows.length} 个任务` : `${rows.length} ${rows.length === 1 ? 'task' : 'tasks'}`}</small>}
-        </span>{!daily && <X size={13}/>}</button></div>
-      {!!index.pendingAccess && <div className="session-row"><button onClick={review}>
+        </span>{!daily && <X size={13}/>}</button>
+        {daily && pending > 0 && <button className="worker-count-pending worker-review-link" onClick={() => {
+          const task = index.rows.find(awaitsDecision);
+          if (task) open(task.taskId, true);
+        }}>{pendingText}</button>}</div>
+      {!!index.pendingAccess && <div className="session-row"><button onClick={() => review('access')}>
         <i className="session-activity waiting" aria-hidden="true"/>
         <span>{zh ? `目录待审批 · ${index.pendingAccess}` : `Directory requests · ${index.pendingAccess}`}</span>
       </button></div>}
-      {!!index.pendingProfiles && <div className="session-row"><button onClick={review}>
+      {!!index.pendingProfiles && <div className="session-row"><button onClick={() => review('profiles')}>
         <i className="session-activity waiting" aria-hidden="true"/>
         <span>{zh ? `模板待审批 · ${index.pendingProfiles}` : `Profile requests · ${index.pendingProfiles}`}</span>
       </button></div>}
@@ -408,7 +438,7 @@ export function WorkerSidebar({ index, source, onSource, language, query, label,
           const text = workerTitle(row, zh);
           const context = row.title || row.topic ? ` · ${workerContext(row, zh)}` : '';
           const description = `${text}${context} · ${workerStatus(row, zh)} · ${new Date(row.createdAt).toLocaleString()} · ${row.taskId.slice(0, 8)}`;
-          const activity = needsReview(row) ? 'waiting' : row.phase === 'running' ? 'running' : row.phase === 'cancelled' ? 'interrupted' : 'idle';
+          const activity = awaitsDecision(row) ? 'waiting' : needsReview(row) ? 'idle' : row.phase === 'running' ? 'running' : row.phase === 'cancelled' ? 'interrupted' : 'idle';
           return <div className="session-row" key={row.taskId} data-worker-task={row.taskId}><button onClick={() => open(row.taskId)}
             aria-current={selected === row.taskId ? 'page' : undefined}
             data-tooltip={description} aria-label={description}>

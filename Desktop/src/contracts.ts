@@ -21,6 +21,13 @@ import type { HookRuntimeBridge } from './hook-runtime-contract';
 export interface Snapshot { windowPresentation?: WindowPresentation; windowPresentationRevision?: number }
 export interface Message { desktopWorkflow?: WorkflowState; desktopToolPending?: boolean }
 export interface Message { desktopImported?: boolean }
+export type SessionSignature = { name: string; preset: import('./worker-management').WorkerPreset }
+  & Partial<import('./worker-management').WorkerAppearance>;
+export interface Message { desktopSender?: SessionSignature & { temporaryFiles?: string[] } }
+export interface RuntimeSummary {
+  sidebarSender?: Pick<SessionSignature, 'name' | 'preset' | 'avatar'> & { live: boolean };
+  awaitingCallerInput?: boolean;
+}
 export interface Message { desktopInput?: { version: 1; text: string } }
 export interface Content { historical?: boolean }
 export interface Snapshot { browserOwner?: string }

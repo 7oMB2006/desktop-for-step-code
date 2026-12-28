@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './worker-entrance.css';
 import './permission-approval.css';
-import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, FolderPlus, Folders, GitBranch, History, Info, KeyRound, Layers, Link2, MessageSquare, Minus, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
+import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, FolderPlus, Folders, GitBranch, History, KeyRound, Layers, Link2, MessageSquare, Minus, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
 import './capability-settings.css';
-import { WorkerInspector } from './WorkerSidebar';
+import { WorkerInspector, WorkerTip } from './WorkerSidebar';
 import { WorkerLibrary, WorkerGrants, templateSelection } from './WorkerManagement';
 import { WorkerAppearanceEditor, WorkerMark } from './WorkerIdentity';
 import type { DesktopBridge } from './contracts';
@@ -26,11 +26,6 @@ function ConnectionDetails({ open, label, children }: { open: boolean; label: st
   </details>;
 }
 
-function WorkerTip({ label, text }: { label: string; text: string }) {
-  return <button type="button" className="icon-button worker-tip" aria-label={label} aria-description={text}
-    data-tooltip={text}><Info size={13}/></button>;
-}
-
 function ActivityPreview({ enabled, zh }: { enabled: boolean; zh: boolean }) {
   return <div className="worker-activity-preview" aria-hidden="true" data-enabled={enabled}>
     <div><MessageSquare size={13}/>{zh ? '独立会话' : 'Independent chats'}</div>
@@ -46,8 +41,8 @@ function ActivityPreview({ enabled, zh }: { enabled: boolean; zh: boolean }) {
   </div>;
 }
 
-function LaunchDetails({ label, tip, children }: { label: string; tip?: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
+function LaunchDetails({ label, tip, children, initiallyOpen = false }: { label: string; tip?: string; children: React.ReactNode; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
   const disclosure = useAnimatedDisclosure(open);
   return <div className="worker-setting-group">
     <div className="worker-setting-title">
@@ -194,7 +189,8 @@ export function WorkerLedger({ bridge, binding, zh, index }: LedgerProps) {
   </div>;
 }
 
-export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: DesktopBridge; language: string; index?: WorkerIndex; onStorage?: () => void }) {
+export function WorkerPanel({ bridge, language, index, onStorage, initialReview }: { bridge: DesktopBridge; language: string; index?: WorkerIndex; onStorage?: () => void; initialReview?: 'access' | 'profiles' }) {
+  const [reviewKind, filterReview] = useState(initialReview);
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const [state, setState] = useState<WorkerManagementState>();
   const joint = useRef<HTMLSpanElement>(null);
@@ -343,11 +339,18 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
       if (ticket !== generation.current) return;
       const stale = reason instanceof Error && /worker:(stale|revoked|scope)/u.test(reason.message);
       const code = reason instanceof Error ? reason.message : '';
+      const issue = /worker:project-(changed|removed)-(\d+)/u.exec(code);
+      const project = issue && action?.type === 'session-grant' && state?.clients.find(c => c.id === action.id)
+        ?.projects.find(p => p.id === action.existing?.projects[Number(issue[2])])?.path;
       const failed = action?.type === 'test' ? ['file', 'credentials', 'discover'].findIndex(stage => code.includes(`worker:test-${stage}`)) : -1;
       setFailedCheck(failed);
       setError(failed === 0 ? t('无法读取连接文件，请检查文件是否仍在原位置。', 'Cannot read the connection file. Check its location.')
         : failed === 1 ? t('无法解密连接凭据，请核对本机登录账户。', 'Cannot unlock the credentials. Check the local login.')
         : failed === 2 ? t('本机授权查询失败，请检查百工服务后重试。', 'The local access query failed. Check the worker service and retry.')
+        : project && issue?.[1] === 'removed' ? t(`项目已不在工作区：${project}。请先在「项目权限」中移除该项目。`,
+          `Project no longer in the workspace: ${project}. Remove it under Project access first.`)
+        : project ? t(`目录不可用或已被替换：${project}。请取消勾选后重试，或在「项目权限」中移除后重新添加。`,
+          `Directory unavailable or replaced: ${project}. Deselect it and retry, or remove and re-add it under Project access.`)
         : stale ? t('账号或项目授权发生变化，请刷新后重新核对。', 'Account or project access changed. Refresh and review.')
         : t('操作未确认，请刷新状态。', 'Operation unconfirmed. Refresh the status.'));
     } finally {
@@ -442,13 +445,15 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
     </section>;
   }
   return <section className="external-connectors worker-panel" aria-label={t('百工接入', 'Worker access')} aria-busy={busy}>
-    {step === 'home' && state?.enabled && <div className="workbench-segmented worker-management-tabs">
+    {reviewKind && <div className="remote-section-heading"><h3>{reviewKind === 'access' ? t('目录待审批', 'Directory requests') : t('模板待审批', 'Profile requests')}</h3>
+      <button onClick={() => filterReview(undefined)}>{t('全部连接', 'All connections')}</button></div>}
+    {!reviewKind && step === 'home' && state?.enabled && <div className="workbench-segmented worker-management-tabs">
       <button aria-pressed={!library} onClick={() => { management.clear(); setLibrary(false); }}><Link2 size={14}/>{t('外部 Agent', 'External agents')}</button>
       <button aria-pressed={library} onClick={() => { management.clear(); setLibrary(true); }}><Layers size={14}/>{t('Worker 管理', 'Manage workers')}
         {state.clients.some(c => c.proposals.some(p => p.state === 'pending')) && <i aria-label={t('有待审核提案', 'Pending proposals')}/>}</button>
     </div>}
     {library && state && <WorkerLibrary key={state.binding} {...management} state={state}/>}
-    {home && <div className="remote-section-heading worker-heading">
+    {home && !reviewKind && <div className="remote-section-heading worker-heading">
       <h2 ref={heading} tabIndex={-1}>{t('本机服务', 'Local service')}</h2>
       <span className="external-connector-status">{!state ? t('读取中', 'Loading') : !state.available
         ? t('运行环境不可用', 'Runtime unavailable') : channel}</span>
@@ -459,7 +464,8 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           onClick={event => state?.enabled ? ask({ type: 'disable' }, event.currentTarget) : void act({ type: 'enable' })}><span/></button>
       </label>
     </div>}
-    {error && !connection && <p className="remote-stage-error" role="alert">{error}</p>}
+    {error && !connection && <p className="remote-stage-error" role="alert">{error}
+      {reviewKind && <button disabled={locked} onClick={() => void act()}>{t('刷新状态', 'Refresh status')}</button>}</p>}
     {state?.expiryFailure && <p className="remote-stage-error" role="alert">
       {t('到期回收未完成，请核对派工账本。', 'Reply expiry did not finish. Check the dispatch ledger.')}</p>}
     {notice && <p className="worker-status" role="status">{notice}</p>}
@@ -475,9 +481,11 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
       <h3 ref={stepHeading} tabIndex={-1}>{t('谁来派工？', 'Who will dispatch tasks?')}</h3>
       {agentPicker}
     </section>}
+    {reviewKind && state && !state.clients.some(c => (reviewKind === 'access' ? c.requests : c.proposals).some(r => r.state === 'pending')) &&
+      <p role="status">{t('没有待审批申请。', 'No requests awaiting approval.')}</p>}
     {home && state?.enabled && state.clients.length > 0 && <section className="external-connector-list">
-      <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
-        <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>
+      {!reviewKind && <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
+        <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>}
       {state.clients.map(c => {
         const protocol = protocols[c.id] ?? 'mcp';
         const format = protocol === 'mcp' && !singleServer[c.id] ? 'servers' : protocol;
@@ -485,20 +493,21 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
         const firstWorker = (c.builtins ?? workerBuiltins)[0] ?? state.templates?.find(item => c.customTemplates?.includes(item.id))?.id
           ?? c.proposals.find(p => p.state === 'approved' && !c.disabledProposals?.includes(p.id))?.id ?? 'authorized-worker-id';
         const pending = [...c.requests, ...c.proposals].filter(r => r.state === 'pending').length;
-        const open = expanded === c.id;
+        if (reviewKind && !(reviewKind === 'access' ? c.requests : c.proposals).some(r => r.state === 'pending')) return null;
+        const open = !!reviewKind || expanded === c.id;
         const status = !c.listening ? t('不可用', 'Offline') : c.dispatched ? t('已有派工完成', 'Task completed')
           : c.connected ? t('本机已连通', 'Local link ready') : t('已配置', 'Configured');
         return <article className="external-connector-row" key={c.id}>
-          <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
+          {reviewKind ? <strong>{c.name}</strong> : <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
             <WorkerMark preset={c.preset} avatar={c.appearance?.avatar}/><strong>{c.name}
               {state.clients.some(other => other.id !== c.id && other.name === c.name) && ` · ${c.id.slice(0, 8)}`}</strong>
             <span>{t(`${c.projects.length} 个项目`, `${c.projects.length} projects`)}</span>
             <span className={`remote-status ${pending ? 'is-pending' : !c.listening ? 'is-offline' : c.connected ? 'is-online' : ''}`}>
               <i/>{pending ? t(`${pending} 项待审批`, `${pending} pending`) : status}</span>
             <DisclosureChevron/>
-          </button>
+          </button>}
           <ConnectionDetails open={open} label={c.name}>
-          <div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
+          {!reviewKind && <><div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
             {button(t('测试连接', 'Test connection'), <Unplug size={15}/>, el => openConnection('test', c.id, el))}
             {button(t('轮换凭据', 'Rotate credentials'), <KeyRound size={15}/>, el => openConnection('rotate', c.id, el))}
             {button(t('撤销连接', 'Revoke connection'), <Unlink size={15}/>, el => openConnection('revoke', c.id, el))}
@@ -523,13 +532,15 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
             {c.createProjects && <p className="worker-status">{t('允许在专属目录新建 Git 项目', 'Can create Git projects in a dedicated directory')}</p>}
             {c.projects.map(p => <div key={p.id}>
               <strong>{p.alias}</strong>
-              <span>{p.repairs ? t('隔离修复', 'Isolated repairs')
+              <span>{p.directRepairs ? p.repairs ? t('原项目与隔离修复', 'Original and isolated repairs') : t('原项目修复', 'Original repairs')
+                : p.repairs ? t('隔离修复', 'Isolated repairs')
                 : p.isolated ? t('只读与隔离接手', 'Read and isolated takeover') : t('只读', 'Read only')}</span>
               <bdi dir="ltr">{p.path}</bdi>
             </div>)}
           </section>}
           </LaunchDetails>
-          {c.requests.map(r => <LaunchDetails key={r.id} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
+          </>}
+          {c.requests.filter(r => !reviewKind || reviewKind === 'access' && r.state === 'pending').map(r => <LaunchDetails key={`${reviewKind}:${r.id}`} initiallyOpen={!!reviewKind} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
             <p className="worker-answer"><bdi dir="ltr">{r.cwd}</bdi></p>
             <p className="worker-status">{t('调用方说明', 'Caller note')} · <bdi>{r.reason}</bdi></p>
             {r.state === 'pending' ? <>
@@ -549,7 +560,7 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
                 {t('撤销目录授权', 'Revoke directory')}</button>
             </div>}
           </LaunchDetails>)}
-          {c.proposals.map(p => <LaunchDetails key={p.id} label={`${p.name} · ${p.state === 'pending'
+          {c.proposals.filter(p => !reviewKind || reviewKind === 'profiles' && p.state === 'pending').map(p => <LaunchDetails key={`${reviewKind}:${p.id}`} initiallyOpen={!!reviewKind} label={`${p.name} · ${p.state === 'pending'
             ? t('模板待审批', 'Profile pending') : p.state === 'approved' ? t('已批准', 'Approved') : t('已拒绝', 'Rejected')}`}>
             <code>{p.id}</code>
             <p className="worker-answer">{p.instructions}</p>
@@ -559,7 +570,7 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
                 <Check size={14}/>{t('批准只读模板', 'Approve read-only profile')}</button>
             </div>}
           </LaunchDetails>)}
-          <LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
+          {!reviewKind && <><LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
           <div className="workbench-segmented worker-protocol" role="group" aria-label={t('接入方式', 'Connection method')}>
             {(['mcp', 'acp', 'run'] as const).map(id => <button type="button" key={id} aria-pressed={protocol === id}
               onClick={() => { setProtocols({ ...protocols, [c.id]: id }); setNotice(''); }}>
@@ -615,11 +626,12 @@ export function WorkerPanel({ bridge, language, index, onStorage }: { bridge: De
           {state.binding && c.listening && <RetentionTrust key={`${state.binding}:${c.revision}:${c.retentionKey ?? ''}`}
             zh={language === 'zh'} pinned={c.retentionKey} locked={locked}
             save={publicKey => void act({ type: 'retention-trust', id: c.id, revision: c.revision, binding: state.binding!, publicKey })}/>}
+          </>}
           </ConnectionDetails>
         </article>;
       })}
     </section>}
-    {home && <div className="worker-preferences">
+    {home && !reviewKind && <div className="worker-preferences">
       {onStorage && <button type="button" disabled={locked} onClick={onStorage}>
         <Layers size={15}/>{t('管理派工存储', 'Manage worker storage')}<ChevronRight size={14}/></button>}
       {state?.binding && <Inventory key={`${state.binding}:${generation.current}`} bridge={bridge} binding={state.binding} index={index} zh={language === 'zh'}/>}

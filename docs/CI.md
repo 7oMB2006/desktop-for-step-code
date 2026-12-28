@@ -151,6 +151,11 @@ missing files, duplicate assignments, unknown groups and empty groups fail
 classification. New coverage belongs in an acceptance group; changing local-only
 coverage requires an explicit review decision.
 
+Worker reply decisions and existing-session grants use the Chromium `interface`
+group on both platforms. The Windows `runtime` group runs the full Worker suite
+and the existing-session Electron fixture separately, with independent disposable
+profiles and reports. Both exercise Windows-only pairing and named pipes.
+
 The reusable `.github/workflows/windows-integration.yml` keeps preparation in
 one place, using the caller's checkout. Each runner independently builds current
 code; no build/runtime cache or cross-job build artifact is used in this version.

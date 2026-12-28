@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 import { buildWindowsWorkerKey } from '../scripts/build-windows-resident-job.mjs';
 import { WorkerHost } from '../electron/worker-host';
@@ -220,6 +220,81 @@ test('a released checkpoint resumes from the public report after reopening the e
 });
 
 const edit = { path: 'test.js', identity: '1:2:3:4:5:6:7', before: 'x = ;', after: 'x = 1;' };
+test('original repair requires explicit location, checks live authority, and serializes commits by directory', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-direct-edit-'));
+  const journal = await WorkerJournal.open(root, cipher);
+  t.after(async () => { journal.close(); await removeTestProfile(root); });
+  const project = await bindWorkerProject(root, { id: 'source', access: 'read', isolated: true, repairs: true });
+  let base = 'branch:1', writes = 0, writing = 0, peak = 0;
+  const grant: WorkerGrant = {
+    ownerTag: 'a'.repeat(64), authorizationRevision: 'a'.repeat(36), projects: [project], revision: 'one',
+    workers: new Map([['repair', 'read']]), current: () => true, scratch: true,
+    policy: { preset: 'full-access', reviewer: 'caller' },
+    projectRevision: async () => base,
+    async applyEdit(directory, _file, current) {
+      assert.deepEqual(directory, project.directory);
+      peak = Math.max(peak, ++writing);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      writing--;
+      if (!current()) return 'stale';
+      writes++;
+      return 'applied';
+    },
+  };
+  const tasks = await WorkerTasks.open(journal, () => grant, async e => {
+    assert.equal(e.directRepair, true);
+    assert.ok(e.propose?.(edit));
+    e.publish('proposal');
+    return 'end_turn';
+  });
+  const call = (op: Parameters<typeof tasks.handle>[1], caller = 'one') =>
+    tasks.handle(caller, op, new AbortController().signal) as Promise<any>;
+  const start = (key: string, caller?: string) => call({ method: 'dispatch', key, message: key, worker: 'repair',
+    workspace: { mode: 'direct', cwd: root } }, caller);
+  await assert.rejects(start('legacy'), /scope/);
+  project.directRepairs = true;
+  project.scope = 'persistent';
+  await assert.rejects(start('temporary'), /scope/);
+  delete project.scope;
+  project.direct = false;
+  await assert.rejects(start('isolated-only'), /scope/);
+  project.direct = true;
+  await assert.rejects(call({ method: 'dispatch', key: 'scratch', message: 'scratch', worker: 'repair',
+    workspace: { mode: 'scratch' } }), /scope/);
+  const [first, second] = await Promise.all([start('first'), start('second', 'two')]);
+  await tasks.flush();
+  assert.equal((await call({ method: 'result', ...first })).edit.state, 'applied');
+  assert.equal((await call({ method: 'result', ...second }, 'two')).edit.state, 'applied');
+  assert.equal(peak, 1);
+  assert.equal(writes, 2);
+  const resume = { method: 'resume_check', ...first, cwd: root };
+  await assert.rejects(call(resume), /stale/);
+  await call({ method: 'accept', ...first, disposition: 'retain' });
+  const retain = () => tasks.decide({ type: 'decide', ...first, request: 'retain', approve: true }, () => true);
+  await assert.rejects(retain(), /unconfirmed/);
+  await tasks.recordExit('one', first.taskId, first.attemptId);
+  await retain();
+  assert.equal((await call(resume)).worker, 'repair');
+  await assert.rejects(call({ ...resume, cwd: join(root, 'other') }), /stale/);
+  delete project.directRepairs;
+  await assert.rejects(call(resume), /scope/);
+  project.directRepairs = true;
+  grant.policy = { preset: 'ask', reviewer: 'local' };
+  const pending = await start('review');
+  await tasks.flush();
+  const approve = () => tasks.decideEdit({ ...pending, type: 'edit', digest: editDigest(edit), approve: true }, () => true);
+  delete project.directRepairs;
+  await assert.rejects(approve(), /scope/);
+  project.directRepairs = true;
+  grant.authorizationRevision = 'b'.repeat(36);
+  await assert.rejects(approve(), /stale/);
+  grant.authorizationRevision = 'a'.repeat(36);
+  base = 'branch:2';
+  await approve();
+  assert.equal((await call({ method: 'result', ...pending })).edit.state, 'stale');
+  assert.equal(writes, 2);
+});
+
 test('batch repair binds all files to the approval and freezes partial writes', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-batch-'));
   const journal = await WorkerJournal.open(root, cipher);
@@ -341,9 +416,14 @@ test('repair presets, delegated review and live session changes are bound to cal
     const ref = await start(decision);
     await tasks.flush();
     const pending = await status(ref);
+    const detail = () => tasks.localDetail(tasks.localRows(() => ({
+      caller: 'caller', model: 'test', project: 'fixture', cwd: root,
+    })).find(row => row.taskId === ref.taskId)!);
+    assert.equal(detail().callerReview, true);
     const result = await call({ ...reply, ...ref, decision, version: pending.policy.version });
     assert.equal(result.edit.state, decision === 'deny' ? 'rejected' : 'pending');
     assert.equal(result.review, undefined);
+    assert.equal(detail().callerReview, undefined);
     await assert.rejects(call({ ...reply, ...ref, version: pending.policy.version }), /stale/);
   }
   assert.equal(writes, 4);
@@ -538,6 +618,7 @@ test('repair approval binds one attempt, blocks early disposal and freezes inter
   const applying = tasks.decideEdit(retiring.action, ready);
   await entered;
   assert.equal(await retiring.state(), 'applying');
+  await assert.rejects(call({ method: 'cancel', ...retiring.ref }), /worker:busy/);
   assert.equal(tasks.inventory(() => ({ connected: true })).rows[0].reason, 'active');
   authorized = false;
   let finished = false;
@@ -1497,6 +1578,54 @@ test('limited pairing uses a fail-closed settings version until the last limited
   await host.action({ type: 'revoke', id: limited.id });
   assert.equal(await version(), 1);
   await host.action({ type: 'test', id: plain.id });
+});
+
+test('interrupted tasks can leave daily summaries without accepting, replaying or losing their history', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-notice-'));
+  const project = join(root, 'project');
+  await mkdir(project);
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
+    allowed: p => p === project, eligible: p => p === project, request: async () => assert.fail('unexpected model request'),
+    account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const [client] = (await host.action({ type: 'pair', binding: host.snapshot().binding, name: 'wb', preset: 'custom',
+    model: 'step-5', projects: [{ path: project, alias: 'demo', isolated: true }], background: false })).clients;
+  await host.shutdown();
+  const ref = { taskId: randomUUID(), attemptId: randomUUID() };
+  const seed: Attempt = { ...ref, caller: client.id, revision: client.revision, worker: 'default', keyHash: 'original',
+    inputHash: 'input', projectId: client.projects[0].id, workspace: { mode: 'isolated', project: 'demo' },
+    createdAt: 1, phase: 'running', accepted: false };
+  const pending = { taskId: randomUUID(), attemptId: randomUUID() };
+  const journal = await WorkerJournal.open(root, cipher);
+  try {
+    await journal.save(undefined, seed, 'partial report');
+    await journal.save(undefined, { ...seed, ...pending, keyHash: 'request', phase: 'end_turn', disposition: 'retain', release: 'unknown' });
+  } finally { journal.close(); }
+  host = open();
+  await host.initialize();
+  const detail = () => host.detail(ref.taskId, ref.attemptId);
+  const hide = { type: 'daily-notice', ...ref, binding: host.index().accountBinding, dismissed: true };
+  assert.equal(detail().dailyNotice, 'shown');
+  await assert.rejects(host.action({ ...hide, binding: '0'.repeat(64) }), /stale/);
+  await assert.rejects(host.action({ ...hide, attemptId: randomUUID() }), /stale/);
+  await assert.rejects(host.action({ ...hide, ...pending }), /stale/);
+  await host.action(hide);
+  await host.shutdown();
+  host = open();
+  await host.initialize();
+  const saved = detail();
+  assert.equal(saved.dailyNotice, 'dismissed');
+  assert.equal(saved.phase, 'unconfirmed');
+  assert.equal(saved.accepted, false);
+  assert.equal(saved.release, 'unknown');
+  assert.equal(saved.summary, 'partial report');
+  await host.action({ ...hide, binding: host.index().accountBinding, dismissed: false });
+  assert.equal(detail().dailyNotice, 'shown');
 });
 
 test('connection authorization changes in place and rejects old ACP, stale drafts and unavailable routes', {

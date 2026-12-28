@@ -78,6 +78,7 @@ import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-clien
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, pluginHostAccount, withPluginHostAccount } from './plugin-host-account';
 import { WorkerHost } from './worker-host';
+import { WorkerSessions } from './worker-session';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
 import { isProjectTrustInput, trustProject } from './project-trust';
 import { HookProjects, nextHookWorkspaceGenerations, restoreHookWorkspaceGenerations,
@@ -227,7 +228,7 @@ import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } 
 import type { BrowserAction, DraftWorkspaceChoices, DraftWorkspaceTarget } from '../src/contracts';
 import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
-import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
+import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, RuntimeSummary, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
 import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
@@ -1141,10 +1142,21 @@ async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) 
   }
   authData = next;
 }
+// Keep caller identities on the desktop, out of plugin broadcasts and peer session listings.
+function sidebarRuntimes(rows: RuntimeSummary[]) {
+  return rows.map(row => {
+    const worker = runtimes.workers.get(row.runtimeId);
+    if (!worker || worker.state?.sessionId !== row.sessionId) return row;
+    const sidebarSender = workerSessions.sidebarSender(worker);
+    const awaitingCallerInput = workerSessions.awaitingInput(worker);
+    return sidebarSender || awaitingCallerInput ? { ...row, sidebarSender, awaitingCallerInput } : row;
+  });
+}
 const emit = (event: unknown) => {
   const message = event as { type: string; [key: string]: unknown };
   const rendererEvent = message.type === 'desktop_runtimes' || message.type === 'desktop_permission'
-    ? { ...message, residentPermissionPresets: residentPermissionPresets() } : message;
+    ? { ...message, residentPermissionPresets: residentPermissionPresets(),
+      ...(message.type === 'desktop_runtimes' && { runtimes: sidebarRuntimes(message.runtimes as RuntimeSummary[]) }) } : message;
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('runtime-event', rendererEvent);
   if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
   pluginWindows?.broadcast(message);
@@ -1213,7 +1225,20 @@ async function savedModelPresentation(model: NonNullable<SessionSelectionPreview
   } catch { return undefined; }
 }
 const rendererGenerations = new Map<number, number>();
-const historyReaders = new SessionHistoryReaders(historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot));
+const readColdHistory = historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot);
+// Only the main process can verify the sender's encrypted receipt. Large
+// transcripts and web history use a separate reader without that capability.
+const readSignedHistory: typeof readColdHistory = async (request, signal) => {
+  const value = await readColdHistory(request, signal);
+  if ('unavailable' in value) return value;
+  if (signal.aborted) return { unavailable: 'unavailable' };
+  const messages = await workerSessions.decorate(request.sessionId, value.messages);
+  if (messages.every((message, index) => message === value.messages[index])) return value;
+  const result = { ...value, messages };
+  try { assertReadingBudget(result); return result; }
+  catch (error) { return { unavailable: (error as { reason: 'response-limit' | 'node-limit' }).reason }; }
+};
+const historyReaders = new SessionHistoryReaders(readSignedHistory);
 const historyReadingOwners = new Map<string, { serial: number; revision?: number }>();
 const readingSelections = new Map<string, { sessionId: string; revision?: number }>();
 let historyReadingSerial = 0;
@@ -1447,13 +1472,15 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   desktopHookQueueRejected: (worker, receipt) => { pendingMessages.rejected(worker, receipt); },
   desktopHookOpened: openRuntimeHooks,
   desktopHookBeforeSubmit: (worker, origin) => desktopHookBridge.ensureAdmission(worker, origin),
-  desktopHookExternalApproval: worker => externalTasks.retains(worker),
+  desktopHookExternalApproval: worker => externalTasks.retains(worker) || !!workerSessions.approvalOwner(worker, true),
   desktopHookLocalGoalApproval: (worker, transport) => desktopHookBridge.issueLocalGoalApproval(worker, transport),
   backgroundAvailable: () => runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
   backgroundCommandsAvailable: () => runtimeManifest.patches?.includes('desktop-background-command-state') === true,
   retain: worker => worker.mobileProposal || worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
-    || miniNavigation.pending(worker.state?.sessionId) || externalPreparing.has(worker) || externalTasks.retains(worker),
+    || miniNavigation.pending(worker.state?.sessionId) || externalPreparing.has(worker) || externalTasks.retains(worker)
+    || workerSessions.retains(worker),
   event: (worker, event) => {
+    event = workerSessions.event(worker, event);
     try {
       cronHistory.event(worker, event, sessionOwnedCron);
       if (['agent_end', 'desktop_exit'].includes(event.type)) emit({ type: 'desktop_cron_changed' });
@@ -1536,6 +1563,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     sessionTitles.cancel(worker);
     externalPreparing.delete(worker);
     externalTasks.dispose(worker);
+    workerSessions.dispose(worker);
     remote.dispose(worker);
     bvrBridge.detach(worker);
     pluginHosts.invalidate(worker);
@@ -1621,6 +1649,7 @@ const desktopHookBridge = new DesktopHookBridge({
     && (!taskHookWorkspaces.required(worker) || !!taskHookWorkspaces.current(worker)),
   ownership: worker => externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local',
   externalApprovalOwner: worker => externalTasks.retains(worker),
+  localSessionApproval: (worker, submitting) => workerSessions.approvalOwner(worker, submitting),
   workspace: runtimeHookWorkspace,
   registered: runtimeHookRegistered,
   requiredWorkspace: worker => taskHookWorkspaces.required(worker),
@@ -2100,7 +2129,8 @@ const pendingMessages = new PendingMessages(worker => {
     remote.queueEvent(worker, id, event);
     externalTasks.queueEvent(worker, id, event);
   }, (worker, payload, valid, dispatched, source, attempt) =>
-    runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source, attempt));
+    runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source, attempt),
+  worker => workerSessions.awaitingInput(worker));
 const remote: RemoteManager = new RemoteManager({
   language: () => preferences.language,
   sessions: remoteSessions,
@@ -2180,7 +2210,7 @@ const webCanSend = (worker: SessionRuntime) => {
     && !launch?.goalArmed && (!launch?.goal || launch.goal.status === 'complete')
     && (status === 'idle' || status === 'completed');
 };
-function mobileIdle(worker: SessionRuntime, reserved = false) {
+function mobileIdle(worker: SessionRuntime, reserved = false, allowSettled = false) {
   const launch = worker.launch, status = runtimes.activityStatus(worker);
   return runtimes.workers.get(worker.id) === worker && worker.status === 'connected'
     && !worker.remoteAttached && !externallyOwned(worker) && !runtimes.isBusy(worker) && !worker.runActive && !worker.btwActive
@@ -2190,7 +2220,7 @@ function mobileIdle(worker: SessionRuntime, reserved = false) {
     && !launch?.ultracode && !launch?.ultracodeArmed && !launch?.ultracodeTurn
     && (!launch?.goal || launch.goal.status === 'complete')
     && !launch?.reviewArmed && !['pending', 'reviewing'].includes(launch?.review?.status ?? '')
-    && (status === 'idle' || status === 'completed');
+    && (status === 'idle' || status === 'completed' || allowSettled && (status === 'interrupted' || status === 'failed'));
 }
 const mobilePermissionReady = (worker: SessionRuntime, reserved = false) =>
   worker.status === 'connected' && !worker.remoteAttached && !externallyOwned(worker)
@@ -2315,7 +2345,6 @@ async function dispatchWebText(worker: SessionRuntime, input: string | Record<st
   } catch { return 'unknown' as const; }
   finally { worker.submissions--; runtimes.publish(); void pendingMessages.drain(worker); }
 }
-const readWebHistory = historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot);
 let webSendJournal = Promise.resolve(), webSendIntents = 0;
 const androidLanCertificate = new WebRemoteCertificateStore(app.getPath('userData'), safeStorage);
 const webRemote = new WebRemoteServer({
@@ -2591,7 +2620,7 @@ const webRemote = new WebRemoteServer({
   transcript: async (sessionId, cwd, signal) => {
     const session = cachedSessions().find(row => row.id === sessionId && pathKey(row.cwd) === pathKey(cwd));
     if (!session?.path) return { sessionId, unavailable: 'unavailable' };
-    const result = await readWebHistory({ root: join(dataRoot, 'sessions'), profile: app.getPath('userData'),
+    const result = await readSignedHistory({ root: join(dataRoot, 'sessions'), profile: app.getPath('userData'),
       file: session.path, sessionId, cwd }, signal);
     if (!cachedSessions().some(row => row.id === sessionId && row.path === session.path && pathKey(row.cwd) === pathKey(cwd)))
       return null;
@@ -2613,7 +2642,54 @@ function workerFixtureAccount() {
   if (!testUserData || app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
   return { id: 'fixture', channel: 'fixture' as const, endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
 }
+const workerSessions = new WorkerSessions(join(workerRoot, 'session-receipts'), {
+  encrypt: value => safeStorage.encryptString(value),
+  decrypt: value => safeStorage.decryptString(value),
+  target: id => webSessions().find(s => s.id === id)?.cwd,
+  open: async (id, cwd, valid) => {
+    if (!webAvailable() || !valid()) throw new Error('worker:busy');
+    const hot = webWorker(id, cwd);
+    if (hot) return hot;
+    return withRemotePreparation('external-agent', async () => {
+      if (!valid() || !webEnvironmentReady()) throw new Error('worker:revoked');
+      const worker = await prepareRemoteWorker(id, cwd);
+      await runtimes.waitForTools(worker, 6500);
+      emit({ type: 'desktop_sessions_changed' });
+      return worker;
+    });
+  },
+  eligible: worker => webAvailable() && runtimes.workers.get(worker.id) === worker && worker.status === 'connected'
+    && !worker.mobileProposal && !worker.remoteAttached && !worker.cronGated && !hasScheduledCron(worker.cron)
+    && !externalPreparing.has(worker) && !externallyOwned(worker) && !externalTasks.retains(worker),
+  idle: (worker, reserved) => mobileIdle(worker, reserved, true) && !worker.launch?.plan,
+  contextTokens: worker => runtimes.contextTokens(worker),
+  release: worker => { runtimes.publish(); void pendingMessages.drain(worker); },
+  language: () => preferences.language,
+  submit: async (worker, message, original, valid, dispatched, images) => {
+    await runtimes.assertExecutionReady(worker);
+    await runtimes.readLaunch(worker);
+    valid();
+    await runtimes.preparePrompt(worker, original);
+    return runtimes.submitPrompt(worker, { message, ...(images.length && { images }) }, false, 15000, valid, () => {
+      dispatched();
+      // Admission requires an empty queue. A prior stop must not strand the
+      // next local message behind this newly issued external turn.
+      pendingMessages.resumed(worker);
+    }, false, 'external');
+  },
+  stop: async worker => {
+    // The local abort command also clears the queue. External callers never own that queue.
+    worker.stopping = true; worker.interrupted = true;
+    worker.stopRevision = (worker.stopRevision ?? 0) + 1;
+    desktopHookBridge.interrupt(worker);
+    try { await worker.rpc.request('abort', {}, 10000); }
+    finally { worker.stopping = false; runtimes.publish(); void pendingMessages.drain(worker); }
+  },
+  models: worker => providerModelNames(worker.models, appliedAuthData),
+  select: (worker, model, thinkingLevel, guard) => modelSelections.applyForTurn(worker, { model, thinkingLevel }, guard),
+});
 const workerHost = new WorkerHost({
+  existing: (op, auth) => workerSessions.handle(op, auth),
   instructions: worker => instructionModules.resolve({ worker }),
   files: ids => Promise.all(ids.map(async id => {
     const path = attachedFiles.get(id);
@@ -2693,6 +2769,7 @@ const workerHost = new WorkerHost({
   packagedResources: app.isPackaged ? process.resourcesPath : undefined,
   keyHelper: join(app.isPackaged ? join(process.resourcesPath, 'workers') : __dirname, 'windows-worker-key.exe'),
   projects: () => preferences.workspaces,
+  changingWorkspace: () => !!transition,
   available: () => process.platform === 'win32' && safeStorage.isEncryptionAvailable()
     && matchesResidentAsset(join(runtimeRoot, 'windows-worker-read.exe'), runtimeManifest.windowsWorkerReadSha256)
     && matchesResidentAsset(join(runtimeRoot, 'windows-worker-edit.exe'), runtimeManifest.windowsWorkerEditSha256)
@@ -3668,7 +3745,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     draftWorkspaceTarget: surface === 'main' ? draft?.workspaceTarget : undefined,
     taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
     customBackground: backgroundState, providerSettingsPending, providerApplyFailed, providerUpdate: providerUpdate(),
-    status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
+    status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: sidebarRuntimes(runtimeSummaries), unreadSessionIds: [...runtimes.unreadSessionIds],
     state: draft ? { isStreaming: false, ...draftModelState(draft) }
       : worker?.state ? { ...worker.state, desktopStartup: worker.startup, modelAvailabilityIssue: worker.modelUnavailable,
         thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
@@ -3875,10 +3952,10 @@ function commitSessionNavigation(worker: SessionRuntime, value: Snapshot, surfac
   }
   return { ...value, windowPresentation: presentations[surface].get(composerKey({ sessionId: worker.state!.sessionId! })),
     windowPresentationRevision: presentationRevisions[surface],
-    runtimes: runtimes.summaries(), unreadSessionIds: [...runtimes.unreadSessionIds], residentPermissionPresets: residentPermissionPresets() };
+    runtimes: sidebarRuntimes(runtimes.summaries()), unreadSessionIds: [...runtimes.unreadSessionIds], residentPermissionPresets: residentPermissionPresets() };
 }
 async function decorateSessionMessages(id: string, cwd: string, messages: Message[]) {
-  return hydrateWorkflowHistory(cwd, await conversationTiming.decorate(id, messages), await workflowBindings.load(id));
+  return hydrateWorkflowHistory(cwd, await conversationTiming.decorate(id, await workerSessions.decorate(id, messages)), await workflowBindings.load(id));
 }
 async function sessionReading(id: string, owner: string, revision?: number): Promise<SessionReadingResult> {
   cancelHistoryReading(owner);
@@ -3921,7 +3998,7 @@ async function pastedTextInHistory(sessionId: string, path: string, windowOwner:
   try {
     const reading = await sessionReading(sessionId, reader, revision);
     return Boolean(reading && !('unavailable' in reading) && reading.messages.some(message =>
-      !message.desktopImported && isUserMessage(message) && visibleInputBlocks(message).some(block =>
+      !message.desktopImported && !message.desktopSender && isUserMessage(message) && visibleInputBlocks(message).some(block =>
         block.type === 'text' && block.text?.includes('pasted-text.txt')
         && attachmentPresentation(block.text)?.files.some(file => file.path === path))));
   } finally {
@@ -4320,7 +4397,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     || method === 'workerLocalHistory') {
     if (surface !== 'main' || quitting || quitPending || updateInstalling) throw new Error('worker:unavailable');
     await workerReady;
-    if (method === 'workerState') return workerHost.snapshot();
+    if (method === 'workerState') return workerHost.managementState();
     if (method === 'workerIndex') {
       const index = workerHost.index();
       return index.version === args[0] ? undefined : index;
@@ -4342,7 +4419,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       : method === 'workerNative' ? await workerHost.nativeOperation(args[0], ready)
       : await workerHost.action(args[0], ready); }
     catch (error) {
-      if (error instanceof Error && /^worker:[a-z-]+$/u.test(error.message)) throw error;
+      if (error instanceof Error && /^worker:(?:[a-z-]+|project-(?:changed|removed)-\d{1,3})$/u.test(error.message)) throw error;
       throw new Error('worker:unavailable');
     }
   }
@@ -6297,6 +6374,17 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (surface === 'mini' && runtimeId !== miniView.runtimeId) throw new Error('MiniChat conversation changed');
       const worker = ['queue_edit', 'queue_remove'].includes(type) ? runtimes.workers.get(runtimeId!) : runtimes.require(runtimeId);
       if (!worker) throw new Error('This session runtime is unavailable');
+      const localInput = type === 'prompt' && typeof data.message === 'string' && !data.message.trimStart().startsWith('/');
+      // Before RPC submission the user's Enter supersedes the external prompt.
+      // Resume through normal local admission, even after a failed or stopped turn.
+      const yielding = localInput && workerSessions.yieldToLocalInput(worker);
+      if (yielding) {
+        const rpc = worker.rpc, session = worker.state?.sessionId, stopped = worker.stopRevision;
+        await yielding;
+        if (transition || runtimes.require(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== session
+          || stopped !== worker.stopRevision || surface === 'mini' && miniView.runtimeId !== worker.id)
+          throw new Error('Session selection changed');
+      }
       if (type === 'prompt' && worker.state?.sessionId && coldSubmissions.state(worker.state.sessionId) && !cold)
         throw new Error('Resolve the pending submission first');
       if (worker.modelUnavailable && ['prompt', 'queue_steer', 'queue_steer_first', 'queue_recover', 'compact',
@@ -6315,7 +6403,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         && isProjectInstructionsCommand(data.message, (data.files?.length ?? 0) + (data.images?.length ?? 0));
       if (worker.stopping && ['prompt', 'queue_steer', 'queue_steer_first', 'abort'].includes(type))
         throw new Error('Wait for this session to stop');
-      if (worker.mutating && !['abort', 'extension_ui_response', 'get_commands', 'get_available_thinking_levels', 'get_session_stats'].includes(type)) throw new Error('Session operation in progress');
+      // An ordinary local message can join the native queue even during the
+      // external submission handshake. Commands must still respect its lock.
+      const queueBehindCaller = localInput
+        && (workerSessions.preparing(worker) || workerSessions.awaitingInput(worker));
+      if (worker.mutating && !(queueBehindCaller && workerSessions.preparing(worker))
+        && !['abort', 'extension_ui_response', 'get_commands', 'get_available_thinking_levels', 'get_session_stats'].includes(type)) throw new Error('Session operation in progress');
       if (type === 'prompt' && isProjectTrustInput(data)) {
         const result = await trustProject(runtimes, worker, cwd => admin.request('trust_project', { cwd }), preferences.language);
         if (result.saved) emit({ type: 'extension_ui_request', method: 'notify', notifyType: 'info',
@@ -6362,7 +6455,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       let restoreLaunch: (() => void) | undefined;
       try {
         if (projectRules) await runtimes.assertIdle(worker);
-        const wasStreaming = promptNeedsQueue(worker);
+        const wasStreaming = queueBehindCaller || promptNeedsQueue(worker);
         if (type === 'prompt') { worker.submissions++; submitted = true; }
         const rpc = worker.rpc;
         const pendingUI = worker.pendingUI;
@@ -6554,7 +6647,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
             // Confirm both commands on the same session and transport before releasing drafts.
-            const submission = type === 'abort' ? pendingMessages.recoverConnected(worker, registered, true, () => externalTasks.locallyStopped(worker))
+            const submission = type === 'abort' ? pendingMessages.recoverConnected(worker, registered, true, () => {
+              externalTasks.locallyStopped(worker);
+              workerSessions.locallyStopped(worker);
+            })
               : type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;

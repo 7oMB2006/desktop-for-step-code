@@ -118,8 +118,6 @@
 .worker-setting-group { border-top: 1px solid var(--border); padding-block: 5px; }
 .worker-setting-title { display: flex; align-items: center; }
 .worker-setting-title > button.permission-approval-disclosure { justify-content: flex-start; text-align: start; padding: 9px 4px; white-space: normal; overflow-wrap: anywhere; font-weight: 550; }
-.worker-panel .icon-button.worker-tip { width: 22px; height: 22px; min-height: 22px; padding: 0; color: var(--muted); }
-.worker-panel .worker-tip:is(:hover,:focus-visible) { color: var(--ink); }
 .worker-panel .worker-client .remote-status.is-online { color: var(--green); }
 .worker-panel .worker-client .remote-status.is-pending { color: var(--primary); }
 .worker-panel .worker-client .remote-status.is-offline { color: var(--danger); }

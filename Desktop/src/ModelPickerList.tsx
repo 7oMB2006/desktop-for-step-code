@@ -5,12 +5,13 @@ import { ProviderBrand } from './ProviderBrand';
 import { groupModelsByConnection, modelConnectionLabel, modelKey, modelListGroups, normalizeFavoriteModels, type ModelIdentity } from './model-favorites';
 import { providerBillingLabels } from './provider-presets';
 
-export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, hideNoticeOnSearch, selecting }: {
+export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, hideNoticeOnSearch, selecting, emptyLabel }: {
   models: Model[]; favoriteModels?: ModelIdentity[]; selected?: Model; language: 'zh' | 'en';
   onSelect: (model: Model) => Promise<unknown>;
   onFavorite?: (model: Model, favorite: boolean) => Promise<unknown>;
   onBack: () => void;
   notice?: ReactNode;
+  emptyLabel?: string;
   hideNoticeOnSearch?: boolean;
   selecting?: boolean;
 }) {
@@ -138,7 +139,7 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
         </div>;
       })}
       {!groups.favorites.length && !groups.available.length && <p className="model-picker-empty" role="status">
-        {searching ? zh ? '没有匹配的模型' : 'No matching models' : zh ? '暂无可用模型' : 'No models available'}
+        {searching ? zh ? '没有匹配的模型' : 'No matching models' : emptyLabel ?? (zh ? '暂无可用模型' : 'No models available')}
       </p>}
     </div>
     {favoriteError && <p className="model-picker-error" role="alert">{zh ? '收藏未保存，请重试' : 'Favorite not saved. Try again.'}</p>}

@@ -24,6 +24,45 @@ function fixture() {
   return { pool, events, receive: (event: RuntimeEvent) => receive(event), setStats: (read: typeof stats) => { stats = read; } };
 }
 
+test('the read-only context hint follows only current runtime estimates, never a stale or cumulative value', async () => {
+  const f = fixture();
+  const worker = await f.pool.open('node', 'step', 'workspace', {});
+  const sample = () => f.pool.contextTokens(worker);
+  try {
+    assert.equal(sample(), undefined);
+    const model = { id: 'a', name: 'A', provider: 'test', contextWindow: 200000 };
+    worker.state!.model = model;
+    let reads = 0;
+    f.setStats(async () => {
+      reads++;
+      return { tokens: { total: 7000000 }, contextUsage: { tokens: 165437, contextWindow: 200000, percent: 82.72 } };
+    });
+    f.receive({ type: 'agent_end' });
+    await tick();
+    assert.equal(sample(), 165437);
+    worker.state!.model = { ...model, id: 'b' };
+    assert.equal(sample(), undefined);
+    worker.state!.model = model;
+    const rpc = worker.rpc;
+    worker.rpc = { ...rpc };
+    assert.equal(sample(), undefined);
+    worker.rpc = rpc;
+    assert.equal(reads, 1);
+    f.receive({ type: 'compaction_start' });
+    assert.equal(sample(), undefined);
+    f.setStats(async () => { throw Error('no stats'); });
+    f.receive({ type: 'compaction_end' });
+    await tick();
+    assert.equal(sample(), undefined);
+    for (const tokens of [null, -1, 1.5, '200', 12000]) {
+      f.setStats(async () => ({ contextUsage: { tokens, contextWindow: tokens === 12000 ? 100000 : 200000 } }));
+      f.receive({ type: 'agent_end' });
+      await tick();
+      assert.equal(sample(), undefined);
+    }
+  } finally { await f.pool.stopAll(); }
+});
+
 for (const role of ['assistant', 'toolResult'] as const) {
   test(`${role} completion refreshes context usage before the active turn ends`, async () => {
     const f = fixture();

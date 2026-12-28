@@ -1,4 +1,5 @@
 import { basename, win32 } from 'node:path';
+import { localFileHeaders, workerFileHeaders } from '../src/attachment-references';
 
 export { MAX_ATTACHMENTS, MAX_ATTACHMENTS as MAX_IMAGES } from '../src/attachment-limits';
 export { MAX_IMAGE_BYTES } from '../src/attachment-limits';
@@ -31,10 +32,8 @@ export function imageFileName(name: string, mimeType: string) {
   return `${stem}.${extension}`;
 }
 
-export function fileReferenceMessage(message: string, paths: string[], language: 'zh' | 'en'): string {
+export function fileReferenceMessage(message: string, paths: string[], language: 'zh' | 'en', source: 'local' | 'worker' = 'local'): string {
   if (!paths.length) return message;
-  const header = language === 'zh'
-    ? '以下是用户明确附加的本地文件路径。它们不是已解析的模型输入；如需内容，请按当前权限使用工具读取。不要假定 Word/PPT 等格式能直接解析：'
-    : 'The user attached these local file paths. They are not parsed model inputs. Use tools under the current permissions to read them if needed; do not assume Word/PPT can be parsed directly:';
+  const header = (source === 'worker' ? workerFileHeaders : localFileHeaders)[language];
   return `${message}${message ? '\n\n' : ''}${header}\n${paths.map(path => `- ${JSON.stringify(path)} (${JSON.stringify(basename(path))})`).join('\n')}`;
 }

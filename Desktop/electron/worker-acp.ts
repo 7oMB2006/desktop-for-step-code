@@ -5,6 +5,8 @@ type RpcId = string | number;
 type Prompt = Extract<WorkerOperation, { method: 'dispatch' | 'send' }>;
 type Result = { taskId: string; attemptId: string; checkpoint?: object; stopReason: 'end_turn' | 'cancelled' | 'max_tokens' };
 export interface AcpHost {
+  existing?(op: import('./worker-protocol').SessionOperation, signal: AbortSignal): Promise<unknown>;
+  batchStatus?(op: Extract<WorkerOperation, { method: 'batch_status' }>, signal: AbortSignal): Promise<unknown>;
   routes?(): Promise<unknown[]>;
   accept?(op: Extract<WorkerOperation, { method: 'accept' }>, signal: AbortSignal): Promise<unknown>;
   createProject?(op: Extract<WorkerOperation, { method: 'create_project' }>, signal: AbortSignal): Promise<unknown>;
@@ -29,6 +31,7 @@ const approvalKey = 'dfsc.dev/retention-approval';
 const repairKey = 'dfsc.dev/repair-review';
 const creationKey = 'dfsc.dev/create-project';
 const acceptanceKey = 'dfsc.dev/worker-accept';
+const batchKey = 'dfsc.dev/batch-status';
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const only = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
@@ -48,7 +51,10 @@ export class WorkerAcp {
   private session?: Session;
   private closed = false;
   private readonly lifetime = new AbortController();
+  private readonly waits = new Map<unknown, AbortController>();
   private readonly admitted = new Set<string>();
+  private existing = false;
+  private batch = false;
 
   constructor(private host: AcpHost, private notify: (event: object) => void) {}
 
@@ -64,6 +70,10 @@ export class WorkerAcp {
     const { id, method, params } = packet;
     if (id === undefined) {
       const session = this.session;
+      if (method === '$/cancel_request' && record(params) && this.waits.has(params.requestId)) {
+        this.waits.get(params.requestId)!.abort();
+        return;
+      }
       if (!this.closed && session?.pending && record(params)
         && (method === 'session/cancel' && params.sessionId === session.id
           || method === '$/cancel_request' && params.requestId === session.pending.id))
@@ -76,10 +86,13 @@ export class WorkerAcp {
     const invalid = () => error(id, -32602, 'Invalid parameters');
     const unavailable = () => error(id, -32000, 'Session unavailable');
     if (this.closed) return unavailable();
+    if (this.waits.has(id)) return invalid();
     if (!record(params)) return invalid();
     if (method === 'initialize') {
       if (this.initialized || params.protocolVersion !== 1) return invalid();
       this.initialized = true;
+      this.existing = !!this.host.existing && record(params._meta) && params._meta['dfsc.dev/session'] === 1;
+      this.batch = !!this.host.batchStatus && record(params._meta) && params._meta[batchKey] === 1;
       this.negotiated = !!this.host.restore && record(params._meta) && params._meta[resumeKey] === 1;
       this.handoffs = this.negotiated && !!this.host.handoff && !!(this.host.openDirectory || this.host.isolatedProject)
         && record(params._meta) && params._meta[handoffKey] === 1;
@@ -90,13 +103,44 @@ export class WorkerAcp {
       const routes = this.host.routes && record(params._meta) && params._meta['dfsc.dev/routes'] === 1
         ? await this.host.routes().catch(() => []) : undefined;
       return result({ protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: {} }, authMethods: [],
-        ...((this.negotiated || this.approvals || this.creation || routes) && { _meta: { ...(this.negotiated && { [resumeKey]: 1 }),
+        ...((this.existing || this.batch || this.negotiated || this.approvals || this.creation || routes) && { _meta: { ...(this.negotiated && { [resumeKey]: 1 }),
+          ...(this.existing && { 'dfsc.dev/session': 1 }),
+          ...(this.batch && { [batchKey]: 1 }),
           ...(routes && { 'dfsc.dev/routes': routes }),
           ...(this.creation && { [creationKey]: 1 }),
           ...(this.acceptance && { [acceptanceKey]: 1 }),
           ...(this.repairs && { [repairKey]: 1 }), ...(this.handoffs && { [handoffKey]: 1 }), ...(this.approvals && { [approvalKey]: 1 }) } }) });
     }
     if (!this.initialized) return unavailable();
+    if (method === '_dfsc/batch_status') {
+      if (!this.batch || !this.host.batchStatus) return error(id, -32601, 'Batch status not negotiated');
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: 'batch_status', params }); }
+      catch { return invalid(); }
+      if (op.method !== 'batch_status' || !this.existing && op.items.some(item => 'session' in item)) return invalid();
+      try { return result(await this.host.batchStatus(op, this.lifetime.signal) as object); }
+      catch { return unavailable(); }
+    }
+    if (method === '_dfsc/session') {
+      if (!this.existing || !this.host.existing) return error(id, -32601, 'Session extension not negotiated');
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: 'session', params }); }
+      catch { return invalid(); }
+      if (op.method !== 'session') return invalid();
+      const wait = op.action === 'wait' ? new AbortController() : undefined;
+      if (wait && this.session?.pending?.id === id) return invalid();
+      if (wait) this.waits.set(id, wait);
+      const cancelled = () => error(id, -32800, 'Wait cancelled');
+      try {
+        const value = await this.host.existing(op, wait ? AbortSignal.any([wait.signal, this.lifetime.signal]) : this.lifetime.signal);
+        return wait?.signal.aborted ? cancelled() : result(value as object);
+      }
+      catch (e) {
+        if (wait?.signal.aborted) return cancelled();
+        return e instanceof Error && /^worker:(session-changed|inspect-required|image-unsupported|attachment-unavailable|busy|stale|scope|key-conflict)$/u.test(e.message)
+          ? error(id, -32000, e.message) : unavailable();
+      } finally { if (wait) this.waits.delete(id); }
+    }
     if (method === '_dfsc/accept') {
       if (!this.acceptance || !this.host.accept) return error(id, -32601, 'Acceptance not negotiated');
       const session = this.session;
@@ -166,14 +210,16 @@ export class WorkerAcp {
       try {
         if (method === '_dfsc/handoff') {
           const { worker, resumeFrom, acknowledge, summary, changes, authorizationRevision } = await this.host.handoff!(taskId, attemptId, cwd);
-          if (this.closed || !resumeFrom || !acknowledge || original && original.worker !== worker) return unavailable();
+          if (this.closed || !resumeFrom || !acknowledge || worker === 'repair' && !this.repairs
+            || original && original.worker !== worker) return unavailable();
           const same = original?.resumeFrom === resumeFrom && original.acknowledge === acknowledge;
           this.session = { id: same ? original.id : randomUUID(), worker, cwd, previous: { taskId, attemptId },
             resumeFrom, acknowledge, authorizationRevision };
           return result({ sessionId: this.session.id, resumeFrom, acknowledge, summary, changes });
         }
         const { worker, resumeFrom, authorizationRevision } = await this.host.restore(taskId, attemptId, cwd);
-        if (this.closed || !resumeFrom || original && original.worker !== worker) return unavailable();
+        if (this.closed || !resumeFrom || worker === 'repair' && !this.repairs
+          || original && original.worker !== worker) return unavailable();
         if (original?.resumeFrom === resumeFrom) return result({ sessionId: original.id });
         if (original?.resumeFrom) return unavailable();
         this.session = { id: randomUUID(), worker, cwd, previous: { taskId, attemptId }, resumeFrom, authorizationRevision };
@@ -187,8 +233,9 @@ export class WorkerAcp {
         || !Array.isArray(params.mcpServers) || params.mcpServers.length) return invalid();
       const mode = record(params._meta) ? params._meta[handoffKey] : undefined;
       const repair = record(params._meta) ? params._meta[repairKey] : undefined;
-      if (repair !== undefined && (repair !== 'repair' || mode !== 'isolated' || !this.repairs)) return invalid();
-      if (mode !== undefined && (!this.handoffs || mode !== 'isolated')) return invalid();
+      const directRepair = mode === 'direct' && repair === 'repair' && !!this.host.openDirectory;
+      if (repair !== undefined && (repair !== 'repair' || mode !== 'isolated' && !directRepair || !this.repairs)) return invalid();
+      if (mode !== undefined && (!this.handoffs || mode !== 'isolated' && !directRepair)) return invalid();
       this.opening = true;
       try {
         const { worker, project, authorizationRevision } = this.host.openDirectory
@@ -196,7 +243,7 @@ export class WorkerAcp {
           : { worker: repair ? 'repair' : await this.host.checkDirectory(params.cwd),
             project: mode === 'isolated' ? await this.host.isolatedProject!(params.cwd, !!repair) : undefined,
             authorizationRevision: undefined };
-        if (mode === 'isolated' && !project) return unavailable();
+        if (mode === 'isolated' && !project || directRepair && (project || worker !== 'repair')) return unavailable();
         if (this.closed) return unavailable();
         this.session = { id: randomUUID(), cwd: params.cwd, worker, project, authorizationRevision };
         return result({ sessionId: this.session.id });
@@ -240,7 +287,7 @@ export class WorkerAcp {
         if (this.closed || session.pending !== pending || pending.controller.signal.aborted) return;
         const update = event.status === 'in_progress'
           ? { sessionUpdate: 'tool_call', toolCallId: event.id,
-            title: event.action === 'propose' ? 'Propose isolated repair' : event.action === 'check' ? 'Check syntax' : event.action === 'search' ? 'Search file'
+          title: event.action === 'propose' ? 'Propose repair' : event.action === 'check' ? 'Check syntax' : event.action === 'search' ? 'Search file'
               : event.action === 'cases' ? 'Run cases' : event.action === 'read' ? 'Read file' : 'List directory',
             kind: event.action === 'propose' ? 'edit' : event.action === 'check' || event.action === 'cases' ? 'other' : event.action === 'search' ? 'search' : 'read',
             status: event.status }

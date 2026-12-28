@@ -52,6 +52,17 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   }
 });
 
+test('worker UI uses Chromium on both platforms and the two Windows host suites run independently', () => {
+  for (const script of ['verify-worker-reply-decision.mjs', 'verify-worker-session.mjs']) {
+    assert.ok(groupScripts('interface').includes(script));
+    assert.ok(macosGroupScripts('interface').includes(script));
+  }
+  for (const script of ['verify-workers-electron.mjs', 'verify-worker-existing-electron.mjs']) {
+    assert.ok(groupScripts('runtime').includes(script));
+    assert.ok(!macosGroupScripts('all').includes(script));
+  }
+});
+
 test('Windows sessions shares native interface and upgrade checks without dropping coverage', () => {
   const moved = ['verify-first-run.mjs', 'verify-device-storage-electron.mjs',
     'verify-plugin-update-electron.mjs', 'verify-cron-v018-upgrade.mjs'];

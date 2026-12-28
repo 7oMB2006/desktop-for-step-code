@@ -280,8 +280,8 @@ export function NativeControls(props: Props & { reading?: ReturnType<typeof useN
       aria-label={zh ? '完全访问' : 'Full Access'}>
       <h2>{zh ? '允许本会话免审修复？' : 'Allow repairs without review in this session?'}</h2>
       <p className="full-access-risk-message"><ShieldAlert size={20}/>{zh
-        ? `${row.caller} 派发的后续修复可直接写入隔离工作树。已待审的提案仍需你确认。`
-        : `Future repairs from ${row.caller} can write to the isolated worktree without review. Pending patches still require your approval.`}</p>
+        ? `${row.caller} 派发的后续修复可直接写入${row.directRepair ? '原项目' : '隔离工作树'}。已待审的提案仍需你确认。`
+        : `Future repairs from ${row.caller} can write to the ${row.directRepair ? 'original project' : 'isolated worktree'} without review. Pending patches still require your approval.`}</p>
       <div className="button-row">
         <button autoFocus onClick={() => fullAccess.current?.close()}>{zh ? '取消' : 'Cancel'}</button>
         <button className="primary" onClick={() => { fullAccess.current?.close(); void changePolicy('full-access'); }}>

@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowLeft, ArrowRight, Hand, LockKeyhole, MessagesSquare, PanelRight, ShieldCheck, User, Wrench } from 'lucide-react';
-import { WorkerMark } from './WorkerIdentity';
-import { CodingViewport, SessionInstructions } from './CodingSurface';
+import { ArrowDown, ArrowLeft, ArrowRight, EyeOff, Hand, LockKeyhole, MessagesSquare, PanelRight, ShieldCheck, Undo2, User, Wrench } from 'lucide-react';
+import { WorkerMark, WorkerSignature } from './WorkerIdentity';
+import { CodingViewport } from './CodingSurface';
 import { localText, NativeControls, PrivateCoding, useNativeReading, type useNativeDrafts } from './WorkerNative';
 import stepfun from './assets/providers/stepfun-color.svg';
 import { BrowserConversation, Text } from './ConversationMessages';
@@ -10,7 +10,7 @@ import { ScrollThumb } from './ConversationScrollThumb';
 import { DisclosureChevron } from './DisclosureChevron';
 import { scrollKeyIntent, type ScrollIntent } from './conversation-scroll';
 import { WorkerInspector, workerStatus, useWorkerDraft } from './WorkerSidebar';
-import { workerRole } from './worker-sidebar';
+import { approvalBlock, workerRole } from './worker-sidebar';
 import { groupWorkerLines, mergeWorkerPage, workerLines, type ToolLine } from './worker-transcript';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import type { InterfacePreferences } from './interface-presets';
@@ -18,6 +18,8 @@ import type { WorkerBridge, WorkerDetail, WorkerReading, WorkerRow, WorkerTimeli
 import type { SessionLabel } from './session-labels';
 
 type Props = {
+  callerAvatar?: string;
+  approvalVisit?: number;
   composerOptions: import('./WorkerNative').NativeComposerOptions;
   nativeDrafts: ReturnType<typeof useNativeDrafts>;
   native?: ReturnType<typeof useNativeReading>;
@@ -126,7 +128,7 @@ function TranscriptTurn({ turn, index, language, settings, revision, row, saved,
   const { detail, page, events } = turn;
   const author = events[0]?.identity;
   const caller = author?.name ?? row.caller;
-  const signature = <><WorkerMark preset={author?.preset ?? row.preset} avatar={author?.avatar}/><bdi>{caller}</bdi></>;
+  const signature = <WorkerSignature name={caller} preset={author?.preset ?? row.preset} avatar={author?.avatar}/>;
   const zh = language === 'zh', locale = zh ? 0 : 1;
   const lines = useMemo(() => groupWorkerLines(workerLines(events), settings.groupTools || settings.compactProcess),
     [events, settings]);
@@ -150,6 +152,8 @@ function TranscriptTurn({ turn, index, language, settings, revision, row, saved,
             <span className="worker-divider-caller">{signature}</span>}
           {line.text === 'end_turn' && detail.evidence?.budget?.forcedFinish
             ? (zh ? '已提交阶段报告' : 'Partial report submitted')
+            : row.directRepair && line.text === 'edit:applying' ? (zh ? '正在写入原项目' : 'Applying to original project')
+            : row.directRepair && line.text === 'edit:applied' ? (zh ? '已写入原项目' : 'Applied to original project')
             : states[line.text]?.[locale] ?? line.text}</div></Fragment>;
       const key = `${detail.attemptId}:${line.seq}:${revision}`;
       if (line.kind === 'tools') return settings.hideProcess ? null : <WorkerTools
@@ -230,6 +234,71 @@ async function readTurn({ bridge, binding, row }: Props, id: string, previous?: 
   } while (page.more);
   if (!page.reading || page.reading.attemptId !== id) throw new Error('worker:stale');
   return { detail: page.reading, events, page };
+}
+
+export function ReplyDecision({ row, bridge, zh, author, callerAvatar }: { row: WorkerRow; bridge: WorkerBridge; zh: boolean; author?: WorkerTimelineEvent['identity']; callerAvatar?: string }) {
+  const [detail, set] = useState<WorkerDetail>();
+  const [busy, lock] = useState(false);
+  const [error, fail] = useState(false);
+  const [refresh, reload] = useState(0);
+  useEffect(() => {
+    let live = true;
+    set(undefined); fail(false);
+    void bridge.workerDetail(row.taskId, row.attemptId).then(d => { if (live) set(d); }, () => { if (live) fail(true); });
+    return () => { live = false; };
+  }, [bridge, row.taskId, row.attemptId, row.release, row.phase, row.decision, refresh]);
+  const request = row.disposition;
+  if (row.authorizationStale || (request !== 'retain' && request !== 'recycle')) return null;
+  const current = detail?.attemptId === row.attemptId && !detail.authorizationStale && detail.disposition === request;
+  const decision = row.decision ?? (current ? detail.decision : undefined);
+  const retain = request === 'retain';
+  if (decision) return <p className="worker-event" role="status">{decision === 'rejected' ? (zh ? '申请已拒绝' : 'Request declined')
+    : retain ? (zh ? '已允许长期保留' : 'Retention approved') : (zh ? '本轮回答已回收' : 'Reply removed')}</p>;
+  const reason = current ? approvalBlock(detail, zh) : undefined;
+  const decide = async (approve: boolean) => {
+    if (!current || busy || error || approve && reason) return;
+    lock(true);
+    try {
+      await bridge.workerAction({ type: 'decide', taskId: row.taskId, attemptId: row.attemptId, request, approve });
+      set(await bridge.workerDetail(row.taskId, row.attemptId));
+    } catch { fail(true); } finally { lock(false); }
+  };
+  return <section className="worker-reply-decision">
+    <strong><WorkerSignature name={author?.name ?? row.caller} preset={author?.preset ?? row.preset} avatar={author ? author.avatar : callerAvatar}/>{retain ? (zh ? ' 申请长期保留本轮公开回答' : ' requests retention of this public reply')
+      : (zh ? ' 申请永久清除本轮公开回答' : ' requests permanent removal of this public reply')}</strong>
+    <small>{retain ? (zh ? '原连接可用这份回答续派，不会保留运行进程。' : 'The original connection can resume with this reply. No process is kept.')
+      : (zh ? '只清除这份回答，不影响工程文件。此操作不可撤销。' : 'Only this reply is removed, not project files. This cannot be undone.')}</small>
+    {reason && <small role="status">{reason}</small>}
+    {error ? <div role="alert">{zh ? '状态未确认。' : 'Status unconfirmed.'}<button onClick={() => reload(n => n + 1)}>{zh ? '重新核对' : 'Check again'}</button></div>
+      : <div className="remote-form-actions"><button disabled={!current || busy} onClick={() => void decide(false)}>{zh ? '拒绝' : 'Decline'}</button>
+        <button disabled={!current || busy || !!reason} onClick={() => void decide(true)}>{retain ? (zh ? '允许长期保留' : 'Allow retention') : (zh ? '确认清除回答' : 'Remove reply')}</button></div>}
+  </section>;
+}
+
+export function WorkerNotice({ row, binding, bridge, zh, inspect }: Pick<Props, 'row' | 'binding' | 'bridge'> & {
+  zh: boolean; inspect(): void;
+}) {
+  const [state, setState] = useState<'idle' | 'saving' | 'failed'>('idle');
+  const hidden = row.dailyNotice === 'dismissed';
+  const toggle = async () => {
+    if (!row.dailyNotice || state === 'saving') return;
+    setState('saving');
+    try {
+      await bridge.workerAction({ type: 'daily-notice', binding, taskId: row.taskId, attemptId: row.attemptId, dismissed: !hidden });
+      setState('idle');
+    } catch { setState('failed'); }
+  };
+  return <div className="worker-event worker-notice">
+    <button type="button" className="worker-disclose" onClick={inspect}>
+      {zh ? '查看未确认的执行记录' : 'Inspect unconfirmed execution'}</button>
+    {row.dailyNotice && <button type="button" className="remote-text-action" disabled={state === 'saving'}
+      data-tooltip={zh ? '仅影响日常列表，记录仍在「外部 Agent」中' : 'Only affects the daily list. History stays in External agents.'}
+      onClick={() => void toggle()}>
+      {hidden ? <Undo2 size={14}/> : <EyeOff size={14}/>}
+      {hidden ? (zh ? '恢复到日常会话' : 'Restore to daily sessions') : (zh ? '从日常会话收起' : 'Hide from daily sessions')}
+    </button>}
+    {state === 'failed' && <span role="alert">{zh ? '未能更新显示状态，请重试。' : 'Display update failed. Try again.'}</span>}
+  </div>;
 }
 
 export function WorkerConversation(props: Props) {
@@ -359,20 +428,25 @@ export function WorkerConversation(props: Props) {
     intent('tail');
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   };
+  useEffect(() => {
+    if (!props.approvalVisit) return;
+    jump();
+    if (row.edit?.state === 'pending') setPanel('controls');
+  }, [props.approvalVisit]);
   const actionLabel = direct ? (zh ? '本机接管' : 'Take control') : review ? (zh ? '核对申请' : 'Review request') : row.control === 'local'
     ? (zh ? '本机私聊' : 'Private chat') : (zh ? '接管与停止' : 'Task controls');
   const controller = row.control === 'local' ? (zh ? '你' : 'You') : author?.name ?? row.caller;
   const custom = !row.nativePhase && row.control !== 'local' && !!row.provider;
   const model = row.nativePhase ? native?.value?.model ?? 'DFSC' : custom
     ? [row.provider, row.model, row.effort].filter(Boolean).join(' · ') : row.privateModel ?? row.model;
-  const mode = row.nativePhase ? (zh ? '原生编程' : 'Coding') : workerRole(row.worker, zh);
+  const mode = row.nativePhase ? (zh ? '原生编程' : 'Coding') : workerRole(row.worker, zh, row.directRepair);
   const status = workerStatus(row, zh);
   return <div className="worker-conversation">
     <section className="main-content" aria-label={zh ? '协作会话' : 'Collaborative conversation'}>
       {props.titleHost && createPortal(<div className="worker-top">
         <button className="icon-button" aria-label={back} data-tooltip={back} onClick={close}><ArrowLeft size={16}/></button>
         <div className="worker-title" data-tooltip={`${controller} → ${model} · ${mode} · ${status}`}>
-          {row.control === 'local' ? <User size={16}/> : <WorkerMark preset={author?.preset ?? row.preset} avatar={author?.avatar}/>}
+          {row.control === 'local' ? <User size={16}/> : <WorkerMark preset={author?.preset ?? row.preset} avatar={author ? author.avatar : props.callerAvatar}/>}
           <bdi>{controller}</bdi>
           <span className="worker-title-model"><ArrowRight size={14}/>{!custom && (!row.nativePhase || native?.value?.selectedModel?.provider === 'step') &&
             <img className="worker-mark" src={stepfun} alt=""/>}<bdi>{model}</bdi></span>
@@ -382,7 +456,6 @@ export function WorkerConversation(props: Props) {
         {actionable && <button className="icon-button" aria-label={actionLabel} data-tooltip={actionLabel} aria-expanded={direct ? undefined : controls}
           disabled={taking} onClick={openAction}>{review ? <ShieldCheck size={16}/>
             : row.control === 'local' ? <MessagesSquare size={16}/> : <Hand size={16}/>}</button>}
-        <SessionInstructions key={`${attemptId}:${row.generation}`} zh={zh} target={{ binding, taskId, attemptId, generation: row.generation }}/>
         <button className="icon-button" aria-label={title} data-tooltip={title} aria-expanded={rail}
           onClick={() => { props.closeTool(); setPanel(rail ? undefined : 'rail'); }}><PanelRight size={16}/></button>
       </div>, props.titleHost)}
@@ -417,6 +490,12 @@ export function WorkerConversation(props: Props) {
                   bridge={bridge} row={row} language={language}/>}
               {!end && native?.value && <PrivateCoding {...props} value={native.value}/>}
             </BrowserConversation.Provider>
+            {!end && latest?.detail.attemptId === attemptId && (row.disposition === 'retain' || row.disposition === 'recycle') &&
+              <ReplyDecision key={`${binding}:${attemptId}:${row.disposition}`} {...{ row, bridge, zh, author }} callerAvatar={props.callerAvatar}/>}
+            {!end && latest?.detail.attemptId === attemptId && row.edit?.state === 'pending' && actionable &&
+              <button type="button" className="worker-disclose" onClick={() => { props.closeTool(); setPanel('controls'); }}>{actionLabel}</button>}
+            {!end && latest?.detail.attemptId === attemptId && (row.phase === 'unconfirmed' || row.release === 'unknown') &&
+              <WorkerNotice key={attemptId} {...{ row, binding, bridge, zh }} inspect={() => { props.closeTool(); setPanel('rail'); }}/>}
             {end && <button className="worker-disclose" onClick={jump}>{zh ? '回到最新轮次' : 'Jump to latest'}</button>}
           </div>
         </div>

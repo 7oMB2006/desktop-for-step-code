@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Content, Message, Model, RuntimeEvent, SessionSignature } from '../src/contracts';
@@ -100,6 +101,23 @@ export class WorkerSessions {
   private writes = new Map<string, { store: ConnectorJsonStore; last: Promise<void> }>();
   constructor(private root: string, private bridge: Bridge) {
     this.uploads = new AttachmentUploads(join(root, 'staging'), sessionChunkBytes, 64 * 1024 * 1024);
+  }
+
+  // Only after acquiring the profile lock, before admitting any new uploads.
+  async recoverStaging() {
+    const root = join(this.root, 'staging');
+    if (await realpath(root).catch(() => undefined) !== root) return;
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(entry.name)) continue;
+      const folder = join(root, entry.name);
+      try {
+        if (await realpath(folder) !== folder) continue;
+        const files = await readdir(folder, { withFileTypes: true });
+        if (files.length > 1 || files.some(file => !file.isFile())) continue;
+        if (files.length) await unlink(join(folder, files[0].name));
+        await rmdir(folder);
+      } catch { /* A locked file can be retried on the next launch. */ }
+    }
   }
 
   // UI refreshes and streaming deltas are not interventions. A new transport, a new
@@ -364,6 +382,8 @@ export class WorkerSessions {
       return { session, items };
     }
     const scope = hash(id, auth.revision, binding);
+    // A duplicate send is not a status query, even when the session is cold.
+    if (op.action === 'send' && !grant.results && await load(id)) fail('key-conflict');
     if (op.action === 'upload') {
       if (this.pending.has(id) || await load(id)) fail('key-conflict');
       const offset = await this.uploads.write(scope, undefined, op).catch(() => fail('attachment-unavailable'));
@@ -466,6 +486,7 @@ export class WorkerSessions {
       const saved = receipt ?? (id ? await load(id) : undefined);
       if (!current()) fail('revoked');
       if (saved) {
+        if (op.action === 'send' && !grant.results) fail('key-conflict');
         if (op.action === 'send' && (op.attachments ? hash(op.message, op.attachments) : hash(op.message)) !== (saved.request ?? saved.digest))
           fail('key-conflict');
         const live = this.active.get(worker);
@@ -570,7 +591,7 @@ export class WorkerSessions {
           }
           return { phase: 'unknown' };
         }
-        return { phase: r.phase === 'unknown' ? 'submitted' : r.phase };
+        return { phase: !grant.results || r.phase === 'unknown' ? 'submitted' : r.phase };
       } finally {
         files?.release(true);
         this.preparingInput.delete(worker);

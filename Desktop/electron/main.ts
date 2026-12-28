@@ -8092,6 +8092,7 @@ app.on('second-instance', (_event, _argv, _cwd, data) => {
 app.on('activate', showMainWindow);
 if (!app.requestSingleInstanceLock({ workerOnly })) { quitting = true; app.quit(); }
 else app.whenReady().then(async () => {
+  if (process.platform === 'win32') await workerSessions.recoverStaging().catch(() => {});
   if (workerOnly && workerEndpoint !== undefined) {
     try {
       if (!/^[a-f0-9]{32}$/u.test(workerEndpoint) || !await workerHost.canStart(workerEndpoint))

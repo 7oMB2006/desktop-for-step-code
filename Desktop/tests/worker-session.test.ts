@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SessionRuntime } from '../electron/session-runtimes';
@@ -352,6 +352,7 @@ test('send-only grants respect local intervention without access to the previous
   auth.grant.results = false;
   await start();
   finish('private reply');
+  await assert.rejects(service.handle(send, auth), /key-conflict/);
   const settled = await info('once'), unknown = await info('other');
   assert.equal(settled.capabilities.canSend, true);
   assert.equal(settled.reviewRequired, false);
@@ -673,6 +674,22 @@ test('tool evidence reports only paired outcomes by category, not arguments, out
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const picture = () => ({ ...result, action: 'upload' as const, upload: randomUUID(), name: 'view.png',
   offset: 0, size: png.length, data: png.toString('base64'), mime: 'image/png' });
+
+test('restart recovers abandoned file uploads but preserves unrelated and unexpected entries', async t => {
+  const { root, service, bridge, auth } = await fixture(t);
+  auth.grant.attachments = true;
+  await service.handle({ ...picture(), name: 'pending.txt', mime: undefined }, auth);
+  const staging = join(root, 'staging');
+  assert.equal((await readdir(staging)).length, 1);
+  const other = randomUUID();
+  await mkdir(join(staging, other));
+  await writeFile(join(staging, other, 'a'), 'a');
+  await writeFile(join(staging, other, 'b'), 'b');
+  await writeFile(join(staging, 'keep'), 'keep');
+  await new WorkerSessions(root, bridge).recoverStaging();
+  assert.deepEqual((await readdir(staging)).sort(), [other, 'keep'].sort());
+  assert.equal((await readdir(join(staging, other))).length, 2);
+});
 
 test('rebound trusted projects do not inherit inspected versions, staged uploads or recent receipts', async t => {
   const { service, auth, worker, start, finish, version, inputs } = await fixture(t);

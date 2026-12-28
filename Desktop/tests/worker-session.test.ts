@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SessionRuntime } from '../electron/session-runtimes';
@@ -96,7 +96,7 @@ test('MCP and ACP cancel one wait, not another reader or an execution', async ()
 });
 
 async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'worker-session-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'worker-session-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const directory = await directoryIdentity(root);
   const worker = { messages: [], rpc: {}, state: { sessionId: 'ordinary' }, pendingUI: new Map(), mutating: false,

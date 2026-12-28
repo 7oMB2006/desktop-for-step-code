@@ -157,7 +157,7 @@ test('checked Git community upgrade keeps only verified frontend decisions throu
   assert.equal(policies.decision({ ...next, capability: 'model.text' }), undefined);
 });
 
-test('independent managed package persists across update and isolates retained and erased installations', async t => {
+async function managedFixture(t: test.TestContext) {
   const f = await installFixture(t, true);
   const probe = createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
@@ -169,6 +169,43 @@ test('independent managed package persists across update and isolates retained a
     webui: { port: address.port, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/server.mjs', storage: 'directories-v1' } }));
   await writeFile(join(f.candidate, 'dist/server.mjs'), await readFile(new URL('./fixtures/storage-webui.mjs', import.meta.url)));
   const installed = async () => (await f.service.catalog()).plugins.find(item => item.id === 'voyager')!;
+  return { ...f, installed };
+}
+
+test('managed update checks are passive and consent cannot follow a restarted frontend', async t => {
+  const f = await managedFixture(t);
+  await f.service.mutate(await f.input());
+  const { instance } = await f.service.webuiOpen((await f.installed()).package!.ref);
+  await writeFile(join(f.candidate, 'step.plugin.json'), JSON.stringify({ ...f.candidateManifest, version: '1.1.0' }));
+  const before = await f.installed();
+  const input = { id: before.id, ref: before.package!.ref, candidate: before.update!.ref! };
+  const update = { action: 'plugin-update' as const, ...input };
+  const guard: import('../electron/capability-policy').CapabilityGuard = async (_, recheck) => { await recheck?.(); };
+  const first = f.service.managedTasks()[0].taskId;
+  const previous = await f.service.preflightUpdate(input);
+  assert.equal(previous.frontendRunning, true);
+  assert.equal(f.service.managedTasks()[0].taskId, first);
+  await assert.rejects(f.service.mutate(update), /webui-in-use/);
+  await f.service.webuiControl({ action: 'stop', ref: input.ref });
+  await f.service.webuiOpen(input.ref);
+  const second = f.service.managedTasks()[0].taskId;
+  assert.notEqual(second, first);
+  await assert.rejects(f.service.mutate(update, guard, previous), /capability:stale/);
+  const checked = await f.service.preflightUpdate(input);
+  await assert.rejects(f.service.mutate(update, async () => { throw new Error('capability:session-busy'); }, checked), /session-busy/);
+  assert.equal(f.service.managedTasks()[0].taskId, second);
+  const phases: string[] = [];
+  await f.service.mutate(update, guard, { ...checked, frontendProgress: phase => phases.push(phase) });
+  assert.deepEqual(phases, ['stopped', 'writing']);
+  assert.deepEqual(f.service.managedTasks(), []);
+  const after = await f.installed();
+  assert.equal(after.version, '1.1.0');
+  assert.equal(after.package!.installationId, instance);
+});
+
+test('independent managed package persists across update and isolates retained and erased installations', async t => {
+  const f = await managedFixture(t);
+  const { installed } = f;
   const launch = async () => {
     const ref = (await installed()).package!.ref;
     const { instance } = await f.service.webuiOpen(ref);

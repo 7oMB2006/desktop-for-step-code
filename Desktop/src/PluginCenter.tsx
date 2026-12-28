@@ -386,7 +386,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       setUpdateStates(current => ({ ...current, [pluginId]: { phase: 'assistance', version: preflight.version, detailsAvailable: true } }));
     }
     try {
-      const result = await bridge.pluginUpdateApply({ token: preflight.token, release: preflight.readiness === 'needs-release' });
+      const result = await bridge.pluginUpdateApply({ token: preflight.token, release: preflight.readiness === 'needs-release',
+        ...(preflight.frontendRunning && { closeFrontend: true }) });
       return acceptOperation(pluginId, name, result);
     } catch (error) {
       // A lost IPC reply is not proof that installation failed. Only accept the
@@ -446,11 +447,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           const preflight = await bridge.pluginUpdatePreflight!({ id: pluginId, ref: plugin.package.ref, candidate: candidate.ref });
           const setup = preflight.changes.some(change => change.code === 'configuration-added' || change.code === 'host-reconfigure');
           const local = catalog.available.some(item => item.localSource && item.package?.ref === candidate.ref);
-          if (preflight.readiness === 'ready' && !setup && !local) return await applyPreflight(pluginId, plugin.name, preflight);
+          if (preflight.readiness === 'ready' && !preflight.frontendRunning && !setup && !local)
+            return await applyPreflight(pluginId, plugin.name, preflight);
           if (alive.current) {
             setUpdatePanels(current => ({ ...current, [pluginId]: { pluginId, name: plugin.name, preflight, running: false } }));
             setUpdateStates(current => ({ ...current, [pluginId]: { phase: preflight.readiness === 'blocked' ? 'blocked' : 'assistance',
-              version, detailsAvailable: true, summary: local && preflight.readiness === 'ready' && !setup
+              version, detailsAvailable: true, summary: preflight.frontendRunning && preflight.readiness !== 'blocked'
+                ? t('更新前需要关闭此插件的后台服务', 'This plugin’s background service must stop before updating')
+                : local && preflight.readiness === 'ready' && !setup
                 ? t('确认安装本地变更', 'Confirm local changes') : preflight.status === 'compatible' && !setup
                 ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
                 : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));

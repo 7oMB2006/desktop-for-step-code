@@ -593,6 +593,25 @@ try {
     await action.waitFor({ state: 'hidden' });
 
     await loadNative();
+    await native.evaluate(() => window.pluginCenterTest.startUpdateFrontend());
+    await startUpdate();
+    await dialog.getByText(/更新前需要关闭此插件的后台服务/).waitFor();
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 0);
+    await action.getByRole('button').click();
+    await dialog.getByRole('button', { name: '关闭服务并更新', exact: true }).click();
+    await native.waitForFunction(() => window.pluginCenterTest.updateCounts().attempts === 1);
+    await native.evaluate(() => window.pluginCenterTest.releaseUpdate());
+    await dialog.getByText('新版已安装', { exact: true }).waitFor();
+
+    await loadNative('blocked');
+    await native.evaluate(() => window.pluginCenterTest.startUpdateFrontend());
+    await startUpdate();
+    await dialog.getByText(/更新条件满足前，不会关闭服务/).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: /关闭服务/ }).count(), 0);
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 0);
+
+    await loadNative();
     await native.evaluate(() => window.pluginCenterTest.updateNeedsSetup());
     await startUpdate();
     await dialog.getByText('确认更新插件', { exact: true }).waitFor();

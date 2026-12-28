@@ -1798,7 +1798,8 @@ const remoteMaintenance = {
 const pluginUpdates = new PluginUpdateCoordinator({
   root: dataRoot, pool: runtimes, gate: capabilityGate,
   check: input => capabilityService.preflightUpdate(input),
-  mutate: (input, guard, checked) => capabilityService.mutate({ action: 'plugin-update', ...input }, guard, checked),
+  mutate: (input, guard, checked, frontendProgress) =>
+    capabilityService.mutate({ action: 'plugin-update', ...input }, guard, { ...checked, frontendProgress }),
   assertAvailable: () => {
     if (settingsMutation || speechSaving || undoBusy || transition || updateInstalling || quitting || quitPending
       || providerSettingsPending || providerApplyFailed || miniNavigation.busy) throw new Error('capability:busy');

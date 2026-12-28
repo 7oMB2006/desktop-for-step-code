@@ -865,19 +865,20 @@ export class CapabilityService {
         expectedVersion: plugin.update.version!, expectedOldVersion: plugin.version! } };
   }
   preflightUpdate(input: PluginUpdateRequest): Promise<PluginUpdateCompatibility & {
-    stamp: string; version: string; identity: string; scope: 'theme' | 'runtime';
+    stamp: string; version: string; identity: string; scope: 'theme' | 'runtime'; frontendRunning?: true;
   }> {
     if (!input || Object.keys(input).some(key => !['id', 'ref', 'candidate'].includes(key))
       || ![input.id, input.ref, input.candidate].every(value => typeof value === 'string' && value.length <= 128))
       throw new Error('capability:invalid-input');
     input = { ...input };
     return this.enqueue(async () => {
-      this.webuiServices.assertUnused(input.id);
       const { expected, version, installed, candidate } = await this.updateExpected(input);
+      const task = this.webuiServices.maintenanceTask(installed);
       const report = await this.request('plugin-update-preflight', { input: { action: 'plugin-update', ...input, ...expected } });
       const theme = await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
         && await dataOnlyThemeFingerprint(candidate.root, input.id) === candidate.fingerprint;
-      return { ...report, version, identity: digest(JSON.stringify(expected)), scope: theme ? 'theme' : 'runtime' };
+      return { ...report, version, identity: digest(JSON.stringify([expected, task])), scope: theme ? 'theme' : 'runtime',
+        ...(task && { frontendRunning: true as const }) };
     });
   }
   private async removalExpected(input: PluginRemovalRequest) {
@@ -892,7 +893,7 @@ export class CapabilityService {
       if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
         || isAgentTeamOriginalReceipt(descriptor.id, descriptor.fingerprint)))
         throw new Error('capability:plugin-state-preservation-required');
-      const frontendRunning = this.webuiServices.hasRemovalService(descriptor) ? true as const : undefined;
+      const frontendRunning = this.webuiServices.maintenanceTask(descriptor) ? true as const : undefined;
       // A failed removal can leave an intact package with a revoked, removing receipt.
       const retry = descriptor.provenance === 'unknown' && (await readReceipts(this.options.root)).installations.find(item =>
         item.state === 'removing' && item.folder === descriptor.name && item.id === descriptor.id && item.fingerprint === descriptor.fingerprint);
@@ -943,12 +944,13 @@ export class CapabilityService {
     input = JSON.parse(request);
     return this.enqueue(async () => {
       this.assertHealthy();
-      if (input.action === 'plugin-update' || input.action === 'plugin-remove' && !checked?.frontendRunning)
+      if ((input.action === 'plugin-update' || input.action === 'plugin-remove') && !checked?.frontendRunning)
         this.webuiServices.assertUnused(input.id);
       capabilityPolicy(input.action);
       let expected: Record<string, string> | undefined;
       let themeId: string | undefined;
       let removal: Awaited<ReturnType<CapabilityService['removalExpected']>> | undefined;
+      let updatingService: Awaited<ReturnType<CapabilityService['updateExpected']>>['installed'] | undefined;
       let permissions: PermissionUpdate | undefined;
       const fingerprint = await this.themeRemovalFingerprint(input);
       const installation = await this.installExpected(input);
@@ -963,7 +965,11 @@ export class CapabilityService {
         const update = await this.updateExpected(input);
         if (!checked && update.expected.expectedOldVersion === update.version) throw new Error('capability:operation-denied');
         const { installed, candidate } = update;
-        if (checked && digest(JSON.stringify(update.expected)) !== checked.identity) throw new Error('capability:stale');
+        // A restarted service is a different process, even for the same installed version.
+        const task = this.webuiServices.maintenanceTask(installed);
+        if (checked && (Boolean(task) !== Boolean(checked.frontendRunning)
+          || digest(JSON.stringify([update.expected, task])) !== checked.identity)) throw new Error('capability:stale');
+        if (task && checked?.frontendRunning) updatingService = installed;
         expected = { ...update.expected, ...(checked ? { expectedConfiguration: checked.stamp } : {}) };
         if (checked && update.community && semver.gt(update.version, update.expected.expectedOldVersion))
           permissions = await verifiedPermissionUpdate(installed, candidate).catch(() => undefined);
@@ -1007,8 +1013,9 @@ export class CapabilityService {
           expected ??= { expectedFingerprint: descriptor.fingerprint, expectedSource: descriptor.source };
         }
         await this.initializeStorage();
-        if (removal && checked?.frontendRunning) {
-          await this.webuiServices.stopForRemoval(removal.descriptor);
+        const serviceOwner = removal?.descriptor ?? updatingService;
+        if (serviceOwner && checked?.frontendRunning) {
+          await this.webuiServices.stopForMaintenance(serviceOwner);
           checked.frontendProgress?.('stopped');
           await recheck?.();
         }

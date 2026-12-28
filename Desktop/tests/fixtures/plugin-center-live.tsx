@@ -269,6 +269,7 @@ let updateAttempts = 0, updateChecks = 0, updateApplied = 0, updatePreflights = 
 let updateReferenceRevision = 0, staleUpdateRequests = 0;
 let updateFailure: 'unchanged' | 'configuration-changed' | 'reject' | 'restoration' | undefined, releaseUpdate: (() => void) | undefined;
 let updateReadiness: PluginUpdatePreflight['readiness'] = 'ready';
+let updateFrontendRunning = false;
 let updateMismatch = false, updateNeedsSetup = false, openedSession: string | undefined;
 const crowdedUpdate = new URLSearchParams(location.search).has('crowded');
 let latestUpdateOperation: PluginUpdateOperation | null = null;
@@ -374,6 +375,7 @@ const nativeUpdateBridge: PluginUpdateBridge = {
     if (updateMismatch) throw new Error('capability:update-configuration-mismatch');
     const preflight: PluginUpdatePreflight = {
       token: `fixture-preflight-${++updatePreflights}`, pluginId: input.id, version: plugin.update.version,
+      ...(updateFrontendRunning && { frontendRunning: true }),
       status: 'compatible', changes: [{ code: updateNeedsSetup ? 'host-reconfigure' : 'presentation' }], readiness: updateReadiness,
       sessions: updateReadiness === 'ready' ? [] : [
         { runtimeId: 'fixture-runtime', sessionId: 'fixture-session', name: '当前研究会话',
@@ -392,7 +394,8 @@ const nativeUpdateBridge: PluginUpdateBridge = {
     const { request, preflight } = preview;
     const plugin = catalog.plugins.find(item => item.id === request.id);
     if (plugin?.package?.ref !== request.ref || plugin.update?.ref !== request.candidate) throw new Error('capability:stale');
-    if (preflight.readiness === 'blocked' || preflight.readiness === 'needs-release' && !input.release)
+    if (input.closeFrontend !== preflight.frontendRunning || preflight.readiness === 'blocked'
+      || preflight.readiness === 'needs-release' && !input.release)
       throw new Error('capability:operation-denied');
     updateAttempts++;
     updateConsents.push(input.release);
@@ -605,6 +608,7 @@ Object.assign(window, { pluginCenterTest: { configuration: () => structuredClone
   updateReadiness: (readiness: PluginUpdatePreflight['readiness']) => { updateReadiness = readiness; },
   updateMismatch: () => { updateMismatch = true; },
   updateNeedsSetup: () => { updateNeedsSetup = true; },
+  startUpdateFrontend: () => { updateFrontendRunning = true; },
   openedSession: () => openedSession,
   publishUpdate: (version: string) => {
     const plugin = catalog.plugins.find(item => item.id === 'bilibili-video-research')!;

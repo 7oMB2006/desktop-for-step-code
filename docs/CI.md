@@ -55,22 +55,29 @@ node --test --test-concurrency=1 scripts/ci-*.test.mjs scripts/windows-ci-summar
 
 ## Shadow Planning
 
-`scripts/ci-shadow.mjs` runs after normal classification and writes a non-gating
-summary for every pull request. It does not skip, cancel or satisfy any required
-job, and `CI result` continues to require the existing documentation route or
-all three Windows groups. The first observer only recognizes a registered Git
-workflow closure (worktree/session selectors, Git workbench and their recovery
-checks); shared entry points, CI/dependency changes, release signals and unknown
-paths fall back to a full-integration recommendation. The proposed check list
-is evidence for a later experiment, not a coverage claim.
+`Windows shadow comparison` runs independently after `CI result`, including on
+gate failure if classification succeeded and the run was not cancelled. It and
+its tests (`node --test scripts/shadow.test.mjs`) are advisory only. No required
+job consumes its results. It cannot change Windows, macOS or release acceptance.
 
-The summary records the policy version, complete merge-base paths, reason,
-proposed checks and the unchanged required gate. A future change may promote a
-closure only after independent forward samples show no unexplained misses and
-measurable wall-clock and runner-minute savings. Release-level pull requests
-remain full integration. Any promoted rule must keep a fast full-integration
-fallback and bind its execution receipt to the current merge SHA and policy
-version.
+`scripts/ci-shadow.mjs` proposes only Windows Electron subsets. Exact Git,
+composer history, auto-resume message and file preview paths combine by union
+with mandatory smoke checks. Shared or unregistered code, empty diffs, inventory
+drift and release signals (release label or title prefix) recommend full. These
+signals can only widen a suggestion, not authorize release. The plan uses the
+complete merge-base diff, never just the last push or the observed failures.
+
+Download `ci-shadow-<attempt>` from PR CI (requested retention 90 days, subject
+to repository limits). `shadow.json` records PR, run, attempt, base/head, merge
+commit/tree, policy, paths, domains, inventory, selected and omitted checks,
+validated results, unknowns and estimated seconds. Treat it as untrusted PR data.
+Only `observed` is a complete narrow comparison. Count distinct PRs separately
+from attempts. `miss` flags a recorded omitted failure even on partial runs;
+investigate it before promotion. `baseline`, `not-applicable` and `incomplete`
+are not successful narrow samples. Missing artifacts (including partial reruns)
+never imply success. No evidence is reused across attempts. Savings subtract
+omitted serial seconds from measured group durations with simultaneous starts;
+they exclude queueing, observer overhead and billing, and are not realized savings.
 
 ## Documentation Scope and Evidence
 

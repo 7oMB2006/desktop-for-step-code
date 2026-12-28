@@ -1,103 +1,124 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { changedPaths, docsOnly } from './ci-policy.mjs';
+import { acceptanceGroups, windowsGroups } from './ci-acceptance.mjs';
+import { changedPaths, docsOnly, isDocumentation } from './ci-policy.mjs';
+import { validateReport } from './windows-ci-summary.mjs';
 
-// This is deliberately a conservative observer. It never selects a smaller CI
-// route; it describes the route that could be tried after a separately reviewed
-// dependency closure is established.
-export const shadowPolicyVersion = 'v1-git-workflow-observer';
-export const gitWorkflowChecks = Object.freeze([
-  'verify-git-workbench.mjs',
-  'verify-task-workspaces.mjs',
-  'verify-draft-worktrees.mjs',
-  'verify-session-branching.mjs',
-  'verify-session-move.mjs',
-  'verify-project-source-folders.mjs',
-  'verify-new-session.mjs',
-  'verify-session-startup.mjs',
-]);
-
-const sharedRisk = /^(?:\.github\/|scripts\/|patches\/|Desktop\/(?:package\.json|pnpm-lock\.yaml|electron\/(?:main|preload|runtime|session-runtimes)\.ts|src\/main\.tsx))/u;
-const gitClosure = [
-  /^Desktop\/electron\/(?:git|task-workspaces|workspace-management|session-workspaces|workspace-)/u,
-  /^Desktop\/src\/(?:Git|git-|ComposerWorkspace|SessionStatus|main\.tsx)/u,
-  /^Desktop\/tests\/(?:git|task-workspaces|workspace|session).*\.test\.[cm]?[jt]s$/u,
-  /^Desktop\/scripts\/(?:verify-(?:git-workbench|task-workspaces|draft-worktrees|session-branching|session-move|project-source-folders|new-session|session-startup))\.mjs$/u,
-];
-
-const hasMatch = (path, patterns) => patterns.some(pattern => pattern.test(path));
-const reason = (paths, fallback) => paths.find(path => fallback(path));
+const inventory = windowsGroups.flatMap(group => acceptanceGroups[group]);
+const scripts = names => names.map(name => `verify-${name}.mjs`);
+const smoke = scripts(['startup', 'new-session', 'electron']);
+const domains = {
+  git: {
+    files: ['electron/task-workspaces.ts', 'electron/git-workbench.ts', 'src/ComposerWorkspace.tsx',
+      'src/GitHistory.tsx', 'src/git-history.ts', 'src/git-history.css', 'src/GitWorkbenchPanel.tsx',
+      'src/git-workbench-panel.css', 'tests/task-workspaces.test.ts', 'tests/git-workbench.test.ts',
+      'scripts/verify-draft-worktrees.mjs', 'scripts/verify-git-workbench.mjs'],
+    checks: scripts(['git-workbench', 'github-workspace', 'task-workspaces', 'draft-worktrees',
+      'task-workspace-hooks', 'session-branching', 'session-move', 'project-source-folders',
+      'session-startup', 'sidebar-order', 'device-storage-electron', 'workers-electron', 'project-trust']),
+  },
+  'composer-history': {
+    files: ['src/composer-history.ts', 'tests/composer-history.test.ts', 'scripts/verify-composer-editing.mjs'],
+    checks: scripts(['composer-editing', 'composer-menu', 'composer-paste-electron', 'send-queue']),
+  },
+  'auto-resume': {
+    files: ['src/auto-resume-message.ts', 'tests/auto-resume-message.test.ts', 'scripts/verify-auto-resume.mjs',
+      'scripts/verify-auto-resume-electron.mjs'],
+    checks: scripts(['auto-resume', 'auto-resume-electron', 'session-startup']),
+  },
+  'file-preview': {
+    files: ['src/FilePreviewTable.tsx', 'src/file-preview-table.ts', 'src/FilePreviewPdf.tsx',
+      'src/file-preview-interaction.ts', 'src/file-preview-document.tsx', 'src/file-preview-panel.css'],
+    checks: scripts(['file-preview', 'visual-file-preview', 'file-preview-interaction', 'workbench-layout']),
+  },
+};
 
 export function planShadow(paths, { release = false } = {}) {
-  const normalized = [...new Set(paths)].sort();
-  const documentation = docsOnly(normalized);
-  const reasons = [];
-  let route = 'full';
-  let confidence = 'unknown';
-  let checks = [];
+  const files = [...new Set(paths)].sort();
+  const hits = Object.entries(domains).filter(([, domain]) =>
+    domain.files.some(file => files.includes(`Desktop/${file}`)));
+  const unknown = files.filter(path => !isDocumentation(path)
+    && !hits.some(([, domain]) => domain.files.some(file => path === `Desktop/${file}`)));
+  const required = [...smoke, ...hits.flatMap(([, domain]) => domain.checks)];
+  const reason = release ? 'release' : !files.length ? 'empty-diff' : docsOnly(files) ? 'documentation'
+    : unknown.length ? 'unregistered-or-shared' : required.some(name => !inventory.includes(name))
+      ? 'inventory-drift' : 'registered-domains';
+  const route = reason === 'registered-domains' ? 'candidate' : reason === 'documentation' ? 'documentation' : 'full';
+  const selected = inventory.filter(name => route === 'full' || (route === 'candidate' && required.includes(name)));
+  const omitted = inventory.filter(name => !selected.includes(name));
+  return { policy: 'windows-shadow-v2', files, unknown, reason, route, selected, omitted,
+    domains: Object.fromEntries(hits.map(([name, domain]) => [name, domain.checks])), smoke };
+}
 
-  if (release) {
-    reasons.push('release-signal');
-  } else if (!normalized.length) {
-    reasons.push('empty-diff');
-  } else if (documentation) {
-    route = 'documentation';
-    confidence = 'explicit';
-    reasons.push('documentation-only');
-  } else if (normalized.every(path => hasMatch(path, gitClosure))
-    && !normalized.some(path => sharedRisk.test(path))) {
-    route = 'git-workflow-candidate';
-    confidence = 'candidate';
-    checks = [...gitWorkflowChecks];
-    reasons.push('registered-git-closure');
-  } else {
-    const risk = reason(normalized, path => sharedRisk.test(path));
-    reasons.push(risk ? `shared-or-ci-path:${risk}` : 'outside-registered-closure');
+function elapsed(row) {
+  const seconds = (Date.parse(row?.completed_at) - Date.parse(row?.started_at)) / 1000;
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+}
+
+export function compare(plan, reports, jobs, gate) {
+  const groups = {};
+  const missed = [];
+  for (const group of windowsGroups) {
+    const report = reports[group];
+    const expected = acceptanceGroups[group];
+    try { validateReport(report, group, expected); } catch {
+      groups[group] = { state: report ? 'invalid' : 'missing', unknown: expected };
+      continue;
+    }
+    const results = report.results.map(({ script, seconds, status }) => ({ script, seconds, status }));
+    const omitted = results.filter(row => plan.omitted.includes(row.script));
+    missed.push(...omitted.filter(row => row.status === 'failure').map(row => row.script));
+    const matches = Array.isArray(jobs) ? jobs.filter(j => j?.name === `Windows ${group} / Build and acceptance`) : [];
+    const job = matches.length === 1 ? matches[0] : undefined;
+    const total = elapsed(job);
+    const sum = rows => rows.reduce((n, row) => n + row.seconds, 0);
+    groups[group] = { state: report.complete ? 'complete' : 'partial', results,
+      unknown: expected.slice(results.length), seconds: total, electronSeconds: sum(results),
+      omittedSeconds: sum(omitted), protocolSeconds: elapsed(job?.steps?.find(s => s.name === 'Protocol tests')) };
   }
-
-  return {
-    policyVersion: shadowPolicyVersion,
-    mode: 'shadow',
-    route,
-    confidence,
-    reasons,
-    changedPaths: normalized,
-    proposedChecks: checks,
-    actualGate: documentation ? 'documentation-or-full-integration' : 'full-integration',
-    gateChanged: false,
-  };
+  const rows = Object.values(groups);
+  const complete = gate === 'success' && rows.every(row => row.state === 'complete');
+  const outcome = missed.length ? 'miss' : !complete ? 'incomplete' : plan.route === 'candidate' ? 'observed' : 'baseline';
+  // Keep all non-Electron work fixed and assume simultaneous starts. No queue time or billing estimates.
+  let estimate = null;
+  if (complete && rows.every(row => row.seconds !== null && row.seconds >= row.electronSeconds)) {
+    const longest = Math.max(...rows.map(row => row.seconds));
+    estimate = { runnerSecondsSaved: rows.reduce((n, row) => n + row.omittedSeconds, 0),
+      longestGroupSeconds: longest, waitSecondsSaved: longest - Math.max(...rows.map(row => row.seconds - row.omittedSeconds)) };
+  }
+  return { outcome, missed, groups, estimate };
 }
 
-function gitDiff(base, head) {
-  const output = execFileSync('git', ['diff', '--name-status', '-z', '-M', `${base}...${head}`], { encoding: 'utf8' });
-  return changedPaths(output);
-}
-
-function markdown(plan) {
-  const list = plan.proposedChecks.length ? plan.proposedChecks.map(check => `\`${check}\``).join(', ') : '（影子模式没有提出窄选清单）';
-  return [
-    '### CI shadow plan',
-    '',
-    `- Policy: \`${plan.policyVersion}\``,
-    `- Shadow route: **${plan.route}** (${plan.confidence})`,
-    `- Reason: ${plan.reasons.join('; ')}`,
-    `- Changed paths (${plan.changedPaths.length}): ${plan.changedPaths.length ? plan.changedPaths.map(path => `\`${path}\``).join(', ') : '（空）'}`,
-    `- Proposed checks: ${list}`,
-    `- Required gate: **${plan.actualGate}**; gate changed: **no**`,
-    '',
-    '> This is an observation only. It does not skip, cancel, or satisfy any required check.',
-  ].join('\n');
+function readJson(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.argv[2] !== 'plan') throw new Error('Expected plan');
-  const { BASE_SHA, HEAD_SHA, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, SHADOW_RELEASE } = process.env;
-  if (![BASE_SHA, HEAD_SHA].every(value => /^[a-f0-9]{40}$/u.test(value ?? ''))) throw new Error('Missing or invalid shadow inputs');
-  const plan = planShadow(gitDiff(BASE_SHA, HEAD_SHA), { release: SHADOW_RELEASE === 'true' });
-  const output = JSON.stringify(plan);
-  if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, `shadow-route=${plan.route}\nshadow-policy=${plan.policyVersion}\n`);
-  if (GITHUB_STEP_SUMMARY) appendFileSync(GITHUB_STEP_SUMMARY, `${markdown(plan)}\n`);
-  if (process.env.SHADOW_PLAN_FILE) writeFileSync(process.env.SHADOW_PLAN_FILE, `${output}\n`);
-  console.log(output);
+  const { BASE_SHA: base, HEAD_SHA: head, GITHUB_SHA: merge, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt,
+    PR_NUMBER: pr, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY, SHADOW_RELEASE, DOCS_ONLY, GATE_RESULT: gate } = process.env;
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (![base, head, merge].every(id => /^[a-f0-9]{40}$/.test(id)) || git('rev-parse', 'HEAD').trim() !== merge
+    || ![run, attempt, pr].every(id => /^\d+$/.test(id))) throw new Error('Invalid shadow identity');
+  const files = changedPaths(git('diff', '--name-status', '-z', '-M', `${base}...${head}`));
+  const plan = planShadow(files, { release: SHADOW_RELEASE === 'true' });
+  const docs = DOCS_ONLY === 'true';
+  const reports = Object.fromEntries(windowsGroups.map(group => [group,
+    readJson(join(temp, 'timings', `acceptance-timings-${group}-${attempt}`, `ci-${group}.json`))]));
+  const comparison = docs ? { outcome: 'not-applicable' } : compare(plan, reports, readJson(join(temp, 'jobs.json')), gate);
+  const record = { pr, run, attempt, base, head, merge, tree: git('rev-parse', 'HEAD^{tree}').trim(),
+    gate, docs, inventory: acceptanceGroups, plan, comparison };
+  writeFileSync(join(temp, 'shadow.json'), JSON.stringify(record, null, 2));
+  const estimate = comparison.estimate;
+  const minutes = n => (n / 60).toFixed(1);
+  appendFileSync(GITHUB_STEP_SUMMARY, [
+    '### Windows shadow (advisory only)', '',
+    `PR #${pr} · ${head.slice(0, 8)} · ${plan.policy} · actual ${docs ? 'documentation' : 'full'} gate: ${gate}`,
+    '', `Suggested: **${plan.route}** (${plan.reason}); domains: ${Object.keys(plan.domains).join(', ') || 'none'}.`,
+    `Electron: ${plan.selected.length}/${inventory.length} selected. Comparison: **${comparison.outcome}**.`,
+    `Missed failures: ${comparison.missed?.join(', ') || 'none recorded'}.`,
+    estimate ? `Estimated savings: ${minutes(estimate.waitSecondsSaved)} min waiting, ${minutes(estimate.runnerSecondsSaved)} runner-min.`
+      : 'Timing estimate unavailable.', '', `See ci-shadow-${attempt} for paths, scripts, results and unknowns. No gate changes.`, '',
+  ].join('\n'));
 }

@@ -34,7 +34,8 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   openPreview?: ConstructorParameters<typeof SessionCollaboration>[6],
   desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit'],
   projectSources?: ConstructorParameters<typeof SessionCollaboration>[9],
-  previewRun?: ConstructorParameters<typeof SessionCollaboration>[11]) {
+  previewRun?: ConstructorParameters<typeof SessionCollaboration>[11],
+  github?: ConstructorParameters<typeof SessionCollaboration>[12]) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
@@ -45,7 +46,7 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
     (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
-    undefined, undefined, projectSources, undefined, previewRun);
+    undefined, undefined, projectSources, undefined, previewRun, github);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -57,6 +58,74 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   };
   return { pool, broker, queue, events, transports, a, b, close, approve };
 }
+
+test('GitHub timeout after the approval window reports an unknown outcome without retry', async t => {
+  const { default: register } = await import('../electron/' + 'desktop-sessions.mjs');
+  const tools = new Map();
+  register({ registerTool(tool: { name: string }) { tools.set(tool.name, tool); }, registerCommand() {}, on() {} },
+    { url: 'http://127.0.0.1/sessions', token: 'fixture', projectSources: true });
+  const timer = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert(ms > 300_000 + 90_000);
+    return timer.signal;
+  });
+  const send = t.mock.method(globalThis, 'fetch', async () => {
+    timer.abort();
+    throw timer.signal.reason;
+  });
+  const reply = await tools.get('desktop_github').execute('test', { operation: 'push' });
+  const result = JSON.parse(reply.content[0].text);
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.error, 'HOST_TIMEOUT');
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('GitHub approval keeps a single loopback request alive until its JSON result', async t => {
+  let calls = 0;
+  let done!: () => void;
+  const pending = new Promise<void>(resolve => { done = resolve; });
+  const f = await fixture(undefined, undefined, undefined, undefined, undefined, async () => [], undefined,
+    async () => { calls++; await pending; return { status: 'succeeded' }; });
+  t.after(f.close);
+  f.pool.activate(f.b);
+  const env = f.transports[1].env;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms: number, ...args: unknown[]) =>
+    schedule(fn, ms === 240_000 ? 10 : ms, ...args));
+  try {
+    const response = await fetch(env.DESKTOP_SESSION_URL!, {
+      method: 'POST', headers: { authorization: `Bearer ${env.DESKTOP_SESSION_TOKEN}` },
+      body: JSON.stringify({ action: 'github', operation: 'add-origin' }), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    done();
+    assert.deepEqual(await response.json(), { status: 'succeeded' });
+    assert.equal(calls, 1);
+  } finally { done(); }
+});
+
+test('GitHub tool is bound to the active transport and stop revision', async t => {
+  let check = () => false;
+  const f = await fixture(undefined, undefined, undefined, undefined, undefined, async () => [], undefined,
+    async (_worker, _data, current) => { check = current; return 'ok'; });
+  t.after(f.close);
+  const { default: register } = await import('../electron/' + 'desktop-sessions.mjs');
+  const tools = new Map();
+  register({ registerTool(tool: { name: string }) { tools.set(tool.name, tool); }, registerCommand() {}, on() {} },
+    { url: f.transports[1].env.DESKTOP_SESSION_URL, token: f.transports[1].env.DESKTOP_SESSION_TOKEN, projectSources: true });
+  f.pool.activate(f.b);
+  assert(f.transports[1].args.includes('desktop_github=allow'));
+  const result = await tools.get('desktop_github').execute('test', { operation: 'status' });
+  assert.equal(JSON.parse(result.content[0].text), 'ok');
+  await f.broker.dispatch(f.b, { action: 'github' });
+  assert(check());
+  f.pool.activate(f.a);
+  assert(!check());
+  await assert.rejects(f.broker.dispatch(f.b, { action: 'github' }), /active conversation/);
+  f.pool.activate(f.b);
+  f.b.stopRevision = (f.b.stopRevision ?? 0) + 1;
+  assert(!check());
+});
 
 test('native preview cannot reach peer tools or reuse an approval after interruption', async () => {
   const f = await fixture();

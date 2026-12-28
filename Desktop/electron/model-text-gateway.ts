@@ -102,6 +102,13 @@ async function readText(response: Response, api: ProviderApi, limit?: number,
   return { text: content };
 }
 
+export function textRequestUrl(endpoint: string, api: ProviderApi) {
+  const url = new URL(endpoint);
+  url.pathname = api === 'anthropic-messages' ? providerAnthropicMessagesPath(url)
+    : `${url.pathname.replace(/\/+$/, '')}/${api === 'openai-responses' ? 'responses' : 'chat/completions'}`;
+  return url.href;
+}
+
 export async function requestText(route: TextRoute, system: string, input: string, fetch: TextFetch, signal: AbortSignal,
   conversation?: { messages: readonly { role: string; content: string }[]; temperature?: number },
   reportUsage?: (usage: TextUsage) => void) {
@@ -111,20 +118,16 @@ export async function requestText(route: TextRoute, system: string, input: strin
   const messages = conversation?.messages.filter(m => m.role !== 'system') ?? [{ role: 'user', content: input }];
   const systemMessages = conversation?.messages ?? [{ role: 'system', content: system }, ...messages];
   if (conversation) system = conversation.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
-  let path: string;
   let body: Record<string, unknown>;
   if (api === 'anthropic-messages') {
-    path = providerAnthropicMessagesPath(url);
     headers.set('anthropic-version', '2023-06-01');
     if (key) headers.set('x-api-key', key);
     body = { model, system, messages, max_tokens: maxTokens };
   } else {
     if (key) headers.set('authorization', `Bearer ${key}`);
     if (api === 'openai-responses') {
-      path = `${url.pathname.replace(/\/+$/, '')}/responses`;
       body = { model, instructions: system, input: conversation ? messages : input, store: false, max_output_tokens: maxTokens };
     } else {
-      path = `${url.pathname.replace(/\/+$/, '')}/chat/completions`;
       const officialOpenAI = url.hostname === 'api.openai.com';
       body = billing !== 'custom' ? { model, reasoning_effort: 'low', max_tokens: maxTokens, messages: systemMessages }
         : { model, [officialOpenAI ? 'max_completion_tokens' : 'max_tokens']: maxTokens, messages: systemMessages,
@@ -135,9 +138,8 @@ export async function requestText(route: TextRoute, system: string, input: strin
     if (api === 'openai-responses') body.reasoning = { effort: 'low' };
     if (api === 'openai-completions') body.reasoning_effort = 'low';
   }
-  url.pathname = path;
   if (conversation?.temperature !== undefined) body.temperature = conversation.temperature;
-  const response = await fetch(url.href, {
+  const response = await fetch(textRequestUrl(endpoint, api), {
     method: 'POST', redirect: 'error', signal, credentials: 'omit', cache: 'no-store', headers, body: JSON.stringify(body),
   });
   return readText(response, api, conversation ? 1024 * 1024 : undefined, reportUsage);

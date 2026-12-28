@@ -38,8 +38,15 @@
   position-try-order: normal;
 }
 .update-spinning { animation: update-spin 1s linear infinite; }
-.sidebar-bottom > button span.update-indicator { color: var(--primary); display: inline-flex; align-items: center; gap: 5px; }
-.update-indicator i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.sidebar-bottom .sidebar-remote-utilities > button.update-indicator {
+  margin-inline-start: auto; width: auto; height: 28px; min-height: 28px; padding: 0 8px;
+  display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+  font-size: calc(12px + var(--ui-delta)); font-weight: 500; color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+.sidebar-bottom .sidebar-remote-utilities > button.update-indicator:hover {
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+}
 @keyframes update-spin { to { transform: rotate(360deg); } }
 @media(prefers-reduced-motion:reduce) { .update-spinning { animation: none; } .update-notes summary svg { transition: none; } }
 @media(prefers-reduced-motion:reduce) { .update-progress progress::-webkit-progress-value { transition: none; } }

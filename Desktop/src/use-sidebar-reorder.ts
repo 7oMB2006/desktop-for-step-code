@@ -63,6 +63,7 @@ export function useSidebarReorder(enabled: boolean, manualSessions: boolean,
       const button = (event.target as HTMLElement).closest<HTMLElement>('.session-row > button:first-child, .workspace-heading > .workspace-toggle');
       const row = button?.closest<HTMLElement>('[data-reorder-id]');
       if (!row || button?.hasAttribute('disabled')) return;
+      if (row.dataset.reorderKind === 'workspace' && !button?.matches('.workspace-toggle')) return;
       const { reorderId: id, reorderGroup: group, reorderTitle: title, reorderKind: kind } = row.dataset;
       if (!id || !group || group === '__archived__' || row.dataset.reorderLocked === 'true') return;
       if (kind !== 'workspace' && (kind !== 'session' || !manualSessions && !transfer.current)) return;

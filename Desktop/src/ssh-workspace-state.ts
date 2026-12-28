@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSshDevices } from './ssh-devices';
+import { useSshSidebar } from './ssh-sidebar';
 import { quotePrompt, type ChatQuote } from './chat-quotes';
 import { sshPromptCommand, unsavedTranscript } from './ssh-workspace';
 import type { SshDraftAttachment, SshReference, SshSetting } from './ssh-workspace';
@@ -87,7 +88,9 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge | undefined, active: 
   const [route, setRoute] = useState(loadRoute);
   const routeRef = useRef(route);
   const [hosts, setHosts] = useState<SshHost[]>([]);
+  const [hostsReady, setHostsReady] = useState(false);
   const { devices, connect: attach, disconnect: detach, refreshCatalog, dismissDeviceError } = useSshDevices(bridge);
+  const sidebar = useSshSidebar(hostsReady ? hosts : undefined, devices);
   const device = devices.get(route.hostId);
   const connection = device?.connection;
   const connecting = Boolean(device?.connecting);
@@ -95,7 +98,13 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge | undefined, active: 
   const connectionRef = useRef<SshConnection | undefined>(undefined);
   const [issue, setIssue] = useState('');
   const [readIssue, setReadIssue] = useState('');
-  const projects = device?.catalog ?? [];
+  const projects = useMemo(() => {
+    const aliases = new Map(sidebar.projects.filter(row => row.hostId === route.hostId && row.alias).map(row => [row.id, row.alias]));
+    return device?.catalog?.map(project => {
+      const alias = aliases.get(project.id);
+      return alias ? { ...project, name: alias } : project;
+    }) ?? [];
+  }, [device?.catalog, sidebar.projects, route.hostId]);
   const sessions = projects.find(item => item.id === route.projectId)?.sessions ?? [];
   const [opening, setOpening] = useState(false);
   const openingLock = useRef<{ connection: SshConnection; projectId: string; sessionId?: string } | undefined>(undefined);
@@ -192,7 +201,9 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge | undefined, active: 
     sentDrafts.current.delete(actionId);
     if (discard && sent !== undefined) setDrafts(items => items[key]?.trim() === sent ? { ...items, [key]: '' } : items);
   }, []);
-  const refreshHosts = useCallback(async () => { if (bridge) setHosts(await bridge.hosts()); }, [bridge]);
+  const refreshHosts = useCallback(async () => {
+    if (bridge) { setHosts(await bridge.hosts()); setHostsReady(true); }
+  }, [bridge]);
   const isProjectCurrent = useCallback((connectionId: string, projectId: string) =>
     activeRef.current && connectionRef.current?.id === connectionId && routeRef.current.projectId === projectId, []);
 
@@ -446,6 +457,6 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge | undefined, active: 
     issue: issue || (device?.error ? errorText(device.error, language) : ''), readIssue, draft: drafts[scope] ?? '', setDraft, report,
     clearIssue: () => { setIssue(''); if (device?.error) dismissDeviceError(route.hostId); },
     isSelected: (id: string, link?: string) => activeRef.current && routeRef.current === route && route.hostId === id && link === connectionRef.current?.id,
-    devices, navigate, selectSession, retry: device?.retry, refreshCatalog, dismissDeviceError,
+    devices, sidebar, navigate, selectSession, retry: device?.retry, refreshCatalog, dismissDeviceError,
     refreshHosts, connect, disconnect, open, run, isProjectCurrent };
 }

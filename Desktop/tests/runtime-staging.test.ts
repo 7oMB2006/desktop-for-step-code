@@ -38,7 +38,11 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
   const sharedPatch = await readPatch(name, manifest.patches[name]);
   const policy = 'step-code-desktop-personal-policy.patch';
   const policyPatch = await readPatch(policy, manifest.patches[policy]);
+  const memory = 'step-code-desktop-project-memory.patch';
+  const memoryPatch = await readPatch(memory, manifest.patches[memory]);
   assert.ok(Object.keys(manifest.patches).indexOf(name) < Object.keys(manifest.patches).indexOf(policy));
+  assert.ok(Object.keys(manifest.patches).indexOf(policy) < Object.keys(manifest.patches).indexOf(memory));
+  assert.ok(manifest.patchIds.includes('desktop-project-memory'));
   const residentPatch = await readPatch('step-code-desktop-resident.patch', overlay.patch);
   const files = ['rpc-mode.ts', 'rpc-types.ts'].map(file => `packages/coding-agent/src/modes/rpc/${file}`);
   assert.deepEqual([...sharedPatch.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(match => match[1]), files);
@@ -49,12 +53,15 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
     assert.match(postimage, /^[a-f0-9]{40}$/);
     assert.notEqual(preimage, postimage);
     const index = sharedPatch.split(`diff --git a/${file} b/${file}\n`)[1]?.split('\n', 1)[0] ?? '';
+    const beforeMemory = memoryPatch.split(`diff --git a/${file} b/${file}\n`)[1]?.match(/^index ([0-9a-f]{40})\.\./u)?.[1];
+    assert.ok(beforeMemory);
+    assert.ok(memoryPatch.includes(`index ${beforeMemory}..${preimage} 100644\n`));
     if (file.endsWith('/rpc-mode.ts')) {
       const takeoverOutput = '44e6b25c7886c7b0947cc666c4f1b241ca54eedd';
       assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${takeoverOutput} 100644$`));
-      assert.ok(policyPatch.includes(`diff --git a/${file} b/${file}\nindex ${takeoverOutput}..${preimage} 100644\n`));
+      assert.ok(policyPatch.includes(`diff --git a/${file} b/${file}\nindex ${takeoverOutput}..${beforeMemory} 100644\n`));
     } else {
-      assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${preimage} 100644$`));
+      assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${beforeMemory} 100644$`));
     }
     assert.ok(residentPatch.includes(`diff --git a/${file} b/${file}\nindex ${preimage}..${postimage} 100644\n`));
   }
@@ -62,6 +69,8 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
     const { manifest: resident } = await (await import('../scripts/runtime-baseline.mjs')).readRuntimeBaseline('v018-resident');
     assert.ok(resident.patchIds?.includes('desktop-web-takeover'));
     assert.ok(resident.patchIds?.includes('desktop-personal-policy'));
+    assert.ok(resident.patchIds?.includes('desktop-project-memory'));
+    assert.ok(Object.keys(resident.patches).indexOf(memory) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     assert.ok(Object.keys(resident.patches).indexOf(policy) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     assert.ok(Object.keys(resident.patches).indexOf(name) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     for (const file of files) assert.equal(resident.patchedSources[file], overlay.patchedSources[file]);
@@ -371,10 +380,10 @@ test('Windows release pin requires rehearsal until selected as the default', asy
   const { manifest, patchFile } = await rehearsal;
   assert.equal(patchFile, 'patches/v030/manifest.json');
   assert.equal(manifest.commit, 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239');
-  assert.equal(manifest.tree, '92e63ff4999b726b82dc5b37a01ba3b8ab5cd494');
-  assert.equal(Object.keys(manifest.patches).length, 13);
-  assert.equal(manifest.patchIds?.length, 29);
-  for (const id of ['desktop-resident-executor-v1', 'desktop-personal-policy'])
+  assert.equal(manifest.tree, 'b135d8b5a9b446a627aabf8c262ee001f5f32689');
+  assert.equal(Object.keys(manifest.patches).length, 14);
+  assert.equal(manifest.patchIds?.length, 30);
+  for (const id of ['desktop-resident-executor-v1', 'desktop-personal-policy', 'desktop-project-memory'])
     assert.ok(manifest.patchIds?.includes(id));
 });
 

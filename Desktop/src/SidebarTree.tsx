@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ButtonHTMLAttributes, MouseEvent } from 'react';
+import type { ButtonHTMLAttributes, KeyboardEvent, MouseEvent } from 'react';
 import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
 import { filterSessions } from './session-search';
@@ -9,12 +9,14 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { SessionSearchText } from './SessionSearchText';
 import { SessionTitleText } from './SessionTitleText';
 import { useSidebarMotion } from './use-sidebar-motion';
-import type { SidebarActivity } from './sidebar-state';
-import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds, visibleSessionLabel, type SessionLabel } from './session-labels';
+import { activityLabel, type SidebarActivity } from './sidebar-state';
+import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds, visibleSessionLabel, type SessionLabel, type SshLabelTarget } from './session-labels';
 
 export type SidebarPreferences = Pick<Preferences, 'language' | 'workspace' | 'workspaces' | 'workspaceNames'
   | 'archivedSessionIds' | 'sessionSort' | 'sessionOrder' | 'pinnedWorkspaces' | 'collapsedWorkspaces' | 'sessionLabels'>;
-export type SidebarContextMenu = { type: 'session' | 'workspace'; id: string; x: number; y: number; trigger?: HTMLElement };
+export type SidebarContextMenu = { id: string; x: number; y: number; trigger?: HTMLElement } & (
+  { type: 'session' | 'workspace' } | { type: 'ssh-session'; target: SshLabelTarget; rename: () => void }
+);
 type Actions = {
   navigate: (id: string) => void;
   context: (menu: SidebarContextMenu) => void;
@@ -28,11 +30,16 @@ type Actions = {
 type Props = {
   workerRows?: React.ReactNode;
   externalOnly?: boolean;
-  sshMount?: (element: HTMLDivElement | null) => void;
+  sshEnabled?: boolean;
+  remote?: {
+    normal: string[]; top: string[]; devices: React.ReactNode;
+    render: (id: string, onKeyDown: (event: KeyboardEvent) => void, classes: string) => React.ReactNode;
+  };
   sessions: Session[];
   preferences: SidebarPreferences;
   platform: string;
   activities: ReadonlyMap<string, SidebarActivity>;
+  activityHints?: ReadonlyMap<string, string>;
   disclosure: ReadonlyMap<string, { open: boolean }>;
   query: string;
   labelFilter?: string;
@@ -67,25 +74,35 @@ export function SidebarTree({ actions, ...props }: Props) {
   return <MemoizedTree {...props} actions={callbacks}/>;
 }
 
+export function sessionLabelPresentation(labelIds: readonly string[] | undefined, labels: ReadonlyMap<string, SessionLabel>,
+  language: 'zh' | 'en', activityDot: React.ReactNode, idle = false) {
+  const marker = visibleSessionLabel(labelIds, labels);
+  const names = labelIds?.map(id => labels.get(id)?.[language]).filter(Boolean).join(language === 'zh' ? '、' : ', ');
+  return {
+    description: names ? language === 'zh' ? `标签：${names}` : `Labels: ${names}` : undefined,
+    gutter: marker ? <i className="session-label-gutter">
+      <span aria-hidden="true">{marker.emoji || <Tag size={13}/>}</span>
+      {!idle && activityDot}
+    </i> : activityDot,
+  };
+}
+
 type RowProps = {
   session: Session; group: string; project: string; language: 'zh' | 'en'; activity: SidebarActivity;
+  activityHint?: string;
   selected: boolean; slow: boolean; dragging: boolean; drop?: 'before' | 'after';
   searching: boolean; highlightQuery: string; manual: boolean; previous?: string; next?: string;
   labelIds?: readonly string[]; labels: ReadonlyMap<string, SessionLabel>;
   disabled: boolean; loading: boolean; actions: Actions;
 };
-const SessionRow = memo(function SessionRow({ session, group, project, language, activity, selected, slow, dragging, drop,
+const SessionRow = memo(function SessionRow({ session, group, project, language, activity, activityHint, selected, slow, dragging, drop,
   searching, highlightQuery, manual, previous, next, disabled, loading, actions, labelIds, labels }: RowProps) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const title = session.name || session.firstMessage || t('新会话', 'New session');
-  const label = activity === 'waiting' ? t('等待确认', 'Awaiting approval')
-    : activity === 'failed' || activity === 'interrupted' ? t('任务已终止', 'Task interrupted')
-    : activity === 'completed' ? t('有未读回复', 'Unread reply') : t('正在运行', 'Running');
-  const marker = visibleSessionLabel(labelIds, labels);
-  const tagNames = labelIds?.map(id => labels.get(id)?.[language]).filter(Boolean).join(t('、', ', '));
-  const tagDescription = tagNames ? t(`标签：${tagNames}`, `Labels: ${tagNames}`) : undefined;
+  const label = activityHint ?? activityLabel(activity, language === 'zh');
   const activityDot = <i className={`session-activity ${activity}`} role={activity === 'idle' ? undefined : 'img'}
     aria-hidden={activity === 'idle' ? true : undefined} aria-label={activity === 'idle' ? undefined : label}/>;
+  const { description: tagDescription, gutter } = sessionLabelPresentation(labelIds, labels, language, activityDot, activity === 'idle');
   const context = (event: MouseEvent) => {
     event.preventDefault();
     if (loading) return;
@@ -100,7 +117,7 @@ const SessionRow = memo(function SessionRow({ session, group, project, language,
     onContextMenu={context}>
     <button aria-current={selected ? 'page' : undefined} disabled={disabled} onClick={() => actions.navigate(session.id)}
       aria-description={tagDescription} data-tooltip={title} data-session-modified={session.modified}
-      data-session-language={language} data-session-count={session.messageCount}
+      data-session-language={language} data-session-count={session.messageCount} data-session-activity={label}
       data-session-project={searching ? session.cwd : project}
       data-session-preview={searching && session.firstMessage !== title ? session.firstMessage : undefined}
       aria-keyshortcuts={!searching && manual && group !== '__archived__' ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
@@ -110,10 +127,7 @@ const SessionRow = memo(function SessionRow({ session, group, project, language,
         const target = event.key === 'ArrowUp' ? previous : next;
         if (target) actions.moveSession(session.id, target, event.key === 'ArrowDown');
       }}>
-      {marker ? <i className="session-label-gutter">
-        <span aria-hidden="true">{marker.emoji || <Tag size={13}/>}</span>
-        {activity !== 'idle' && activityDot}
-      </i> : activityDot}
+      {gutter}
       {searching || highlightQuery ? <span>
         <SessionSearchText text={title} query={highlightQuery}/>
         {searching && session.name && session.firstMessage && <small className="session-search-preview"><SessionSearchText text={session.firstMessage} query={highlightQuery}/></small>}
@@ -157,10 +171,10 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     for (const [id, { open }] of disclosure) { if (open) result.delete(id); else result.add(id); }
     return result;
   }, [preferences.collapsedWorkspaces, disclosure]);
-  const motionKey = useMemo(() => JSON.stringify([preferences.workspaces, preferences.pinnedWorkspaces,
+  const motionKey = useMemo(() => JSON.stringify([preferences.workspaces, preferences.pinnedWorkspaces, props.remote?.top, props.remote?.normal,
     preferences.sessionOrder, preferences.sessionSort, preferences.archivedSessionIds,
     query, labelFilter, labelFilter && visible.map(session => session.id), sessions.map(session => [session.id, session.cwd, session.modified])]),
-  [preferences.workspaces, preferences.pinnedWorkspaces, preferences.sessionOrder, preferences.sessionSort,
+  [preferences.workspaces, preferences.pinnedWorkspaces, props.remote?.top, props.remote?.normal, preferences.sessionOrder, preferences.sessionSort,
     preferences.archivedSessionIds, query, labelFilter, visible, sessions]);
   const tree = useSidebarMotion(motionKey, limits);
   const rows = (all: Session[], group: string) => {
@@ -188,6 +202,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     return <>
       {items.map((session, index) => <SessionRow key={session.id}
         session={session} group={group} project={project} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
+        activityHint={props.activityHints?.get(session.id)}
         selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
         drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
         searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
@@ -199,10 +214,19 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         onClick={changePage}>{hidden ? t('展开显示', 'Show more') : t('收起显示', 'Show less')}</button>}
     </>;
   };
-  const renderWorkspace = ([id, group]: [string, { path: string; sessions: Session[] }]) => {
+  const renderWorkspace = (id: string, index: number, siblings: string[]) => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (searching || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const target = siblings[index + (event.key === 'ArrowUp' ? -1 : 1)];
+      if (target) actions.moveWorkspace(id, target, event.key === 'ArrowDown');
+    };
+    const classes = `workspace-group ${drag?.id === id ? 'session-dragging' : ''} ${drag?.target === id ? drag.after ? 'drop-after' : 'drop-before' : ''}`;
+    const group = groups.get(id);
+    if (!group) return props.remote?.render(id, onKeyDown, classes);
     if (searching && !group.sessions.length) return null;
     const expanded = searching || !closed.has(id);
-    return <section key={id} className={`workspace-group ${drag?.id === id ? 'session-dragging' : ''} ${drag?.target === id ? drag.after ? 'drop-after' : 'drop-before' : ''} ${drag?.workspaceTarget === group.path ? 'session-drop-target' : ''}`}
+    return <section key={id} className={`${classes} ${drag?.workspaceTarget === group.path ? 'session-drop-target' : ''}`}
       aria-label={group.path} data-session-workspace={group.path} data-reorder-id={id} data-reorder-kind="workspace"
       data-reorder-group={pinned.has(id) ? '__pinned__' : '__projects__'} data-reorder-title={title(group.path)}>
       <div className={`workspace-heading ${id === key(preferences.workspace ?? '') ? 'current' : ''}`}
@@ -214,13 +238,8 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         <button className="workspace-toggle" aria-label={title(group.path)} aria-expanded={expanded}
           data-tooltip={title(group.path)} data-tooltip-project={group.path} data-project-language={preferences.language}
           aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle(id); }}
-          aria-keyshortcuts={searching ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} onKeyDown={event => {
-            if (searching || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
-            event.preventDefault();
-            const siblings = pinned.has(id) ? [...pinned] : [...groups.keys()].filter(key => !pinned.has(key));
-            const target = siblings[siblings.indexOf(id) + (event.key === 'ArrowUp' ? -1 : 1)];
-            if (target) actions.moveWorkspace(id, target, event.key === 'ArrowDown');
-          }}>{expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span><SessionSearchText text={title(group.path)} query={highlightQuery}/></span></button>
+          aria-keyshortcuts={searching ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} onKeyDown={onKeyDown}>
+          {expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span><SessionSearchText text={title(group.path)} query={highlightQuery}/></span></button>
         <IconButton title={t(`在 ${basename(group.path)} 新建会话`, `New session in ${basename(group.path)}`)}
           disabled={!available || loading} onClick={() => actions.create(group.path)}><Plus size={15}/></IconButton>
         <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" onClick={event => {
@@ -234,6 +253,8 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     </section>;
   };
   const independentExpanded = searching || !closed.has('__independent__');
+  const pinnedRows = (props.remote?.top ?? [...pinned].filter(id => groups.has(id))).map(renderWorkspace);
+  const normalRows = (props.remote?.normal ?? [...groups.keys()].filter(id => !pinned.has(id))).map(renderWorkspace);
   const emptyIndependent = !searching && independent.length === 0;
   const independentLabel = t('独立会话', 'Independent sessions');
   const createIndependentLabel = emptyIndependent ? t('新建独立会话', 'New independent session') : undefined;
@@ -257,16 +278,16 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     </>}
     {props.workerRows}
     {!props.externalOnly && <>
-    {[...pinned].some(id => groups.has(id) && (!searching || groups.get(id)!.sessions.length > 0)) && <div className="pinned-projects">
+    {pinnedRows.some(Boolean) && <div className="pinned-projects">
       <div className="section-label">{t('置顶', 'Pinned')}</div>
-      {[...pinned].flatMap(id => groups.has(id) ? [[id, groups.get(id)!] as [string, { path: string; sessions: Session[] }]] : []).map(renderWorkspace)}
+      {pinnedRows}
     </div>}
-    {(!searching || [...groups].some(([id, group]) => !pinned.has(id) && group.sessions.length > 0)) && <div className="section-label">{t('项目', 'Projects')}
-      <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} aria-haspopup={props.sshMount ? 'menu' : undefined}
+    {(!searching || normalRows.some(Boolean)) && <div className="section-label">{t('项目', 'Projects')}
+      <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} aria-haspopup={props.sshEnabled ? 'menu' : undefined}
         onClick={event => actions.openProject(event.currentTarget)}><Plus size={15}/></IconButton></div>}
-    {[...groups].filter(([id]) => !pinned.has(id)).map(renderWorkspace)}
-    {!searching && !groups.size && <button disabled={!available || loading} onClick={() => actions.openProject()}><FolderOpen size={15}/>{t('打开项目', 'Open project')}</button>}
-    {props.sshMount && <div ref={props.sshMount} hidden={Boolean(labelFilter)}/>}
+    {normalRows}
+    {!searching && !groups.size && !normalRows.length && !pinnedRows.length && <button disabled={!available || loading} onClick={() => actions.openProject()}><FolderOpen size={15}/>{t('打开项目', 'Open project')}</button>}
+    {props.remote?.devices}
     </>}
   </nav>;
 });

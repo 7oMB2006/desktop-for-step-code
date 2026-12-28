@@ -34,7 +34,7 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
     const pin = JSON.parse(pinBytes.toString('utf8'));
     const { sources, patchedSources } = JSON.parse(sourceBytes.toString('utf8'));
     let patchIds = pin.evaluationPatchIds;
-    let overlay;
+    const overlays = [];
     let tree = pin.pluginBridge.patchedTree;
     if (candidate || release) {
       const reviewed = JSON.parse(await readFile(new URL(`../../patches/${name}/manifest.json`, import.meta.url), 'utf8'));
@@ -45,11 +45,12 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
       patchIds = reviewed.patchIds;
       if (!Array.isArray(patchIds) || new Set(patchIds).size !== patchIds.length
         || patchIds.includes(residentRuntimePatchId) !== release || patchIds.includes('desktop-personal-policy') !== release
-        || patchIds.some(id => id !== 'desktop-personal-policy' && !pin.evaluationPatchIds.includes(id))
+        || patchIds.includes('desktop-project-memory') !== release
+        || patchIds.some(id => !['desktop-personal-policy', 'desktop-project-memory'].includes(id) && !pin.evaluationPatchIds.includes(id))
         || !['desktop-background-task-rpc-v1', 'desktop-task-resources-v1', 'desktop-cli-task-jobs-v1'].every(id => patchIds.includes(id)))
         throw new Error(`Invalid ${release ? 'runtime release' : 'dedicated runtime candidate'} capabilities`);
       if (release) {
-        overlay = reviewed.personalPolicy;
+        overlays.push(reviewed.personalPolicy, reviewed.projectMemory);
         tree = reviewed.tree;
       }
     }
@@ -60,7 +61,7 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
         throw new Error(`Unexpected bytes: ${layer.patchFile}`);
       patches[layer.patchFile] = layer.patchSha256;
     }
-    if (release) {
+    for (const overlay of overlays) {
       const bytes = await readFile(new URL(`../../patches/${name}/${overlay.patchFile}`, import.meta.url));
       if (createHash('sha256').update(bytes).digest('hex') !== overlay.patchSha256)
         throw new Error(`Unexpected bytes: ${overlay.patchFile}`);
@@ -68,7 +69,7 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
     }
     return { name, patchFile: release ? windowsReleasePatchFile : evaluationPatchFile, manifest: {
       commit: pin.upstreamCommit, tree, lockfileSha256: pin.lockfileSha256,
-      patches, patchIds, sources, patchedSources: { ...patchedSources, ...overlay?.patchedSources },
+      patches, patchIds, sources, patchedSources: Object.assign({}, patchedSources, ...overlays.map(layer => layer.patchedSources)),
     } };
   }
   const resident = name === residentRuntimeBaseline;

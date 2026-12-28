@@ -481,7 +481,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   await page.waitForFunction(() => document.querySelector('article[data-message-index="32"] details.thinking')?.dataset.expanded === 'true');
   await toggle.click();
   await page.waitForFunction(() => document.querySelector('article[data-message-index="32"] details.thinking')?.dataset.expanded === 'false');
-  await page.evaluate(() => Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations === 1)
+  await page.evaluate(() => Promise.all(document.getAnimations().filter(animation =>
+    animation.effect?.getComputedTiming().iterations === 1 && Number.isFinite(animation.effect?.getComputedTiming().endTime))
     .map(animation => animation.finished.catch(() => {}))));
   assert.ok(await summary.isVisible());
   await trigger('button', 'TOKEN-COLD-B'); await pending.waitFor();

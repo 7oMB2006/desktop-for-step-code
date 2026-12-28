@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -24,11 +25,11 @@ let app;
 const errors = [];
 const launch = async () => {
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
   const page = await app.firstWindow();
   await app.evaluate(({ BrowserWindow, clipboard, dialog, net, shell }, { currentVersion, nextVersion, feedVersion }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    window.setSize(1280, 900);
     dialog.showMessageBox = async () => ({ response: 1 });
     globalThis.updateFixture = { time: Date.now(), calls: [], opened: [], copied: '', mode: 'available', release: null };
     Date.now = () => globalThis.updateFixture.time;
@@ -204,13 +205,27 @@ try {
     `https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v${nextVersion}`,
   ]);
   await assert.rejects(page.evaluate(() => window.desktop.openUpdate('https://evil.example')), /No verified update download/);
-  await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();
-  await page.screenshot({ path: 'test-results/app-updates-sidebar-badge.png' });
+  const general = page.getByRole('button', { name: '通用', exact: true });
+  const closeSettings = page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u });
+  await general.click();
+  await closeSettings.click();
+  await page.locator('.settings-dialog').waitFor({ state: 'hidden' });
+  const utilities = page.locator('.sidebar-remote-utilities');
+  const updateButton = utilities.getByRole('button', { name: '更新', exact: true });
+  await updateButton.waitFor();
+  assert.equal(await utilities.locator('.sidebar-settings .update-dot').count(), 0);
+  assert.ok(await updateButton.evaluate(button => {
+    const row = button.parentElement;
+    return row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right - button.getBoundingClientRect().right <= 5;
+  }));
+  await page.screenshot({ path: 'test-results/app-updates-sidebar-button.png' });
+  await utilities.getByRole('button', { name: '设置', exact: true }).click();
+  assert.equal(await general.getAttribute('aria-current'), 'page');
+  await closeSettings.click();
   await mode('network');
   const backgroundFailure = await page.evaluate(() => window.desktop.checkUpdates());
   assert.equal(backgroundFailure.status, 'error');
-  await page.locator('.update-indicator').waitFor();
-  await page.locator('.sidebar-settings').click();
+  await updateButton.click();
   await updates.waitFor();
   assert.equal(await aboutTab.getAttribute('aria-current'), 'page');
 
@@ -295,5 +310,5 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.updateState())).channel, 'stable');
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.autoCheckUpdates, false);
   assert.deepEqual(errors, []);
-  console.log('About and app updates: build identity, clipboard, external links, search and badge routing, update states, preferences and restart passed.');
+  console.log('About and app updates: build identity, clipboard, external links, search and update button routing, update states, preferences and restart passed.');
 } finally { if (app) await closeDesktopFixtureAndWait(app); }

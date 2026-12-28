@@ -10,6 +10,35 @@ import { needsHostStart, retryDelay } from '../src/ssh-devices';
 import { deploymentCommand, parseDeployment } from '../electron/ssh-deploy';
 import { stepLoginUrl } from '../electron/ssh-client';
 
+test('SSH labels use only observed project sessions, without making additional remote calls', async () => {
+  const client = new SshWorkspaceClient(tmpdir());
+  const info = { hostId: randomUUID(), id: randomUUID(), epoch: randomUUID() };
+  const target = { hostId: info.hostId, projectId: 'a'.repeat(32), sessionId: 'same' };
+  const session = { id: target.sessionId, projectId: target.projectId };
+  const calls: string[] = [];
+  let sessions = [session];
+  const rpc = { alive: true, request: async (op: string) => {
+    calls.push(op);
+    return op === 'project.catalog' ? [{ id: target.projectId, sessions }] : sessions;
+  } };
+  client['attached'].set(info.hostId, { info, host: { id: info.hostId }, rpc, forwards: new Map() } as never);
+  assert.equal(client.hasLabelTarget(target), false);
+  await client.call(info.id, 'project.catalog', { epoch: info.epoch });
+  assert.equal(client.hasLabelTarget(target), true);
+  assert.equal(client.hasLabelTarget({ ...target, hostId: randomUUID() }), false);
+  assert.equal(client.hasLabelTarget({ ...target, projectId: 'b'.repeat(32) }), false);
+  sessions = [];
+  await client.call(info.id, 'project.catalog', { epoch: info.epoch });
+  assert.equal(client.hasLabelTarget(target), false);
+  sessions = [session];
+  await client.call(info.id, 'session.list', { epoch: info.epoch, projectId: target.projectId });
+  client['attached'].clear();
+  assert.equal(client.hasLabelTarget(target), true);
+  assert.deepEqual(calls, ['project.catalog', 'project.catalog', 'session.list']);
+  client.detachAll();
+  assert.equal(client.hasLabelTarget(target), false);
+});
+
 test('file previews require a filtering host and a clean reply before renderer delivery', async () => {
   const client = new SshWorkspaceClient(tmpdir());
   const epoch = randomUUID();

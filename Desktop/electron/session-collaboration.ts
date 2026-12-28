@@ -47,15 +47,21 @@ export class SessionCollaboration {
     private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
       authorized: () => boolean) => Promise<unknown>,
     private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined,
+    private github?: (worker: SessionRuntime, data: Record<string, unknown>, authorized: () => boolean, signal?: AbortSignal) => Promise<unknown>,
+    private memory?: (worker: SessionRuntime, request: Record<string, unknown>, current: () => boolean) => Promise<unknown>,
     private audio?: SessionAudio) {}
 
   async start() {
     await this.attachments?.clearStale();
     const server = createServer(async (req, res) => {
       const controller = new AbortController();
-      res.on('close', () => controller.abort());
+      let keepAlive: NodeJS.Timeout | undefined;
+      res.on('close', () => { clearTimeout(keepAlive); controller.abort(); });
       const reply = (status: number, value: unknown) => {
-        if (!res.destroyed) { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); }
+        clearTimeout(keepAlive);
+        if (res.destroyed) return;
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(value));
       };
       try {
         if (req.method !== 'POST' || req.url !== '/sessions' || req.headers.origin) return reply(403, { error: 'Request rejected' });
@@ -71,6 +77,13 @@ export class SessionCollaboration {
         }
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (this.tokens.get(token) !== worker) return reply(403, { error: 'Session connection expired' });
+        // A pending approval can outlive fetch's idle timeout. JSON whitespace
+        // keeps this loopback response alive without replaying the operation.
+        if (value?.action === 'github' && this.github) keepAlive = setTimeout(() => {
+          if (res.destroyed) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write(' ');
+        }, 240_000).unref();
         reply(200, await this.dispatch(worker, value, controller.signal, () => this.tokens.get(token) === worker));
       } catch (error) {
         reply(400, { error: error instanceof Error ? error.message : 'Session request failed' });
@@ -111,6 +124,7 @@ export class SessionCollaboration {
         ...(this.playwrightPreview ? ['--tool-override', 'desktop_playwright=allow'] : []),
         ...(this.frontend ? ['--tool-override', 'desktop_plugin_frontend=allow'] : []),
         ...(this.audio ? ['--tool-override', 'desktop_audio=allow'] : []),
+        ...(this.github ? ['--tool-override', 'desktop_github=allow'] : []),
         '--tool-override', 'desktop_sessions=allow',
         '--tool-override', 'desktop_read_session=allow',
         '--tool-override', 'desktop_send_message=allow'],
@@ -139,6 +153,25 @@ export class SessionCollaboration {
         && this.pool.workers.get(source.id) === source && source.runActive && !source.remoteAttached && !source.interrupted
         && !source.mutating && !source.stopping && !source.cronGated && !hasScheduledCron(source.cron);
       return this.audio.run(source, data, signal, current);
+    }
+    if (data.action === 'github' && this.github) {
+      const rpc = source.rpc, sessionId = source.state?.sessionId;
+      const current = () => !signal?.aborted && isAuthorized() && source.rpc === rpc && !!sessionId
+        && sessionId === source.state?.sessionId && source.stopRevision === revision && !source.interrupted
+        && this.pool.workers.get(source.id) === source && this.pool.active === source;
+      if (!current()) throw new Error('GitHub requires the active conversation');
+      return this.github(source, data, current, signal);
+    }
+    if (data.action === 'memory-project') {
+      const fields = ['action', 'sessionId', 'nonce', 'timestamp', 'digest', 'provider', 'model', 'api', 'destination', 'proof'];
+      const sessionId = source.state?.sessionId, rpc = source.rpc;
+      const current = () => !signal?.aborted && isAuthorized() && this.pool.workers.get(source.id) === source
+        && source.status === 'connected' && !source.stopping && source.stopRevision === revision
+        && source.rpc === rpc && source.state?.sessionId === sessionId;
+      if (!this.memory || !sessionId || data.sessionId !== sessionId || !current()
+        || Object.keys(data).length !== fields.length || !fields.every(field => Object.hasOwn(data, field))) return null;
+      const result = await this.memory(source, data, current).catch(() => null);
+      return current() ? result : null;
     }
     if (data.action === 'plugin-frontend' && this.frontend)
       return this.frontend(source, data, signal, isAuthorized);
@@ -207,7 +240,7 @@ ${url}`, signal))
     if (data.action === 'list') return {
       scope: 'Resident sessions in this Desktop profile only. Historical recycled sessions are not included.',
       self: source.state?.sessionId,
-      sessions: this.pool.summaries().map(({ runtimeId: _runtimeId, ...summary }) => ({
+      sessions: this.pool.summaries().map(({ runtimeId: _runtimeId, guardStop: _guardStop, ...summary }) => ({
         ...summary, reference: sessionReference(summary.sessionId),
       })).slice(0, 100),
     };

@@ -103,6 +103,7 @@ export interface GithubDevicePrompt {
 interface GithubBrowserOptions {
   clientId: string;
   onDeviceCode: (request: GithubDevicePrompt) => void | Promise<void>;
+  mode?: import('../src/github-contract').GitHubMode;
   signal?: AbortSignal;
 }
 
@@ -112,7 +113,38 @@ const browserDependencies = {
   now: () => performance.now(),
 };
 
-export async function githubBrowserToken(options: GithubBrowserOptions, dependencies = browserDependencies): Promise<string> {
+export type GitHubRenewal = { clientId: string; refreshToken: string; expiresAt: number };
+export type GitHubGrant = { token: string; renewal: GitHubRenewal };
+
+function grant(data: Record<string, unknown>, clientId: string): GitHubGrant {
+  const token = tokenValue(data.access_token);
+  const refreshToken = tokenValue(data.refresh_token);
+  const seconds = data.expires_in;
+  if (!token || !refreshToken || typeof seconds !== 'number' || !Number.isSafeInteger(seconds)
+    || seconds <= 0 || seconds > 31_536_000 || String(data.token_type).toLowerCase() !== 'bearer') {
+    throw new Error('github:UNAUTHORIZED');
+  }
+  return { token, renewal: { clientId, refreshToken, expiresAt: Date.now() + seconds * 1000 } };
+}
+
+export async function refreshGitHubGrant(previous: GitHubRenewal, request = browserDependencies.request): Promise<GitHubGrant> {
+  let response: Response;
+  let data: Record<string, unknown>;
+  try {
+    response = await request(accessTokenUri, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
+      headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: previous.clientId, grant_type: 'refresh_token', refresh_token: previous.refreshToken }),
+    });
+    data = await response.json();
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error();
+  } catch { throw new Error('github:NETWORK'); }
+  if (data.error === 'bad_refresh_token') throw new Error('github:UNAUTHORIZED');
+  if (!response.ok || data.error) throw new Error('github:UNAVAILABLE');
+  return grant(data, previous.clientId);
+}
+
+export async function githubBrowserToken(options: GithubBrowserOptions, dependencies = browserDependencies): Promise<string | GitHubGrant> {
   const clientId = options.clientId.trim();
   if (!/^[A-Za-z0-9_]{10,128}$/.test(clientId)) throw new Error('Enter a valid GitHub OAuth application client ID.');
   const { signal } = options;
@@ -141,7 +173,8 @@ export async function githubBrowserToken(options: GithubBrowserOptions, dependen
     throw new Error('Could not complete sign-in with GitHub.');
   };
 
-  const device = await post(`${verificationUri}/code`, { client_id: clientId, scope: 'repo' });
+  const scope = options.mode === 'development' ? 'repo workflow' : options.mode === 'read' ? 'read:user' : 'repo';
+  const device = await post(`${verificationUri}/code`, { client_id: clientId, scope });
   if (device.error === 'device_flow_disabled') throw new Error('Enable device flow for this GitHub OAuth application.');
   const { device_code: deviceCode, user_code: userCode, expires_in: expiresIn, interval } = device;
   if (device.verification_uri !== verificationUri || typeof deviceCode !== 'string' ||
@@ -171,7 +204,9 @@ export async function githubBrowserToken(options: GithubBrowserOptions, dependen
     checkCancelled();
     if (dependencies.now() >= deadline) break;
     const token = tokenValue(result.access_token);
-    if (token && typeof result.token_type === 'string' && result.token_type.toLowerCase() === 'bearer') return token;
+    if (token && typeof result.token_type === 'string' && result.token_type.toLowerCase() === 'bearer') {
+      return result.expires_in === undefined ? token : grant(result, clientId);
+    }
     if (result.error === 'slow_down') {
       delay = Math.max(delay + 5000, typeof result.interval === 'number' && Number.isSafeInteger(result.interval) ? result.interval * 1000 : 0);
     } else if (result.error === 'expired_token') {

@@ -1,0 +1,77 @@
+.project-memory { container-type: inline-size; max-width: 640px; overflow-wrap: anywhere; }
+.memory-privacy, .memory-route, .memory-filter, .memory-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.project-memory .memory-master { font-weight: 550; }
+.project-memory .memory-privacy { justify-content: flex-start; margin: 14px 0 18px; }
+.memory-route { margin-top: 20px; font-size: 13px; }
+.memory-destinations { margin: 16px 0 0; padding: 6px 0 0; border: 0; min-width: 0; }
+.memory-destinations legend { font-size: 13px; font-weight: 550; padding: 0; }
+.memory-dialog .memory-destinations label { display: flex; gap: 9px; align-items: center; padding: 7px 5px; }
+.memory-destinations small { display: block; user-select: text; }
+.project-memory :is(p, small), .memory-dialog p {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.project-memory p { margin: 8px 0; }
+.project-memory :is([role=alert], .memory-danger), .memory-dialog [role=alert] { color: var(--danger); }
+.memory-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.memory-dialog label { min-width: 0; margin: 0; gap: 6px; }
+:is(.project-memory, .memory-dialog) :is(.appearance-select, select) { width: 100%; min-width: 0; text-overflow: ellipsis; }
+:is(.project-memory, .memory-dialog) :is(input, textarea, select) { scroll-margin: 8px; }
+.memory-copy, .memory-dialog p { user-select: text; overflow-wrap: anywhere; }
+.memory-details { margin-top: 12px; border-top: 1px solid var(--border); }
+.memory-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 13px;
+  min-height: 44px;
+}
+.memory-details summary::-webkit-details-marker { display: none; }
+.memory-details summary > span { flex: 1; font-weight: 550; }
+.memory-details summary > svg { color: var(--muted); transition: transform 240ms cubic-bezier(.215,.61,.355,1); }
+.memory-details[data-expanded=true] summary > svg { transform: rotate(180deg); }
+.memory-body { padding: 6px; }
+.memory-filter { flex-wrap: nowrap; }
+.memory-filter input { flex: 1; min-width: 0; padding: 7px 9px; }
+.memory-list { margin: 8px 0 14px; list-style: none; padding: 0; }
+.memory-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding-block: 13px; border-bottom: 1px solid var(--border); }
+.memory-copy { display: grid; gap: 4px; font-size: 13px; line-height: 1.55; }
+.memory-copy > div { white-space: pre-wrap; }
+.memory-actions { display: flex; gap: 4px; align-items: flex-start; }
+.project-memory .memory-empty { padding-block: 24px; display: flex; justify-content: center; align-items: center; gap: 8px; }
+.memory-dialog {
+  color: var(--ink);
+  background: var(--bg);
+  padding: 22px;
+  width: min(480px, calc(100vw - 32px));
+  max-height: calc(100dvh - 36px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  scroll-padding: 12px;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.memory-dialog::backdrop { background: #0005; }
+.settings-dialog .memory-dialog h2 { font-size: 16px; margin-bottom: 16px; }
+.memory-dialog form { display: grid; gap: 14px; }
+.memory-dialog form p { margin: 0; }
+.memory-dialog textarea { min-height: 80px; max-height: 30dvh; line-height: 1.5; }
+.memory-dialog footer { justify-content: flex-end; }
+.memory-dialog strong { color: var(--ink); }
+@container (max-width: 460px) {
+  .project-memory .memory-pair { grid-template-columns: minmax(0, 1fr); }
+  .memory-list li { grid-template-columns: minmax(0, 1fr); }
+  .memory-actions { justify-content: flex-end; }
+}
+@media (max-width: 410px) { .memory-dialog .memory-pair { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .memory-details summary > svg { transition: none; } }

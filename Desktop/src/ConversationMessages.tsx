@@ -55,7 +55,8 @@ import { CronMessage } from './CronMessage';
 import { cronMessage } from './cron-message';
 import { AutoResumeMessage } from './AutoResumeMessage';
 import { searchTextMatch, type SearchTextTarget } from './fulltext-search';
-import './auto-resume-message.css';
+import { TimelineNote } from './TimelineNote';
+import './timeline-note.css';
 import { incompleteResponse } from './incomplete-response';
 import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser';
 import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
@@ -619,15 +620,14 @@ function SubagentLane({ item, active, onOpen, background, ...props }: {
 }
 
 export function ModelChangeNote({ change, language }: { change: ModelChange; language: 'zh' | 'en' }) {
-  return <div className="client-event-note client-model-change" role="note" data-model-change-id={change.id}>
-    <ArrowRightLeft size={14} aria-hidden="true"/>
-    <span><strong>{language === 'zh' ? '模型已切换' : 'Model switched'}</strong>{language === 'zh' ? '：' : ':'}</span>
+  return <TimelineNote className="client-model-change" changeId={change.id} icon={ArrowRightLeft}
+    label={language === 'zh' ? '模型已切换' : 'Model switched'}>
     <span className="change-models">
       <span title={`${change.from.provider}/${change.from.id}`}>{change.from.name}</span>
       <ArrowRight size={13} aria-label={language === 'zh' ? '切换为' : 'to'}/>
       <span title={`${change.to.provider}/${change.to.id}`}>{change.to.name}</span>
     </span>
-  </div>;
+  </TimelineNote>;
 }
 function HistoricalAgents({ count, stateKey, language, children, onLayoutChange }: {
   count: number; stateKey?: string; language: 'zh' | 'en'; children: ReactNode; onLayoutChange?: () => void;
@@ -723,7 +723,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
         onClick={() => branch(items.at(-1)!.message)}><GitBranch size={15}/></button>
     </MessageActions>;
     const renderItem = (item: ResponseItem, onExpandedChange?: (expanded: boolean) => void): ReactNode => item.type === 'auto-resume'
-      ? <AutoResumeMessage key={item.key} index={item.index} language={props.language}/>
+      ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review'
       ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
       : item.type === 'cron'
@@ -888,7 +888,7 @@ export function ConversationMessages(props: Props) {
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError, pastedTextSessionId: mediaSessionId,
     onLayoutChange: props.onLayoutChange, onProcessCollapse: props.onProcessCollapse, interfaceSettings, disclosureReset,
     awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined, platform: props.platform };
-  const latestUser = useMemo(() => [...props.messages].reverse().find(isUserMessage), [props.messages]);
+  const latestUser = useMemo(() => [...props.messages].reverse().find(message => message.role === 'user' || isUserMessage(message)), [props.messages]);
   const searchEntryId = props.searchTarget?.entryId;
   const searchIndex = useMemo(() => searchEntryId ? props.messages.findIndex(message => message.entryId === searchEntryId) : -1,
     [props.messages, searchEntryId]);

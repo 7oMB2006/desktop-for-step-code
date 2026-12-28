@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import type { GitHubMode } from '../src/github-contract';
+import type { GitHubGrant, GitHubRenewal } from './github-cli-login';
 import { lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
@@ -8,8 +10,8 @@ type Storage = {
   decryptString(value: Buffer): string;
 };
 type Actor = { id: number; login: string };
-export type GitHubAccount = Readonly<{ accountKey: string; accountId: number; login: string; label: string; revision: string }>;
-type Entry = GitHubAccount & { token: string };
+export type GitHubAccount = Readonly<{ accountKey: string; accountId: number; login: string; label: string; revision: string; mode?: GitHubMode }>;
+type Entry = GitHubAccount & { token: string; renewal?: GitHubRenewal };
 type BeforeCommit = (actor: Actor) => Promise<void>;
 type Code = 'BAD_INPUT' | 'UNAVAILABLE' | 'NOT_VERIFIED' | 'ACCOUNT_CHANGED' | 'ALREADY_LINKED' | 'ACCOUNT_LIMIT';
 
@@ -30,8 +32,8 @@ const bufferLimit = 64 * 1024;
 const validId = (id: number) => Number.isSafeInteger(id) && id > 0;
 const validLabel = (value: unknown): value is string => typeof value === 'string' && value.length <= 80
   && !/[\u0000-\u001f\u007f]/u.test(value);
-const metadata = ({ accountKey, accountId, login, label, revision }: Entry): GitHubAccount =>
-  ({ accountKey, accountId, login, label, revision });
+const metadata = ({ accountKey, accountId, login, label, revision, mode }: Entry): GitHubAccount =>
+  ({ accountKey, accountId, login, label, revision, ...(mode && { mode }) });
 
 function parse(source: string): Entry[] {
   const items: unknown = JSON.parse(source);
@@ -39,7 +41,12 @@ function parse(source: string): Entry[] {
   const keys = new Set<string>();
   const ids = new Set<string>();
   for (const e of items) {
-    if (!e || typeof e !== 'object' || Object.keys(e).length !== 6 ||
+    if (!e || typeof e !== 'object' || Object.keys(e).length !== 6 + Number(e.mode !== undefined) + Number(e.renewal !== undefined) ||
+        (e.renewal !== undefined && (!e.renewal || Object.keys(e.renewal).length !== 3 ||
+          typeof e.renewal.clientId !== 'string' || !/^[A-Za-z0-9_]{10,128}$/u.test(e.renewal.clientId) ||
+          typeof e.renewal.refreshToken !== 'string' || !/^[A-Za-z0-9_-]{20,512}$/u.test(e.renewal.refreshToken) ||
+          !Number.isSafeInteger(e.renewal.expiresAt) || e.renewal.expiresAt <= 0)) ||
+        (e.mode !== undefined && !['read', 'development', 'custom'].includes(e.mode)) ||
         typeof e.accountKey !== 'string' || !uuid.test(e.accountKey) ||
         typeof e.revision !== 'string' || !uuid.test(e.revision) ||
         typeof e.accountId !== 'number' || !validId(e.accountId) || !validLabel(e.label) ||
@@ -59,6 +66,7 @@ export function createGitHubAccountVault(options: {
   directory: string;
   storage: Storage;
   verifyActor(token: string): Promise<Actor>;
+  refresh?(renewal: GitHubRenewal): Promise<GitHubGrant>;
 }) {
   const { directory, storage, verifyActor } = options;
   if (!isAbsolute(directory)) fail('BAD_INPUT');
@@ -117,19 +125,19 @@ export function createGitHubAccountVault(options: {
   }
   return {
     list: () => serial(async () => (await load()).map(metadata)),
-    async connect(token: string, label = '', beforeCommit?: BeforeCommit) {
+    async connect(token: string, label = '', beforeCommit?: BeforeCommit, mode?: GitHubMode, renewal?: GitHubRenewal) {
       if (!validLabel(label) || label.includes(token) || /(?:github_pat_|gh[pousr]_)[a-z0-9_]{16,}/iu.test(label)) fail('BAD_INPUT');
       const actor = await checkedActor(token);
       return serial(async () => {
         const entries = await load();
         if (entries.some(row => (row.accountId === actor.id && row.label === label) || row.token === token)) fail('ALREADY_LINKED');
         if (entries.length >= accountLimit) fail('ACCOUNT_LIMIT');
-        const entry = { accountKey: randomUUID(), revision: randomUUID(), accountId: actor.id, login: actor.login, label, token };
+        const entry = { accountKey: randomUUID(), revision: randomUUID(), accountId: actor.id, login: actor.login, label, token, mode, renewal };
         await save([...entries, entry], beforeCommit && (() => beforeCommit(actor)));
         return metadata(entry);
       });
     },
-    async reconnect(key: string, revision: string, token: string, beforeCommit?: BeforeCommit) {
+    async reconnect(key: string, revision: string, token: string, beforeCommit?: BeforeCommit, mode?: GitHubMode, renewal?: GitHubRenewal) {
       const actor = await checkedActor(token);
       return serial(async () => {
         const entries = await load();
@@ -137,7 +145,7 @@ export function createGitHubAccountVault(options: {
         const previous = entries[index];
         if (previous.accountId !== actor.id) fail('ACCOUNT_CHANGED');
         if (entries.some((entry, i) => i !== index && entry.token === token)) fail('ALREADY_LINKED');
-        const entry = { ...previous, login: actor.login, token, revision: randomUUID() };
+        const entry = { ...previous, login: actor.login, token, renewal, revision: randomUUID(), mode: mode ?? previous.mode };
         entries[index] = entry;
         await save(entries, beforeCommit && (() => beforeCommit(actor)));
         return metadata(entry);
@@ -149,9 +157,19 @@ export function createGitHubAccountVault(options: {
       await save(entries);
     }),
     resolveCredential: (key: string) => serial(async () => {
-      const entry = (await load()).find(item => item.accountKey === key);
+      const entries = await load();
+      const entry = entries.find(item => item.accountKey === key);
       if (!entry) return undefined;
-      return { accountId: entry.accountId, label: entry.label, revision: entry.revision, token: entry.token };
+      // GitHub invalidates the old pair on refresh. Serialize rotation with reconnect and disconnect.
+      if (entry.renewal && entry.renewal.expiresAt <= Date.now() + 60_000) {
+        if (!options.refresh) return fail('UNAVAILABLE');
+        const next = await options.refresh(entry.renewal);
+        if (!tokenPattern.test(next.token) || next.renewal.clientId !== entry.renewal.clientId ||
+            entries.some(other => other !== entry && other.token === next.token)) return fail('ACCOUNT_CHANGED');
+        Object.assign(entry, next);
+        await save(entries);
+      }
+      return { accountId: entry.accountId, label: entry.label, revision: entry.revision, token: entry.token, ...(entry.mode && { mode: entry.mode }) };
     }),
   };
 }

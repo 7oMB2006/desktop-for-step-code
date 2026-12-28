@@ -1,7 +1,7 @@
 {
   "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
   "baseTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
-  "tree": "92e63ff4999b726b82dc5b37a01ba3b8ab5cd494",
+  "tree": "b135d8b5a9b446a627aabf8c262ee001f5f32689",
   "sourceManifestSha256": "7a12a9c47025c508ef85de384c878ed3528e5e62436c691e156b4cdbfd573c15",
   "sourcesSha256": "c384ce5f4d1fbb6a4bdfc7842e6310dc9df33404bab3bead8dcde0c5c9e616fc",
   "patchIds": [
@@ -14,9 +14,10 @@
     "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
     "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
     "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload",
-    "desktop-personal-policy"
+    "desktop-personal-policy", "desktop-project-memory"
   ],
   "personalPolicy": {
+    "tree": "92e63ff4999b726b82dc5b37a01ba3b8ab5cd494",
     "patchFile": "desktop-personal-policy.patch",
     "patchSha256": "2c4ed680948e209d657178f103312e0ff92be98295f0bc602346ee0c6cafbd13",
     "patchedSources": {
@@ -49,6 +50,17 @@
       "packages/coding-agent/test/step-subagent-description.test.ts": "d5b22df0764ba086cbe37d4a7d8921bc81809ab3",
       "packages/providers/src/step-provider/index.ts": "fd581b8394d95ad29267c6190a4093cea7ff3260",
       "packages/providers/test/step-plan-deepseek.test.ts": "06afc86554aa8706e7911247c4a62bf8e8ab85fe"
+    }
+  },
+  "projectMemory": {
+    "patchFile": "desktop-project-memory.patch",
+    "patchSha256": "f4c6c65fdd2084591a39b0df33e558ccc3a404636d06243686f9eb480b205a76",
+    "patchedSources": {
+      "packages/coding-agent/src/core/agent-session.ts": "249588a643289c21869b3c94ee7648ee2df32258",
+      "packages/coding-agent/src/core/extensions/runner.ts": "3d68897183e89890dadf9fe0650ecef151adf653",
+      "packages/coding-agent/src/core/sdk.ts": "1bfae7fa175347f63340bc77d683abccd008faff",
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "95ac127f65ac4d0ce2a573e53d8b0834edb71c79",
+      "packages/coding-agent/src/modes/rpc/rpc-types.ts": "3d6472dd9c8b0898ff3456e1e8a9dbb72ad75197"
     }
   }
 }

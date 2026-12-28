@@ -1,4 +1,26 @@
 .composer > .composer-input { display: block; width: 100%; min-height: 58px; max-height: 180px; padding: 14px 16px 8px; overflow-y: auto; scrollbar-gutter: stable; outline: none; border: 0; background: transparent; color: var(--ink); font-family: var(--body-font); font-size: var(--body-size); line-height: var(--body-leading); letter-spacing: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+:root:not([data-window-surface="mini"]) .main-conversation-composer > .composer-input {
+  max-height: min(320px, 36dvh);
+}
+@property --composer-bottom-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes composer-bottom-fade {
+  from { --composer-bottom-fade: 32px; }
+  to { --composer-bottom-fade: 0px; }
+}
+@media (forced-colors: none) {
+  @supports (animation-timeline: scroll(self)) and (animation-range: calc(100% - 32px) 100%) {
+    :root:not([data-window-surface="mini"]) .main-conversation-composer > .composer-input {
+      mask-image: linear-gradient(to bottom, black calc(100% - var(--composer-bottom-fade)), transparent);
+      animation: composer-bottom-fade auto linear both;
+      animation-timeline: scroll(self);
+      animation-range: calc(100% - 32px) 100%;
+    }
+  }
+}
 :is(.composer:has(> .composer-input), .user-message-editor) {
   --composer-focus-color: color-mix(in srgb, var(--primary) 68%, var(--border));
   --composer-focus-width: 1px;

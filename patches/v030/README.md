@@ -2,13 +2,18 @@
 
 The [release pin](manifest.json) is the Windows x64 development default.
 macOS and the rollback control stay on `v018`. The release pin extends the
-12-layer public replay with a release-only overlay. It retains the selected
+12-layer public replay with two release overlays. It retains the selected
 personal role policy and adds official CN Step Plan DeepSeek effort discovery,
 run-scoped local Goal preview proofs, and separate subagent lookup and launch.
 The [dedicated candidate](../v030-candidate/manifest.json) stays unchanged.
 Neither identifies an official CLI binary. The public source manifest and
 source inventory hashes bind the base replay; the release pin additionally
-binds the policy patch, its resulting source blobs, and final tree.
+binds the policy and project-memory patches, each resulting source blob and
+intermediate tree, and the final tree. The memory overlay passes a private
+per-prompt probe only to the bundled session extension. A private transport
+wrapper projects references at the final HTTP send, below provider retries
+and the Step queue. Public payload observers and resend caches continue to
+receive the original request. The extension checks with Desktop on each send.
 
 ## Rehearse without switching
 

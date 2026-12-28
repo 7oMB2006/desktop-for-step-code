@@ -88,7 +88,7 @@ export type WorkerAction =
   | ({ type: 'project-scope'; binding: string; mode: 'current' | 'trusted'; access: WorkerProjectAccess;
     paths: string[]; follow: boolean; execution?: ExecutionSettings } & WorkerAuthorizationRef)
   | { type: 'template'; binding: string; id?: string; revision?: string; name: string; instructions: string; affected?: WorkerAuthorizationRef[] }
-  | ({ type: 'pair'; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
+  | ({ type: 'pair'; trustedAccess?: WorkerProjectAccess; cleanup?: WorkerCleanup; createProjects?: boolean; policy?: WorkerPolicy; name: string; preset: WorkerPreset; background: boolean; scratch?: boolean; onDemand?: boolean; expireReplies?: boolean; recordConversation?: boolean; binding: string } & Omit<WorkerAuthorization, 'disabledProposals'>)
   | { type: 'protect-reply'; taskId: string; attemptId: string }
   | { type: 'revoke' | 'rotate' | 'test'; id: string };
 export interface WorkerManagementState {

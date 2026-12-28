@@ -1270,6 +1270,43 @@ test('seven-day reply expiry rechecks durable consent, writer, task and scope be
   assert.equal(runs, refs.size);
 });
 
+test('trusted pairing follows DFSC membership after restart without granting existing sessions', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-trusted-pair-'));
+  const paths = [join(root, 'first')];
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
+    projects: () => [...paths], allowed: path => paths.includes(path), request: async () => assert.fail('unexpected model request'),
+    account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
+  let host = open();
+  t.after(async () => { await host.shutdown(); await removeTestProfile(root); });
+  await mkdir(paths[0]);
+  await host.initialize();
+  await host.action({ type: 'enable' });
+  const pair = { type: 'pair', binding: host.snapshot().binding, name: 'test', preset: 'custom', model: 'step-5',
+    trustedAccess: 'repair', policy: { preset: 'full-access', reviewer: 'caller' }, createProjects: true,
+    projects: [{ path: paths[0], alias: 'first', isolated: true, repairs: true }], background: false };
+  await assert.rejects(host.action({ ...pair, trustedAccess: 'read' }), /invalid-input/);
+  await assert.rejects(host.action({ ...pair, projects: [] }), /stale/);
+  paths.push(join(root, 'offline'));
+  const paired = await host.action({ ...pair, projects: [...pair.projects, { ...pair.projects[0], path: paths[1], alias: 'offline' }] });
+  assert.deepEqual(paired.clients[0].projects.map(p => p.path), [paths[0]]);
+  await host.shutdown();
+  await mkdir(paths[1]);
+  paths.push(join(root, 'second'));
+  await mkdir(paths[2]);
+  host = open();
+  await host.initialize();
+  const [client] = (await host.managementState()).clients;
+  assert.equal(client.trustedAccess, 'repair');
+  assert.equal(client.existing, undefined);
+  assert.equal(client.projects[0].alias, 'first');
+  assert.deepEqual(client.projects.map(p => p.path), paths);
+  assert.ok(client.projects.every(p => p.isolated && p.repairs));
+  paths.shift();
+  assert.deepEqual((await host.managementState()).clients[0].projects.map(p => p.path), paths);
+});
+
 test('paired cleanup policy survives restart and authenticated acceptance can be undone locally', {
   skip: process.platform !== 'win32',
 }, async t => {

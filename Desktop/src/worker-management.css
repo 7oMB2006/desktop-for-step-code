@@ -30,8 +30,31 @@ dialog.worker-access-dialog { width: min(470px, 94vw); max-height: 90dvh; overfl
 .worker-access-line { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); }
 .worker-access-line > :is(.routing-trigger,.cap-switch) { margin-inline-start: auto; }
 .worker-access-line > :is(div,input,bdi) { min-width: 0; }
-.worker-access-dialog .worker-scope-tabs { display: flex; flex-wrap: wrap; margin-bottom: 12px; }
-.worker-access-dialog .worker-scope-tabs button { flex: 1; padding-inline: 5px; }
+.worker-model-access { font-size: 13px; min-width: 0; }
+.worker-model-access .worker-access-line { min-height: 46px; overflow-wrap: anywhere; }
+.worker-model-access .worker-access-line > strong { flex: none; }
+.worker-model-access .routing-trigger { min-width: 0; max-width: 60%; }
+.worker-model-access small { display: block; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.worker-model-access .worker-bulk, .worker-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.worker-model-options { margin: 6px 0 0 4px; padding-left: 14px; border-left: 1px solid var(--border); }
+.worker-model-options .worker-access-line:last-child { border: none; }
+.worker-model-footer { border-top: 1px solid var(--border); padding-top: 10px; }
+.worker-model-footer .remote-text-action { display: inline-flex; align-items: center; gap: 4px; }
+:is(.worker-access-dialog,.worker-projects) .worker-scope-tabs { display: flex; flex-wrap: wrap; margin-bottom: 12px; }
+:is(.worker-access-dialog,.worker-projects) .worker-scope-tabs button { flex: 1 0 auto; padding-inline: 5px; }
+.worker-panel .worker-projects .worker-scope-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; margin-bottom: 6px;
+}
+.worker-panel .worker-projects .worker-scope-tabs button {
+  display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 4px;
+  min-height: 60px; padding: 9px 6px; white-space: normal; font-size: 13px; line-height: 1.4;
+}
+.worker-projects .worker-scope-tabs small { font-size: 12px; font-weight: 400; }
+.worker-panel .worker-projects .worker-scope-tabs button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--primary) 10%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 42%, transparent);
+}
+.worker-projects .worker-project-list > bdi { display: block; padding: 4px 0 4px 21px; font-size: 12px; overflow-wrap: anywhere; }
 .worker-trust-summary { display: flex; gap: 10px; padding: 6px 0; }
 .worker-trust-summary svg { flex: none; color: var(--primary); }
 .worker-trust-summary small, .worker-access-dialog fieldset > small { margin-top: 6px; line-height: 1.55; }

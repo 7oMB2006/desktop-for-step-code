@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Boxes, Blocks, ChevronRight, Cpu, FileCheck, Gauge, Layers, Plus, ScanLine, Search, ShieldCheck, Wrench, X, type LucideIcon } from 'lucide-react';
+import { ArrowUpRight, Boxes, Blocks, ChevronRight, Cpu, FileCheck, Gauge, Layers, Plus, ScanLine, Search, ShieldCheck, Wrench, X, type LucideIcon } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import { DisclosureChevron } from './DisclosureChevron';
 import { WorkerExecutionSettings } from './WorkerExecutionSettings';
@@ -55,9 +55,65 @@ function Editor({ title, subtitle, children, close, save, reject, disabled, lock
     </div>
   </dialog>;
 }
-function Switch({ label, active, change, disabled }: { label: string; active: boolean; change(): void; disabled?: boolean }) {
+export function Switch({ label, active, change, disabled }: { label: string; active: boolean; change(): void; disabled?: boolean }) {
   return <button type="button" role="switch" aria-label={label} aria-checked={active} disabled={disabled}
     className={`cap-switch${active ? ' on' : ''}`} onClick={change}><span/></button>;
+}
+
+export type ProjectScopeMode = 'manual' | 'current' | 'trusted';
+export function ProjectScopeTabs({ zh, value, change, descriptions }: {
+  zh: boolean; value: ProjectScopeMode; change(mode: ProjectScopeMode): void;
+  descriptions?: Record<ProjectScopeMode, string>;
+}) {
+  const t = translate(zh);
+  return <div className="workbench-segmented worker-scope-tabs" role="group" aria-label={t('项目范围', 'Project scope')}>
+    {([['manual', t('指定项目', 'Selected')], ['current', t('全部现有项目', 'All current')], ['trusted', t('完全信任', 'Full trust')]] as const)
+      .map(([mode, label]) => <button type="button" key={mode} aria-pressed={value === mode}
+        aria-label={label} aria-description={descriptions?.[mode]} onClick={() => change(mode)}>
+        <span>{label}</span>{descriptions && <small>{descriptions[mode]}</small>}
+      </button>)}
+  </div>;
+}
+
+type ModelGrant = { model: string; preferred?: string; routes: string[] };
+export function WorkerModelAccess({ zh, available = [], value, change, manage }: {
+  zh: boolean; available?: WorkerManagementState['routes']; value: ModelGrant;
+  change(next: ModelGrant): void; manage?: () => void;
+}) {
+  const t = translate(zh);
+  const { model, preferred, routes } = value;
+  const choices = { 'step-5': 'Step 5', 'step-3.7-flash': 'Step 3.7 Flash' };
+  const resources = available.map(r => ({ ref: r.id, provider: r.id, providerName: r.provider,
+    name: r.model, model: r.model, billing: 'custom' as const }));
+  const alternatives = available.filter(r => r.id !== preferred);
+  const selected = routes.filter(id => id !== preferred);
+  const missing = selected.filter(id => !available.some(r => r.id === id));
+  const all = alternatives.every(r => selected.includes(r.id));
+  const defaultLabel = t('默认派工模型', 'Default worker model');
+  return <div className="worker-model-access">
+    <div className="worker-access-line"><strong>{defaultLabel}</strong>
+      <RoutePicker language={zh ? 'zh' : 'en'} label={defaultLabel} value={preferred ?? model}
+        choices={choices} resources={resources} onChange={id => {
+          if (id === 'step-5' || id === 'step-3.7-flash') change({ model: id, preferred: undefined, routes: selected });
+          else change({ model, preferred: id, routes: [...new Set([...selected, id])] });
+        }}/></div>
+    <div className="worker-bulk"><strong>{t('允许切换的备选模型', 'Allowed alternatives')}</strong>
+      {!!alternatives.length && <button className="remote-text-action" type="button"
+        onClick={() => change({ ...value, routes: [...preferred ? [preferred] : [], ...all ? [] : alternatives.map(r => r.id)] })}>
+        {all ? t('清空', 'Clear') : t('全选', 'Select all')}</button>}</div>
+    <div className="worker-model-options">
+      {alternatives.map(r => <div className="worker-access-line" key={r.id}>
+        <div>{r.model}<small>{r.provider}</small></div>
+        <Switch label={`${r.model} · ${r.provider}`} active={routes.includes(r.id)}
+          change={() => change({ ...value, routes: toggle(routes, r.id) })}/></div>)}
+      {missing.map(id => <div key={id} className="worker-access-line">
+        <span>{t('模型已失效', 'Unavailable')} · {id.slice(0, 8)}</span>
+        <button type="button" className="remote-text-action" onClick={() => change({ ...value, routes: toggle(routes, id) })}>{t('移除', 'Remove')}</button></div>)}
+      {!alternatives.length && !missing.length && <small>{t('暂无其他池内模型', 'No other models in the pool')}</small>}
+    </div>
+    <div className="worker-model-footer"><small>{t(`已授权 ${routes.length + Number(!preferred)} 个模型，含默认模型`, `${routes.length + Number(!preferred)} authorized, including default`)}</small>
+      {manage && <button type="button" className="remote-text-action" onClick={manage}>{t('管理模型池', 'Manage pool')}<ArrowUpRight size={14}/></button>}</div>
+  </div>;
 }
 
 type TemplateDraft = { name: string; instructions: string; original?: WorkerTemplate; builtin?: boolean; proposal?: { id: string; client: Client } };
@@ -135,7 +191,7 @@ function draft(client: Client) {
     projects: client.projects.filter(p => !p.created).map(p => ({ path: p.path, alias: p.alias ?? '', isolated: p.isolated, repairs: !!p.repairs })),
   };
 }
-export function WorkerGrants({ client, state, zh, locked, error, act, clear }: Props & { client: Client }) {
+export function WorkerGrants({ client, state, zh, locked, error, act, clear, manageModels }: Props & { client: Client; manageModels?: () => void }) {
   const t = translate(zh);
   const [edit, set] = useState<{ section: number; data: ReturnType<typeof draft>; snapshot: WorkerManagementState }>();
   const close = () => { clear(); set(undefined); };
@@ -176,8 +232,6 @@ export function WorkerGrants({ client, state, zh, locked, error, act, clear }: P
     if (error) clear();
     if (edit) set({ ...edit, data: { ...d, ...fields } });
   };
-  const alternatives = models.filter(m => m.ref !== d.preferred);
-  const all = alternatives.every(m => d.routes.includes(m.ref));
   const missing = d.routes.filter(id => !models.some(m => m.ref === id));
   const paths = [...new Set([...d.projects.map(p => p.path), ...state.projects])];
   const aliases = [...d.projects.map(p => p.alias), ...client.projects.filter(p => p.created).map(p => p.alias ?? '')];
@@ -230,27 +284,8 @@ export function WorkerGrants({ client, state, zh, locked, error, act, clear }: P
       disabled={locked || !state.binding} open={() => { clear(); set({ section, data: current, snapshot: state }); }}/>)}
     {edit && <Editor title={edit.section < 2 ? t('模型授权', 'Model access') : rows[edit.section][1]} subtitle={client.name}
       close={close} save={() => void submit()} disabled={!!invalid} locked={locked} zh={zh} error={error}>
-      {edit.section < 2 && <>
-        <div className="worker-access-line"><strong>{rows[0][1]}</strong>
-          <RoutePicker language={zh ? 'zh' : 'en'} label={rows[0][1]} value={d.preferred ?? d.model}
-            choices={{ 'step-5': 'Step 5', 'step-3.7-flash': 'Step 3.7 Flash' }} resources={models} onChange={id => {
-              if (id === 'step-5' || id === 'step-3.7-flash') patch({ model: id, preferred: undefined, routes: [] });
-              else patch({ preferred: id, routes: [...new Set([...d.routes.filter(r => r !== d.preferred), id])] });
-            }}/></div>
-        <small>{d.preferred ? models.find(m => m.ref === d.preferred)?.providerName ?? label(d.preferred)
-          : t('内置模型 · 选择池内模型后可授权备选', 'Built-in model · Select a pool model to grant alternatives')}</small>
-        {(!!d.preferred || !!d.routes.length) && <>
-          <div className="worker-bulk"><h3>{t(`允许 ${client.name} 切换至`, `Allow ${client.name} to switch to`)}</h3>
-            {!!alternatives.length && <button className="remote-text-action" type="button"
-              onClick={() => patch({ routes: [...d.preferred ? [d.preferred] : [], ...all ? [] : alternatives.map(m => m.ref)] })}>
-              {all ? t('清空', 'Clear') : t('全选', 'Select all')}</button>}</div>
-          {[...alternatives.map(m => m.ref), ...missing.filter(id => id !== d.preferred)].map(id => {
-            const m = models.find(r => r.ref === id);
-            return <div className="worker-access-line" key={id}><div>{m?.name ?? label(id)}<small>{m?.providerName}</small></div>
-              <Switch label={label(id)} active={d.routes.includes(id)} change={() => patch({ routes: toggle(d.routes, id) })}/></div>;
-          })}
-        </>}
-      </>}
+      {edit.section < 2 && <WorkerModelAccess zh={zh} value={d} available={state.routes} change={patch}
+        manage={manageModels && (() => { close(); manageModels(); })}/>}
       {edit.section === 2 && <>
         {workerBuiltins.map((id, i) => <div className="worker-access-line" key={id}>
           <div>{builtins[i].name}<small>{builtins[i].text}</small></div>
@@ -266,11 +301,7 @@ export function WorkerGrants({ client, state, zh, locked, error, act, clear }: P
           <Switch label={p.name} active={!d.disabled.includes(p.id)} change={() => patch({ disabled: toggle(d.disabled, p.id) })}/></div>)}
       </>}
       {edit.section === 3 && <>
-        <div className="workbench-segmented worker-scope-tabs" role="group" aria-label={t('项目范围', 'Project scope')}>
-          {([['manual', t('指定项目', 'Selected')], ['current', t('全部现有项目', 'All current')], ['trusted', t('完全信任', 'Full trust')]] as const)
-            .map(([mode, label]) => <button type="button" key={mode} aria-pressed={d.mode === mode}
-              onClick={() => patch({ mode })}>{label}</button>)}
-        </div>
+        <ProjectScopeTabs zh={zh} value={d.mode} change={mode => patch({ mode })}/>
         {bulk ? <>
           <div className="worker-trust-summary">
             <ShieldCheck size={18}/><div><strong>{d.mode === 'trusted' ? t('当前和未来的本机项目', 'Current and future local projects')

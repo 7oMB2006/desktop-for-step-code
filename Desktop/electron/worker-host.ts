@@ -251,6 +251,7 @@ function parseAction(value: unknown): WorkerAction {
         && uuid(a.id) && uuid(a.revision) && Array.isArray(a.affected) && a.affected.length <= 16
         && Array.from(a.affected).every(validAuthorizationRef) && new Set(a.affected.map(c => c.id)).size === a.affected.length)) return a;
   if (a.type === 'pair' && exact(a, 'type', 'name', 'preset', 'projects', 'model', 'background', 'binding',
+    ...(a.trustedAccess && ['read', 'isolated', 'repair'].includes(a.trustedAccess) ? ['trustedAccess'] : []),
     ...(validWorkerPolicy(a.policy) ? ['policy'] : []),
     ...(a.createProjects === true && validWorkerPolicy(a.policy) ? ['createProjects'] : []),
     ...authorizationOptions(a),
@@ -263,7 +264,10 @@ function parseAction(value: unknown): WorkerAction {
     && typeof a.background === 'boolean' && validName(a.name)
     && workerPresets.includes(a.preset) && validAuthorization(a)
     && (a.builtins?.length !== 0 || !!a.customTemplates?.length)
-    && (a.projects.length || a.createProjects === true || a.scratch === true || a.onDemand === true)) return a;
+    && (!a.trustedAccess || (a.trustedAccess !== 'repair' || validWorkerPolicy(a.policy))
+      && a.projects.every((p: WorkerAuthorization['projects'][number]) => !!p.isolated === (a.trustedAccess !== 'read')
+        && !!p.repairs === (a.trustedAccess === 'repair')))
+    && (a.trustedAccess || a.projects.length || a.createProjects === true || a.scratch === true || a.onDemand === true)) return a;
   return fail('invalid-input');
 }
 
@@ -626,7 +630,8 @@ export class WorkerHost {
     return (this.options.projects?.() ?? []).filter(path => this.options.allowed(path));
   }
 
-  private async workspaceScope(client: Client, access: NonNullable<Client['trustedAccess']>, follow: boolean) {
+  private async workspaceScope(client: Pick<Client, 'projects' | 'existing'>, access: NonNullable<Client['trustedAccess']>,
+    follow: boolean, initial?: WorkerAuthorization['projects']) {
     const paths = this.workspacePaths();
     if (paths.length > workerProjectLimit) return fail('limit');
     const used = new Set(client.projects.map(p => p.alias!.toLowerCase()));
@@ -645,7 +650,7 @@ export class WorkerHost {
         .find(p => !p.created && sameFile(p) && samePath(p));
       if (known) project.id = known.id;
       while (used.has(`project-${serial}`)) serial++;
-      project.alias = old?.alias ?? `project-${serial++}`;
+      project.alias = initial?.find(p => p.path === path)?.alias ?? old?.alias ?? `project-${serial++}`;
       projects.push(project);
     }
     if (!isDeepStrictEqual(paths, this.workspacePaths())) return fail('stale');
@@ -1442,7 +1447,12 @@ export class WorkerHost {
         const old = a.type === 'rotate' ? this.config.clients.find(c => c.id === a.id) : undefined;
         if (a.type === 'rotate' && (!old || !this.matchesAccount(old))) return fail('scope');
         if (!old && this.config.clients.length >= 16) return fail('limit');
-        const projects = a.type === 'pair' ? await this.bindProjects(a.projects) : old!.projects;
+        const scopeCurrent = () => a.type !== 'pair' || !a.trustedAccess || !this.options.changingWorkspace?.()
+          && isDeepStrictEqual(a.projects.map(p => p.path), this.workspacePaths());
+        if (!scopeCurrent()) return fail('stale');
+        const projects = a.type !== 'pair' ? old!.projects : a.trustedAccess
+          ? (await this.workspaceScope({ projects: [] }, a.trustedAccess, false, a.projects)).projects
+          : await this.bindProjects(a.projects);
         const [host, identity] = await Promise.all([createWorkerIdentity('host'), createWorkerIdentity('client')]);
         const client: Client = { id: old?.id ?? randomUUID(), revision: randomUUID(), account: account.id, channel: account.channel, projects,
           scratch: a.type === 'pair' ? !!a.scratch : !!old!.scratch,
@@ -1458,9 +1468,9 @@ export class WorkerHost {
           poolDefault: a.type === 'pair' ? a.poolDefault : old!.poolDefault,
           builtins: a.type === 'pair' ? a.builtins && workerBuiltins.filter(id => a.builtins!.includes(id)) : old!.builtins,
           customTemplates: a.type === 'pair' ? a.customTemplates?.length ? a.customTemplates : undefined : old!.customTemplates,
-          authorizationRevision: old?.authorizationRevision && randomUUID(),
+          authorizationRevision: old?.authorizationRevision || a.type === 'pair' && a.trustedAccess ? randomUUID() : undefined,
           existing: old?.existing,
-          trustedAccess: old?.trustedAccess, follow: old?.follow,
+          trustedAccess: a.type === 'pair' ? a.trustedAccess : old?.trustedAccess, follow: old?.follow,
           onDemand: a.type === 'pair' ? !!a.onDemand : !!old!.onDemand,
           endpoint: randomBytes(16).toString('hex'), host, cert: identity.cert,
           name: a.type === 'pair' ? a.name : old!.name, preset: a.type === 'pair' ? a.preset : old!.preset,
@@ -1468,9 +1478,10 @@ export class WorkerHost {
         const descriptor = await sealConnection(this.options.keyHelper, {
           endpoint: client.endpoint, hostCert: host.cert, identity, background: client.background,
         });
+        if (!scopeCurrent()) return fail('stale');
         await new ConnectorJsonStore(this.options.root, this.file(client)).save(descriptor);
         if (this.stopped || this.binding(this.options.account()) !== this.binding(account)
-          || projects.some(p => !this.projectAllowed(client, p))) return fail('revoked');
+          || !scopeCurrent() || projects.some(p => !this.projectAllowed(client, p))) return fail('revoked');
         if (old) await this.disconnect(old);
         else if (client.requestLimit) {
           if (!this.journal) return fail('storage');

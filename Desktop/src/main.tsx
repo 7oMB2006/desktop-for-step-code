@@ -3950,6 +3950,7 @@ function App() {
         : <div className="approval-notice" role="alert"><span>{t('任务或授权已变化', 'Task or access changed')}</span>
           <button onClick={() => setRemoteOpen(false)}>{t('返回', 'Back')}</button></div>
         : remoteView === 'workers' ? <WorkerWorkbench reviewKind={workerReviewKind} key={`${workerReviewRequest}:${workerReviewKind}`} bridge={bridge} language={data.preferences.language}
+          settingsOpen={settingsOpen} onModels={() => { selectSettingsTab('model-routing', 'routing-worker'); void openSettings(); }}
           index={workerIndex} onStorage={workerIndex.storageBinding ? () => openDeviceStorage(true) : undefined} onBack={() => setRemoteOpen(false)}/>
         : <RemoteAccessPanel
         bridge={bridge} language={data.preferences.language} focusSessionId={remotePluginSession}

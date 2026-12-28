@@ -344,7 +344,9 @@ export class WorkerSessions {
       if (!auth.current()) fail('revoked');
       progress = this.progress(live.receipt);
     }
-    if (live && this.live.get(saved.id) !== live) progress = this.progress(await this.read(saved.id) ?? saved);
+    // Completion can also land between loading a running receipt and entering wait().
+    if (live ? this.live.get(saved.id) !== live : saved.phase === 'running')
+      progress = this.progress(await this.read(saved.id) ?? saved);
     return progress;
   }
 

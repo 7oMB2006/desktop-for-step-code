@@ -53,6 +53,32 @@ tree cancellation. Run them locally without installing Desktop dependencies:
 node --test --test-concurrency=1 scripts/ci-*.test.mjs scripts/windows-ci-summary.test.mjs
 ```
 
+## Shadow Planning
+
+`Windows shadow comparison` runs independently after `CI result`, including on
+gate failure if classification succeeded and the run was not cancelled. It and
+its tests (`node --test scripts/shadow.test.mjs`) are advisory only. No required
+job consumes its results. It cannot change Windows, macOS or release acceptance.
+
+`scripts/ci-shadow.mjs` proposes only Windows Electron subsets. Exact Git,
+composer history, auto-resume message and file preview paths combine by union
+with mandatory smoke checks. Shared or unregistered code, empty diffs, inventory
+drift and release signals (release label or title prefix) recommend full. These
+signals can only widen a suggestion, not authorize release. The plan uses the
+complete merge-base diff, never just the last push or the observed failures.
+
+Download `ci-shadow-<attempt>` from PR CI (requested retention 90 days, subject
+to repository limits). `shadow.json` records PR, run, attempt, base/head, merge
+commit/tree, policy, paths, domains, inventory, selected and omitted checks,
+validated results, unknowns and estimated seconds. Treat it as untrusted PR data.
+Only `observed` is a complete narrow comparison. Count distinct PRs separately
+from attempts. `miss` flags a recorded omitted failure even on partial runs;
+investigate it before promotion. `baseline`, `not-applicable` and `incomplete`
+are not successful narrow samples. Missing artifacts (including partial reruns)
+never imply success. No evidence is reused across attempts. Savings subtract
+omitted serial seconds from measured group durations with simultaneous starts;
+they exclude queueing, observer overhead and billing, and are not realized savings.
+
 ## Documentation Scope and Evidence
 
 Classification uses the complete PR merge-base diff, including both sides of

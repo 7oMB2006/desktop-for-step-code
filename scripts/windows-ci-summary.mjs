@@ -32,7 +32,7 @@ export const stages = Object.freeze({
 
 const outcomes = new Set(['success', 'failure', 'cancelled', 'skipped']);
 
-function validateReport(report, group, scripts) {
+export function validateReport(report, group, scripts) {
   const invalid = () => { throw new Error('Invalid Windows acceptance report'); };
   if (report?.group !== group || report.expected !== scripts.length
     || typeof report.complete !== 'boolean' || !Array.isArray(report.results)

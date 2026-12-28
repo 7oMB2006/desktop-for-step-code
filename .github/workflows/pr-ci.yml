@@ -95,3 +95,52 @@ jobs:
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-policy.mjs conclude
+
+  shadow:
+    name: Windows shadow comparison (advisory)
+    needs: [changes, result]
+    if: always() && !cancelled() && needs.changes.result == 'success'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+      - run: node --test scripts/shadow.test.mjs
+      - name: Read this attempt's Windows timings
+        if: needs.changes.outputs.docs-only == 'false'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: acceptance-timings-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/timings
+      - name: Measure fixed Windows costs
+        if: needs.changes.outputs.docs-only == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs | map({name,started_at,completed_at,steps: [.steps[]? | {name,started_at,completed_at}]})' > "$RUNNER_TEMP/jobs.json"
+      - name: Compare suggested and observed Windows checks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GATE_RESULT: ${{ needs.result.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
+          SHADOW_RELEASE: ${{ contains(github.event.pull_request.labels.*.name, 'release') || startsWith(github.event.pull_request.title, 'release') }}
+        run: node scripts/ci-shadow.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-shadow-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadow.json
+          if-no-files-found: error
+          retention-days: 90

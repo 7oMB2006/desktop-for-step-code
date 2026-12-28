@@ -11,6 +11,7 @@ import type { SessionRuntime } from '../electron/session-runtimes';
 import type { RuntimeEvent } from '../src/contracts';
 import { applyMessageEvent } from '../src/message-events';
 import { elapsedTime } from '../src/elapsed-time';
+import { guardPrompt } from '../electron/guard-recovery';
 
 const worker = (id: string) => ({ id, state: { sessionId: id }, messages: [] } as unknown as SessionRuntime);
 function send(timing: ConversationTiming, target: SessionRuntime, event: RuntimeEvent, now: number) {
@@ -18,6 +19,34 @@ function send(timing: ConversationTiming, target: SessionRuntime, event: Runtime
   target.messages = applyMessageEvent(target.messages, decorated);
   return decorated;
 }
+
+test('only a dispatched guard action decorates matching user events and saved history', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-guard-receipt-'));
+  try {
+    const timing = new ConversationTiming(root), host = worker('guard');
+    const text = guardPrompt('single_turn_loop', false);
+    const message = { role: 'user', timestamp: 1010, content: [{ type: 'text', text }] };
+    host.guardInput = { text };
+    send(timing, host, { type: 'agent_start' }, 1000);
+    for (const type of ['message_start', 'message_end']) {
+      const event = send(timing, host, { type, message }, 1010);
+      assert.deepEqual(event.message.desktopGuardRequest, { version: 1, source: 'local-guard-action' });
+    }
+    assert.equal(host.guardInput, undefined);
+    await timing.flush();
+    const replay = new ConversationTiming(root);
+    const saved = await replay.decorate('guard', [message, { ...message, timestamp: 1111 },
+      { ...message, content: 'different' }, { ...message, desktopImported: true }]);
+    assert.deepEqual(saved.map(item => !!item.desktopGuardRequest), [true, false, false, false]);
+    assert.equal((await replay.decorate('other', host.messages))[0].desktopGuardRequest, undefined);
+    host.guardInput = { text };
+    send(timing, host, { type: 'message_start', message: { ...message, content: 'manual' } }, 1200);
+    assert.equal(host.guardInput, undefined);
+    assert.equal(send(timing, host, { type: 'message_end', message }, 1201).message.desktopGuardRequest, undefined);
+    await timing.remove('guard');
+    assert.equal((await timing.decorate('guard', [message]))[0].desktopGuardRequest, undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test('duration formatting covers zero, hours, and clock rollback', () => {
   assert.equal(elapsedTime({ startedAt: 1000 }, 1000), '0s');

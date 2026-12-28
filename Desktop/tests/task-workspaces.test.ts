@@ -399,7 +399,12 @@ test('choices read local branches and eligible registered worktrees without writ
   assert.equal(selected.path, ordinary);
   assert.equal(selected.branch, 'topic/branch');
   assert.ok(selected.identity);
+  assert.equal(await service.hasLocalBranch(project, 'topic/branch'), true);
+  assert.equal(await service.hasLocalBranch(project, 'not-a-branch'), false);
+  assert.equal(await service.hasLocalBranch(project, 'origin/remote-only'), false);
   await service.verifyChoice(project, selected);
+  await service.verifyChoiceBinding(project, selected);
+  await assert.rejects(service.verifyChoiceBinding(project, { ...selected, identity: 'forged' }), /registration changed/);
   await assert.rejects(service.verifyChoice(project, { ...selected, identity: 'forged' }), /selected worktree changed/);
   await assert.rejects(service.verifyChoice(project, { ...selected, path: project }), /selected worktree changed/);
   assert.deepEqual(await readdir(profile), []);
@@ -416,6 +421,7 @@ test('choices read local branches and eligible registered worktrees without writ
   const active = { path: selected.path, identity: selected.identity };
   git(ordinary, 'switch', '--detach', head);
   await service.verifyChoice(project, active);
+  await service.verifyChoiceBinding(project, active);
   await assert.rejects(service.verifyChoice(project, { ...active, branch: 'ordinary-new-branch' }), /selected worktree changed/);
   assert.deepEqual((await service.choices(project)).worktrees, []);
   await assert.rejects(service.verifyChoice(project, { ...active, path: detached }), /selected worktree changed/);
@@ -433,10 +439,12 @@ test('ordinary worktree choices reject replaced directories and redirected regis
   await mkdir(ordinary);
   await writeFile(join(ordinary, '.git'), marker);
   await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
+  await assert.rejects(service.verifyChoiceBinding(project, selected));
 
   const backlink = join(registration, 'gitdir');
   await writeFile(backlink, `${join(retained, '.git')}\n`);
   await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
+  await assert.rejects(service.verifyChoiceBinding(project, selected));
   assert.deepEqual((await service.choices(project)).worktrees.map(choice => choice.path), [retained]);
   await writeFile(backlink, `${join(project, '.git')}\n`);
   assert.deepEqual((await service.choices(project)).worktrees, []);

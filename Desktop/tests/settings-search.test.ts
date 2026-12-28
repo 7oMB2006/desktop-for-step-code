@@ -27,6 +27,14 @@ test('remote device aliases only lead to SSH in windows with the SSH bridge', ()
   }
 });
 
+test('experimental memory search leads to the opt-in switch only where memory is available', () => {
+  const desktop: SettingsCategory[] = [...categories, ['memory', '记忆', 'Memory']];
+  assert.equal(searchSettings('实验性', desktop, 'zh')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('experimental memory', desktop, 'en')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('跨会话记忆', desktop, 'zh')[0]?.label, '跨会话记忆（实验性）');
+  assert.deepEqual(searchSettings('experimental', categories, 'en'), []);
+});
+
 test('finds settings across languages and ranks exact labels ahead of aliases', () => {
   assert.equal(searchSettings('声音', categories, 'zh')[0]?.anchor, 'completionSound');
   assert.equal(searchSettings('ＧＥＮＥＲＡＬ  SOUND', categories, 'zh')[0]?.label, '完成提示音');

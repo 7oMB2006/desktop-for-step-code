@@ -6,10 +6,13 @@ import type { GitHubAuthor, GitHubLogin, GitHubConnection, GitHubFileGrant, GitH
   GitHubBridge, GitHubQuery, GitHubReadResult, GitHubScope, GitHubStatus } from '../src/github-contract';
 import { sameGitHubHeadSource } from '../src/github-branch-match';
 import { createGitHubAccountVault, GitHubAccountError, type GitHubAccount } from './github-account-vault';
+import { refreshGitHubGrant, type GitHubGrant } from './github-cli-login';
 import { githubLocal } from './github-local';
+import { pushGitHub } from './github-publish';
+import { git, remoteNames } from './git-workbench-repo';
 import { confirmedRejection, githubUuid, hash, inputBoolean, inputId, inputObject, inputSha, inputString, inputUuid, observedMutation,
   parseMutation, prepareMutation, sendMutation, type GitHubEvidence } from './github-mutations';
-import { fail, GitHubError, githubTransport, id, row, validRepo } from './github-rest';
+import { fail, GitHubError, githubSha, githubTransport, id, row, validRepo } from './github-rest';
 import { optionalFile, writePrivateData } from './plugin-files.mjs';
 
 type Store = Parameters<typeof createGitHubAccountVault>[0]['storage'];
@@ -20,7 +23,7 @@ type Receipt = GitHubOutcome & {
   startedAt: number; evidence: GitHubEvidence;
 };
 type Saved = { version: 1; enabled: boolean; projects: Record<string, string>; sessions: Record<string, string>; receipts: Receipt[];
-  authors?: Record<string, GitHubAuthor>; builtIn?: true };
+  globalConnectionId?: string; authors?: Record<string, GitHubAuthor>; builtIn?: true };
 
 function validAuthor(value: unknown): value is GitHubAuthor {
   const a = value as GitHubAuthor | undefined;
@@ -38,6 +41,26 @@ type Pending = { preview: GitHubPreview; owner: string; pin: Pin; mutation: GitH
 
 const storagePath = 'desktop-plugins/github-workbench.json';
 const approvalWindow = 5 * 60_000;
+
+const agentHints: Record<string, string> = {
+  ACCOUNT_REQUIRED: 'Select a Desktop GitHub account and call status.',
+  ACCOUNT_MISSING: 'Pass account from status after checking it matches the requested login.',
+  ACCOUNT_CHANGED: 'Stop and check the selected account with status. Do not switch accounts.',
+  REPOSITORY_REQUIRED: 'Pass repository as owner/name, not a URL.',
+  REMOTE_NAME_REQUIRED: 'remote is a local name, not a URL. Omit it for add-origin.',
+  REMOTE_REQUIRED: 'No matching GitHub remote. Check status. If authorized, use add-origin with account and repository before push/read/write. Do not recreate the repository.',
+  REMOTE_SELECTION_REQUIRED: 'Call status and choose the matching remote by name.',
+  REPOSITORY_CHANGED: 'Stop and verify the repository and remote with status. Do not replace an existing remote.',
+  HEAD_REQUIRED: 'A checked-out local branch with a commit is required. Check status.',
+  HEAD_INPUT_REQUIRED: 'Pass both branch and full headSha from current status. For add-origin only, both can be omitted.',
+  HEAD_CHANGED: 'Check status again. Do not push a different commit without authorization.',
+  APPROVAL_EXPIRED: 'The confirmation expired before dispatch. No write was sent. Check status before proceeding.',
+};
+
+export function agentError(error: unknown) {
+  const code = errorCode(error);
+  return { error: code, ...(agentHints[code] && { hint: agentHints[code] }) };
+}
 const fileWindow = 15 * 60_000;
 const sessionLimit = 1000;
 const receiptLimit = 120;
@@ -45,9 +68,11 @@ const validHash = /^[a-f0-9]{64}$/u;
 const githubToken = /(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/gu;
 const redact = (text: string, token?: string) => (token ? text.replaceAll(token, '[redacted]') : text).replace(githubToken, '[redacted]');
 const display = (text: string) => redact(text).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 500);
+const sameRepository = (a: string | undefined, b: unknown) => validRepo(a) && validRepo(b) && a.toLowerCase() === b.toLowerCase();
 
 const blankState = (): Saved => ({ version: 1, enabled: false, projects: {}, sessions: {}, receipts: [] });
 const publicAccount = (account: GitHubAccount): GitHubConnection => ({
+  ...(account.mode && { mode: account.mode }),
   id: account.accountKey, accountId: account.accountId, login: account.login, label: account.label, revision: account.revision,
 });
 const publicReceipt = (receipt: Receipt): GitHubOutcome => ({
@@ -62,6 +87,7 @@ function validateSaved(value: unknown): value is Saved {
     && Object.entries(choices).length <= sessionLimit
     && Object.entries(choices).every(([key, id]) => validHash.test(key) && typeof id === 'string' && githubUuid.test(id)));
   return saved.version === 1 && (saved.builtIn === undefined || saved.builtIn === true)
+    && (saved.globalConnectionId === undefined || typeof saved.globalConnectionId === 'string' && githubUuid.test(saved.globalConnectionId))
     && typeof saved.enabled === 'boolean' && validChoices(saved.projects) && validChoices(saved.sessions)
     && (saved.authors === undefined || !!saved.authors && typeof saved.authors === 'object' && !Array.isArray(saved.authors)
       && Object.entries(saved.authors).every(([key, author]) => githubUuid.test(key) && validAuthor(author)))
@@ -91,6 +117,11 @@ function readQuery(value: unknown): GitHubQuery {
   };
   switch (query.kind) {
     case 'issues': return { kind: query.kind, page: page() };
+    case 'issue-comments': {
+      if (query.commentId !== undefined && query.page !== undefined) return fail('BAD_INPUT');
+      return { kind: query.kind, number: inputId(query.number), page: page(),
+        commentId: query.commentId === undefined ? undefined : inputId(query.commentId) };
+    }
     case 'pulls':
       if (query.state !== undefined && query.state !== 'all' && query.state !== 'open' && query.state !== 'closed') return fail('BAD_INPUT');
       return { kind: query.kind, page: page(), state: query.state };
@@ -140,10 +171,13 @@ export function createGitHubWorkspace(options: {
   legacyInstallation(): Promise<string | undefined>;
   resolveScope(scope: GitHubScope): Promise<Scope>;
   enterCredential(reconnect: boolean): Promise<string | undefined>;
-  authorize?(source: GitHubLogin): Promise<string | undefined>;
+  authorize?(source: GitHubLogin): Promise<string | GitHubGrant | undefined>;
   chooseAsset(): Promise<string | undefined>;
-  confirm(preview: GitHubPreview): Promise<boolean>;
-  confirmRepository?(input: { account: string; repository: string; visibility: 'private' | 'public' }): Promise<boolean>;
+  confirm(preview: GitHubPreview, signal?: AbortSignal): Promise<boolean>;
+  confirmAgentRead?(account: string, repository: string, kind: string, signal?: AbortSignal): Promise<boolean>;
+  confirmPublish?(input: { account: string; repository: string; branch: string; sha: string; root: string; add: boolean; privateRepo: boolean }, signal?: AbortSignal): Promise<boolean>;
+  push?: typeof pushGitHub;
+  confirmRepository?(input: { account: string; repository: string; visibility: 'private' | 'public' }, signal?: AbortSignal): Promise<boolean>;
   confirmDisconnect?(account: GitHubConnection): Promise<boolean>;
   local?: typeof githubLocal;
   request?: typeof fetch;
@@ -156,6 +190,7 @@ export function createGitHubWorkspace(options: {
     directory: options.credentialsDirectory,
     storage: options.storage,
     verifyActor: transport.actor,
+    refresh: refreshGitHubGrant,
   });
   let stateTail: Promise<unknown> = Promise.resolve();
   const pending = new Map<string, Pending>();
@@ -234,10 +269,16 @@ export function createGitHubWorkspace(options: {
     if (!saved.enabled) return fail('PLUGIN_DISABLED');
     return saved;
   }
-  function selections(saved: Saved, scope: Scope) {
+  async function selections(saved: Saved, scope: Scope, connections?: GitHubConnection[]) {
     const projectId = saved.projects[selectKey(scope.project)];
     const sessionId = scope.sessionId ? saved.sessions[selectKey(scope.project, scope.sessionId)] : undefined;
-    return { projectConnectionId: projectId, sessionConnectionId: sessionId, selectedId: sessionId ?? projectId };
+    // A disconnected explicit choice is a stop, never permission to use another credential.
+    let selectedId = sessionId ?? projectId ?? saved.globalConnectionId;
+    if (!selectedId) {
+      const available = connections ?? (await (await backend()).list()).map(publicAccount);
+      if (available.length === 1) selectedId = available[0].id;
+    }
+    return { projectConnectionId: projectId, sessionConnectionId: sessionId, selectedId };
   }
 
   async function credential(key: string): Promise<Account> {
@@ -253,7 +294,8 @@ export function createGitHubWorkspace(options: {
     const canonical = repository.full_name;
     if (actor.id !== account.accountId) return fail('ACCOUNT_CHANGED');
     if (!validRepo(canonical) || canonical.toLowerCase() !== repo.toLowerCase()) return fail('REPOSITORY_CHANGED');
-    return { actor: actor.login, repositoryId: id(repository.id), client: transport.repository(account.token, canonical) };
+    return { actor: actor.login, repositoryId: id(repository.id), privateRepo: repository.private,
+      client: transport.repository(account.token, canonical, repository.private === true) };
   }
   async function current(scope: GitHubScope) {
     const resolved = await options.resolveScope(scope);
@@ -264,7 +306,7 @@ export function createGitHubWorkspace(options: {
   async function context(scope: GitHubScope) {
     const generation = enableGeneration;
     const [saved, { scope: resolved, info, remote }] = await Promise.all([enabledState(), current(scope)]);
-    const key = selections(saved, resolved).selectedId;
+    const key = (await selections(saved, resolved)).selectedId;
     if (!key) return fail('ACCOUNT_REQUIRED');
     const account = await credential(key);
     if (enableGeneration !== generation) return fail('STALE');
@@ -282,10 +324,11 @@ export function createGitHubWorkspace(options: {
     ]);
     if (enableGeneration !== pin.enableGeneration || pin.project !== resolved.project
       || pin.worktree !== info.root || pin.commonDir !== info.commonDir || pin.remote !== remote.name
-      || pin.repository.toLowerCase() !== remote.repository.toLowerCase() || selections(saved, resolved).selectedId !== pin.account
+      || pin.repository.toLowerCase() !== remote.repository.toLowerCase() || (await selections(saved, resolved)).selectedId !== pin.account
       || pin.accountId !== account.accountId || pin.revision !== account.revision
       || (trackHead && (pin.branch !== info.branch || pin.headSha !== info.headSha))
       || (trackSource && (pin.headSource || info.headSource) && !sameGitHubHeadSource(pin.headSource, info.headSource))) return fail('STALE');
+    return account;
   }
   async function headContext(ctx: Awaited<ReturnType<typeof context>>, mutation: GitHubMutation) {
     if (mutation.kind !== 'pull-create' || !mutation.headRemote || mutation.headRemote === ctx.pin.remote) return undefined;
@@ -306,8 +349,157 @@ export function createGitHubWorkspace(options: {
       || hash(file.pin) !== hash(pin)) return fail('ASSET_CHANGED');
   }
 
+  async function approval(signal: AbortSignal | undefined, expires: number, prompt: (signal?: AbortSignal) => Promise<boolean>) {
+    if (!signal) return prompt();
+    const remaining = expires - now();
+    if (signal.aborted) return fail('STALE');
+    if (remaining <= 0) return fail('APPROVAL_EXPIRED');
+    const deadline = AbortSignal.timeout(remaining);
+    const confirmed = await prompt(AbortSignal.any([signal, deadline]));
+    if (signal.aborted) return fail('STALE');
+    if (deadline.aborted || now() >= expires) return fail('APPROVAL_EXPIRED');
+    return confirmed;
+  }
+
   const service = {
-    async githubCreateRepository(value: unknown, checkOwner: () => void): ReturnType<GitHubBridge['githubCreateRepository']> {
+    async agent(scope: GitHubScope, data: Record<string, unknown>, checkSession: () => void, fullAccess = () => false, signal?: AbortSignal) {
+      // Only the live host worker can grant automatic approval, never the tool payload.
+      const autoApprove = fullAccess();
+      const checkOwner = () => {
+        checkSession();
+        if (signal?.aborted || (autoApprove && !fullAccess())) return fail('STALE');
+      };
+      checkOwner();
+      await enabledState();
+      const add = data.operation === 'add-origin';
+      const remote = data.remote === undefined ? undefined : inputString(data.remote, 200);
+      if (remote && (remote.includes('://') || (add && remote !== 'origin'))) return fail('REMOTE_NAME_REQUIRED');
+      const target = { ...scope, remote };
+      const status = await service.githubStatus(target);
+      const account = status.connections.find(c => c.id === status.selectedId);
+      checkOwner();
+      if (!account) return fail('ACCOUNT_REQUIRED');
+      const { branch, headSha, repository } = status;
+      if (data.operation === 'status') return { account: account.login, mode: account.mode ?? 'custom', branch, headSha, repository,
+        remotes: status.remotes.map(r => ({ name: r.name, repository: r.repository })) };
+      if (!data.account) return fail('ACCOUNT_MISSING');
+      if (data.account !== account.login) return fail('ACCOUNT_CHANGED');
+      const selected = { scope: target, connectionId: account.id, revision: account.revision };
+      if (data.operation === 'access') {
+        const access = await service.githubAccess(account);
+        checkOwner();
+        return access;
+      }
+      if (data.operation === 'create') return service.githubCreateRepository({ ...selected, name: data.name, visibility: data.visibility }, checkOwner, autoApprove, signal);
+      if (!validRepo(data.repository)) return fail('REPOSITORY_REQUIRED');
+      if (!add && !repository) return fail(status.remotes.length ? 'REMOTE_SELECTION_REQUIRED' : 'REMOTE_REQUIRED');
+      if (data.operation === 'push' || add) {
+        // Attaching a remote does not send commits. Pin the local snapshot before
+        // confirmation, but never infer a push target or replace explicit pins.
+        if (!branch || !headSha) return fail('HEAD_REQUIRED');
+        const implicit = add && data.branch === undefined && data.headSha === undefined;
+        if (!implicit && (typeof data.branch !== 'string' || !data.branch.trim()
+          || typeof data.headSha !== 'string' || !githubSha.test(data.headSha))) return fail('HEAD_INPUT_REQUIRED');
+        return service.githubPublish({ ...selected, repository: data.repository, branch: implicit ? branch : data.branch,
+          headSha: implicit ? headSha : data.headSha, action: data.operation }, checkOwner, autoApprove, signal);
+      }
+      if (!repository || !sameRepository(repository, data.repository)) return fail('REPOSITORY_CHANGED');
+      if (data.operation === 'read') {
+        const query = readQuery(data.query), ctx = await context(target);
+        if (query.kind === 'related' || query.kind === 'branch-related' || query.kind === 'pull' && query.headSource) return fail('BAD_INPUT');
+        if (ctx.pin.account !== account.id || ctx.pin.revision !== account.revision || !sameRepository(ctx.pin.repository, repository)) return fail('STALE');
+        const detail = query.kind === 'jobs' ? `PR #${query.number} · ${query.headSha} · ${query.runId}/${query.attempt}`
+          : query.kind === 'issue-comments' ? `Issue #${query.number} · ${query.commentId ? `#${query.commentId}` : `issue-comments · ${query.page ?? 1}`}`
+          : query.kind === 'pull' ? `PR #${query.number}` : query.kind === 'release' ? `Release #${query.releaseId}`
+          : `${query.kind} · ${query.page ?? 1}`;
+        checkOwner();
+        if (!autoApprove && !await approval(signal, now() + approvalWindow,
+          async stop => await options.confirmAgentRead?.(account.login, repository, detail, stop) ?? false)) return { status: 'cancelled' };
+        const approved = await unchanged(ctx.pin);
+        checkOwner();
+        const client = approved.token === ctx.account.token ? ctx.access.client
+          : transport.repository(approved.token, ctx.access.client.slug, ctx.access.privateRepo === true);
+        const result = await client.read(query);
+        await unchanged(ctx.pin);
+        checkOwner();
+        const json = JSON.stringify(result);
+        if (json.length > 100000) return fail('REVIEW_TOO_LARGE');
+        return JSON.parse(redact(redact(json, ctx.account.token), approved.token)) as unknown;
+      }
+      if (data.operation !== 'write') return fail('BAD_INPUT');
+      const owner = `agent:${randomUUID()}`;
+      const preview = await service.githubPrepare({ scope: target, mutation: data.mutation }, owner);
+      const item = pending.get(preview.id);
+      if (!item || item.pin.account !== account.id || item.pin.revision !== account.revision || !sameRepository(preview.repository, repository)
+        || preview.account !== account.login) return fail('STALE');
+      checkOwner();
+      return service.githubConfirm({ id: preview.id }, owner, checkOwner, autoApprove, signal);
+    },
+    async githubAccess(value: unknown): ReturnType<GitHubBridge['githubAccess']> {
+      const input = inputObject(value);
+      await enabledState();
+      const account = await credential(inputUuid(input.id));
+      if (account.revision !== input.revision) return fail('STALE');
+      const actor = await transport.access(account.token);
+      await enabledState();
+      if (actor.id !== account.accountId || (await credential(account.key)).revision !== account.revision) return fail('ACCOUNT_CHANGED');
+      return { login: actor.login, mode: account.mode ?? 'custom', scopes: actor.scopes, fineGrained: account.token.startsWith('github_pat_') };
+    },
+
+    async githubPublish(value: unknown, checkOwner: () => void, autoApprove = false, signal?: AbortSignal): ReturnType<GitHubBridge['githubPublish']> {
+      const input = inputObject(value), scope = readScope(input.scope);
+      const key = inputUuid(input.connectionId), revision = inputUuid(input.revision);
+      const branch = inputString(input.branch, 260), sha = inputSha(input.headSha), repository = input.repository;
+      const add = input.action === 'add-origin';
+      if ((!add && input.action !== 'push') || !validRepo(repository) || !options.confirmPublish
+        || redact(branch + repository) !== branch + repository || /[\u202a-\u202e\u2066-\u2069]/u.test(branch)) return fail('BAD_INPUT');
+      const generation = enableGeneration, expires = now() + approvalWindow;
+      const inspect = async () => {
+        const [saved, resolved, account] = await Promise.all([enabledState(), options.resolveScope(scope), credential(key)]);
+        if (account.mode === 'read') return fail('READ_ONLY');
+        const info = await local(resolved.worktree, scope.remote);
+        if (!info || info.branch !== branch || info.headSha !== sha) return fail('HEAD_CHANGED');
+        if (add) {
+          if ((await remoteNames(info.root)).includes('origin')) return fail('ORIGIN_EXISTS');
+        } else if (!sameRepository(info.current?.repository, repository) || !sameRepository(info.current?.pushRepository, repository)) return fail('REPOSITORY_CHANGED');
+        if (account.revision !== revision || (await selections(saved, resolved)).selectedId !== key || generation !== enableGeneration
+          || now() >= expires) return fail('STALE');
+        checkOwner();
+        return { account, info, pin: hash([resolved, info.root, info.commonDir, info.current]) };
+      };
+      const initial = await inspect();
+      const lock = `publish:${initial.info.commonDir}`;
+      if (inFlight.has(lock)) return fail('BUSY');
+      inFlight.add(lock);
+      try {
+        const verify = async (account: Account) => {
+          const access = await api(repository, account);
+          if (typeof access.privateRepo !== 'boolean') return fail('BAD_RESPONSE');
+          return { account: access.actor, repository: access.client.slug, privateRepo: access.privateRepo, id: access.repositoryId };
+        };
+        const target = await verify(initial.account);
+        checkOwner();
+        if (!autoApprove && !await approval(signal, expires,
+          stop => options.confirmPublish!({ ...target, branch, sha, root: initial.info.root, add }, stop))) return 'cancelled';
+        const check = async () => {
+          const approved = await inspect();
+          if (approved.pin !== initial.pin || hash(await verify(approved.account)) !== hash(target)) return fail('STALE');
+          const latest = await inspect();
+          if (latest.pin !== initial.pin) return fail('STALE');
+          checkOwner();
+          return latest.account.token;
+        };
+        if (add) {
+          await check();
+          await git(initial.info.root, ['remote', 'add', 'origin', `https://github.com/${target.repository}.git`]);
+          const after = await local(initial.info.root, 'origin');
+          return sameRepository(after?.current?.repository, target.repository) && sameRepository(after?.current?.pushRepository, target.repository) ? 'succeeded' : 'unknown';
+        }
+        return await (options.push ?? pushGitHub)(options.credentialsDirectory, initial.info.commonDir,
+          target.repository, branch, sha, check);
+      } finally { inFlight.delete(lock); }
+    },
+    async githubCreateRepository(value: unknown, checkOwner: () => void, autoApprove = false, signal?: AbortSignal): ReturnType<GitHubBridge['githubCreateRepository']> {
       const input = inputObject(value);
       const scope = readScope(input.scope);
       const key = inputUuid(input.connectionId), revision = inputUuid(input.revision);
@@ -319,8 +511,9 @@ export function createGitHubWorkspace(options: {
       const initial = await options.resolveScope(scope);
       const selected = async () => {
         const [saved, resolved, account] = await Promise.all([enabledState(), options.resolveScope(scope), credential(key)]);
+        if (account.mode === 'read') return fail('READ_ONLY');
         if (enableGeneration !== generation || resolved.project !== initial.project || resolved.sessionId !== initial.sessionId
-          || resolved.worktree !== initial.worktree || selections(saved, resolved).selectedId !== key || account.revision !== revision)
+          || resolved.worktree !== initial.worktree || (await selections(saved, resolved)).selectedId !== key || account.revision !== revision)
           return fail('STALE');
         return account;
       };
@@ -334,7 +527,8 @@ export function createGitHubWorkspace(options: {
       try {
         checkOwner();
         const expires = now() + approvalWindow;
-        if (!await options.confirmRepository({ account: actor.login, repository, visibility })) return { status: 'cancelled', repository };
+        if (!autoApprove && !await approval(signal, expires,
+          stop => options.confirmRepository!({ account: actor.login, repository, visibility }, stop))) return { status: 'cancelled', repository };
         const confirmed = await selected();
         const verified = await transport.actor(confirmed.token);
         if (verified.id !== actor.id || verified.login !== actor.login) return fail('ACCOUNT_CHANGED');
@@ -356,6 +550,7 @@ export function createGitHubWorkspace(options: {
     async githubStatus(value?: unknown): Promise<GitHubStatus> {
       const saved = await state();
       const result: GitHubStatus = { installed: true, enabled: saved.enabled, connections: [], remotes: [] };
+      if (saved.globalConnectionId) result.globalConnectionId = saved.globalConnectionId;
       try { result.connections = (await (await backend()).list()).map(account => ({
         ...publicAccount(account), author: saved.authors?.[account.accountKey],
       })); }
@@ -364,7 +559,7 @@ export function createGitHubWorkspace(options: {
       const scope = readScope(value);
       const resolved = await options.resolveScope(scope);
       const info = await local(resolved.worktree, scope.remote);
-      return { ...result, ...selections(saved, resolved), repository: info?.current?.repository, remotes: info?.remotes ?? [],
+      return { ...result, ...await selections(saved, resolved, result.connections), repository: info?.current?.repository, remotes: info?.remotes ?? [],
         branch: info?.branch, headSha: info?.headSha, headSource: info?.headSource, author: info?.author };
     },
 
@@ -385,6 +580,8 @@ export function createGitHubWorkspace(options: {
       await enabledState();
       const input = inputObject(value);
       const accountId = input.id === undefined ? undefined : inputUuid(input.id);
+      const mode = input.mode;
+      if (mode !== undefined && mode !== 'read' && mode !== 'development' && mode !== 'custom') return fail('BAD_INPUT');
       const revision = accountId ? inputUuid(input.revision) : undefined;
       const label = input.label === undefined ? '' : inputString(input.label, 80, false, true).trim();
       if (/[\u202a-\u202e\u2066-\u2069]/u.test(label)) return fail('BAD_INPUT');
@@ -394,9 +591,10 @@ export function createGitHubWorkspace(options: {
         const source = input.source === undefined ? undefined : inputObject(input.source);
         const login: GitHubLogin | undefined = !source ? undefined
           : source.method === 'gh' ? { method: 'gh', login: inputString(source.login, 39) }
-          : source.method === 'browser' ? { method: 'browser', clientId: inputString(source.clientId, 80) } : fail('BAD_INPUT');
-        const token = login ? await options.authorize?.(login) : await options.enterCredential(Boolean(accountId));
-        if (!token) return null;
+          : source.method === 'browser' ? { method: 'browser', clientId: inputString(source.clientId, 80), ...(mode && { mode }) } : fail('BAD_INPUT');
+        const authorized = login ? await options.authorize?.(login) : await options.enterCredential(Boolean(accountId));
+        if (!authorized) return null;
+        const { token, renewal } = typeof authorized === 'string' ? { token: authorized, renewal: undefined } : authorized;
         if (!login && !/^github_pat_[A-Za-z0-9_]{20,480}$/u.test(token)) return fail('FINE_GRAINED_TOKEN_REQUIRED');
         const store = await backend();
         const checkConnection = async () => {
@@ -410,8 +608,8 @@ export function createGitHubWorkspace(options: {
           await checkConnection();
         };
         const result = accountId
-          ? await store.reconnect(accountId, revision!, token, beforeCommit)
-          : await store.connect(token, label, beforeCommit);
+          ? await store.reconnect(accountId, revision!, token, beforeCommit, mode, renewal)
+          : await store.connect(token, label, beforeCommit, mode, renewal);
         return publicAccount(result);
       } finally { connecting = false; }
     },
@@ -438,7 +636,7 @@ export function createGitHubWorkspace(options: {
       const saved = await enabledState();
       const key = inputUuid(input.id);
       const once = inputBoolean(input.once);
-      if (!once && selections(saved, scope).selectedId !== key) return fail('ACCOUNT_CHANGED');
+      if (!once && (await selections(saved, scope)).selectedId !== key) return fail('ACCOUNT_CHANGED');
       const account = (await (await backend()).list()).find(item => item.accountKey === key);
       const author = saved.authors?.[key];
       if (!account || account.revision !== input.revision || (once && !author) || hash(author) !== hash(input.author)) return fail('ACCOUNT_CHANGED');
@@ -463,10 +661,15 @@ export function createGitHubWorkspace(options: {
 
     async githubSelect(value: unknown) {
       const input = inputObject(value);
-      const scope = await options.resolveScope(readScope(input.scope));
+      const scope = input.scope === 'global' ? undefined : await options.resolveScope(readScope(input.scope));
       const connectionId = input.connectionId === null ? null : inputUuid(input.connectionId);
-      if (connectionId) await credential(connectionId);
+      if (connectionId && !(await (await backend()).list()).some(item => item.accountKey === connectionId)) return fail('ACCOUNT_CHANGED');
       await update(saved => {
+        if (!scope) {
+          if (connectionId) saved.globalConnectionId = connectionId;
+          else delete saved.globalConnectionId;
+          return;
+        }
         const choices = scope.sessionId ? saved.sessions : saved.projects;
         const key = selectKey(scope.project, scope.sessionId);
         if (!connectionId) delete choices[key];
@@ -522,6 +725,7 @@ export function createGitHubWorkspace(options: {
       const raw = inputObject(value);
       const scope = readScope(raw.scope), mutation = parseMutation(raw.mutation);
       const ctx = await context(scope);
+      if (ctx.account.mode === 'read') return fail('READ_ONLY');
       if (redact(JSON.stringify(mutation), ctx.account.token) !== JSON.stringify(mutation)) return fail('BAD_INPUT');
       const file = mutation.kind === 'release-asset' ? files.get(mutation.assetGrant) : undefined;
       if (mutation.kind === 'release-asset') checkFile(file, ctx.pin, owner);
@@ -544,7 +748,7 @@ export function createGitHubWorkspace(options: {
       return preview;
     },
 
-    async githubConfirm(value: unknown, owner: string, checkOwner: () => void) {
+    async githubConfirm(value: unknown, owner: string, checkOwner: () => void, autoApprove = false, signal?: AbortSignal) {
       clean();
       const operationId = inputUuid(inputObject(value).id);
       const item = pending.get(operationId);
@@ -560,7 +764,11 @@ export function createGitHubWorkspace(options: {
         await unchanged(pin);
         if (file) checkFile(file, pin, owner);
         checkOwner();
-        if (!await options.confirm(preview)) return { ...outcome, status: 'cancelled' as const };
+        const checks = preview.requiredChecks;
+        if (preview.kind === 'pull-merge' && (checks?.headSha === undefined
+          || (checks.state !== 'none' && checks.state !== 'passing'))) return fail('REQUIRED_CHECKS_UNVERIFIED');
+        if (!autoApprove && !await approval(signal, preview.expiresAt, stop => options.confirm(preview, stop)))
+          return { ...outcome, status: 'cancelled' as const };
         checkOwner();
         if (now() >= preview.expiresAt) return fail('STALE');
         if (file) {
@@ -572,7 +780,7 @@ export function createGitHubWorkspace(options: {
         const ctx = await context(pin.scope);
         const head = await headContext(ctx, mutation);
         const headPin = head && { slug: head.client.slug, repositoryId: head.repositoryId };
-        if (hash(pin) !== hash(ctx.pin) || hash(item.headPin) !== hash(headPin) || ctx.access.actor !== preview.account)
+        if (ctx.account.mode === 'read' || hash(pin) !== hash(ctx.pin) || hash(item.headPin) !== hash(headPin) || ctx.access.actor !== preview.account)
           return fail('STALE');
         const latest = await prepareMutation(ctx.access.client, mutation, { head: head?.client, file });
         if (latest.lock !== operation.lock || latest.snapshot !== operation.snapshot) return fail('STALE');

@@ -4,7 +4,7 @@ import { Check } from 'lucide-react';
 import { ScrollThumb } from './ConversationScrollThumb';
 import './app-menu.css';
 
-export interface AppMenuItem { id: string; label: string; icon?: ReactNode; disabled?: boolean }
+export interface AppMenuItem { id: string; label: string; icon?: ReactNode; disabled?: boolean; separatorBefore?: boolean }
 export function AppMenu({ anchor, open, label, items, selected, onSelect, onClose, maxVisibleItems, field, id: menuId, insideDialog, commands, placement }: {
   anchor: RefObject<HTMLButtonElement | null>; open: boolean; label: string;
   items: AppMenuItem[]; selected?: string; onSelect: (id: string) => void; onClose: () => void;
@@ -55,6 +55,7 @@ export function AppMenu({ anchor, open, label, items, selected, onSelect, onClos
     return () => { cancelAnimationFrame(focus); observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
   }, [open, anchor, onClose, matchField, insideDialog, placement]);
   const entries = items.map(item => <button type="button" key={item.id} role={commands ? 'menuitem' : 'menuitemradio'}
+    data-separator-before={item.separatorBefore || undefined}
     aria-checked={commands ? undefined : selected === item.id}
     disabled={item.disabled} onClick={() => { onClose(); anchor.current?.focus(); onSelect(item.id); }}>
     <span className="app-menu-icon">{item.icon}</span><span className="app-menu-label">{item.label}</span>

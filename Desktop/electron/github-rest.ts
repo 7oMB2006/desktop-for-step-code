@@ -1,6 +1,6 @@
 import { requiredChecksForPull } from './github-required-checks';
 import { sameGitHubHeadSource } from '../src/github-branch-match';
-import type { GitHubAsset, GitHubCheck, GitHubIssue, GitHubPage, GitHubPull, GitHubPullDetails,
+import type { GitHubAsset, GitHubCheck, GitHubIssue, GitHubIssueComment, GitHubPage, GitHubPull, GitHubPullDetails,
   GitHubQuery, GitHubRelease, GitHubReview, GitHubRun, GitHubJob, GitHubPRLabel } from '../src/github-contract';
 
 const api = 'https://api.github.com';
@@ -104,22 +104,38 @@ export function githubTransport(request = fetch) {
       return fail('REQUEST_FAILED');
     }
     if (!response.ok) {
+      const code = errorCode(response);
+      if (code === 'FORBIDDEN' && method === 'GET' && query?.page === '1' && /^\/repos\/[^/]+\/[^/]+\/rules\/branches\//u.test(path)) {
+        // Never expose arbitrary GitHub error text or infer plan limits from a generic 403.
+        const message = await json(response).then(value => row(value).message).catch(() => undefined);
+        if (typeof message === 'string' && /^Upgrade to GitHub (Pro|Team) or make this repository public to enable this feature\.$/u.test(message))
+          return fail('RULES_PLAN_RESTRICTED');
+        return fail(code);
+      }
       await response.body?.cancel().catch(() => undefined);
-      return fail(errorCode(response));
+      return fail(code);
     }
     return response;
   }
-  async function actor(token: string) {
-    const actual = row(await json(await send(token, api, '/user', 'GET')));
+  async function access(token: string) {
+    const response = await send(token, api, '/user', 'GET');
+    const raw = response.headers.get('x-oauth-scopes');
+    const scopes = raw === null || token.startsWith('github_pat_') ? undefined : raw.split(',').map(s => s.trim())
+      .filter(s => ['repo', 'public_repo', 'workflow', 'read:org'].includes(s));
+    const actual = row(await json(response));
     if (typeof actual.login !== 'string' || !/^[a-zA-Z0-9-]{1,39}$/u.test(actual.login)) return fail('BAD_RESPONSE');
-    return { id: id(actual.id), login: actual.login };
+    return { id: id(actual.id), login: actual.login, scopes };
+  }
+  async function actor(token: string) {
+    const { id, login } = await access(token);
+    return { id, login };
   }
   async function graph(token: string, query: string, variables: Record<string, unknown>) {
     const result = row(await json(await send(token, api, '/graphql', 'POST', { query, variables })));
     if (Array.isArray(result.errors) && result.errors.length) return fail('GRAPHQL_REJECTED');
     return row(result.data);
   }
-  function repository(token: string, slug: string) {
+  function repository(token: string, slug: string, privateRepo = false) {
     if (!validRepo(slug)) return fail('BAD_INPUT');
     const [owner, name] = slug.split('/');
     const prefix = `/repos/${owner}/${name}`;
@@ -180,12 +196,12 @@ export function githubTransport(request = fetch) {
         assets: rows(item.assets).map(asset),
       };
     }
-    async function page<T>(path: string, map: (item: GitHubRow) => T, pageNumber = 1, query: Record<string, string> = {}): Promise<GitHubPage<T>> {
+    async function page<T>(path: string, map: (item: GitHubRow) => T, pageNumber = 1, query: Record<string, string> = {}, size = perPage): Promise<GitHubPage<T>> {
       const response = await send(token, api, prefix + path, 'GET', undefined,
-        { ...query, per_page: String(perPage), page: String(pageNumber) });
+        { ...query, per_page: String(size), page: String(pageNumber) });
       const items = rows(await json(response));
       const next = /;\s*rel="next"/iu.test(response.headers.get('link') ?? '');
-      return { items: items.map(map), complete: items.length < perPage && !next };
+      return { items: items.map(map), complete: items.length < size && !next };
     }
     async function all<T>(path: string, map: (item: GitHubRow) => T, query?: Record<string, string>): Promise<GitHubPage<T>> {
       const items: T[] = [];
@@ -280,9 +296,29 @@ export function githubTransport(request = fetch) {
       }
     }
     const requiredChecks = (pull: GitHubRow) => requiredChecksForPull({
-      slug, get, all, rawPull, label: text, graph: (query, variables) => graph(token, query, variables),
+      slug, privateRepo, get, all, rawPull, label: text, graph: (query, variables) => graph(token, query, variables),
     }, pull);
     async function read(query: GitHubQuery) {
+      if (query.kind === 'issue-comments') {
+        const path = `/issues/${id(query.number)}`;
+        const target = row(await get(path));
+        if (target.number !== query.number || target.pull_request) return fail('STALE');
+        const comment = (item: GitHubRow): GitHubIssueComment => {
+          const commentId = id(item.id);
+          if (item.issue_url !== `${api}${prefix}${path}` || (query.commentId !== undefined && commentId !== query.commentId))
+            return fail('STALE');
+          if (typeof item.body !== 'string') return fail('BAD_RESPONSE');
+          const limit = query.commentId === undefined ? 8000 : 65536;
+          const time = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : undefined;
+          return { id: commentId, author: user(item.user), body: text(item.body, limit), truncated: item.body.length > limit,
+            url: `${web}${path}#issuecomment-${commentId}`, createdAt: time(item.created_at), updatedAt: time(item.updated_at) };
+        };
+        if (query.commentId !== undefined) {
+          const item = row(await get(`/issues/comments/${id(query.commentId)}`));
+          return { items: [comment(item)], complete: true };
+        }
+        return page(`${path}/comments`, comment, query.page, {}, 5);
+      }
       if (query.kind === 'issues') {
         const result = await page('/issues', item => item.pull_request ? undefined : issue(item),
           query.page, { state: 'all' });
@@ -405,6 +441,6 @@ export function githubTransport(request = fetch) {
     id(created.id);
     return `https://github.com/${slug}`;
   }
-  return { actor, repository, graph, createPersonalRepository };
+  return { actor, access, repository, graph, createPersonalRepository };
 }
 export type GitHubRemoteClient = ReturnType<ReturnType<typeof githubTransport>['repository']>;

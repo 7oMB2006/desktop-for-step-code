@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { GitHubHeadSource, GitHubPreview } from '../src/github-contract';
-import { createGitHubWorkspace } from '../electron/github-workspace';
+import { agentError, createGitHubWorkspace } from '../electron/github-workspace';
 import { githubLocal, githubRemote } from '../electron/github-local';
 import { git } from '../electron/git-workbench-repo';
+import { pushGitHub } from '../electron/github-publish';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const alpha = 'github_pat_synthetic_alpha_test_token_123';
 const alphaNew = 'github_pat_synthetic_alpha_test_token_456';
@@ -89,6 +92,260 @@ async function fixture(t: TestContext, installation: string | null = 'verified-i
   return { root, controls, options, requests, service, connect };
 }
 
+test('agent and workbench resolve session, project, global and sole connection without guessing', async t => {
+  const f = await fixture(t);
+  const a = await f.service.githubConnect({});
+  assert(a);
+  const status = () => f.service.githubStatus(sessionScope);
+  const agent = () => f.service.agent(sessionScope, { operation: 'status' }, checkOwner);
+  assert.equal((await status()).selectedId, a.id);
+  assert.equal((await status()).projectConnectionId, undefined);
+  assert.match(JSON.stringify(await agent()), /"account":"alpha"/);
+  assert.deepEqual(await f.service.gitIdentity({ ...a, scope: sessionScope, once: false }, '/fixtures/session-worktree'),
+    { login: 'alpha', author: undefined });
+  f.controls.token = beta;
+  const b = await f.service.githubConnect({});
+  assert(b);
+  await assert.rejects(agent(), /ACCOUNT_REQUIRED/);
+  await f.service.githubSelect({ scope: 'global', connectionId: b.id });
+  assert.equal((await createGitHubWorkspace(f.options).githubStatus(sessionScope)).selectedId, b.id);
+  await f.service.githubSelect({ scope, connectionId: a.id });
+  assert.equal((await status()).selectedId, a.id);
+  await f.service.githubSelect({ scope: sessionScope, connectionId: b.id });
+  assert.equal((await status()).selectedId, b.id);
+  await f.service.githubSelect({ scope: sessionScope, connectionId: null });
+  await f.service.githubSelect({ scope, connectionId: null });
+  await f.service.githubDisconnect(b);
+  assert.equal((await status()).globalConnectionId, b.id);
+  await assert.rejects(agent(), /ACCOUNT_REQUIRED/);
+  await f.service.githubSelect({ scope: 'global', connectionId: null });
+  assert.equal((await status()).selectedId, a.id);
+});
+
+test('automatic selection lost during repository confirmation stops before POST', async t => {
+  const f = await fixture(t);
+  const a = await f.service.githubConnect({});
+  assert(a);
+  f.controls.confirmRepository = async () => {
+    f.controls.token = beta;
+    await f.service.githubConnect({});
+    return true;
+  };
+  await assert.rejects(f.service.agent(sessionScope, { operation: 'create', account: 'alpha', name: 'new-repo',
+    visibility: 'private' }, checkOwner), /STALE/);
+  assert.ok(!f.requests.some(request => request.method === 'POST'));
+});
+
+test('read-only connection survives reload, reports unknown PAT grants and blocks service and agent writes', async t => {
+  const f = await fixture(t);
+  const c = await f.service.githubConnect({ mode: 'read' });
+  assert(c);
+  await f.service.githubSelect({ scope, connectionId: c.id });
+  const service = createGitHubWorkspace(f.options);
+  assert.deepEqual(await service.githubAccess(c), { login: 'alpha', fineGrained: true, mode: 'read', scopes: undefined });
+  await assert.rejects(service.githubPrepare({ scope, mutation: issue }, owner), /READ_ONLY/);
+  await assert.rejects(service.agent(sessionScope, { operation: 'create', account: 'alpha', name: 'demo', visibility: 'public' }, checkOwner), /READ_ONLY/);
+  await assert.rejects(service.agent(sessionScope, { operation: 'access', account: 'beta' }, checkOwner), /ACCOUNT_CHANGED/);
+  assert.equal(f.requests.some(r => r.method !== 'GET'), false);
+});
+
+test('only live Full Access skips repository prompts; downgrading stops dispatch', async t => {
+  const f = await fixture(t);
+  const account = await f.connect();
+  let full = true, downgrade = false, prompts = 0;
+  const deny = async () => { prompts++; return false; };
+  const service = createGitHubWorkspace({ ...f.options, confirmAgentRead: deny, confirmRepository: deny });
+  f.controls.request = async url => {
+    if (url.pathname === `${prefix}/issues`) return Response.json([]);
+    if (url.pathname === '/repos/alpha/demo') {
+      if (downgrade) full = false;
+      return new Response(null, { status: 404 });
+    }
+    if (url.pathname === '/user/repos') return Response.json({ id: 99, owner: { id: 11 }, full_name: 'alpha/demo', private: false }, { status: 201 });
+  };
+  const create = { operation: 'create', account: 'alpha', name: 'demo', visibility: 'public', autoApprove: true };
+  const read = { operation: 'read', account: 'alpha', repository: 'octo/test', query: { kind: 'issues' }, fullAccess: true };
+  assert.deepEqual(await service.agent(scope, read, checkOwner), { status: 'cancelled' });
+  assert.deepEqual(await service.agent(scope, create, checkOwner), { status: 'cancelled', repository: 'alpha/demo' });
+  assert.equal((await service.githubCreateRepository({ ...create, scope, connectionId: account.id, revision: account.revision }, checkOwner)).status, 'cancelled');
+  assert.equal(prompts, 3);
+  await service.agent(scope, read, checkOwner, () => full);
+  assert.ok(f.requests.some(r => r.path === `${prefix}/issues`));
+  downgrade = true;
+  await assert.rejects(service.agent(scope, create, checkOwner, () => full), /STALE/);
+  assert.ok(!f.requests.some(r => r.method === 'POST'));
+  downgrade = false;
+  full = true;
+  assert.deepEqual(await service.agent(scope, create, checkOwner, () => full),
+    { status: 'succeeded', repository: 'alpha/demo', url: 'https://github.com/alpha/demo' });
+  assert.equal(prompts, 3);
+});
+
+test('Agent only shares issue comment text after approval, with pinned issue and a validated page or comment ID', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const prompts: string[] = [];
+  const service = createGitHubWorkspace({ ...f.options, confirmAgentRead: async (_account, _repo, detail) => {
+    prompts.push(detail);
+    return false;
+  } });
+  f.controls.request = async url => {
+    if (url.pathname === `${prefix}/issues/2`) return Response.json({ number: 2 });
+    if (url.pathname === `${prefix}/issues/comments/321`) return Response.json({
+      id: 321, issue_url: `https://api.github.com${prefix}/issues/2`, user: { login: 'tester' }, body: `Reply ${alpha}`,
+    });
+  };
+  const read = (fields: Record<string, unknown>, full = false) => service.agent(sessionScope, {
+    operation: 'read', account: 'alpha', repository: 'octo/test', query: { kind: 'issue-comments', number: 2, ...fields },
+  }, checkOwner, () => full);
+  for (const invalid of [{ number: 0 }, { page: 101 }, { commentId: -1 }, { commentId: 321, page: 2 }])
+    await assert.rejects(read(invalid, true), /BAD_INPUT/);
+  assert.deepEqual(await read({ commentId: 321 }), { status: 'cancelled' });
+  assert.deepEqual(prompts, ['Issue #2 · #321']);
+  assert(!f.requests.some(request => request.path.includes('/issues/')));
+  assert.deepEqual(await read({ commentId: 321 }, true), { complete: true, items: [
+    { id: 321, author: 'tester', body: 'Reply [redacted]', truncated: false, url: 'https://github.com/octo/test/issues/2#issuecomment-321' },
+  ] });
+  assert.equal(prompts.length, 1);
+  assert(f.requests.every(request => request.method === 'GET'));
+});
+
+test('Agent approval expiry and cancellation cannot dispatch a repository creation', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const controller = new AbortController();
+  let cancel = false;
+  const service = createGitHubWorkspace({ ...f.options, confirmRepository: async (_, signal) => {
+    assert.ok(signal);
+    if (cancel) {
+      controller.abort();
+      assert.equal(signal.aborted, true);
+    } else f.controls.timestamp += 300_000;
+    return true;
+  } });
+  const create = () => service.agent(sessionScope, { operation: 'create', account: 'alpha', name: 'demo', visibility: 'private' },
+    checkOwner, () => false, controller.signal);
+  await assert.rejects(create(), /APPROVAL_EXPIRED/);
+  cancel = true;
+  await assert.rejects(create(), /STALE/);
+  assert(!f.requests.some(r => r.method !== 'GET'));
+});
+
+test('Agent follows host approval mode and pins local branch, commit, account and destination before push', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const path = join(f.root, 'worktree');
+  await mkdir(path);
+  await git(path, ['init', '--template=', '--initial-branch=main']);
+  const commit = () => git(path, ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'test']);
+  await commit();
+  const sha = (await git(path, ['rev-parse', 'HEAD'])).trim();
+  f.controls.request = async url => url.pathname === prefix ? Response.json({ id: 765, full_name: 'octo/test', private: false,
+    permissions: { admin: true, push: true } }) : undefined;
+  let confirm = async () => false, sent = 0;
+  const service = createGitHubWorkspace({ ...f.options, local: githubLocal,
+    resolveScope: async () => ({ project: scope.workspace, worktree: path, sessionId: sessionScope.sessionId }),
+    confirmPublish: async () => confirm(),
+    push: async (_dir, _common, slug, branch, commit, check) => {
+      const token = await check();
+      assert.deepEqual([slug, branch, commit, token], ['octo/test', 'main', sha, alpha]);
+      sent++;
+      return 'succeeded';
+    },
+  });
+  const call = (operation: string, full = false) => service.agent(sessionScope, { operation, account: 'alpha', repository: 'octo/test', branch: 'main', headSha: sha }, checkOwner, () => full);
+  const attach = { operation: 'add-origin', account: 'alpha', repository: 'octo/test' };
+  const agent = (args: Record<string, unknown>) => service.agent(sessionScope, args, checkOwner, () => true);
+  await assert.rejects(agent({ operation: 'access' }), /ACCOUNT_MISSING/);
+  await assert.rejects(agent({ ...attach, branch: 'main' }), /HEAD_INPUT_REQUIRED/);
+  await assert.rejects(agent({ ...attach, branch: 'main', headSha: next }), /HEAD_CHANGED/);
+  await assert.rejects(agent({ ...attach, remote: 'https://github.com/octo/test.git' }), /REMOTE_NAME_REQUIRED/);
+  for (const operation of ['push', 'read', 'write']) {
+    await assert.rejects(call(operation), error => {
+      const result = agentError(error);
+      assert.equal(result.error, 'REMOTE_REQUIRED');
+      assert.match(result.hint ?? '', /add-origin/);
+      return true;
+    });
+  }
+  assert.equal(await call('add-origin'), 'cancelled');
+  assert.equal(await git(path, ['remote']), '');
+  assert.equal(await agent(attach), 'succeeded');
+  assert.equal((await git(path, ['remote', 'get-url', 'origin'])).trim(), 'https://github.com/octo/test.git');
+  await assert.rejects(agent({ ...attach, operation: 'push' }), /HEAD_INPUT_REQUIRED/);
+  await assert.rejects(agent({ ...attach, operation: 'push', headSha: sha }), /HEAD_INPUT_REQUIRED/);
+  assert.equal(await call('push', true), 'succeeded');
+  assert.equal(await call('push'), 'cancelled');
+  confirm = async () => true;
+  await assert.rejects(call('add-origin'), /ORIGIN_EXISTS/);
+  assert.equal(await call('push'), 'succeeded');
+  confirm = async () => { await commit(); return true; };
+  await assert.rejects(call('push'), /HEAD_CHANGED/);
+  assert.equal(sent, 2);
+  assert.equal(f.requests.some(r => r.method !== 'GET'), false);
+});
+
+test('publish approval can rotate credentials before both repository verification and push', async t => {
+  const f = await fixture(t);
+  const clientId = 'fixtureClientID';
+  let now = Date.now(), approvedAt = -1;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    access_token: alphaNew, refresh_token: 'fixture-refresh-token-new', expires_in: 3600, token_type: 'bearer',
+  }));
+  f.controls.request = async url => url.pathname === prefix
+    ? Response.json({ id: 765, full_name: 'octo/test', private: true }) : undefined;
+  const service = createGitHubWorkspace({ ...f.options,
+    authorize: async () => ({ token: alpha, renewal: { clientId, refreshToken: 'fixture-refresh-token', expiresAt: now + 90_000 } }),
+    local: async (...args) => {
+      const info = await f.options.local!(...args);
+      assert(info?.current);
+      return { ...info, current: { ...info.current, pushRepository: 'octo/test' } };
+    },
+    confirmPublish: async () => { approvedAt = f.requests.length; now += 40_000; return true; },
+    push: async (_dir, _common, _slug, _branch, _commit, check) => {
+      assert.equal(await check(), alphaNew);
+      return 'succeeded';
+    },
+  });
+  const connection = await service.githubConnect({ source: { method: 'browser', clientId } });
+  assert(connection);
+  await service.githubSelect({ scope, connectionId: connection.id });
+  assert.equal(await service.githubPublish({ scope, connectionId: connection.id, revision: connection.revision,
+    action: 'push', repository: 'octo/test', branch: 'feature', headSha: head }, checkOwner), 'succeeded');
+  assert(approvedAt > 0);
+  const verified = f.requests.slice(approvedAt);
+  assert(verified.some(r => r.path === prefix));
+  assert(verified.every(r => r.token === alphaNew));
+});
+
+test('isolated Git can resolve the confirmed commit and only receives auth at dispatch; errors stay private', async t => {
+  const f = await fixture(t);
+  await git(f.root, ['init', '--template=', '--initial-branch=main']);
+  await git(f.root, ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture']);
+  const sha = (await git(f.root, ['rev-parse', 'HEAD'])).trim();
+  const run = promisify(execFile);
+  let approved = false, dispatched = false;
+  const execute = (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => {
+    assert.notEqual(options.cwd, f.root);
+    assert(!args.join(' ').includes(alpha));
+    if (!args.includes('push')) {
+      assert.equal(options.env.GIT_CONFIG_VALUE_0, undefined);
+      return run(file, args, options);
+    }
+    assert(approved);
+    assert.equal(options.env.GIT_ALLOW_PROTOCOL, 'https');
+    assert.equal(options.env.GIT_CONFIG_NOSYSTEM, '1');
+    assert.equal(options.env.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraHeader');
+    assert.deepEqual(args.slice(-2), ['https://github.com/octo/test.git', `${sha}:refs/heads/main`]);
+    dispatched = true;
+    throw Object.assign(new Error(alpha), { stderr: `403 ${alpha}` });
+  };
+  await assert.rejects(pushGitHub(f.root, join(f.root, '.git'), 'octo/test', 'main', sha,
+    async () => { approved = true; return alpha; }, execute as typeof run), { message: 'github:PUSH_FORBIDDEN' });
+  assert(dispatched);
+});
+
 test('repository creation uses the selected session account without needing a remote', async t => {
   const f = await fixture(t);
   const project = await f.connect();
@@ -123,6 +380,8 @@ test('repository creation refuses denied, stale, existing and invalid targets be
   f.controls.confirmRepository = async () => false;
   assert.equal((await f.service.githubCreateRepository(input, checkOwner)).status, 'cancelled');
   await assert.rejects(f.service.githubCreateRepository({ ...input, name: 'other/repo' }, checkOwner), { code: 'BAD_INPUT' });
+  f.controls.token = beta;
+  await f.service.githubConnect({});
   f.controls.confirmRepository = async () => {
     await f.service.githubSelect({ scope, connectionId: null });
     return true;
@@ -510,6 +769,13 @@ test('merge follows GitHub review policy, rechecks on confirmation and permits n
   assert.equal(preview.requiredChecks?.state, 'none');
   assert.equal((await confirm(preview)).status, 'succeeded');
   assert.equal(f.requests.filter(x => x.method === 'PUT').length, 1);
+  f.controls.confirm = async () => { throw Error('Unexpected Full Access prompt'); };
+  const merge = () => f.service.agent(scope, { operation: 'write', account: 'alpha', repository: 'octo/test', mutation }, checkOwner, () => true);
+  policy = { reviewDecision: 'REVIEW_REQUIRED' };
+  await assert.rejects(merge(), /REVIEW_REQUIRED/);
+  policy = {};
+  assert.match(JSON.stringify(await merge()), /"status":"succeeded"/);
+  assert.equal(f.requests.filter(x => x.method === 'PUT').length, 2);
 });
 
 test('checks release asset bytes, tag target and published draft protection at approval', async t => {
@@ -592,6 +858,33 @@ test('parses credential-free GitHub.com SSH and HTTPS remotes', () => {
   for (const remote of ['https://user@github.com/octo/test', 'git@evil.example:octo/test', 'https://github.com/octo/..',
     'https://github.com/octo/test?query=yes', 'https://github.com/octo/test\nhttps://github.com/attacker/test'])
     assert.equal(githubRemote(remote), undefined);
+});
+
+test('verified unprotected branch at preview cannot authorize a merge after rules access is denied', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  let denied = false;
+  const branch = { name: 'main', commit: { sha: base }, protected: false, protection: { enabled: false,
+    required_status_checks: { enforcement_level: 'off', contexts: [], checks: [] } } };
+  f.controls.request = async url => {
+    switch (url.pathname) {
+      case prefix: return Response.json({ id: 765, full_name: 'octo/test', private: true });
+      case `${prefix}/pulls/2`: return Response.json({ id: 10, number: 2, title: 'Change', state: 'open', draft: false, mergeable: true,
+        head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
+        base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } } });
+      case `${prefix}/branches/main`: return Response.json(branch);
+      case `${prefix}/branches`: return Response.json([branch]);
+      case `${prefix}/rules/branches/main`: return Response.json({ message: denied ? 'Forbidden'
+        : 'Upgrade to GitHub Pro or make this repository public to enable this feature.' }, { status: 403 });
+      case '/graphql': return mergePolicyResponse({ reviewDecision: 'APPROVED' });
+    }
+  };
+  const mutation = { kind: 'pull-merge', number: 2, headSha: head, method: 'merge' } as const;
+  const preview = await f.service.githubPrepare({ scope, mutation }, owner);
+  assert.equal(preview.requiredChecks?.source, 'unprotected-branches');
+  f.controls.confirm = async () => { denied = true; return true; };
+  await assert.rejects(f.service.githubConfirm(preview, owner, checkOwner), { code: 'REQUIRED_CHECKS_UNVERIFIED' });
+  assert(!f.requests.some(request => request.method === 'PUT'));
 });
 
 test('required CI is pinned into merge approval and changes during native confirmation prevent dispatch', async t => {

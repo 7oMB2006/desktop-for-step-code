@@ -17,7 +17,7 @@ export function sessionAge(modified: string, zh: boolean, now = Date.now()) {
 }
 
 function SessionTooltip({ anchor, text }: ActiveTooltip) {
-  const { sessionModified, sessionLanguage, sessionProject, sessionCount, sessionPreview } = anchor.dataset;
+  const { sessionModified, sessionLanguage, sessionProject, sessionCount, sessionPreview, sessionActivity } = anchor.dataset;
   const zh = sessionLanguage === 'zh';
   const age = sessionAge(sessionModified ?? '', zh);
   const tags = anchor.getAttribute('aria-description');
@@ -27,6 +27,7 @@ function SessionTooltip({ anchor, text }: ActiveTooltip) {
       <strong>{text}</strong>
       {age && <time dateTime={sessionModified}><Clock3 size={13} aria-hidden="true"/>{age}</time>}
     </div>
+    {sessionActivity && <div className="session-tip-activity">{sessionActivity}</div>}
     <div className="session-tip-details">
       <div><Folder size={14} aria-hidden="true"/><span>{sessionProject}</span></div>
       {Number.isFinite(count) && <span>{zh ? `${count} 条消息` : `${count} message${count === 1 ? '' : 's'}`}</span>}
@@ -68,7 +69,7 @@ export function AppTooltip() {
       else update();
     });
     observer.observe(active.anchor, { attributes: true, attributeFilter: ['data-tooltip', 'data-session-modified',
-      'data-session-project', 'data-session-count', 'data-session-language', 'data-session-preview', 'aria-description'] });
+      'data-session-project', 'data-session-count', 'data-session-language', 'data-session-preview', 'data-session-activity', 'aria-description'] });
     const timer = window.setInterval(update, 60_000);
     return () => { observer.disconnect(); clearInterval(timer); };
   }, [active, session]);

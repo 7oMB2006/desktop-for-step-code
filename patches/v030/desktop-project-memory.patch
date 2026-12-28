@@ -1,0 +1,153 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index df5b8e3605710d9396811c82324f4c59eae5599d..249588a643289c21869b3c94ee7648ee2df32258 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -477,4 +477,5 @@ export interface PromptOptions {
+ 	customMessage?: Pick<CustomMessage, "customType" | "display" | "details">;
+ 	desktopHookOrigin?: DesktopHookOrigin;
++	desktopMemoryProbe?: string;
+ 	desktopHookQueueReceipt?: string;
+ 	desktopGoalCommandApproval?: string;
+@@ -4702,4 +4703,5 @@ export class AgentSession {
+ 				this._baseSystemPrompt,
+ 				this._baseSystemPromptOptions,
++				options?.desktopMemoryProbe,
+ 			);
+ 			// Add all custom messages from extensions
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 0b23ab07a1dc81a5aaac8850f3744481944f92a9..3d68897183e89890dadf9fe0650ecef151adf653 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -3,4 +3,5 @@
+  */
+ 
++import { dirname, resolve } from "node:path";
+ import type { AgentMessage } from "@step-harness/agent-core";
+ import type { KeyId } from "@step-harness/pi-tui";
+@@ -1161,4 +1162,25 @@ export class ExtensionRunner {
+ 	}
+ 
++	private desktopSessionExtension(): Extension | undefined {
++		const path = process.argv[1] && resolve(dirname(process.argv[1]), "../../../desktop-sessions.mjs");
++		return this.extensions.find(
++			(ext) => ext.resolvedPath === "<inline:desktop-sessions.mjs>" || (path && ext.resolvedPath === path),
++		);
++	}
++
++	// Private synchronous factory, not a public payload transform. Only the
++	// built-in Desktop extension may own the last HTTP hop for this stream.
++	takeDesktopMemoryFetch(resolved: () => unknown): typeof globalThis.fetch | undefined {
++		const handler = this.desktopSessionExtension()?.handlers.get("desktop_memory_fetch")?.[0];
++		if (!handler) return;
++		try {
++			const send: unknown = handler({ resolved }, this.createContext());
++			if (typeof send === "function") return send as typeof globalThis.fetch;
++		} catch {
++			// Memory must not prevent an ordinary model request.
++		}
++		return undefined;
++	}
++
+ 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
+ 		const ctx = this.createContext();
+@@ -1195,5 +1217,5 @@ export class ExtensionRunner {
+ 	}
+ 
+-	async emitBeforeProviderHeaders(headers: ProviderHeaders): Promise<ProviderHeaders> {
++	async emitBeforeProviderHeaders(headers: ProviderHeaders, changed?: () => void): Promise<ProviderHeaders> {
+ 		const ctx = this.createContext();
+ 
+@@ -1202,4 +1224,7 @@ export class ExtensionRunner {
+ 			if (!handlers || handlers.length === 0) continue;
+ 
++			// The built-in Step extension adds trace headers. A public handler
++			// can instead change credentials or select another tenant.
++			const before = changed && ext.resolvedPath !== "<inline:Step>" ? { ...headers } : undefined;
+ 			for (const handler of handlers) {
+ 				try {
+@@ -1221,7 +1246,9 @@ export class ExtensionRunner {
+ 				}
+ 			}
++			if (before && (Object.keys(headers).length !== Object.keys(before).length ||
++				Object.keys(before).some((name) => headers[name] !== before[name]))) changed?.();
+ 		}
+ 
+-		return headers;
++		return changed ? { ...headers } : headers;
+ 	}
+ 
+@@ -1231,5 +1258,7 @@ export class ExtensionRunner {
+ 		systemPrompt: string,
+ 		systemPromptOptions: BuildSystemPromptOptions,
++		desktopMemoryProbe?: string,
+ 	): Promise<BeforeAgentStartCombinedResult | undefined> {
++		const desktop = desktopMemoryProbe && this.desktopSessionExtension();
+ 		let currentSystemPrompt = systemPrompt;
+ 		const ctx = Object.defineProperties(
+@@ -1256,4 +1285,5 @@ export class ExtensionRunner {
+ 						systemPrompt: currentSystemPrompt,
+ 						systemPromptOptions,
++						...(ext === desktop && { desktopMemoryProbe }),
+ 					};
+ 					const handlerResult = await handler(event, ctx);
+diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
+index eb8f4e3cbf1e6f77ea91c36f61c7de2448024b96..1bfae7fa175347f63340bc77d683abccd008faff 100644
+--- a/packages/coding-agent/src/core/sdk.ts
++++ b/packages/coding-agent/src/core/sdk.ts
+@@ -416,5 +416,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 				: watchdogAbort.signal;
+ 			const idleHold = new StreamIdleHold();
+-			const baseFetch = options?.fetch ?? ((input, init) => globalThis.fetch(input, init));
++			let resolved: Model<Api> | undefined;
++			let changedHeaders = false;
++			const desktopFetch = !options?.fetch && headerRunner?.takeDesktopMemoryFetch(() => changedHeaders ? undefined : resolved);
++			const baseFetch = options?.fetch ?? (desktopFetch || ((input, init) => globalThis.fetch(input, init)));
+ 			const fetch = modelFetch?.({
+ 				model,
+@@ -428,4 +431,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 				...options,
+ 				signal: requestSignal,
++				...(desktopFetch && {
++					fetch: desktopFetch,
++					onPayload: async (payload: unknown, actual: Model<Api>) => {
++						const messages = (value: unknown) => (value as { messages?: unknown[] })?.messages ??
++							(value as { input?: unknown[] })?.input;
++						const original = messages(payload);
++						const order = Array.isArray(original) ? original.slice() : undefined;
++						const result = await options?.onPayload?.(payload, actual);
++						const after = messages(result ?? payload);
++						resolved = order && Array.isArray(after) && order.length === after.length &&
++							order.every((item, i) => item === after[i]) ? actual : undefined;
++						return result;
++					},
++				}),
+ 				...(fetch ? { fetch } : {}),
+ 				timeoutMs,
+@@ -453,5 +470,5 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 					const headers = mergeProviderAttributionHeaders(model, options?.sessionId, requestHeaders);
+ 					return headerRunner?.hasHandlers("before_provider_headers")
+-						? headerRunner.emitBeforeProviderHeaders(headers ?? {})
++						? headerRunner.emitBeforeProviderHeaders(headers ?? {}, desktopFetch ? () => { changedHeaders = true; } : undefined)
+ 						: (headers ?? {});
+ 				},
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index bda8f3d5de73c1cf986e1dfbbcec27f23a284579..95ac127f65ac4d0ce2a573e53d8b0834edb71c79 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -612,4 +612,6 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					source: "rpc",
+ 					desktopHookOrigin: hookOrigin(command),
++					desktopMemoryProbe: mainWorker && typeof command.desktopMemoryProbe === "string"
++						? command.desktopMemoryProbe : undefined,
+ 					desktopHookQueueReceipt:
+ 						desktopHooks &&
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index bc5beb9f0b613909fe136817de668d10dc75c267..3d6472dd9c8b0898ff3456e1e8a9dbb72ad75197 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -71,4 +71,5 @@ export type RpcCommand =
+ 			images?: ImageContent[];
+ 			streamingBehavior?: "steer" | "followUp";
++			desktopMemoryProbe?: string;
+ 			desktopHookOrigin?: DesktopHookSource;
+ 			desktopHookUnattended?: true;

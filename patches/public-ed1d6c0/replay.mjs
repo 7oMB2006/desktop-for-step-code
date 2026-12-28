@@ -69,24 +69,25 @@ try {
   }
   if (windowsRelease) {
     const release = JSON.parse(readFileSync(new URL('../v030/manifest.json', import.meta.url), 'utf8'));
-    const overlay = release.personalPolicy;
-    const patch = fileURLToPath(new URL(`../v030/${overlay.patchFile}`, import.meta.url));
-    if (release.commit !== manifest.upstreamCommit || release.baseTree !== manifest.pluginBridge.patchedTree ||
-        sha256(patch) !== overlay.patchSha256)
+    if (release.commit !== manifest.upstreamCommit || release.baseTree !== manifest.pluginBridge.patchedTree)
       throw new Error('Unexpected Windows release overlay inputs');
-    git('apply', '--cached', '--whitespace=error', patch);
-    if (git('write-tree') !== release.tree) throw new Error('Unexpected Windows release tree');
-    trees.push(release.tree);
-    const changes = git('diff-tree', '-r', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames', '-z',
-      release.baseTree, release.tree).split('\0');
-    const overlaySources = {};
-    for (let i = 0; i < changes.length - 1; i += 2) {
-      const [, , , hash, status] = changes[i].split(' ');
-      if (status === 'D') throw new Error('Unexpected source deletion in the Windows release overlay');
-      overlaySources[changes[i + 1]] = hash;
+    for (const [overlay, tree] of [[release.personalPolicy, release.personalPolicy.tree], [release.projectMemory, release.tree]]) {
+      const patch = fileURLToPath(new URL(`../v030/${overlay.patchFile}`, import.meta.url));
+      if (sha256(patch) !== overlay.patchSha256) throw new Error(`Unexpected bytes: ${overlay.patchFile}`);
+      git('apply', '--cached', '--whitespace=error', patch);
+      if (git('write-tree') !== tree) throw new Error(`Unexpected Windows release tree: ${overlay.patchFile}`);
+      const changes = git('diff-tree', '-r', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames', '-z',
+        trees.at(-1), tree).split('\0');
+      const overlaySources = {};
+      for (let i = 0; i < changes.length - 1; i += 2) {
+        const [, , , hash, status] = changes[i].split(' ');
+        if (status === 'D') throw new Error('Unexpected source deletion in the Windows release overlay');
+        overlaySources[changes[i + 1]] = hash;
+      }
+      if (JSON.stringify(overlaySources) !== JSON.stringify(overlay.patchedSources))
+        throw new Error('Windows release source inventory does not match the replayed tree');
+      trees.push(tree);
     }
-    if (JSON.stringify(overlaySources) !== JSON.stringify(overlay.patchedSources))
-      throw new Error('Windows release source inventory does not match the replayed tree');
   }
   if (mode !== '--verify') {
     const opts = { cwd, env, windowsHide: true, maxBuffer: 32 * 1024 * 1024 };

@@ -21,7 +21,8 @@ export function useSshWorkbench(bridge: SshWorkspaceBridge | undefined, visible:
   const [projectMenu, setProjectMenu] = useState<ProjectMenu>();
   const menuAnchor = useMemo(() => ({ current: projectMenu?.trigger ?? null }), [projectMenu]);
   const closeProjectMenu = useCallback(() => setProjectMenu(undefined), []);
-  const [editTarget, setEditTarget] = useState<ProjectMenu['target']>();
+  const [editTarget, setEditTarget] = useState<NonNullable<ProjectMenu['target']> & { disconnectOnly?: boolean }>();
+  const [projectDialog, setProjectDialog] = useState<{ key: string; action: 'rename' | 'hide' }>();
   useLayoutEffect(() => {
     if (!projectMenu) return;
     const { trigger, target } = projectMenu;
@@ -107,6 +108,7 @@ export function useSshWorkbench(bridge: SshWorkspaceBridge | undefined, visible:
     return () => window.removeEventListener('keydown', escape);
   });
   return { workspace, projectMenu, setProjectMenu, menuAnchor, closeProjectMenu, editTarget, setEditTarget,
+    projectDialog, setProjectDialog,
     chat, title, scroll, turns, pauseFollow, navigateTurn, files, repository, browserOwner,
     summary, section: section?.owner === owner ? section : undefined,
     reveal: (name: SshSummarySection) => { choose('summary'); setSection({ owner, name }); },

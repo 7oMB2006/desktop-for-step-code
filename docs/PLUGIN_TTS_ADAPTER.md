@@ -8,7 +8,7 @@
 
 - 只使用用户在插件设置显式选定的官方 Step 账户，和聊天用什么模型无关；凭据留在主进程。
 - 按当前账户的国内/海外、Step Plan/API 路由调用 `/audio/speech`，不跨渠道回退。
-- 国内外 Step Plan 均使用已确认的 `stepaudio-2.5-tts`。开放平台另允许
+- 国内 Step Plan 新预设优先 `stepaudio-3-tts`，仍可选 `stepaudio-2.5-tts`；海外 Plan 保留 2.5。开放平台另允许
   `stepaudio-3-tts`，国内开放平台另允许 `step-tts-2`、`step-tts-mini`。
   专用模型由用户在插件设置中选择，不由插件逐次覆盖。旧配置不自动改写；
   换渠道后不适用的模型会停用，用户可选择恢复默认。

@@ -11,22 +11,22 @@ const source = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const options = {};
 for (let index = 2; index < process.argv.length; index += 2) {
   const key = process.argv[index], value = process.argv[index + 1];
-  assert.ok(['--build-root', '--output', '--bvr', '--step-source'].includes(key) && !options[key] && isAbsolute(value ?? ''),
-    'Use --build-root <new directory> --output <new directory> --bvr <BVR checkout> [--step-source <patched checkout>]');
+  assert.ok(['--build-root', '--output', '--step-source'].includes(key) && !options[key] && isAbsolute(value ?? ''),
+    'Use --build-root <new directory> --output <new directory> [--step-source <patched checkout>]');
   options[key] = resolve(value);
 }
-assert.ok(options['--build-root'] && options['--output'] && options['--bvr']);
+assert.ok(options['--build-root'] && options['--output']);
 assert.equal(process.platform, 'win32');
-const root = options['--build-root'], output = options['--output'], bvr = options['--bvr'];
+const root = options['--build-root'], output = options['--output'];
 const stepSource = options['--step-source'];
-assert.equal(new Set([root, output, source, bvr]).size, 4);
+assert.equal(new Set([root, output, source]).size, 3);
 const contains = (parent, child) => {
   const path = relative(parent, child);
   return !path || !path.startsWith('..') && !isAbsolute(path);
 };
 assert.ok(!contains(root, output) && !contains(output, root));
 for (const target of [root, output]) {
-  for (const protectedRoot of [source, bvr, ...(stepSource ? [stepSource] : [])]) {
+  for (const protectedRoot of [source, ...(stepSource ? [stepSource] : [])]) {
     assert.ok(!contains(target, protectedRoot) && !contains(protectedRoot, target));
   }
 }
@@ -47,7 +47,6 @@ if (stepSource) {
   for (const [file, expected] of Object.entries(patchedSources))
     assert.equal(git(stepSource, 'hash-object', file).trim(), expected, file);
 } else assert.deepEqual(sharedManifest.patchedSourceHashes, patchedSources);
-assert.equal((await json(join(bvr, 'package.json'))).dfscConfigurationVersion, 1);
 
 await mkdir(root, { recursive: false });
 await mkdir(output, { recursive: false });
@@ -83,35 +82,11 @@ for (const name of new Set([...(await readdir(sharedRuntime)), 'plugin-files.mjs
   await writeFile(join(desktop, 'runtime', name), bytes);
   helpers[name] = hash(bytes);
 }
-const bvrRuntime = join(output, 'bvr-runtime');
-await mkdir(bvrRuntime);
-for (const name of ['package.json', 'package-lock.json', 'tsconfig.json', 'LICENSE', 'README.md', 'README.zh-CN.md', 'src'])
-  await cp(join(bvr, name), join(bvrRuntime, name), { recursive: true });
-await symlink(await realpath(join(bvr, 'node_modules')), join(bvrRuntime, 'node_modules'), 'junction');
-const market = join(output, 'bvr-local-preview');
-await mkdir(join(market, '.step-plugin'), { recursive: true });
-await cp(join(bvr, 'plugins/bilibili-video-research'), join(market, 'plugins/bilibili-video-research'), { recursive: true });
-await writeFile(join(market, '.step-plugin/marketplace.json'), JSON.stringify({
-  name: 'bvr-local-preview',
-  plugins: [{ name: 'bilibili-video-research', source: './plugins/bilibili-video-research',
-    description: 'Local BVR companion resource. Requires the matching DFSC host and separately prepared runtime.' }],
-}, null, 2) + '\n');
-async function inventory(directory, prefix = '') {
-  const result = {};
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
-    const key = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) Object.assign(result, await inventory(join(directory, entry.name), key));
-    else result[key] = hash(await readFile(join(directory, entry.name)));
-  }
-  return result;
-}
 const receipt = {
   kind: 'local-unpublished-unsigned-preview', builtAt: new Date().toISOString(),
-  desktopBase: git(source, 'rev-parse', 'HEAD').trim(), bvrBase: git(bvr, 'rev-parse', 'HEAD').trim(),
+  desktopBase: git(source, 'rev-parse', 'HEAD').trim(),
   includesUncommittedFeatureChanges: true, runtime: runtimeManifest, desktopRuntimeHelpers: helpers,
-  localBvrRuntimeIsNotPortable: true, sourceHashes,
-  bvrHashes: await inventory(bvrRuntime), pluginHashes: await inventory(market),
+  sourceHashes,
 };
 await writeFile(join(output, 'source-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
 execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: desktop, stdio: 'inherit' });

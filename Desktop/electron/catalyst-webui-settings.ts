@@ -25,7 +25,7 @@ export function projectCatalystSettings(current: PluginConfiguration, binding: B
   const active = 'mode' in binding ? binding : undefined;
   const capabilities = binding.declaration.capabilities.map(id => ({
     id, independent: binding.declaration.independentCapabilities?.includes(id) === true,
-    models: choice ? stepHostModels(id).filter(model => !stepHostUnavailable(id, choice, model)
+    models: choice ? stepHostModels(id, choice, 'catalyst').filter(model => !stepHostUnavailable(id, choice, model, 'catalyst')
       && (model !== STEP_5_MODEL || choice.step5Catalog === 'listed')) : [],
   }));
   const writable = !active || active.mode === 'paused' || active.mode === 'follow'
@@ -96,7 +96,7 @@ export function catalystWebuiInput(current: PluginConfiguration, binding: Bindin
     binding.declaration.independentCapabilities ?? [], models, true);
   if (Object.keys(models).length) {
     if (!choice || routing.accountRevision !== digest(choice.ticket)) return fail('stale-configuration');
-    if (binding.declaration.capabilities.some(id => models[id] && stepHostUnavailable(id, choice, models[id]))) return fail();
+    if (binding.declaration.capabilities.some(id => models[id] && stepHostUnavailable(id, choice, models[id], 'catalyst'))) return fail();
   } else if (routing.accountRevision !== undefined) return fail();
   return { configuration, routing: { models, independentCapabilities, needsAccount: Object.keys(models).length > 0 } };
 }

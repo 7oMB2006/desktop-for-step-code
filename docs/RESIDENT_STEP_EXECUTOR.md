@@ -73,12 +73,8 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   uses the dedicated CLI as well. The Job launcher does not forward role
   worker IPC. After installing a role provider, restart existing resident
   sessions before dispatching its roles.
-- The [legacy BVR bridge](BVR_HOST_BRIDGE.md) pairs by dedicated CLI PID.
-  An active legacy Follow DFSC setting keeps new sessions on CLI unless
-  Desktop can verify that the installed BVR is the uniquely managed generic
-  host-v1 consumer. An old, missing, ambiguous or changed installation does
-  not bypass that fallback. The shared host PID is not a session PID. This
-  check neither rewrites old settings nor transfers old consent.
+- The [legacy BVR bridge](BVR_HOST_BRIDGE.md) has retired. Its saved
+  settings no longer affect session admission or plugin reload.
 - Plugin Center is still the guarded Desktop write path. Resident `/plugin`
   supports inspection but refers mutations to Plugin Center. The fallback and
   regular CLI retain their existing commands. No new plugin API is opened.
@@ -216,8 +212,7 @@ to return to dedicated CLIs. Saved histories, accounts and plugin settings
 do not move to another profile. Unsent drafts are not durable across an app
 exit. The running policy is not a claim that any particular session is using
 the resident host: the existing per-session and profile-wide exclusions still
-apply, including enabled managed StepPage and the legacy BVR PID bridge when a
-generic host-v1 installation cannot be verified. A missing or changed resident
+apply, including enabled managed StepPage. A missing or changed resident
 Job helper leaves the candidate on CLI and permits opting out. The preview
 environment variable cannot enable a daily candidate.
 

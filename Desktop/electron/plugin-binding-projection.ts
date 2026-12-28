@@ -3,7 +3,7 @@ import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import { digest, object } from './plugin-files.mjs';
 import { parseHostModels, parseHostIndependent } from './plugin-host-contract.mjs';
 
-export function bindingProjection(state: PluginHostSettings) {
+export function bindingProjection(state: PluginHostSettings, pluginId?: string) {
   const { mode, models, routing, configurationCurrent, independentCapabilities, runtime, account, source } = state;
   return {
     revision: digest(JSON.stringify([state.revision, state.independent?.revision, account?.ticket, state.textChoices])),
@@ -19,7 +19,7 @@ export function bindingProjection(state: PluginHostSettings) {
           textChoices: state.textChoices.map(({ selector, model, pool, selection }) => ({ selector, model, pool, selection })),
         }),
         independent: !!state.supportedIndependentCapabilities?.includes(id),
-        candidates: [...(account ? stepHostModels(id).filter(model => !stepHostUnavailable(id, account, model)) : []),
+        candidates: [...(account ? stepHostModels(id, account, pluginId).filter(model => !stepHostUnavailable(id, account, model, pluginId)) : []),
           ...(id === 'model.text' ? state.textChoices?.map(c => c.selector) ?? [] : [])],
         authorization: active?.authorization, available: active?.available,
         effective: runtime.status === 'connected' && (local ? mode === 'independent' || !!runtime.independentCapabilities?.includes(id)

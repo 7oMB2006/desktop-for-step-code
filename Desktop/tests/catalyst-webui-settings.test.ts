@@ -20,6 +20,20 @@ const binding: UnconfiguredHostBinding = {
 const choice = { channel: 'plan', region: 'cn', ticket: 'fixture-host-only-ticket' } as const;
 const change = { revision: 'current', selection: 'unconfigured', values: {}, secrets: {} };
 
+test('Catalyst prefers standard ASR 3 only on shared China Plan and preserves explicit alternatives', () => {
+  const models = (account: PluginHostSourceChoice) => projectCatalystSettings(current, binding, account)
+    .routing.capabilities.find(row => row.id === 'model.asr')!.models;
+  assert.deepEqual(models(choice), ['stepaudio-3-asr', 'stepaudio-3-asr-max', 'stepaudio-2.5-asr']);
+  assert.deepEqual(models({ ...choice, allowedModels: ['stepaudio-2.5-asr'] }), ['stepaudio-2.5-asr']);
+  assert.equal(models({ ...choice, channel: 'api' })[0], 'stepaudio-2.5-asr');
+  assert.deepEqual(models({ ...choice, region: 'oversea' }), ['stepaudio-2.5-asr']);
+  const accountRevision = projectCatalystSettings(current, binding, choice).routing.account!.revision;
+  for (const model of models(choice)) {
+    const routing = { accountRevision, models: { 'model.asr': model }, independentCapabilities: [] };
+    assert.deepEqual(catalystWebuiInput(current, binding, { ...change, routing }, choice).routing?.models, routing.models);
+  }
+});
+
 test('settings expose only the Catalyst allowlist and keep noneditable settings and secrets intact', () => {
   const projected = projectCatalystSettings(current, binding, choice);
   assert.equal(projected.values.runtime_directory, undefined);

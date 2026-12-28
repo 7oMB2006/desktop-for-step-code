@@ -27,9 +27,6 @@ test('preparation and capability edits retain idle checks without stopping Cron 
   assert.match(mutation, /capabilityGate\.guard\(policy/);
   assert.match(mutation, /assertIdle: \(\) => guardIdle\(\{ stopHost: false, resources: true,\s*verifyState: policy\.pluginId !== undefined \}\)/);
   assert.match(mutation, /assertResource: async id/);
-  const bvr = main.slice(main.indexOf("case 'bvrConfiguration':"), main.indexOf("case 'bvrChoosePath':"));
-  assert.match(bvr, /if \(method === 'bvrSaveConfiguration'\) await guardIdle\(\{ stopHost: false \}\);\s+try \{/);
-  assert.match(main, /const capabilityMutation = \[[^\]]*'bvrSaveConfiguration'/);
   const app = await readFile(new URL('../src/main.tsx', import.meta.url), 'utf8');
   const entry = app.slice(app.indexOf('<CapabilitySettings'), app.indexOf('/> : null}', app.indexOf('<CapabilitySettings')));
   assert.doesNotMatch(entry, /applySnapshot/);

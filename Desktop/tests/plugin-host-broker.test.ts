@@ -18,7 +18,7 @@ const input = (revision: string): Invocation<'model.text'> => ({ revision, reque
   capability: 'model.text', input: { messages: [{ role: 'user', content: 'fixture prompt' }] } });
 async function clientFor(t: test.TestContext, fixture: Awaited<ReturnType<typeof hostService>>) {
   const launch = await fixture.broker.issue(fixture.descriptor, fixture.worker) as FollowLaunch;
-  const client = createHostClient({ pluginId: 'dfsc-host-example', consumer: 'example',
+  const client = createHostClient({ pluginId: fixture.descriptor.id, consumer: 'example',
     environment: { [HOST_ENV]: JSON.stringify(launch) } });
   t.after(() => client.close());
   return { launch, client };
@@ -508,6 +508,39 @@ test('unknown plugin models are explicitly unavailable without provider calls', 
   assert.equal(fixture.state.confirmations.length, 0);
   assert.equal(fixture.calls.length, 0);
 });
+test('an independent host client can only poll its own approved music job', async t => {
+  const fixture = await hostService(t, { capabilities: ['model.music'], model: 'stepaudio-3-music', request: async url =>
+    String(url).endsWith('/submit') ? Response.json({ task_id: 'private-provider-id' })
+      : Response.json({ status: 'SUCCESS', audio: 'SUQzAA==' }) });
+  const { client } = await clientFor(t, fixture);
+  const { revision } = await client.context();
+  const response = await client.invoke({ requestId: newRequestId(), revision, capability: 'model.music',
+    input: { caption: 'offline fixture', instrumental: true } });
+  assert.equal(response.type, 'pending');
+  assert.notEqual(response.job, 'private-provider-id');
+  const other = (await clientFor(t, fixture)).client;
+  await assert.rejects(other.invoke({ requestId: newRequestId(), revision: (await other.context()).revision,
+    capability: 'model.music', input: { job: response.job } }), /STALE_CONTEXT/);
+  const result = await client.invoke({ requestId: newRequestId(), revision, capability: 'model.music', input: { job: response.job } });
+  assert.equal(result.type, 'audio');
+  assert.deepEqual(fixture.calls.map(call => call.url), ['submit', 'query'].map(action =>
+    `https://api.stepfun.com/step_plan/v1/audio/music/${action}`));
+  assert.equal(JSON.parse(String(fixture.calls[0].init?.body)).model_id, 'stepaudio-3-music');
+  assert.deepEqual(JSON.parse(String(fixture.calls[1].init?.body)), { task_id: 'private-provider-id' });
+});
+test('Catalyst transcribes through the approved China Plan SSE route with standard ASR 3', async t => {
+  const fixture = await hostService(t, { pluginId: 'catalyst', capabilities: ['model.asr'], asrModel: 'stepaudio-3-asr',
+    request: async () => new Response('data: {"type":"transcript.text.done","text":"captions"}\n\n') });
+  const { client } = await clientFor(t, fixture);
+  const { revision } = await client.context();
+  const result = await client.invoke({ requestId: newRequestId(), revision, capability: 'model.asr',
+    input: { audio: { mimeType: 'audio/wav', data: 'YWJjZA==' } } });
+  assert.equal(result.text, 'captions');
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.calls[0].url, 'https://api.stepfun.com/step_plan/v1/audio/asr/sse');
+  assert.equal(JSON.parse(String(fixture.calls[0].init?.body)).audio.input.transcription.model, 'stepaudio-3-asr');
+  assert.match(fixture.state.confirmations[0], /catalyst.*stepaudio-3-asr\b/u);
+});
 test('ASR keeps the dedicated model on each selected account channel, not the chat model', async t => {
   for (const profile of ['step_plan', 'step_plan_oversea', 'platform_cn', 'platform_oversea']) {
     const fixture = await hostService(t, { profile, capabilities: ['model.asr'], request: async () =>
@@ -554,7 +587,8 @@ test('TTS crosses the real broker and client on all four account routes with a d
 });
 test('TTS model selection is channel- and region-bound and revokes earlier grants', async t => {
   for (const [profile, model, available] of [
-    ['step_plan', 'stepaudio-3-tts', false], ['platform_oversea', 'stepaudio-3-tts', true],
+    ['step_plan', 'stepaudio-3-tts', true], ['platform_oversea', 'stepaudio-3-tts', true],
+    ['step_plan_oversea', 'stepaudio-3-tts', false],
     ['platform_cn', 'step-tts-2', true], ['step_plan', 'step-tts-mini', false],
     ['step_plan_oversea', 'step-tts-2', false], ['platform_oversea', 'step-tts-mini', false],
     ['platform_cn', 'step-3.7-flash', false],

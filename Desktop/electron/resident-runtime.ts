@@ -4,7 +4,6 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { bvrRequiresDedicatedRuntime } from './bvr-settings';
 import { JsonLines, RpcCommandError, RpcProcess } from './runtime';
 import type { BoundRuntimeStart, WorkerTransport } from './session-runtimes';
 import type { RuntimeEvent } from '../src/contracts';
@@ -366,9 +365,9 @@ export class ResidentRuntime {
           return decline();
         if (!input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN)
           return decline('Resident is missing its Desktop session binding.');
-        const dedicated = await bvrRequiresDedicatedRuntime(this.profileRoot);
+        // Allow a same-turn stop to cancel admission before creating the engine.
+        await Promise.resolve();
         if (stopped) throw offline();
-        if (dedicated) return decline('This plugin setup requires an independent runtime.');
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>
           value !== undefined && !generationEnv.has(key),
         ));

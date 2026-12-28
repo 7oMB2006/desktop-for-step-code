@@ -451,7 +451,7 @@ function App() {
   attachmentsRef.current = attachments;
   const queueSend = useRef<Promise<{ queued?: boolean; id?: string; version?: number }> | null>(null);
   const modelRequests = useRef(new Map<string, Promise<unknown>>());
-  const [preview, setPreview] = useState<{ name: string; src: string; kind?: 'mermaid' } | null>(null);
+  const [preview, setPreview] = useState<{ name: string; src: string; kind?: 'diagram' } | null>(null);
   const previewComposerFocus = useRef<string | undefined>(undefined);
   const [imageMenu, setImageMenu] = useState<ImageMenuTarget | null>(null);
   const previewPanel = useRef<HTMLDivElement>(null);
@@ -2152,11 +2152,11 @@ function App() {
   const openImage = useCallback<OpenConversationImage>((src, name, anchor, kind) => {
     previewTrigger.current = anchor;
     previewComposerFocus.current = undefined;
-    previewAnchorRect.current = (kind === 'mermaid' ? anchor.closest('.message-mermaid')?.querySelector('img') ?? anchor
+    previewAnchorRect.current = (kind === 'diagram' ? anchor.closest('.message-mermaid')?.querySelector('img') ?? anchor
       : anchor.querySelector('img') ?? anchor).getBoundingClientRect();
     previewClosing.current = false;
     previewDrag.current = null;
-    previewPlacement.current = kind === 'mermaid' ? 'fit' : 'manual';
+    previewPlacement.current = kind === 'diagram' ? 'fit' : 'manual';
     previewZoomRef.current = 1;
     setPreviewZoom(1); setPreviewPan({ x: 0, y: 0 }); setPreviewDragging(false);
     setPreview({ src, name, kind });
@@ -2165,7 +2165,7 @@ function App() {
     const panel = previewPanel.current;
     const anchor = previewTrigger.current;
     if (!panel) return 'none';
-    const rect = anchor?.isConnected ? ((preview?.kind === 'mermaid' ? anchor.closest('.message-mermaid') : anchor)
+    const rect = anchor?.isConnected ? ((preview?.kind === 'diagram' ? anchor.closest('.message-mermaid') : anchor)
       ?.querySelector('img') ?? anchor).getBoundingClientRect() : previewAnchorRect.current;
     if (!rect || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) return 'scale(.96)';
     // Layout coordinates stay stable even while the panel is mid-animation.
@@ -2943,7 +2943,7 @@ function App() {
   }, [constrainDiagramPan, placeDiagramPreview]);
   useLayoutEffect(() => {
     const viewport = previewViewport.current;
-    if (preview?.kind !== 'mermaid' || !viewport) return;
+    if (preview?.kind !== 'diagram' || !viewport) return;
     syncDiagramPlacement();
     const observer = new ResizeObserver(syncDiagramPlacement);
     observer.observe(viewport);
@@ -2952,7 +2952,7 @@ function App() {
   const diagramMinZoom = useCallback(() => Math.min(.1, diagramFit()), [diagramFit]);
   const changePreviewZoom = useCallback((next: number, anchor?: { x: number; y: number }) => {
     const previous = previewZoomRef.current;
-    const diagram = preview?.kind === 'mermaid';
+    const diagram = preview?.kind === 'diagram';
     const zoom = Math.max(diagram ? diagramMinZoom() : .5, Math.min(5, next));
     if (zoom === previous) return;
     previewPlacement.current = 'manual';
@@ -4657,10 +4657,10 @@ function App() {
         onReset={sshOpen ? undefined : () => saveRightRail(layout => workerOwner ? resetBuiltins(layout) : normalizeRightRailLayout())}/>}
     </nav></>}
     {preview && <div className="attachment-preview-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) closePreview(); }}>
-      <div className={`attachment-preview${preview.kind === 'mermaid' ? ' attachment-preview-diagram' : ''}`} ref={previewPanel} role="dialog" aria-modal="true" aria-label={t(`预览 ${preview.name}`, `Preview ${preview.name}`)}>
+      <div className={`attachment-preview${preview.kind === 'diagram' ? ' attachment-preview-diagram' : ''}`} ref={previewPanel} role="dialog" aria-modal="true" aria-label={t(`预览 ${preview.name}`, `Preview ${preview.name}`)}>
         <div className="attachment-preview-toolbar">
           <span>{preview.name}</span>
-          {preview.kind === 'mermaid' && <>
+          {preview.kind === 'diagram' && <>
             <DiagramPreviewActions src={preview.src} language={data.preferences.language} image={previewImage}
               quote={canQuoteDiagram && previewTrigger.current && transcript.current?.contains(previewTrigger.current) ? () => {
                 if (previewClosing.current) return;
@@ -4671,21 +4671,21 @@ function App() {
             <IconButton title={t('\u9002\u5e94\u7a97\u53e3', 'Fit to window')} onClick={() => placeDiagramPreview('fit')}><Maximize size={17}/></IconButton>
           </>}
           <IconButton title={t('缩小', 'Zoom out')} tooltip={false}
-            disabled={previewZoom <= (preview.kind === 'mermaid' ? diagramMinZoom() : .5)}
-            onClick={() => changePreviewZoom(preview.kind === 'mermaid' ? previewZoom / 1.25 : previewZoom - .25)}><ZoomOut size={17}/></IconButton>
+            disabled={previewZoom <= (preview.kind === 'diagram' ? diagramMinZoom() : .5)}
+            onClick={() => changePreviewZoom(preview.kind === 'diagram' ? previewZoom / 1.25 : previewZoom - .25)}><ZoomOut size={17}/></IconButton>
           <span className="attachment-preview-zoom">{Math.round(previewZoom * 100)}%</span>
           <IconButton title={t('放大', 'Zoom in')} tooltip={false} disabled={previewZoom >= 5}
-            onClick={() => changePreviewZoom(preview.kind === 'mermaid' ? previewZoom * 1.25 : previewZoom + .25)}><ZoomIn size={17}/></IconButton>
-          {preview.kind === 'mermaid' && <IconButton title={t('\u5b9e\u9645\u5927\u5c0f\uff08100%\uff09', 'Actual size (100%)')}
+            onClick={() => changePreviewZoom(preview.kind === 'diagram' ? previewZoom * 1.25 : previewZoom + .25)}><ZoomIn size={17}/></IconButton>
+          {preview.kind === 'diagram' && <IconButton title={t('\u5b9e\u9645\u5927\u5c0f\uff08100%\uff09', 'Actual size (100%)')}
             onClick={() => placeDiagramPreview('actual')}><RotateCcw size={17}/></IconButton>}
           <IconButton title={t('关闭预览', 'Close preview')} tooltip={false} onClick={() => closePreview()}><X size={19}/></IconButton>
         </div>
         <div className={`attachment-preview-image ${previewDragging ? 'dragging' : ''}`} ref={previewViewport}
-          tabIndex={preview.kind === 'mermaid' ? 0 : undefined}
-          role={preview.kind === 'mermaid' ? 'group' : undefined}
-          aria-label={preview.kind === 'mermaid' ? t('\u56fe\u8868\u89c6\u56fe', 'Diagram view') : undefined}
-          aria-keyshortcuts={preview.kind === 'mermaid' ? 'ArrowLeft ArrowRight ArrowUp ArrowDown' : undefined}
-          onKeyDown={preview.kind === 'mermaid' ? panDiagramByKey : undefined}
+          tabIndex={preview.kind === 'diagram' ? 0 : undefined}
+          role={preview.kind === 'diagram' ? 'group' : undefined}
+          aria-label={preview.kind === 'diagram' ? t('\u56fe\u8868\u89c6\u56fe', 'Diagram view') : undefined}
+          aria-keyshortcuts={preview.kind === 'diagram' ? 'ArrowLeft ArrowRight ArrowUp ArrowDown' : undefined}
+          onKeyDown={preview.kind === 'diagram' ? panDiagramByKey : undefined}
           onPointerDown={e => {
             if (e.button !== 0 || previewClosing.current) return;
             previewDrag.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, panX: previewPan.x, panY: previewPan.y };
@@ -4697,7 +4697,7 @@ function App() {
             const drag = previewDrag.current;
             if (!drag || drag.pointerId !== e.pointerId) return;
             const dx = e.clientX - drag.startX, dy = e.clientY - drag.startY;
-            if (preview.kind === 'mermaid') {
+            if (preview.kind === 'diagram') {
               const zoom = previewZoomRef.current;
               const origin = constrainDiagramPan({ x: drag.panX, y: drag.panY }, zoom);
               const pan = constrainDiagramPan({ x: origin.x + dx, y: origin.y + dy }, zoom);
@@ -4719,8 +4719,8 @@ function App() {
           }}
           onPointerCancel={() => { previewDrag.current = null; setPreviewDragging(false); }}>
           <img ref={previewImage} draggable={false} src={preview.src} alt={preview.name}
-            onLoad={preview.kind === 'mermaid' ? syncDiagramPlacement : undefined}
-            style={{ transform: `${preview.kind === 'mermaid' ? 'translate(-50%, -50%) ' : ''}translate3d(${previewPan.x}px, ${previewPan.y}px, 0) scale(${previewZoom})` }}/>
+            onLoad={preview.kind === 'diagram' ? syncDiagramPlacement : undefined}
+            style={{ transform: `${preview.kind === 'diagram' ? 'translate(-50%, -50%) ' : ''}translate3d(${previewPan.x}px, ${previewPan.y}px, 0) scale(${previewZoom})` }}/>
         </div>
       </div>
     </div>}

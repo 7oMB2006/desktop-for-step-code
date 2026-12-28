@@ -6,6 +6,9 @@ import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
+import { PluginPermissions } from '../electron/plugin-permissions';
+import { digest, packageFingerprint, readReceipts } from '../electron/plugin-files.mjs';
+import { gitBytes } from '../electron/git-workbench-repo';
 import { webuiStorage } from '../electron/plugin-webui-storage';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
@@ -33,12 +36,13 @@ class Transport implements WorkerTransport {
   async stop() { this.stopped = true; }
 }
 
-async function fixture(t: test.TestContext, nativeMarket = false, storage = false) {
+async function fixture(t: test.TestContext, nativeMarket = false, storage = false,
+  beforeFrontendReplacement?: ConstructorParameters<typeof CapabilityService>[0]['beforeFrontendReplacement']) {
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-remote-removal-')));
   const root = join(profile, 'step-runtime');
   await mkdir(root);
   const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
-  const service = new CapabilityService({ root, runtime,
+  const service = new CapabilityService({ root, runtime, beforeFrontendReplacement,
     ...(storage && { clearPluginStorage: async (_id: string, instance: string) => {
       await webuiStorage(root, instance, 'cache', () => true);
       await webuiStorage(root, instance, 'data', () => true);
@@ -100,6 +104,58 @@ async function installFixture(t: test.TestContext, storage = false) {
   };
   return { ...f, candidate, candidateManifest: manifest, input };
 }
+
+test('checked Git community upgrade keeps only verified frontend decisions through the management worker', async t => {
+  let policies: PluginPermissions;
+  const f = await fixture(t, false, false, (id, update) => policies.beginUpdate(id, update?.permissions));
+  policies = new PluginPermissions(f.root);
+  await policies.load();
+  const market = join(f.root, 'marketplaces', 'dfsc-community-plugins');
+  const folder = join(market, 'plugins', 'speech');
+  await mkdir(join(market, '.step-plugin'), { recursive: true });
+  await mkdir(join(folder, 'dist'), { recursive: true });
+  await writeFile(join(market, '.step-plugin/marketplace.json'), JSON.stringify({
+    name: 'dfsc-community', plugins: [{ name: 'speech', source: './plugins/speech' }],
+  }));
+  const git = (...args: string[]) => gitBytes(market, args, { author: { name: 'Fixture', email: 'fixture@example.invalid' },
+    config: [['core.autocrlf', 'false'], ['commit.gpgsign', 'false']] });
+  await git('init', '--quiet');
+  await git('remote', 'add', 'origin', 'https://github.com/7oMB2006/dfsc-community-plugins.git');
+  await writeFile(join(folder, 'README.md'), 'Reviewed');
+  await writeFile(join(folder, 'dist/web.mjs'), 'export {};');
+  const stage = async (version: string, permissions: string[]) => {
+    await writeFile(join(folder, 'step.plugin.json'), JSON.stringify({ id: 'speech', name: 'Speech', version, skills: [], commands: [], agents: [] }));
+    await writeFile(join(folder, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1, webui: {
+      port: 3300, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/web.mjs', host: { version: 1, permissions },
+    } }));
+    const files: { path: string; sha256: string }[] = [];
+    await packageFingerprint(folder, (path, bytes) => files.push({ path, sha256: digest(bytes) }));
+    await writeFile(join(market, 'registry.lock.json'), JSON.stringify({ schemaVersion: 1, plugins: [{ id: 'speech', files }] }));
+    await git('add', '-f', '.');
+    const tree = (await git('write-tree')).toString().trim();
+    const commit = (await git('commit-tree', tree, '-m', 'Fixture')).toString().trim();
+    await git('update-ref', 'refs/remotes/origin/main', commit);
+  };
+  await stage('1.0.0', ['model.tts', 'account.voices']);
+  const item = (await f.service.catalog()).available.find(entry => entry.name === 'speech')!;
+  await f.service.mutate({ action: 'plugin-install', name: item.name, marketplace: item.marketplace, ref: item.package!.ref });
+  const receipt = async () => (await readReceipts(f.root)).installations.find(row => row.id === 'speech')!;
+  const { instance, fingerprint } = await receipt();
+  const scope = { pluginId: 'speech', instance, fingerprint, caller: 'frontend' as const, entry: 'managed:webui',
+    accountId: 'fixture', workspace: 'test', region: 'cn', channel: 'plan', capability: 'model.tts', model: 'tts' };
+  await policies.change(scope, 'allow');
+  await stage('1.1.0', ['model.tts', 'model.text']);
+  const installed = (await f.service.catalog()).plugins.find(plugin => plugin.id === 'speech')!;
+  const input = { id: installed.id, ref: installed.package!.ref, candidate: installed.update!.ref! };
+  const checked = await f.service.preflightUpdate(input);
+  const result = await f.service.mutate({ action: 'plugin-update', ...input }, async (_, recheck) => { await recheck?.(); }, checked);
+  assert.deepEqual(result.warnings, []);
+  const next = { ...scope, fingerprint: (await receipt()).fingerprint };
+  assert.notEqual(next.fingerprint, fingerprint);
+  await policies.load();
+  assert.equal(policies.decision(next), 'allow');
+  assert.equal(policies.decision({ ...next, capability: 'model.text' }), undefined);
+});
 
 test('independent managed package persists across update and isolates retained and erased installations', async t => {
   const f = await installFixture(t, true);

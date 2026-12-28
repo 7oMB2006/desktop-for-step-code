@@ -501,7 +501,6 @@ try {
   await assert.rejects(page.evaluate(() => window.desktop.finishFirstRun('skipped')), /settings operation in progress/);
   await assert.rejects(page.evaluate(() => window.desktop.pluginSaveConfiguration({})), /settings operation in progress/);
   await assert.rejects(page.evaluate(() => window.desktop.pluginSaveHostSettings({})), /settings operation in progress/);
-  await assert.rejects(page.evaluate(() => window.desktop.bvrSaveConfiguration({})), /settings operation in progress/);
   await page.getByRole('button', { name: '取消授权', exact: true }).click();
   await page.getByRole('alert').waitFor();
   assert.equal((await page.evaluate(() => window.desktop.settings())).account.profile, 'platform_oversea', 'cancelled Plan leaves the API account unchanged');

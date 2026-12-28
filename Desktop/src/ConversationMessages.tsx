@@ -61,9 +61,9 @@ import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser
 import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { attachmentPresentation, pastedTextReferenceId } from './attachment-references';
 import { PastedTextAttachment } from './PastedTextAttachment';
-import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, MermaidBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
+import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, DiagramBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
-import { mermaidFence } from './conversation-media';
+import { diagramFence } from './conversation-media';
 import { ProcessPageControls, ProcessPageMemory, useGroupContent, useProcessPage } from './ProcessPage';
 import { TranscriptArticle, transcriptSlots, useTranscriptWindow } from './transcript-window';
 import type { ReadingPosition } from './session-reading';
@@ -264,10 +264,11 @@ function MediaPre({ node, children, language, openImage, onError }: Pick<BodyPro
   node?: Element; children: ReactNode;
 }) {
   const { text, stableEnd } = useContext(MarkdownSource);
-  const source = mermaidFence(node, text, stableEnd);
+  const fence = diagramFence(node, text, stableEnd);
   const fallback = <pre>{children}</pre>;
-  if (source === undefined) return fallback;
-  return <MermaidBlock key={source} source={source} fallback={fallback} language={language} openImage={openImage}
+  if (!fence) return fallback;
+  const { kind, source } = fence;
+  return <DiagramBlock key={`${kind}:${source}`} kind={kind} source={source} fallback={fallback} language={language} openImage={openImage}
     copy={<CopyButton text={source} label={language === 'zh' ? '\u590d\u5236\u6e90\u7801' : 'Copy source'} language={language} onError={onError}/>}/>;
 }
 // Layout-only parent updates must not parse the entire saved Markdown history.

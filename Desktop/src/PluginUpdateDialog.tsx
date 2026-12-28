@@ -217,6 +217,8 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
     {!operation && preflight && !canWait && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
       <li key={index}>{'field' in change && typeof change.field === 'string' && <code>{change.field}: </code>}{pluginUpdateChangeText(change.code, zh)}</li>)}</ul>}
     {operation?.error && <p role="alert">{(removing ? capabilityErrorText : pluginUpdateErrorText)(operation.error, zh)}</p>}
+    {!removing && operation?.warnings.includes('capability:plugin-permissions-unavailable') &&
+      <p role="alert">{capabilityWarningText('capability:plugin-permissions-unavailable', zh)}</p>}
     {removing && operation?.warnings.includes('capability:plugin-storage-incomplete') &&
       <p role="alert">{capabilityWarningText('capability:plugin-storage-incomplete', zh)}</p>}
     {removing && operation?.frontendStopped && operation.installation !== 'committed' && <p>{operation.installation === 'unknown'

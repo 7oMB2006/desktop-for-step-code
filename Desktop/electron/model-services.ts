@@ -15,7 +15,7 @@ import type { Model } from '../src/contracts';
 
 const officialTextModel = 'step-3.5-flash-2603';
 function officialModels(route: StepHostRoute) {
-  return [...new Set(CAPABILITIES.flatMap(id => stepHostModels(id).filter(model => !stepHostUnavailable(id, route, model))))];
+  return [...new Set(CAPABILITIES.flatMap(id => stepHostModels(id, route).filter(model => !stepHostUnavailable(id, route, model))))];
 }
 function shareKeys(resources: TextResource[]) {
   return new Set(pluginSources(resources).flatMap(({ source, models }) => [source, ...Array.from(models, model => `${source}:${model}`)]));

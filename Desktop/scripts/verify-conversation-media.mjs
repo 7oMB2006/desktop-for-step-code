@@ -292,6 +292,7 @@ try {
   const savePath = join(profile, 'diagram-export.svg');
   const flowPath = join(profile, 'flowchart-export.svg');
   const portraitPath = join(profile, 'portrait-export.svg');
+  const svgPath = join(profile, 'fenced-export.svg');
   await app.evaluate(({ dialog, clipboard, nativeImage }, paths) => {
     globalThis.diagramSaves = 0;
     dialog.showSaveDialog = async (_window, options) => {
@@ -308,7 +309,7 @@ try {
       const alpha = raster.toBitmap()[(width * 4 + 4) * 4 + 3];
       globalThis.diagramPng = { mime: blob.type, bytes: [...bytes.subarray(0, 8)], width, height, alpha };
     };
-  }, [savePath, null, flowPath, portraitPath]);
+  }, [savePath, null, flowPath, portraitPath, svgPath]);
   const wideDiagram = 'sequenceDiagram\n' + Array.from({ length: 9 }, (_, i) => `participant A${i} as Service ${i + 1}`).join('\n')
     + '\nA0->>A8: Publish a workspace diagram';
   const invalidSource = 'flowchart TD\n\n%% Example\nA[Call submit(text)] --> B[Done]';
@@ -910,6 +911,46 @@ try {
   assert.equal(explicitFlow.steps[1]?.radius, '5px', 'an existing rounded step keeps its original radius');
   console.log('Conversation media: flat rounded flowcharts follow theme accents without overriding authored shape or paint');
   console.log(`Conversation media: centered portrait and toolbar at ${tallDesktop.height}px / ${tallNarrow.height}px tall, source alignment, wide inline fit and exact error-line highlight passed`);
+
+  const svgSource = '<svg viewBox="0 0 240 120"><style>.sky { fill: #398291 }</style>'
+    + '<circle class="sky" cx="120" cy="60" r="40"/></svg>';
+  const unsafeSvg = '<svg><image href="https://media-fixture.test/external.svg"/></svg>';
+  await emit([{ type: 'message_start', message: { role: 'assistant', timestamp: Date.now(), content: [
+    { type: 'text', text: `\`\`\`svg\n${svgSource}\n\`\`\`\n\n\`\`\`svg\n${unsafeSvg}\n\`\`\`` },
+  ] } }]);
+  const svgBlock = page.locator('[data-svg-source]').first();
+  await svgBlock.scrollIntoViewIfNeeded();
+  const svgImage = svgBlock.getByRole('button', { name: 'Preview SVG diagram' });
+  assert.deepEqual(await svgImage.evaluate(async image => {
+    await image.decode();
+    return [image.naturalWidth, image.naturalHeight];
+  }), [240, 120]);
+  await svgBlock.getByRole('button', { name: 'View source' }).click();
+  assert.equal(await svgBlock.locator('pre code').textContent(), svgSource);
+  await svgBlock.getByRole('button', { name: 'Show diagram' }).click();
+  await svgImage.click();
+  const svgViewer = page.getByRole('dialog', { name: 'Preview SVG diagram' });
+  await settleDiagramViewer(svgViewer);
+  await svgViewer.getByRole('button', { name: 'Copy PNG' }).click();
+  await svgViewer.getByText('PNG copied', { exact: true }).waitFor();
+  assert.equal(await app.evaluate(() => globalThis.diagramPng.width), 480);
+  await svgViewer.getByRole('button', { name: 'Export SVG' }).click();
+  await svgViewer.getByText('SVG exported', { exact: true }).waitFor();
+  assert.match(await readFile(svgPath, 'utf8'), /<circle class="sky"/u);
+  await svgViewer.getByRole('button', { name: quoteLabel }).click();
+  await svgViewer.waitFor({ state: 'detached' });
+  await waitForSessionFixtureSnapshot(page, async () => (await readDraft()).quotes.some(
+    quote => quote.markdown === `\`\`\`svg\n${svgSource}\n\`\`\`` && quote.diagramIndex === 0), 'original SVG quote');
+  await quoteChip.click();
+  await quotePreview.getByText('SVG', { exact: true }).waitFor();
+  await quotePreview.getByRole('button', { name: 'Remove quote 1' }).click();
+  const rejected = page.locator('[data-svg-source]').last();
+  await rejected.scrollIntoViewIfNeeded();
+  await rejected.locator('.message-mermaid-diagnostic').waitFor();
+  assert.equal(await rejected.locator('img').count(), 0);
+  assert.equal((await rejected.locator('code').textContent()).trim(), unsafeSvg);
+  assert.deepEqual(remote, []);
+  console.log('Conversation media: passive SVG preview, source, PNG, SVG export, quote and external resource rejection passed');
 
   const [usageMarkdown, workspaceShot] = await Promise.all([
     readFile(new URL('../tests/fixtures/conversation-media-zh.md', import.meta.url), 'utf8'),

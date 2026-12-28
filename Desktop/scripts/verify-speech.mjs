@@ -75,7 +75,7 @@ const server = createServer(async (request, response) => {
     assert.ok(asr || url.pathname === '/v1/audio/transcriptions', `Unexpected fixture route: ${url.origin}${url.pathname}`);
     if (asr) {
       const body = JSON.parse(raw.toString('utf8'));
-      assert.equal(body.audio.input.transcription.model, 'stepaudio-2.5-asr');
+      assert.equal(body.audio.input.transcription.model, url.pathname.includes('/step_plan/') ? 'stepaudio-3-asr-max' : 'stepaudio-2.5-asr');
       assert.equal(Buffer.from(body.audio.data, 'base64').toString('ascii', 0, 4), 'RIFF');
       assert.ok(Buffer.from(body.audio.data, 'base64').length <= 44 + 4 * 32000, 'Only a short, non-cumulative segment is uploaded');
       const expected = url.pathname.includes('/step_plan/') ? 'speech-fixture-plan-key' : 'speech-fixture-oversea-key';
@@ -832,7 +832,7 @@ try {
     'production Electron and synthetic microphone', 'first-use disclosure and Plan route',
     'renderer OS sandbox, context isolation and no Node integration',
     'fixture audio utility only is unsandboxed; no global sandbox bypass',
-    'same shared adapter as plugins and BVR', 'no Agent worker or automatic prompt',
+    'same shared adapter as plugins', 'no Agent worker or automatic prompt',
     'text before Finish without whole-recording reupload', 'manual edits survive incremental append',
     'cancel recording and upload', 'bounded slow-provider backpressure with controlled PCM at the capture boundary', 'navigation isolation', 'redacted failures',
     'independent model and encrypted key', 'dark/light narrow focused layouts',

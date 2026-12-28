@@ -161,7 +161,7 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
   const create = new Function('window', 'miniContents', 'state', 'applyProviderSettings', 'handle', 'capabilityFailureDetails', javascript(`
     let settingsMutation = false, transition = false;
     const providerApplication = undefined, providerSettingsPending = true, undoBusy = false;
-    const speechSaving = false, speech = { cancel() {} };
+    const speechSaving = false, speech = { cancel() {} }, realtimeVoice = { cancel() {} };
     const updateInstalling = false, quitting = false, quitPending = false;
     const capabilityGate = { active: false }, capabilityService = { available: true, runtimeAvailable: true };
     const pluginHosts = { async resumeDeferred() { state.resumes++; } };
@@ -200,6 +200,13 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
   };
 }
 
+test('retired BVR has no dedicated IPC or host lifecycle', () => {
+  for (const name of ['main', 'preload']) {
+    const source = readFileSync(new URL(`../electron/${name}.ts`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /bvr(?:Bridge|Settings|Configuration|SaveConfiguration|CheckEnvironment|ChoosePath)/i);
+  }
+});
+
 test('actual main passive capability reads never trigger pending provider application or recovery', async () => {
   const f = ipcFixture();
   for (const method of [
@@ -208,7 +215,7 @@ test('actual main passive capability reads never trigger pending provider applic
     'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
     'themeScene', 'themePoster', 'themeImage',
     'customBackgroundState', 'customBackgroundImage', 'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
-    'bvrConfiguration', 'bvrCheckEnvironment', 'bvrChoosePath', 'capabilityMutate',
+    'capabilityMutate',
     'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginUpdateApply',
     'pluginRemovalPreflight', 'pluginRemovalOperation', 'pluginRemovalApply',
     'pluginReloadStart', 'pluginReloadPreview', 'pluginReloadApply', 'pluginReloadState', 'pluginReloadCancel',
@@ -1129,7 +1136,7 @@ for (const exitConfirmed of [true, false]) {
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop, network = stop;
       const workerHost = stop;
-      const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
+      const historyReaders = stop, collaboration = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
       const frontendBroker = { invalidate() {} };
@@ -1216,7 +1223,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop;
       const workerHost = stop;
       const network = { async stop() { events.push('network-stopped'); } };
-      const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
+      const historyReaders = stop, collaboration = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { events.push('frontends-closed'); } }, pluginSidebar = undefined;
       const frontendBroker = { invalidate() { events.push('frontend-requests-invalidated'); } };

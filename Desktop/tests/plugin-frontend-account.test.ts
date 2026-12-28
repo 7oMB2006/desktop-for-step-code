@@ -82,7 +82,10 @@ test('catalog and allowance reads do not probe paid models or expose unrelated a
   assert.deepEqual((catalog as { accountModels: string[] }).accountModels, ['step-5']);
   assert.deepEqual((catalog as { capabilities: Array<{ capability: string; models: string[] }> }).capabilities
     .filter(item => item.models.includes('step-5')).map(item => item.capability), ['model.text', 'model.image']);
-  assert.doesNotMatch(JSON.stringify(catalog), /synthetic-host-only|stepaudio-3-tts/u);
+  assert.doesNotMatch(JSON.stringify(catalog), /synthetic-host-only/u);
+  const capabilities = (catalog as { capabilities: Array<{ capability: string; models: string[] }> }).capabilities;
+  assert.deepEqual(capabilities.find(item => item.capability === 'model.tts')?.models, ['stepaudio-3-tts', 'stepaudio-2.5-tts']);
+  assert.deepEqual(capabilities.find(item => item.capability === 'model.asr')?.models, ['stepaudio-3-asr-max', 'stepaudio-2.5-asr']);
   source.allowance = { status: 'ready', source: 'plan', meters: [], quota: { allowed: false, reason: credential } };
   const usage = await prepare('account.usage').invoke(signal, () => {});
   assert.equal((usage as { allowed: boolean }).allowed, false);
@@ -135,7 +138,8 @@ test('frontend discovery separates listed IDs from Step 5 eligibility and never 
 test('unsupported routes and malformed provider responses never retry on an independent API', async () => {
   const { source, prepare, requests } = fixture();
   assert.throws(() => prepare('account.voices', { endpoint: 'other' }), { code: 'INVALID_REQUEST' });
-  assert.throws(() => prepare('model.tts', { model: 'stepaudio-3-tts', parameters: {} }), { code: 'UNAVAILABLE' });
+  assert.throws(() => prepare('model.tts', { model: 'step-tts-mini', parameters: {} }), { code: 'UNAVAILABLE' });
+  assert.throws(() => prepare('model.asr', { model: 'stepaudio-3-asr', parameters: {} }), { code: 'UNAVAILABLE' });
   assert.throws(() => prepare('model.asr', { model: 'stepaudio-2.5-asr',
     parameters: { audio: { mimeType: 'audio/mpeg', data: 'AQID' } } }), { code: 'UNAVAILABLE' });
   assert.throws(() => prepare('model.text', { model: 'step-3.7-flash', parameters: { messages, key: 'other' } }),
@@ -150,6 +154,22 @@ test('unsupported routes and malformed provider responses never retry on an inde
   assert.equal(requests.length, 3);
 });
 
+test('frontend file transcription stays on Plan and does not accept foreign jobs or raw task IDs', async () => {
+  const { source, prepare, requests } = fixture();
+  const run = (parameters: unknown, plugin = 'alpha') => prepare('model.transcription', {
+    model: 'stepaudio-3-asr', parameters }, 'en', plugin).invoke(signal, () => {});
+  source.respond = () => Response.json({ task_id: 'provider-only' });
+  const { job } = await run({ url: 'https://example.org/fixture.mp3', format: 'mp3' }) as { job: string };
+  assert.throws(() => run({ job: 'provider-only' }));
+  await assert.rejects(run({ job }, 'beta'), /STALE_CONTEXT/);
+  source.respond = () => Response.json({ status: 'RUNNING' });
+  assert.deepEqual(await run({ job }), { type: 'pending', job });
+  source.respond = () => Response.json({ result: [{ text: 'first' }, { text: 'second' }] });
+  assert.deepEqual(await run({ job }), { type: 'text', text: 'first\nsecond' });
+  assert.deepEqual(requests.map(r => r.url), ['submit', 'query', 'query'].map(action =>
+    `https://api.stepfun.com/step_plan/v1/audio/asr/file/${action}`));
+  assert.equal(JSON.parse(String(requests[0].init.body)).request.model_name, 'stepaudio-3-asr');
+});
 test('paid confirmations identify the route, input size and output settings without copying raw media or text', () => {
   const { prepare, requests } = fixture('platform_oversea');
   const speech = prepare('model.tts', { model: 'stepaudio-2.5-tts',

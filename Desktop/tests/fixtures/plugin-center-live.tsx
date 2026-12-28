@@ -11,7 +11,6 @@ import type { PluginUpdateBridge, PluginUpdateOperation, PluginUpdatePreflight, 
 import exampleReadme from '../../../examples/plugins/config-starter/plugins/dfsc-config-example/README.md?raw';
 import exampleConsumer from '../../../examples/plugins/config-starter/plugins/dfsc-config-example/docs/consumer.md?raw';
 import exampleSchema from '../../../examples/plugins/config-starter/plugins/dfsc-config-example/dfsc.settings.json?raw';
-import type { BvrConfiguration } from '../../src/bvr-settings';
 import { applyTheme } from '../../src/theme';
 import { stepHostUnavailable } from '../../src/step-host-catalog';
 import bvrLogo from './plugin-center-assets/bvr.png?inline';
@@ -157,7 +156,7 @@ for (const plugin of catalog.plugins) {
       ...(content.readme ? { readme: 'README.md' } : {}), ...(content.changelog ? { changelog: 'CHANGELOG.md' } : {}),
     }, tutorials: content.tutorials ?? [], links: content.links ?? [], warnings: [],
     categories: content.categories, keywords: content.keywords,
-    stars: { status: 'unknown' },
+    stars: { status: 'unknown' }, configurationAvailable: plugin.id === 'bilibili-video-research',
     locales: plugin.id === 'bilibili-video-research' ? {
       en: { description: 'Research public videos using transcripts, audio and frames.', documentation: { readme: 'README.en.md' } },
     } : undefined };
@@ -251,9 +250,20 @@ if (updatePreview || nativeUpdates) {
     for (const plugin of catalog.plugins) if (plugin !== bvr) plugin.update = { status: 'unavailable', reason: 'source' };
   }
 }
-let configuration: BvrConfiguration = { revision: 'fixture-1', configured: true, mode: 'dfsc', runtimeDirectory: 'D:\\Tools\\BVR',
-  apiBase: 'https://api.stepfun.com/v1', model: 'step-3.7-flash', hasApiKey: false, asrApiBase: 'https://api.stepfun.com/v1',
-  asrModel: 'stepaudio-2.5-asr', hasAsrApiKey: false, cookieFile: '', proxy: '', downloadDirectory: '', preferCaptions: true };
+let configuration: PluginConfiguration = {
+  ref: 'fixture-bilibili-video-research', revision: 'fixture-1', configured: true,
+  values: { runtimeDirectory: 'D:\\Tools\\BVR' }, hasSecret: {},
+  schema: { schemaVersion: 1, consumer: { kind: 'json-file-v1', server: 'bvr' }, groups: [
+    { id: 'service', title: '服务', fields: [
+      { id: 'runtimeDirectory', type: 'path', selection: 'directory', label: 'BVR 运行目录', required: true, maxLength: 2048 },
+      { id: 'key', type: 'secret', label: 'API Key', required: false, maxLength: 512 },
+      { id: 'model', type: 'text', label: '语音识别模型', required: false, maxLength: 128 },
+    ] },
+    { id: 'advanced', title: '高级设置', fields: [
+      { id: 'endpoint', type: 'text', label: '接口地址', required: false, maxLength: 2048 },
+    ] },
+  ] },
+};
 let saves = 0, restarts = 0, catalogReads = 0, preparationRefreshes = 0, repositoryReads = 0, installs = 0;
 let updateAttempts = 0, updateChecks = 0, updateApplied = 0, updatePreflights = 0, updateOperationReads = 0, legacyUpdates = 0;
 let updateReferenceRevision = 0, staleUpdateRequests = 0;
@@ -462,10 +472,17 @@ const bridge: PluginCenterBridge = {
     return stars ? { ...stars, status: 'fresh' } : { status: 'unavailable' };
   },
   pluginConfiguration: async input => {
+    if (input.ref.startsWith(configuration.ref)) return { ...structuredClone(configuration), ref: input.ref };
     if (input.ref !== 'fixture-config') throw new Error('capability:not-found');
     return structuredClone(exampleConfiguration);
   },
   pluginSaveConfiguration: async input => {
+    if (input.ref.startsWith(configuration.ref)) {
+      if (input.revision !== configuration.revision) throw new Error('capability:stale-configuration');
+      configuration = { ...configuration, revision: `fixture-${++saves + 1}`, values: { ...input.values },
+        hasSecret: { key: input.secrets.key.action === 'keep' ? !!configuration.hasSecret.key : input.secrets.key.action === 'replace' } };
+      return structuredClone(configuration);
+    }
     if (exampleFailure) { exampleFailure = false; throw new Error('capability:storage'); }
     if (input.ref !== 'fixture-config' || input.revision !== exampleConfiguration.revision) throw new Error('capability:stale-configuration');
     exampleConfiguration = { ...exampleConfiguration, configured: true, values: { ...input.values }, revision: `${exampleConfiguration.revision}-next`,
@@ -561,18 +578,6 @@ const bridge: PluginCenterBridge = {
   prepareStepPage: async () => {
     catalog.plugins.push({ id: 'steppage', name: 'StepPage', warnings: [], mcpServers: [] });
     return { status: 'ready', installed: true };
-  },
-  bvrConfiguration: async () => structuredClone(configuration),
-  bvrChoosePath: async kind => kind === 'runtime' ? 'D:\\Chosen\\BVR' : kind === 'cookie' ? 'D:\\BVR\\cookies.txt' : 'D:\\BVR\\downloads',
-  bvrCheckEnvironment: async () => ({ node: '24.15.0', dependencies: true, independentConnections: true }),
-  bvrSaveConfiguration: async input => {
-    if (input.revision !== configuration.revision) throw new Error('bvr:stale');
-    if (input.mode === 'independent' && (!input.apiKey && !configuration.hasApiKey || !input.asrApiKey && !configuration.hasAsrApiKey))
-      throw new Error('bvr:missing-key');
-    const { apiKey, asrApiKey, ...values } = input;
-    configuration = { ...values, configured: true, revision: `fixture-${++saves + 1}`,
-      hasApiKey: Boolean(apiKey || configuration.hasApiKey), hasAsrApiKey: Boolean(asrApiKey || configuration.hasAsrApiKey) };
-    return structuredClone(configuration);
   },
 };
 Object.assign(window, { pluginCenterTest: { configuration: () => structuredClone(configuration),

@@ -69,7 +69,7 @@ node scripts/verify-plugin-starter.mjs --output "D:/Temporary/dfsc-plugin-starte
 `host-adapter/` 不属于可安装资源，不应一起上传市场。
 它是给 DFSC 宿主贡献者复用的 React/TypeScript 字段层，
 必须放进插件中心壳并接上窄桥接接口，不能仅通过清单加载。
-完整生命周期以 BVR 的实际表单、配置服务及测试为参考。
+完整生命周期以通用插件表单 `PluginConfigurationForm.tsx`、配置服务及测试为参考。
 
 ## 可安装的基础配置示例
 

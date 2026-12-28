@@ -1,8 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { assertPluginUnused } from '../electron/plugin-ownership';
@@ -16,7 +12,7 @@ function deferred() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-function fixture(count = 2, request = input, profileRoot?: string) {
+function fixture(count = 2, request = input) {
   let stamp = 'original', now = 1000, available = true, concurrent = 0, maxConcurrent = 0;
   let beforeIdle: ((worker: SessionRuntime) => Promise<void>) | undefined;
   let beforeCheck: (() => Promise<void>) | undefined;
@@ -58,7 +54,7 @@ function fixture(count = 2, request = input, profileRoot?: string) {
     activeId: workers[0]?.id,
   } as unknown as SessionRuntimes;
   const coordinator = new PluginReloadCoordinator({
-    pool, gate, profileRoot, now: () => now,
+    pool, gate, now: () => now,
     async check(value) {
       assert.deepEqual(value, request);
       await beforeCheck?.();
@@ -69,8 +65,7 @@ function fixture(count = 2, request = input, profileRoot?: string) {
   });
   async function settle() {
     for (let index = 0; index < 100; index++) {
-      if (profileRoot) await delay(10);
-      else await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
       if (!gate.active && !coordinator.state(request)?.sessions.some(item => ['ready', 'applying'].includes(item.phase))) break;
     }
     return coordinator.state(request)!;
@@ -178,52 +173,6 @@ test('changed configuration cancels deferred execution without applying the new 
   await f.coordinator.tick();
   assert.deepEqual(f.refreshed, []);
   assert.equal(f.coordinator.state(input)!.sessions[0].reason, 'changed');
-});
-test('resident legacy BVR refuses Follow DFSC hot reload, including work queued in independent mode', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dfsc-reload-bvr-'));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const directory = join(root, 'bvr');
-  await mkdir(directory);
-  const config = join(directory, 'config.json');
-  const bvr = { ...input, id: 'bilibili-video-research' };
-  const f = fixture(2, bvr, root);
-  const [resident, dedicated] = f.workers;
-  Object.defineProperty(resident.rpc, 'isResident', { value: true });
-  const independent = JSON.stringify({ schemaVersion: 2, mode: 'independent' });
-  const follow = JSON.stringify({ schemaVersion: 2, mode: 'dfsc', hostAccess: 'confirm' });
-  await writeFile(config, independent);
-  assert.deepEqual((await f.apply()).sessions.map(item => item.phase), ['applied', 'applied']);
-  f.refreshed.length = 0;
-
-  resident.busy = true;
-  assert.equal((await f.apply()).sessions[0].phase, 'waiting');
-  await writeFile(config, follow);
-  f.stamp('opted-in');
-  resident.busy = false;
-  await f.coordinator.tick();
-  assert.deepEqual(f.refreshed, [dedicated.id], 'queued consent never sends Follow reload to a resident lane');
-  assert.equal(f.coordinator.state(bvr)!.sessions[0].reason, 'unsupported');
-
-  const explicit = await f.apply();
-  assert.equal(explicit.sessions[0].reason, 'unsupported');
-  assert.equal(explicit.sessions[1].phase, 'applied', 'an explicit reload still works on a dedicated CLI');
-  assert.deepEqual(f.refreshed, [dedicated.id, dedicated.id]);
-
-  await writeFile(config, independent);
-  f.stamp('independent');
-  resident.busy = true;
-  assert.equal((await f.apply()).sessions[0].phase, 'waiting');
-  f.refreshed.length = 0;
-  let checks = 0;
-  f.beforeCheck(async () => { if (++checks === 2) await writeFile(config, follow); });
-  resident.busy = false;
-  await f.coordinator.tick();
-  assert.equal(f.coordinator.state(bvr)!.sessions[0].reason, 'unsupported', 'recheck mode at final admission');
-  assert.deepEqual(f.refreshed, []);
-
-  const unrelated = fixture(1, input, root);
-  Object.defineProperty(unrelated.workers[0].rpc, 'isResident', { value: true });
-  assert.equal((await unrelated.apply()).sessions[0].phase, 'applied');
 });
 test('preview consent is expiring and one-use', async () => {
   const f = fixture(0), preview = await f.coordinator.preview(input);

@@ -1,20 +1,46 @@
 import type { BrowserBounds, BrowserHandoffMode } from '../src/contracts';
 import { publicBrowserSite } from './public-browser-policy';
-import type { PermissionPreset } from './permission-status';
+import { isPermissionPreset, type PermissionPreset } from './permission-status';
 
 export const MAX_BROWSER_TABS = 12;
 
 export function autoApproveLocalPreview(preset: PermissionPreset | undefined, run?: { stoppedByUser?: boolean }) {
-  return preset === 'full-access' && !!run && !run.stoppedByUser;
+  return isPermissionPreset(preset) && !!run && !run.stoppedByUser;
 }
 
 export function autoApprovePublicSite(preset: PermissionPreset | undefined,
-  run: { stoppedByUser?: boolean; publicSite?: string } | undefined,
+  run: { stoppedByUser?: boolean; publicSite?: { site: string; signedIn: boolean } } | undefined,
   scope: Extract<AutomationScope, { kind: 'public' }>) {
-  if (!run || run.stoppedByUser) return false;
-  if (run.publicSite === scope.site) return true;
-  // An Agent profile preset is not anonymous. Preserve its first-site rule.
-  return preset === 'full-access' && (!run.publicSite || scope.signedIn === false);
+  if (!isPermissionPreset(preset) || !run || run.stoppedByUser) return false;
+  if (scope.signedIn === false) return true;
+  // An anonymous visit is never a grant for the Agent profile, even on the same site.
+  return scope.signedIn === true && (run.publicSite?.signedIn && run.publicSite.site === scope.site
+    || preset === 'full-access' && !run.publicSite);
+}
+
+export function previewTurnEnded(event: { type: string; desktopRecoveryPending?: boolean; desktopRecoverySettled?: boolean }) {
+  return event.type === 'desktop_exit' || event.type === 'agent_end' && !event.desktopRecoveryPending
+    || event.desktopRecoverySettled === true;
+}
+
+export function previewNeedsControl(scope: AutomationScope, action: string) {
+  return scope.kind === 'local' && action === 'navigate'
+    || scope.kind !== 'attached' && ['click', 'type', 'press', 'select'].includes(action);
+}
+
+// One decision per connection, never per URL or across child tabs. The caller serializes operations.
+export function previewControl(preset: () => PermissionPreset | undefined, confirm: (signal: AbortSignal) => Promise<boolean>) {
+  let decision: { preset: PermissionPreset | undefined; allowed: boolean } | undefined;
+  return async (signal: AbortSignal) => {
+    const current = preset();
+    if (signal.aborted) return false;
+    if (current === 'full-access') return true;
+    if (decision && decision.preset === current) return decision.allowed;
+    const allowed = await confirm(signal);
+    if (signal.aborted || preset() !== current) return false;
+    decision = { preset: current, allowed };
+    return allowed;
+  };
 }
 
 export function browserUrl(input: unknown): string {

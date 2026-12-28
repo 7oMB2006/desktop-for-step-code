@@ -156,7 +156,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     nodePath: 'fixture-node', runtimeRoot: 'fixture-runtime', independentRoot: 'fixture-independent', join,
     authEnvironment: () => ({}), sessionEnvironment: () => ({}), movedSessionEnvironment: () => ({}), crashLog: { setPhase() {} },
     capabilityService: { recover: async () => {} },
-    bvrBridge: { detach() {} }, appliedAuthData: {},
+    appliedAuthData: {},
     providerModelNames: (models: Model[]) => models,
     modelThinkingLevels: (value: Model) => value.thinkingLevels ?? [],
     modelSelections: {

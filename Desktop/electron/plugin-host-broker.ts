@@ -17,11 +17,12 @@ export interface HostProviderSnapshot {
   unavailable?: Partial<Record<Capability, StepHostUnavailable>>;
 }
 export interface HostProvider {
+  releaseAudio?(owner: string, capability?: 'model.music' | 'model.transcription' | 'model.realtime'): void;
   accountStatus?(account: PluginHostAccountBinding): 'account-unavailable' | 'account-expired' | 'account-changed' | undefined;
-  read(worker: SessionRuntime, models: PluginHostModels, account?: PluginHostAccountBinding): Promise<HostProviderSnapshot>;
+  read(worker: SessionRuntime, models: PluginHostModels, account?: PluginHostAccountBinding, pluginId?: string): Promise<HostProviderSnapshot>;
   catalogAvailability?(snapshot: HostProviderSnapshot, signal?: AbortSignal, capability?: Capability):
     Promise<Partial<Record<Capability, Step5CatalogUnavailable>> | undefined>;
-  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal, revalidate?: () => Promise<void>): Promise<Results[Capability]>;
+  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal, revalidate?: () => Promise<void>, owner?: string): Promise<Results[Capability]>;
 }
 type Budgets = { -readonly [K in 'lease' | 'queue' | 'confirmation' | 'provider']: number };
 type Confirmation = { controller: AbortController; promise: Promise<void>; users: number; settled: boolean; denied?: boolean };
@@ -34,6 +35,11 @@ type Lease = {
 type Waiter = { group: string; ready(): void; reject(): void };
 const fresh = () => createHash('sha256').update(randomBytes(32)).digest('hex');
 const requestData: Record<Capability, readonly [string, string]> = {
+  'model.audio': ['音频生成描述', 'Sound generation instructions'],
+  'model.music': ['音乐风格与可选歌词', 'Music description and optional lyrics'],
+  'model.transcription': ['公网音频链接及对应音频', 'Public audio URL and its contents'],
+  'model.realtime': ['实时对话的音频、文字和音色', 'Realtime audio, text and voice settings'],
+  'model.audiochat': ['语音对话的音频与文字', 'Voice chat audio and text'],
   'model.text': ['插件提供的文字', 'Text supplied by the plugin'],
   'model.image': ['插件提供的文字和图片', 'Text and images supplied by the plugin'],
   'model.video': ['插件提供的文字和视频（可能含音轨）', 'Text and video supplied by the plugin (which may include audio)'],
@@ -99,6 +105,8 @@ export class PluginHostBroker {
         // Only interactive agent requests can acquire a launch grant, even if the worker is now in a cron run.
         const scope = this.scope(lease, key, 'agent');
         if (!exact || scope && permissionId(scope) === exact) {
+          if (key === 'model.realtime' || key === 'model.music' || key === 'model.transcription')
+            this.options.provider.releaseAudio?.(`mcp:${lease.launch.launchId}`, key);
           lease.grants.delete(key);
           lease.confirmations.get(key)?.controller.abort();
           lease.confirmations.delete(key);
@@ -149,7 +157,7 @@ export class PluginHostBroker {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     if (!sessionId || !this.sameRuntime(worker, rpc, sessionId)) return fail('STALE_CONTEXT');
     if (!await this.options.validateConsumer(descriptor, binding, worker)) return fail('DENIED');
-    const snapshot = broker ? await this.options.provider.read(worker, binding.models, binding.account) : undefined;
+    const snapshot = broker ? await this.options.provider.read(worker, binding.models, binding.account, binding.pluginId) : undefined;
     const token = randomBytes(32).toString('base64url');
     const launch = await this.store.launch(descriptor, {
       runtimeId: worker.id, sessionId, accountRevision: snapshot?.revision ?? fresh(),
@@ -159,7 +167,7 @@ export class PluginHostBroker {
       || !await this.options.validateConsumer(descriptor, binding, worker) || this.closed
       || !this.sameRuntime(worker, rpc, sessionId)) return fail('STALE_CONTEXT');
     if (launch.mode !== 'follow') return launch;
-    if ((await this.options.provider.read(worker, binding.models, binding.account)).revision !== snapshot?.revision
+    if ((await this.options.provider.read(worker, binding.models, binding.account, binding.pluginId)).revision !== snapshot?.revision
       || !this.sameRuntime(worker, rpc, sessionId) || this.closed) return fail('STALE_CONTEXT');
     if (this.leases.size >= 64) return fail('BUSY');
     const lease: Lease = {
@@ -172,6 +180,7 @@ export class PluginHostBroker {
     return structuredClone(launch);
   }
   private revoke(lease: Lease) {
+    this.options.provider.releaseAudio?.(`mcp:${lease.launch.launchId}`);
     this.leases.delete(lease.launch.broker.token);
     clearTimeout(lease.timer);
     lease.controller.abort(new HostClientError('STALE_CONTEXT'));
@@ -252,7 +261,7 @@ export class PluginHostBroker {
       if (!('mode' in binding) || !usesHostBroker(binding) || !binding.configurationCurrent
         || binding.revision !== lease.binding.revision
         || !await this.options.validateConsumer(lease.descriptor, binding, worker)) fail('STALE_CONTEXT');
-      const snapshot = await this.options.provider.read(worker, binding.models, binding.account);
+      const snapshot = await this.options.provider.read(worker, binding.models, binding.account, binding.pluginId);
       if (snapshot.revision !== lease.snapshot.revision || lease.controller.signal.aborted
         || !this.sameRuntime(worker, lease.rpc, lease.launch.sessionId)) fail('STALE_CONTEXT');
     } catch (error) {
@@ -438,7 +447,7 @@ export class PluginHostBroker {
         async () => {
           await wait(this.current(lease), providerSignal);
           if (!current()) fail('STALE_CONTEXT');
-        }), providerSignal); }
+        }, `mcp:${lease.launch.launchId}`), providerSignal); }
       catch (error) { if (error instanceof HostClientError) throw error; return fail('PROVIDER_FAILED'); }
       await wait(this.current(lease), combined);
       aborted(providerSignal);

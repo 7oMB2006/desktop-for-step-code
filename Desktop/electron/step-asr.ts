@@ -1,5 +1,5 @@
-import type { StepAccount } from './step-model-account';
-import { STEP_ASR_MODEL } from '../src/step-host-catalog';
+import { stepHostRoute, type StepAccount } from './step-model-account';
+import { audioModels, defaultStepAudio, STEP_ASR_MODEL, stepHostUnavailable } from '../src/step-host-catalog';
 export { STEP_ASR_MODEL };
 export class StepAsrError extends Error {
   constructor(readonly code: 'unavailable' | 'failed' | 'too-large', readonly status?: number) {
@@ -9,8 +9,10 @@ export class StepAsrError extends Error {
 
 // Shared by native dictation and plugin consumers. Authorization belongs to the caller.
 export async function transcribeStepAudio(account: StepAccount, audio: { data: string; mimeType: string },
-  signal: AbortSignal, request: typeof fetch = fetch, model = STEP_ASR_MODEL, language = 'zh'): Promise<string> {
-  if (model !== STEP_ASR_MODEL || audio.mimeType !== 'audio/wav') throw new StepAsrError('unavailable');
+  signal: AbortSignal, request: typeof fetch = fetch, model: string = defaultStepAudio('model.asr', account), language = 'zh'): Promise<string> {
+  const standard = model === audioModels['model.transcription'] && account.channel === 'plan' && account.region === 'cn';
+  if (audio.mimeType !== 'audio/wav' || (!standard && stepHostUnavailable('model.asr', stepHostRoute(account), model)))
+    throw new StepAsrError('unavailable');
   signal.throwIfAborted();
   if (account.expires <= Date.now() + 1000) throw new StepAsrError('unavailable');
   try {

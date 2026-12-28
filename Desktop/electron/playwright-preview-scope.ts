@@ -55,7 +55,7 @@ export class PreviewProtocolScope {
   private readonly debugger;
 
   constructor(private guest: WebContents, private scope: AutomationScope, private send: Sender, private onDetach: () => void,
-    private authorized: () => boolean = () => true) {
+    private authorized: () => boolean, private operation: () => string | undefined) {
     this.debugger = guest.debugger;
   }
 
@@ -123,8 +123,10 @@ export class PreviewProtocolScope {
       }
     }
     if (sessionId !== this.pageSession) return deny();
-    const readOnly = this.scope.kind === 'attached' && this.scope.mode === 'read';
-    if (readOnly && (method.startsWith('Input.') || method === 'DOM.scrollIntoViewIfNeeded')) return deny();
+    const readOnly = this.scope.kind === 'attached' && this.scope.mode === 'read'
+      || this.scope.kind === 'public' && this.scope.signedIn;
+    if ((method.startsWith('Input.') || method === 'DOM.scrollIntoViewIfNeeded')
+      && (readOnly || !['click', 'type', 'press', 'select'].includes(this.operation() ?? ''))) return deny();
     switch (method) {
       case 'Page.bringToFront':
       case 'Target.setAutoAttach':
@@ -135,7 +137,7 @@ export class PreviewProtocolScope {
         if (params.enabled === false) return {};
         return deny();
       case 'Page.navigate':
-        if (readOnly || this.scope.kind === 'public' && this.scope.signedIn
+        if (readOnly || this.operation() !== 'navigate'
           || (params.frameId && params.frameId !== this.target) || !this.allowsNavigation(params.url)) return deny();
         break;
       case 'Page.createIsolatedWorld':
@@ -147,7 +149,9 @@ export class PreviewProtocolScope {
       default:
         if (!commands.has(method)) return deny();
     }
-    return this.debugger.sendCommand(method, params);
+    const result = await this.debugger.sendCommand(method, params);
+    if (this.closed || !this.authorized()) return deny();
+    return result;
   }
 
   async layout(size?: { width: number; height: number }) {

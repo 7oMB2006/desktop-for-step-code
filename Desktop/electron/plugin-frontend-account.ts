@@ -13,7 +13,8 @@ import { stepHostRoute } from './step-model-account';
 import { sharedStepRoute } from './model-services';
 import { AccountCatalogError, readPluginAccountModels } from './plugin-host-models';
 
-const models = ['model.text', 'model.asr', 'model.tts', 'model.image'] as const;
+const models = ['model.text', 'model.asr', 'model.tts', 'model.image',
+  'model.audio', 'model.music', 'model.transcription', 'model.realtime', 'model.audiochat'] as const;
 type Model = typeof models[number];
 type Account = NonNullable<ReturnType<typeof pluginHostAccount>>;
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -25,7 +26,12 @@ const failed = () => new FrontendFailure('PROVIDER_FAILED');
 function modelSummary(request: Invocation, zh: boolean) {
   const media = (value: { mimeType: string; data: string }) =>
     `${value.mimeType} · ${Buffer.byteLength(value.data, 'base64')} B`;
-  if (request.capability === 'model.asr') return media(request.input.audio);
+  if (request.capability === 'model.asr' || request.capability === 'model.audiochat') return media(request.input.audio);
+  if (request.capability === 'model.realtime') return `Realtime · ${request.input.action}`;
+  if (request.capability === 'model.audio') return `${Buffer.byteLength(request.input.instruction)} B`;
+  if (request.capability === 'model.transcription') return 'job' in request.input ? 'Query' : new URL(request.input.url).origin;
+  if (request.capability === 'model.music') return 'job' in request.input ? 'Query'
+    : `${Buffer.byteLength(request.input.caption + (request.input.lyrics ?? ''))} B`;
   if (request.capability === 'model.tts') {
     const { voice, text, format } = request.input;
     const label = JSON.stringify(voice.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ''));
@@ -60,7 +66,7 @@ async function json(response: Response, signal: AbortSignal) {
 export function frontendAccountOperation(request: FrontendRequest, selection: Account | undefined,
   worker: SessionRuntime | undefined, provider: StepPluginHostProvider,
   allowance: Pick<AccountAllowanceService, 'query'>, fetcher: (input: string, init: RequestInit) => Promise<Response>,
-  language = 'en', pluginId?: string, auth?: () => Record<string, unknown>): FrontendOperation {
+  language = 'en', pluginId?: string, auth?: () => Record<string, unknown>, audioOwner?: string): FrontendOperation {
   if (auth && request.permission === 'model.text' && record(request.input)) {
     const input = request.input;
     const choice = textChoices(auth()).find(c => c.selector === input.model);
@@ -98,7 +104,7 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
         return {
           ...route, accountModels: accountModels.filter(model => !restriction.allowedModels || restriction.allowedModels.includes(model)), kind: 'authenticated-catalog',
           capabilities: models.map(capability => ({
-            capability, models: stepHostModels(capability)
+            capability, models: stepHostModels(capability, restriction)
               .filter(model => !stepHostUnavailable(capability, restriction, model)
                 && (model !== STEP_5_MODEL || accountModels.includes(model))),
           })),
@@ -148,7 +154,8 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
     const snapshot = await provider.read(worker, { [perm]: model }, binding);
     signal.throwIfAborted();
     try {
-      const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal);
+      const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal, undefined,
+        pluginId && JSON.stringify(['frontend', pluginId, audioOwner, worker.id, worker.state?.sessionId]));
       return parseResult({ version: 1, requestId: request.id, result }, invocation);
     } catch (error) {
       if (model !== STEP_5_MODEL || !(error instanceof HostClientError)) throw error;

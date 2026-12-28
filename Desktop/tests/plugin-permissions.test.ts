@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PluginPermissions, type PermissionScope } from '../electron/plugin-permissions';
+import { verifiedPermissionUpdate } from '../electron/plugin-permission-update';
+import { gitBytes } from '../electron/git-workbench-repo';
+import { digest, packageFingerprint } from '../electron/plugin-files.mjs';
 import { PluginFrontendBroker } from '../electron/plugin-frontend-broker';
 import { permissionPanel } from '../electron/plugin-permission-panel';
 import type { PluginPackage } from '../src/capabilities';
@@ -62,6 +65,96 @@ test('persistent decisions are exact; session, installation, caller and fingerpr
   await restarted.revoke(scope.pluginId);
   assert.equal((await open()).decision(scope), undefined);
   await assert.rejects(restarted.change({ ...scope, capability: 'model.secret' }, 'allow'));
+});
+
+test('only matching declared routes in a locked community update are eligible', async t => {
+  const { root } = await fixture(t);
+  const market = join(root, 'market');
+  const installed = join(root, 'installed'), candidate = join(market, 'plugins', 'audio');
+  const descriptor = { id: 'audio', name: 'audio', source: 'recorded-source', marketplace: 'dfsc-community', provenance: 'recorded' };
+  const make = async (dir: string, version: string, permissions: string[]) => {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'step.plugin.json'), JSON.stringify({ id: 'audio', version }));
+    await writeFile(join(dir, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1, webui: {
+      port: 3200, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/web.mjs', host: { version: 1, permissions },
+    } }));
+    await writeFile(join(dir, 'README.md'), 'Reviewed guide');
+    return { ...descriptor, root: dir, kind: dir === installed ? 'installed' : 'available', fingerprint: await packageFingerprint(dir) };
+  };
+  const previous = { ...await make(installed, '1.0.0', ['model.tts', 'account.voices']), instance: 'instance' };
+  const next = await make(candidate, '1.1.0', ['model.tts', 'model.text', 'agent.frontend']);
+  const files: { path: string; sha256: string }[] = [];
+  await packageFingerprint(candidate, (path, bytes) => files.push({ path, sha256: digest(bytes) }));
+  await writeFile(join(market, 'registry.lock.json'), JSON.stringify({ schemaVersion: 1, plugins: [{ id: 'audio', files }] }));
+  const git = (...args: string[]) => gitBytes(market, args, { author: { name: 'Fixture', email: 'fixture@example.invalid' },
+    config: [['core.autocrlf', 'false'], ['commit.gpgsign', 'false']] });
+  await git('init', '--quiet');
+  await git('remote', 'add', 'origin', 'https://github.com/7oMB2006/dfsc-community-plugins.git');
+  await git('add', '-f', '.');
+  const tree = (await git('write-tree')).toString().trim();
+  const commit = (await git('commit-tree', tree, '-m', 'Fixture')).toString().trim();
+  await git('update-ref', 'refs/remotes/origin/main', commit);
+  assert.deepEqual((await verifiedPermissionUpdate(previous, next))?.routes,
+    [{ entry: 'managed:webui', caller: 'frontend', capability: 'model.tts' }]);
+  assert.equal(await verifiedPermissionUpdate(previous, { ...next, source: 'different' }), undefined);
+  await writeFile(join(candidate, 'README.md'), 'Local edit');
+  await assert.rejects(verifiedPermissionUpdate(previous, { ...next, fingerprint: await packageFingerprint(candidate) }), /unverified/);
+  await git('remote', 'set-url', 'origin', 'https://example.invalid/dfsc-community-plugins.git');
+  assert.equal(await verifiedPermissionUpdate(previous, next), undefined);
+});
+
+test('verified updates carry exact persistent grants across restarts, not transient or expanded scopes', async t => {
+  const { policies, open } = await fixture(t);
+  const a = { ...scope, fingerprint: 'a'.repeat(64) };
+  const b = { ...a, fingerprint: 'b'.repeat(64) };
+  const c = { ...b, fingerprint: 'c'.repeat(64) };
+  const denied = { ...a, workspace: 'project-b' };
+  await policies.change(a, 'allow');
+  await policies.change(denied, 'deny');
+  await policies.change({ ...a, model: 'temporary' }, 'session');
+  await policies.change({ ...a, entry: 'removed' }, 'allow');
+  await policies.change({ ...a, capability: 'account.voices', model: '' }, 'allow');
+  await policies.setLimits(a, { requests: 5 });
+  const finish = policies.beginUpdate(a.pluginId, { ...b, previous: a.fingerprint, routes: [a] });
+  assert.equal(policies.decision(a), 'deny');
+  await finish(true);
+  const updated = await open();
+  assert.equal(updated.decision(a), undefined);
+  assert.equal(updated.decision(b), 'allow');
+  assert.equal(updated.decision({ ...b, workspace: denied.workspace }), 'deny');
+  assert.equal(updated.decision({ ...b, model: 'temporary' }), undefined);
+  assert.equal(updated.decision({ ...b, entry: 'removed' }), undefined);
+  assert.equal(updated.decision({ ...b, capability: 'account.voices', model: '' }), undefined);
+  assert.equal(updated.usage(b).limits.requests, 5);
+  for (const field of Object.keys(b)) {
+    const changed = { ...b, [field]: field === 'caller' ? 'agent' : 'different' };
+    assert.notEqual(updated.decision(changed), 'allow');
+  }
+  await updated.beginUpdate(b.pluginId, { ...c, previous: b.fingerprint, routes: [b, { ...b, entry: 'removed' }] })(true);
+  const latest = await open();
+  assert.equal(latest.decision(c), 'allow');
+  assert.equal(latest.decision({ ...c, entry: 'removed' }), undefined);
+  await latest.change(c, undefined);
+  assert.equal((await open()).decision(c), undefined);
+  await latest.change(c, 'allow');
+  await latest.revoke(c.pluginId, c);
+  assert.equal((await open()).decision(c), undefined);
+});
+
+test('failed replacement retains old decisions; unverified replacement and revoke cannot resurrect grants', async t => {
+  const { policies, open } = await fixture(t);
+  const a = { ...scope, fingerprint: 'a'.repeat(64) };
+  const b = { ...a, fingerprint: 'b'.repeat(64) };
+  await policies.change(a, 'allow');
+  await policies.beginUpdate(a.pluginId)(false);
+  assert.equal(policies.decision(a), 'allow');
+  const finish = policies.beginUpdate(a.pluginId, { ...b, previous: a.fingerprint, routes: [a] });
+  await policies.revoke(a.pluginId);
+  await finish(true);
+  assert.equal((await open()).decision(b), undefined);
+  await policies.change(b, 'allow');
+  await policies.beginUpdate(b.pluginId)(true);
+  assert.equal((await open()).decision(b), undefined);
 });
 
 test('permission management only accepts current projected targets, separates preference reset and revocation', async t => {

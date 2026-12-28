@@ -156,12 +156,49 @@ test('history completes locally, commands and credentials are not transmitted', 
 test('draft completion sends only the prefix, and a matching echoed prefix is stripped', async () => {
   const result = await promptSuggestion(configured, messages, 'Please', async (_, init) => {
     const body = JSON.parse(String(init.body));
-    assert.equal(body.messages[1].content, 'Please');
+    assert.deepEqual(JSON.parse(body.messages[1].content), { draft: 'Please' });
     assert.equal(body.max_tokens, 512);
     assert.doesNotMatch(String(init.body), /project|hidden|files changed/);
     return reply('Please run tests');
   }, signal, live);
   assert.equal(result, ' run tests');
+});
+test('an unsent request can continue in the same voice or end, never turn into an assistant reply', async () => {
+  const draft = '这个图标挺可爱的！既然是用 SVG 画的，我觉得你还可以再精修精修！';
+  const request = 'Could you refine this a bit more?';
+  const replyText = '好哒！那我来继续给他们细化一下线条';
+  const detail = '尤其是眼睛旁边那几根线，能不能再细一点？';
+  for (const [prefix, response, expected, outcome] of [
+    [draft, replyText, undefined, 'filtered'],
+    [draft, draft + '  好的，那我来继续优化。', undefined, 'filtered'],
+    [draft, '我来帮你把线条改细一点。', undefined, 'filtered'],
+    [draft, '助手：已经改好了。', undefined, 'filtered'],
+    [request, ' Sure! I’ll refine those lines.', undefined, 'filtered'],
+    [request, 'Of course, let me fix that.', undefined, 'filtered'],
+    [draft, 'NONE', undefined, 'abstained'],
+    [draft, detail, detail, 'generated'],
+    [draft, '我觉得现在的线条有点粗。', '我觉得现在的线条有点粗。', 'generated'],
+    [draft, '根据你的描述，改起来应该不难吧？', '根据你的描述，改起来应该不难吧？', 'generated'],
+    [draft, '好呀，那你再试一版？', '好呀，那你再试一版？', 'generated'],
+    ['这部分你先别动，', '我来自己改。', '我来自己改。', 'generated'],
+    [request, ' I can send another reference.', ' I can send another reference.', 'generated'],
+  ] as const) {
+    const outcomes: string[] = [];
+    let calls = 0;
+    const result = await promptSuggestion(configured, messages, prefix, async (_, init) => {
+      calls++;
+      const [system, input] = JSON.parse(String(init.body)).messages;
+      assert.deepEqual(JSON.parse(input.content), { draft: prefix });
+      assert.match(system.content, /same user.*same message/);
+      if (prefix === draft) assert.match(system.content, /return NONE/);
+      return reply(response);
+    }, signal, live, value => outcomes.push(value));
+    assert.equal(result, expected, response);
+    assert.deepEqual(outcomes, [outcome], response);
+    assert.equal(calls, 1);
+  }
+  const prior: Message[] = [{ role: 'user', content: draft + replyText }];
+  assert.equal(await promptSuggestion(configured, prior, draft, async () => assert.fail('history is local'), signal, live), replyText);
 });
 test('short terms invite a question without retrying or sending extra context', async () => {
   for (const [draft, response, expected, outcome] of [
@@ -176,7 +213,7 @@ test('short terms invite a question without retrying or sending extra context', 
     const result = await promptSuggestion(configured, messages, draft, async (_, init) => {
       calls++;
       const [system, input] = JSON.parse(String(init.body)).messages;
-      assert.equal(input.content, draft);
+      assert.deepEqual(JSON.parse(input.content), { draft });
       assert.match(system.content, /short or ambiguous/);
       assert.doesNotMatch(system.content, /NONE/i);
       return reply(response);
@@ -205,10 +242,12 @@ test('context is target-bound, redacted, and never sent to a decision model duri
   }, signal, live);
   assert.equal(result, '怎么获客的？');
   assert.equal(calls, 1);
+  assert.equal(await promptSuggestion(enabled, history, '你再帮我看一眼！',
+    async () => reply('没问题，我这就帮你看看。'), signal, live), undefined);
   assert.equal(await promptSuggestion(enabled, history, draft, async () => reply('当初抖音爆火的玩偶'), signal, live), undefined);
   for (const content of ['api_key=private', '```js\nprivate()\n```']) {
     const value = await promptSuggestion(enabled, [history[3], { role: 'assistant', content }], draft, async (_, init) => {
-      assert.equal(JSON.parse(String(init.body)).messages[1].content, draft);
+      assert.deepEqual(JSON.parse(JSON.parse(String(init.body)).messages[1].content), { draft });
       return reply('何时上线的？');
     }, signal, live);
     assert.equal(value, '何时上线的？');

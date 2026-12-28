@@ -75,7 +75,7 @@ const audio = Buffer.from(result.data, 'base64');
 ```
 
 上述片段沿用前例的 client，并需从 `client.mjs` 导入 `HostClientError`。
-跟随只使用官方 Step 账户与所选渠道，默认专用模型 `stepaudio-2.5-tts`；
+跟随只使用官方 Step 账户与所选渠道，国内 Step Plan 新预设默认 `stepaudio-3-tts`，其他渠道默认 `stepaudio-2.5-tts`；
 不沿用聊天模型、不接收 Key/URL/输出路径、不自动拆单或重试。
 Step adapter 单次最多 1000 字符，音频最多 16 MiB，支持 MP3/WAV/PCM。
 可用性不保证套餐权益或免费，音色也必须适用于所选专用模型。

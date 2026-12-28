@@ -39,7 +39,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
         if (!capability.startsWith('account.') && !capability.startsWith('model.')) continue;
         const modelId = capability as PluginHostCapability;
         const models = capability.startsWith('account.') ? [''] :
-          stepHostModels(modelId).filter(model => !stepHostUnavailable(modelId, account, model));
+          stepHostModels(modelId, account).filter(model => !stepHostUnavailable(modelId, account, model));
         for (const model of models) {
           add({ ...base, caller: 'frontend', entry, workspace, capability, model });
           if (host.permissions.includes('agent.frontend'))

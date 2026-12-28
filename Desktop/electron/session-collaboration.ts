@@ -6,6 +6,7 @@ import { sessionReference, sessionIdFromReference } from '../src/session-referen
 import { autoApproveLocalPreview, browserPreviewUrl } from './browser-policy';
 import { hasScheduledCron } from './cron-state';
 import type { SessionAttachmentExports } from './session-attachment-exports';
+import type { SessionAudio } from './session-audio';
 
 const MAX_TEXT = 4000;
 const MAX_BODY = 24000;
@@ -45,7 +46,8 @@ export class SessionCollaboration {
     private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>,
     private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
       authorized: () => boolean) => Promise<unknown>,
-    private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined) {}
+    private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined,
+    private audio?: SessionAudio) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -108,6 +110,7 @@ export class SessionCollaboration {
         ...(this.openPreview ? ['--tool-override', 'desktop_open_preview=allow'] : []),
         ...(this.playwrightPreview ? ['--tool-override', 'desktop_playwright=allow'] : []),
         ...(this.frontend ? ['--tool-override', 'desktop_plugin_frontend=allow'] : []),
+        ...(this.audio ? ['--tool-override', 'desktop_audio=allow'] : []),
         '--tool-override', 'desktop_sessions=allow',
         '--tool-override', 'desktop_read_session=allow',
         '--tool-override', 'desktop_send_message=allow'],
@@ -130,6 +133,13 @@ export class SessionCollaboration {
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
     if (this.previewOnly && data.action !== 'open-preview') throw new Error('Only local preview is available');
+    if (data.action === 'audio' && this.audio && signal) {
+      const rpc = source.rpc;
+      const current = () => isAuthorized() && source.rpc === rpc && source.stopRevision === revision
+        && this.pool.workers.get(source.id) === source && source.runActive && !source.remoteAttached && !source.interrupted
+        && !source.mutating && !source.stopping && !source.cronGated && !hasScheduledCron(source.cron);
+      return this.audio.run(source, data, signal, current);
+    }
     if (data.action === 'plugin-frontend' && this.frontend)
       return this.frontend(source, data, signal, isAuthorized);
     if (data.action === 'project-source-folders') {
@@ -182,7 +192,7 @@ ${url}` : `Open this exact address in an isolated tab:
 ${url}`, signal))
         throw new Error('Desktop preview was not approved');
       requireInteractiveSource();
-      if (this.previewOnly && this.previewRun?.(source) !== run) throw new Error('Preview turn changed');
+      if (this.previewRun?.(source) !== run || source.stopRevision !== revision) throw new Error('Preview turn changed');
       return this.openPreview(source, url);
     }
     if (this.webSearch && data.action === 'web-search-status') return { ready: this.webSearch.ready() };

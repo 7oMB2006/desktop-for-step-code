@@ -1,20 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoApprovePublicSite, browserAutomationTarget, browserBounds, browserHandoffOrigin, browserNavigation, browserPreviewUrl, browserUrl } from '../electron/browser-policy';
+import { autoApprovePublicSite, browserAutomationTarget, browserBounds, browserHandoffOrigin, browserNavigation, browserPreviewUrl, browserUrl,
+  previewControl, previewNeedsControl, previewTurnEnded } from '../electron/browser-policy';
 
-test('Full Access can start another anonymous site without extending a signed-in grant', () => {
+test('all tiers can browse anonymously without extending an Agent profile grant', () => {
   const scope = { kind: 'public', site: 'example.org', signedIn: false } as const;
-  const run = { publicSite: 'example.com' };
+  const run = { publicSite: { site: 'example.com', signedIn: false } };
   assert.equal(autoApprovePublicSite('full-access', run, scope), true);
   assert.equal(autoApprovePublicSite('full-access', run, { ...scope, signedIn: true }), false);
   assert.equal(autoApprovePublicSite('full-access', {}, { ...scope, signedIn: true }), true);
   assert.equal(autoApprovePublicSite('full-access', undefined, scope), false);
-  for (const preset of ['ask', 'approve-for-me', undefined] as const)
-    assert.equal(autoApprovePublicSite(preset, run, scope), false);
-  const same = { publicSite: scope.site };
-  assert.equal(autoApprovePublicSite('ask', same, scope), true);
+  const same = { publicSite: scope };
+  assert.equal(autoApprovePublicSite(undefined, run, scope), false);
+  for (const preset of ['ask', 'approve-for-me', 'full-access'] as const) {
+    assert.equal(autoApprovePublicSite(preset, run, scope), true);
+    assert.equal(autoApprovePublicSite(preset, same, { ...scope, signedIn: true }), false);
+    assert.equal(autoApprovePublicSite(preset, { publicSite: { ...scope, signedIn: true } }, { ...scope, signedIn: true }), true);
+  }
   for (const previous of [same, run])
     assert.equal(autoApprovePublicSite('full-access', { ...previous, stoppedByUser: true }, scope), false);
+});
+
+test('browser authority survives provider recovery, not settlement or runtime exit', () => {
+  assert.equal(previewTurnEnded({ type: 'agent_end', desktopRecoveryPending: true }), false);
+  assert.equal(previewTurnEnded({ type: 'agent_start' }), false);
+  assert.equal(previewTurnEnded({ type: 'agent_settled', desktopRecoverySettled: true }), true);
+  assert.equal(previewTurnEnded({ type: 'agent_end' }), true);
+  assert.equal(previewTurnEnded({ type: 'desktop_exit' }), true);
+});
+
+test('inspection is not interaction; a control decision lasts at most one connection', async () => {
+  const local = { kind: 'local', origin: 'http://localhost:3000' } as const;
+  const guest = { kind: 'public', site: 'example.org', signedIn: false } as const;
+  for (const scope of [local, guest]) {
+    for (const action of ['start', 'snapshot', 'screenshot', 'show', 'stop', 'console', 'network'])
+      assert.equal(previewNeedsControl(scope, action), false);
+    for (const action of ['click', 'type', 'press']) assert.equal(previewNeedsControl(scope, action), true);
+  }
+  assert.equal(previewNeedsControl(local, 'navigate'), true);
+  assert.equal(previewNeedsControl(guest, 'navigate'), false);
+  const signal = new AbortController().signal;
+  for (const preset of ['ask', 'approve-for-me', 'full-access'] as const) {
+    let prompts = 0;
+    const connect = (allowed: boolean) => previewControl(() => preset, async () => { prompts++; return allowed; });
+    const first = connect(false);
+    assert.equal(await first(signal), preset === 'full-access');
+    assert.equal(await first(signal), preset === 'full-access');
+    const second = connect(true);
+    assert.ok(await second(signal));
+    assert.ok(await second(signal));
+    assert.equal(prompts, preset === 'full-access' ? 0 : 2);
+  }
+  const revoked = new AbortController();
+  const grant = previewControl(() => 'ask', async () => { revoked.abort(); return true; });
+  assert.equal(await grant(revoked.signal), false);
 });
 
 test('browser addresses accept explicit web URLs and normalize local preview hosts', () => {

@@ -59,6 +59,9 @@ import { parseWindowPresentation } from './window-presentation';
 import { composerKey, type ComposerOwner, type WindowPresentation } from '../src/window-conversation';
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
+import { SessionAudio } from './session-audio';
+import { StepAudio } from './step-audio';
+import { RealtimeVoice } from './realtime-voice';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
 import { modelServicesSettings, routingEditorSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
   type DecisionOutcome } from './model-services';
@@ -67,8 +70,6 @@ import { textBindingChanges, textChoices } from './plugin-text-resources';
 import { promptSuggestion, ReplyPredictions, suggestionTurn, type PredictionOutcome, type PredictionUsage } from './prompt-suggestions';
 import { MODEL_SERVICES_FIELD, textOptionLabel } from '../src/model-services';
 import { createWebSearch, nativeStepSearch } from './web-search-service';
-import { BvrBridge } from './bvr-bridge';
-import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
 import { PluginPermissions } from './plugin-permissions';
 import { permissionPanel } from './plugin-permission-panel';
@@ -196,14 +197,14 @@ import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
 import { browserProfile, partitions, profileSite } from './browser-profiles';
-import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
+import { autoApprovePublicSite, browserAutomationTarget, previewControl, previewTurnEnded } from './browser-policy';
 import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
 import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPreview } from './file-previews';
 import { MAX_FILE_PREVIEW_TABS, previewZoomAction } from '../src/file-preview-interaction';
 import { readConversationImage } from './conversation-images';
-import { exportableDiagramSvg } from './diagram-export';
+import { exportableDiagramSvg } from '../src/passive-svg';
 import { LocalPagePreview } from './local-page-preview';
 import { associationRequest, fileApplications, macApplicationPath } from './file-applications';
 import { AppUpdates, updatePreferences } from './app-updates';
@@ -437,9 +438,11 @@ let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
+  turnId?: string;
   previewRun?: string;
   children?: Map<string, { tabId?: string; released?: boolean }>;
-  playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
+  playwrightRevealed: boolean; stoppedByUser?: boolean; stopRevision?: number;
+  publicSite?: { site: string; signedIn: boolean }; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
   goal?: { ref: string; tabId?: string };
 };
@@ -497,6 +500,7 @@ let remotePreparationSequence = 0;
 let settingsMutation = false;
 let speechSaving = false;
 const speech = new SpeechService((input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
+const realtimeVoice = new RealtimeVoice();
 const capabilityGate = new CapabilityGate();
 let deletingArchived = false;
 let quitting = false;
@@ -896,11 +900,11 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
     await webuiStorage(dataRoot, instance, 'cache', () => true);
     await webuiStorage(dataRoot, instance, 'data', () => true);
   },
-  beforeFrontendReplacement: id => {
+  beforeFrontendReplacement: (id, update) => {
     pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
     pluginFrontends?.invalidate(id);
-    return pluginPolicies.revoke(id);
+    return update ? pluginPolicies.beginUpdate(id, update.permissions) : pluginPolicies.revoke(id);
   },
   onBindingsChanged: (instance, guest) => {
     pendingBindingNotifications.set(instance, guest || !!pendingBindingNotifications.get(instance));
@@ -1121,7 +1125,6 @@ const movedSessionEnvironment = () => ({
 });
 async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
-  bvrBridge.invalidate();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
     const previous = pluginHostAccount(authData), incoming = pluginHostAccount(next);
     if (incoming?.binding.id !== previous?.binding.id || incoming?.account.channel !== previous?.account.channel)
@@ -1235,7 +1238,7 @@ function watchComposerWindow(view: BrowserWindow) {
     cancelSuggestion();
     const surface = view === window ? 'main' : 'mini';
     if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
-    if (view === window) { speech.cancel(); filePreviews.selectDropOwner(); }
+    if (view === window) { speech.cancel(); realtimeVoice.cancel(); filePreviews.selectDropOwner(); }
     for (const owner of historyReadingOwners.keys()) if (owner.startsWith(`${id}:`)) {
       cancelHistoryReading(owner);
     }
@@ -1392,10 +1395,10 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   if (event.type === 'desktop_task_completed') event = { ...event, playSound: preferences.completionSound === true };
   if (queueWorker && event.type === 'desktop_permission' && queueWorker.permissionPreset !== 'full-access')
     browser?.revokePersistentHandoff(queueWorker.id);
-  if (queueWorker && (event.type === 'agent_end' || event.type === 'desktop_exit')) {
+  if (queueWorker && previewTurnEnded(event)) {
     localPreviewRuns.delete(queueWorker);
     goalPreviewRuns.delete(queueWorker);
-    browser?.stopPlaywright(queueWorker.id, event.type === 'agent_end' && queueWorker.permissionPreset === 'full-access');
+    browser?.stopPlaywright(queueWorker.id, event.type !== 'desktop_exit' && queueWorker.permissionPreset === 'full-access');
   }
   if (event.type === 'desktop_btw') {
     if (queueWorker) btw.event(queueWorker, event);
@@ -1537,7 +1540,6 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     externalPreparing.delete(worker);
     externalTasks.dispose(worker);
     remote.dispose(worker);
-    bvrBridge.detach(worker);
     pluginHosts.invalidate(worker);
     btw.dispose(worker);
     conversationTiming.event(worker, { type: 'desktop_exit' });
@@ -1707,10 +1709,6 @@ function hookGrantAuthority(current: () => boolean) {
   };
   return { confirm, assertActive: ui.active };
 }
-const bvrBridge = new BvrBridge(dataRoot, runtimes, () => appliedAuthData,
-  () => settingsMutation || providerSettingsPending || providerApplyFailed || quitting || quitPending,
-  () => preferences.language, (input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
-const bvrSettings = new BvrSettings(dataRoot, () => bvrBridge.invalidate());
 function acquirePluginRuntimeMutation() {
   if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
   settingsMutation = true;
@@ -1897,7 +1895,8 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       return result.canceled ? [] : result.filePaths;
     });
   return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
-    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId, () => appliedAuthData);
+    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId, () => appliedAuthData,
+    JSON.stringify([binding.instance, binding.fingerprint, binding.entry, binding.workspace]));
 }, pluginPolicies, () => emit({ type: 'desktop_plugin_permissions_changed' }));
 
 async function frontendBindings(binding: FrontendBinding, input: unknown, current: () => boolean):
@@ -1912,7 +1911,7 @@ async function frontendBindings(binding: FrontendBinding, input: unknown, curren
       || owner.pluginId !== binding.pluginId) return { ok: false, error: 'STALE_CONTEXT' };
     const settings = await capabilityService.hostSettings({ ref }, undefined, true);
     if (!available()) return { ok: false, error: 'STALE_CONTEXT' };
-    if (input === undefined) return { ok: true, value: bindingProjection(settings) };
+    if (input === undefined) return { ok: true, value: bindingProjection(settings, owner.pluginId) };
     const proposal = bindingProposal(settings, input);
     if (frontendConsentPending || window.isDestroyed() || !backgroundAcceptance && !window.isVisible()) return { ok: false, error: 'BUSY' };
     const zh = preferences.language === 'zh';
@@ -1939,7 +1938,7 @@ async function frontendBindings(binding: FrontendBinding, input: unknown, curren
       await guardIdle({ stopHost: false });
       if (!current()) return { ok: false, error: 'STALE_CONTEXT' };
       const saved = await capabilityService.hostSettings({ ref }, proposal, true, current);
-      return current() ? { ok: true, value: bindingProjection(saved) } : { ok: false, error: 'STALE_CONTEXT' };
+      return current() ? { ok: true, value: bindingProjection(saved, owner.pluginId) } : { ok: false, error: 'STALE_CONTEXT' };
     } finally { release(); await pluginHosts.resumeDeferred(); }
   } catch (error) {
     const message = String(error);
@@ -2067,7 +2066,7 @@ const pluginHosts = new PluginHostLauncher({ root: dataRoot, pool: runtimes, cap
     && capabilityService.available && capabilityService.runtimeAvailable
     && !settingsMutation && !providerSettingsPending && !providerApplyFailed && !quitting && !quitPending });
 const pluginReloads = new PluginReloadCoordinator({
-  pool: runtimes, gate: capabilityGate, profileRoot: dataRoot,
+  pool: runtimes, gate: capabilityGate,
   check: input => capabilityService.reloadTarget(input),
   assertAvailable: () => {
     if (settingsMutation || speechSaving || undoBusy || transition || updateInstalling || quitting || quitPending
@@ -2264,7 +2263,6 @@ async function submitMobileTurn(worker: SessionRuntime, id: string, cwd: string,
         const choice = mobileModelSelection(stepPlan() ? available.filter(model => !isStepPreview(model)) : available, options.model);
         if (!choice) return 'model-unavailable';
         if (worker.state?.model?.provider !== choice.model.provider || worker.state.model.id !== choice.model.id)
-          bvrBridge.detach(worker);
         await modelSelections.applyForTurn(worker, choice, () => validate(options.expectedPlan));
       } catch {
         validate(options.expectedPlan);
@@ -3125,6 +3123,10 @@ async function tryAutomaticCron(workspace?: string) {
 function sharedTabOnly(run?: LocalPreviewRun) {
   return Boolean(run?.handoff && (!run.handoff.persistentWorker || run.handoffAttempted));
 }
+function stopPreviewRun(run: LocalPreviewRun) {
+  run.stoppedByUser = true;
+  run.stopRevision = (run.stopRevision ?? 0) + 1;
+}
 const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, join(runtimeRoot, 'desktop-sessions.mjs'), () => preferences.language,
   (worker, message) => { pendingMessages.enqueue(worker, message, { message }); },
   { extensionPath: join(runtimeRoot, 'desktop-remote.mjs'),
@@ -3134,7 +3136,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     if (quitting || !browser) throw new Error('Desktop browser is unavailable');
     const run = localPreviewRuns.get(worker);
     if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
-    return browser.openPreview(browserOwner(undefined, worker), url, run ? () => { run.stoppedByUser = true; } : undefined);
+    return browser.openPreview(browserOwner(undefined, worker), url, run ? () => stopPreviewRun(run) : undefined);
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
     const goalRef = desktopHookBridge.localGoalPreviewRun(worker);
@@ -3142,13 +3144,17 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     let run = runs.get(worker);
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
+        turnId: run && (run.turnId ??= randomUUID()),
         ...(!goalRef && run && !run.handoff && !run.stoppedByUser ? { previewRun: run.previewRun ??= randomUUID() } : {}),
         persistent: Boolean(run?.handoff?.persistentWorker) };
     if (goalRef && run?.goal?.ref !== goalRef && worker.runActive && !hasScheduledCron(worker.cron)) {
       run = { playwrightRevealed: false, goal: { ref: goalRef } };
       runs.set(worker, run);
     }
+    const transport = worker.rpc;
+    const stopRevision = run?.stopRevision;
     const localRunCurrent = () => Boolean(browser && !quitting && !quitPending && owner && run && runs.get(worker) === run
+      && worker.rpc === transport && worker.status === 'connected' && run.stopRevision === stopRevision
       && run.goal?.ref === desktopHookBridge.localGoalPreviewRun(worker)
       && worker.runActive && !worker.stopping && !worker.mutating && !worker.remoteAttached && !worker.cronGated
       && !hasScheduledCron(worker.cron)
@@ -3200,7 +3206,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
         && (grant.mode === 'read' || (grant.persistentWorker === worker.id && worker.permissionPreset === 'full-access'));
       if (!grantAuthorized())
         throw new Error('The shared tab is no longer available');
-      await tabs.attachPlaywright(owner, worker.id, grant, grantAuthorized, signal, () => { run.stoppedByUser = true; });
+      await tabs.attachPlaywright(owner, worker.id, grant, grantAuthorized, signal, () => stopPreviewRun(run));
       return { content: [{ type: 'text', text: grant.mode === 'control'
         ? 'Attached to the original shared page with Full Access tab control, without navigating. Inspect it before acting. Navigation stays on this origin. Submit only when the user’s task authorizes it; if the user will submit, fill only.'
         : 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
@@ -3220,15 +3226,18 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     }
     requireLocalRun();
     const zh = preferences.language === 'zh';
-    if (scope.kind === 'local' && !autoApproveLocalPreview(worker.permissionPreset, run)) {
-      const { origin } = scope;
-      const approved = await runtimes.confirm(worker, zh ? '允许 Playwright 验收本地预览？' : 'Allow Playwright to test this local preview?',
-        zh ? `本轮仅可操作当前会话中 ${origin} 的隔离测试预览，包括填写和提交测试表单。不会读取其他标签的登录状态，也不会切到前台。你可以随时停止。`
-          : `This turn may control only an isolated ${origin} test preview in this conversation, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. It will not take foreground focus. You can stop it at any time.`, signal,
-        undefined, run?.goal ? { id: randomUUID(), localOnly: true, preformatted: true } : undefined);
-      if (!approved) throw new Error('Playwright preview was not approved');
-    }
-    if (scope.kind === 'public' && !autoApprovePublicSite(worker.permissionPreset, run, scope)) {
+    const preset = worker.permissionPreset;
+    const current = () => localRunCurrent() && !child?.released && worker.permissionPreset === preset
+      && (scope.kind !== 'public' || scope.signedIn === tabs.profiles.usesAgentProfile(scope.site));
+    const confirmLocal = (abort?: AbortSignal) => runtimes.confirm(worker,
+      zh ? '允许 Playwright 验收本地预览？' : 'Allow Playwright to test this local preview?',
+      zh ? `仅可操作当前连接的 ${new URL(target.url).origin} 隔离预览，包括填写和提交测试表单。不会读取其他标签的登录状态。断开后授权失效。`
+        : `Control only this isolated ${new URL(target.url).origin} preview, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. Permission ends on disconnect.`,
+      abort, undefined, run.goal ? { id: randomUUID(), localOnly: true, preformatted: true } : undefined);
+    // User Stop requires a new explicit grant, even in Full Access.
+    const resumed = scope.kind === 'local' && run.stoppedByUser;
+    if (resumed && !await confirmLocal(signal)) throw new Error('Playwright preview was not approved');
+    if (scope.kind === 'public' && !autoApprovePublicSite(preset, run, scope)) {
       const approved = await runtimes.confirm(worker, zh ? '允许 Agent 浏览此网站？' : 'Allow the agent to browse this site?',
         scope.signedIn
           ? (zh ? `本轮按站点预设使用 Agent 专用资料查看 ${scope.site}。不会使用「我的浏览器」，也不会代你填写或提交。`
@@ -3237,8 +3246,13 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
             : `This turn may browse ${scope.site} in an isolated built-in tab without using your sign-ins, uploading files or taking foreground focus. You can stop it at any time.`), signal);
       if (!approved) throw new Error('Browser site was not approved');
     }
-    const childCurrent = () => localRunCurrent() && !child?.released && !run?.stoppedByUser;
-    if (child && !childCurrent()) throw new Error('Child preview stopped');
+    const control = previewControl(() => worker.permissionPreset, abort => {
+      if (resumed) return Promise.resolve(true);
+      if (scope.kind !== 'public') return confirmLocal(abort);
+      return runtimes.confirm(worker, zh ? '允许操作这个匿名网页？' : 'Allow interaction with this anonymous page?',
+        zh ? `仅可在当前 ${scope.site} 匿名标签中点击、输入和按键。不会使用你的登录状态。断开后授权失效。`
+          : `Click, type and press keys in this anonymous ${scope.site} tab only. Your sign-ins are not used. Permission ends on disconnect.`, abort);
+    });
     const preview = await requireLocalRun().startPlaywright(owner, controller, target, signal, () => {
       requireLocalRun();
       if (!run || scope.kind === 'public' || run.playwrightRevealed) return false;
@@ -3246,19 +3260,23 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       return true;
     }, () => {
       if (child) child.released = true;
-      else if (run) run.stoppedByUser = true;
-    }, child ? childCurrent : run?.goal ? localRunCurrent : undefined);
+      else stopPreviewRun(run);
+    }, current, Boolean(child || run.goal), control);
+    if (!current() || signal?.aborted) throw new Error('Preview turn expired');
     if (child) child.tabId = preview.tabId;
     if (run?.goal) run.goal.tabId = preview.tabId;
     if (scope.kind === 'public' && run) {
-      run.publicSite = scope.site;
+      run.publicSite = { site: scope.site, signedIn: scope.signedIn === true };
       if (scope.signedIn) return { content: [{ type: 'text', text: `Opened ${scope.site} in the configured Agent profile. This is view-only; use snapshot or screenshot.` }] };
       return { content: [{ type: 'text', text: `Playwright connected to an isolated built-in tab for ${scope.site}. The Browser panel stays as the user left it. Use snapshot before clicking.` }] };
     }
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker));
+  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker),
+  new SessionAudio(new StepAudio((url, init) => net.fetch(String(url), init)), runtimes,
+    () => quitting || settingsMutation || providerSettingsPending || providerApplyFailed ? {} : appliedAuthData,
+    () => preferences.language === 'zh'));
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -6374,7 +6392,6 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (type === 'disable_standing_ultracode') return await launchControls.disableStandingUltracode(worker);
         if (type === 'set_model' || type === 'set_thinking_level') {
           if (type === 'set_model') {
-            bvrBridge.detach(worker);
             const provider = text(data.provider, 200), modelId = text(data.modelId, 300);
             const model = worker.models.find(model => model.provider === provider && model.id === modelId);
             if (!model) throw new Error('Unknown model');
@@ -6745,6 +6762,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         authData = next;
         return speechSettings(authData, appliedAuthData, providerSettingsPending || providerApplyFailed);
       } finally { speechSaving = false; }
+    }
+    case 'realtimeVoice': {
+      if (surface !== 'main') throw new Error('Unavailable');
+      const credential = appliedAuthData.step, generation = rendererGenerations.get(window.webContents.id);
+      return realtimeVoice.invoke(args[0], appliedAuthData, () => Boolean(credential === appliedAuthData.step
+        && rendererGenerations.get(window.webContents.id) === generation && window.isVisible()
+        && !settingsMutation && !transition && !providerSettingsPending && !providerApplyFailed
+        && !quitting && !quitPending && !updateInstalling));
     }
     case 'beginSpeech': {
       const owner = args[0];
@@ -7291,31 +7316,6 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed');
       }
     }
-    case 'bvrConfiguration':
-    case 'bvrSaveConfiguration':
-    case 'bvrCheckEnvironment': {
-      if (method !== 'bvrSaveConfiguration' && settingsMutation) throw new Error('bvr:busy');
-      if (!(await capabilityService.catalog()).plugins.some(plugin => plugin.id === 'bilibili-video-research'))
-        throw new Error('bvr:not-installed');
-      if (method === 'bvrSaveConfiguration') await guardIdle({ stopHost: false });
-      try {
-        if (method === 'bvrSaveConfiguration') {
-          return await bvrSettings.save(args[0]);
-        }
-        return method === 'bvrCheckEnvironment' ? await bvrSettings.check(args[0]) : await bvrSettings.read();
-      } catch (error) {
-        throw new Error(error instanceof Error && /^bvr:[a-z-]+$/u.test(error.message) ? error.message : 'bvr:storage');
-      }
-    }
-    case 'bvrChoosePath': {
-      const kind = args[0];
-      if (!['runtime', 'cookie', 'download'].includes(kind)) throw new Error('bvr:invalid-input');
-      const selected = await dialog.showOpenDialog(window, {
-        properties: [kind === 'cookie' ? 'openFile' : 'openDirectory'],
-        ...(kind === 'cookie' ? { filters: [{ name: 'Cookie', extensions: ['txt'] }] } : {}),
-      });
-      return selected.canceled ? null : selected.filePaths[0] ?? null;
-    }
     case 'themeScene': {
       // Installed, validated scenes are also available for read-only appearance previews.
       return themePacks.scene(args[0]);
@@ -7594,8 +7594,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const svg = exportableDiagramSvg(args[0]);
       const zh = preferences.language === 'zh';
       const result = await dialog.showSaveDialog(originWindow(), {
-        title: zh ? '\u5bfc\u51fa Mermaid \u56fe\u8868' : 'Export Mermaid diagram',
-        defaultPath: 'mermaid-diagram.svg',
+        title: zh ? '\u5bfc\u51fa SVG' : 'Export SVG',
+        defaultPath: 'diagram.svg',
         filters: [{ name: 'SVG', extensions: ['svg'] }],
       });
       if (result.canceled || !result.filePath) return false;
@@ -7767,7 +7767,7 @@ app.on('before-quit', event => {
       await externalConnectors.shutdown();
       advanceQuit('services');
       await pluginReloads.close();
-      await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), bvrBridge.stop(), pluginHosts.close()]);
+      await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), pluginHosts.close()]);
       await network.stop();
       advanceQuit('persistence');
       await runtimeExecution?.flush();
@@ -7871,7 +7871,6 @@ else app.whenReady().then(async () => {
   startupCheckpoint('collaboration');
   await collaboration.start();
   startupCheckpoint('desktop-bridge');
-  await bvrBridge.start();
   startupCheckpoint('plugin-hosts');
   if (runtimeManifest.patches?.includes('desktop-plugin-host-launch')) await pluginHosts.start();
   // Load credentials before admin/rpc start so the migrated vault content reaches both;
@@ -7963,10 +7962,12 @@ else app.whenReady().then(async () => {
   }
   startupCheckpoint('workspace-shell');
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    Boolean(window && contents === window.webContents && permission === 'media' && details.mediaType === 'audio' && speech.allowMicrophone()));
+    Boolean(window && contents === window.webContents && permission === 'media' && details.mediaType === 'audio'
+      && (speech.allowMicrophone() || realtimeVoice.allowMicrophone())));
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
     callback(Boolean(window && contents === window.webContents && details.isMainFrame && permission === 'media'
-      && 'mediaTypes' in details && details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio' && speech.allowMicrophone())));
+      && 'mediaTypes' in details && details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'
+      && (speech.allowMicrophone() || realtimeVoice.allowMicrophone()))));
   // The renderer cannot read the Windows dark mode reliably: prefers-color-scheme
   // stays light inside this packaged renderer even on a dark system, so the main
   // process owns the resolved theme. The preload asks for it synchronously before
@@ -8131,7 +8132,7 @@ else app.whenReady().then(async () => {
   window.on('show', () => taskbarBadge?.sync(true));
   window.on('restore', () => taskbarBadge?.sync(true));
   window.on('blur', windowState);
-  window.on('hide', () => speech.cancel());
+  window.on('hide', () => { speech.cancel(); realtimeVoice.cancel(); });
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
@@ -8589,7 +8590,7 @@ else app.whenReady().then(async () => {
       }
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
-      const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
+      const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
       const capabilityRead = ['capabilityCatalog', 'draftSkills', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
@@ -8599,8 +8600,7 @@ else app.whenReady().then(async () => {
         'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
         'pluginChoosePath', 'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',
         'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
-        'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible', 'pluginBackgroundRestore',
-        'bvrConfiguration', 'bvrCheckEnvironment', 'bvrChoosePath'].includes(method);
+        'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible', 'pluginBackgroundRestore'].includes(method);
       // CapabilityService selects its trusted scope after freezing the package.
       // Discovery network work and data-only themes must not block Remote I/O.
       const shared = capabilityMutation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply'].includes(method)
@@ -8617,7 +8617,7 @@ else app.whenReady().then(async () => {
         'switchSession', 'navigateSession', 'newIndependentSession', 'deleteSession', 'deleteArchivedSessions', 'login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork'].includes(method))
         throw new Error('Undo in progress');
       if (settingsMutation && ['moveSessionToProject', 'prepareStepPage', 'removeWorkspace', 'relocateWorkspace', 'beginSession', 'chooseSessionProject', 'createDraftSession', 'command', 'branchSession', 'cloneSession', 'retryMessage', 'restart', 'workspace', 'chooseWorkspace', 'switchSession', 'navigateSession', 'newIndependentSession', 'deleteSession', 'deleteArchivedSessions', 'login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'discoverProviderModels', 'testProvider', 'testNetwork', 'finishFirstRun'].includes(method)) throw new Error('Shared settings operation in progress');
-      const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
+      const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech', 'realtimeVoice'].includes(method);
       if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
       if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
         'projectTaskWorktrees', 'openProjectTaskWorktreeFolder',
@@ -8629,7 +8629,7 @@ else app.whenReady().then(async () => {
       if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
       if (surface === 'main' && (shared || ['settings', 'beginSession', 'chooseSessionProject', 'createDraftSession',
         'navigateSession', 'switchSession', 'newIndependentSession', 'workspace', 'chooseWorkspace', 'restart',
-        'miniChatOpen', 'miniChatReturn'].includes(method))) speech.cancel();
+        'miniChatOpen', 'miniChatReturn'].includes(method))) { speech.cancel(); realtimeVoice.cancel(); }
       if (shared && miniNavigation.busy) throw new Error('MiniChat conversation is opening');
       if (shared && (settingsMutation || capabilityGate.active || speechSaving || undoBusy || !capabilityService.available))
         throw new Error('Shared settings operation in progress');

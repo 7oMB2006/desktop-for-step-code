@@ -1727,15 +1727,10 @@ async function nativeAcceptance(isolated) {
   await editorInput.fill('native-private-open-page');
   await editorInput.press('Enter');
   const previewRequest = native.locator('.worker-native-question');
-  if (!nativeOnly) {
-    await previewRequest.getByText(/允许打开这个本地预览/u).waitFor();
-    assert.ok((await previewRequest.innerText()).includes(url));
-    await previewRequest.getByRole('button', { name: '确认', exact: true }).click();
-  }
   await transcript.getByText('native-private-opened', { exact: true }).waitFor();
   await browser.getByText('Before', { exact: true }).waitFor();
+  assert.equal(await previewRequest.count(), 0);
   if (nativeOnly) {
-    assert.equal(await previewRequest.count(), 0);
     await native.getByRole('button', { name: '访问权限' }).click();
     await native.locator('.permission-menu button').filter({ hasText: '请求批准' }).click();
     await native.locator('.permission-trigger.permission-ask').waitFor();

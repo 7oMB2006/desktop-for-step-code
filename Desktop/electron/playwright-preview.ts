@@ -1,9 +1,10 @@
-import { app, type UtilityProcess, type WebContents, utilityProcess } from 'electron';
+import * as electron from 'electron';
+import type { UtilityProcess, WebContents } from 'electron';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PreviewProtocolScope, previewNetworkSummary } from './playwright-preview-scope';
-import { automationNavigation, type AutomationScope } from './browser-policy';
+import { automationNavigation, previewNeedsControl, type AutomationScope } from './browser-policy';
 
 type Content = { type: 'text'; text: string } | { type: 'image'; mimeType: 'image/png'; data: string };
 export type PreviewResult = { content: Content[]; isError?: boolean };
@@ -20,8 +21,16 @@ export function previewInput(raw: Record<string, unknown>): PreviewInput {
   const action = raw.operation;
   const keys = typeof action === 'string' ? operations.get(action) : undefined;
   const hasLevel = action === 'console' && Object.hasOwn(raw, 'level');
-  if (typeof action !== 'string' || !keys || Object.keys(raw).length !== keys.length + 2 + Number(hasLevel))
+  if (typeof action !== 'string' || !keys)
     throw new Error('Invalid Playwright operation');
+  // Some providers materialize every optional field in the schema, even on snapshot.
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'action' || key === 'operation' || keys.includes(key) || key === 'level' && hasLevel) continue;
+    if (['key', 'ref', 'text', 'url'].includes(key) && value === ''
+      || key === 'level' && value === 'error'
+      || key === 'values' && Array.isArray(value) && value.length === 1 && value[0] === '') continue;
+    throw new Error('Invalid Playwright operation');
+  }
   const input: PreviewInput = { action };
   if (hasLevel) {
     if (raw.level !== 'error' && raw.level !== 'warning' && raw.level !== 'info')
@@ -87,13 +96,15 @@ export class PlaywrightPreview {
   readonly finished = new Promise<void>(resolve => { this.finish = resolve; });
   private id = 0;
   private readonly leaseTimeout: NodeJS.Timeout;
+  private readonly lifetime = new AbortController();
 
   constructor(private guest: WebContents, private boundary: AutomationScope, private ended: () => void,
     private authorized: () => boolean = () => true,
-    private helper = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
+    private control?: (signal: AbortSignal) => Promise<boolean>,
+    private helper = join(electron.app.isPackaged ? process.resourcesPath : join(electron.app.getAppPath(), 'dist'),
       'playwright-preview', 'playwright-preview-helper.cjs')) {
     this.scope = new PreviewProtocolScope(guest, boundary, message => this.post({ type: 'cdp-response', message }),
-      () => this.close(), authorized);
+      () => this.close(), authorized, () => this.inflightAction);
     this.leaseTimeout = setTimeout(() => this.close(), 10 * 60_000);
     this.leaseTimeout.unref();
   }
@@ -107,14 +118,14 @@ export class PlaywrightPreview {
     try {
       this.output = mkdtemp(join(tmpdir(), 'dfsc-playwright-'));
       const output = await this.output;
-      if (this.closed) throw new Error('Preview permission ended');
+      this.assertAuthorized();
       await this.scope.attach();
-      if (this.closed) throw new Error('Preview permission ended');
+      this.assertAuthorized();
       this.resumeThrottling = this.guest.getBackgroundThrottling();
       if (this.resumeThrottling) this.guest.setBackgroundThrottling(false);
       await this.layout(size);
-      if (this.closed) throw new Error('Preview permission ended');
-      const child = utilityProcess.fork(this.helper, [], {
+      this.assertAuthorized();
+      const child = electron.utilityProcess.fork(this.helper, [], {
         cwd: output, env: {}, stdio: 'ignore', serviceName: 'DFSC Playwright Preview',
       });
       this.child = child;
@@ -190,15 +201,22 @@ export class PlaywrightPreview {
 
   private async execute(input: PreviewInput, signal?: AbortSignal, onActivity?: (busy: boolean) => void): Promise<PreviewResult> {
     this.assertAuthorized();
+    if (previewNeedsControl(this.boundary, input.action)) {
+      const permission = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+      if (!await this.control?.(permission)) throw new Error('Playwright control was not approved');
+      this.assertAuthorized();
+    }
     let started = false;
     try {
-      return await this.wait<PreviewResult>(request => {
+      const result = await this.wait<PreviewResult>(request => {
         this.inflight = request;
         this.inflightAction = input.action;
         started = true;
         onActivity?.(true);
         this.post({ type: 'call', id: ++this.id, input });
       }, signal);
+      this.assertAuthorized();
+      return result;
     } finally {
       this.inflight = undefined;
       this.inflightAction = undefined;
@@ -232,6 +250,7 @@ export class PlaywrightPreview {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.lifetime.abort();
     clearTimeout(this.leaseTimeout);
     const error = new Error('Playwright preview permission ended');
     this.started?.reject(error);

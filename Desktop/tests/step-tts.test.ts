@@ -16,7 +16,7 @@ test('TTS model allowlist follows both channel and region without guessed model 
   for (const region of ['cn', 'global'] as const) {
     for (const channel of ['plan', 'api'] as const) {
       assert.equal(supportsStepTts({ region, channel }, STEP_TTS_MODEL), true);
-      assert.equal(supportsStepTts({ region, channel }, 'stepaudio-3-tts'), channel === 'api');
+      assert.equal(supportsStepTts({ region, channel }, 'stepaudio-3-tts'), channel === 'api' || region === 'cn');
       for (const model of ['step-tts-2', 'step-tts-mini'])
         assert.equal(supportsStepTts({ region, channel }, model), channel === 'api' && region === 'cn');
       for (const model of ['step-5-preview', 'step-tts-vivid', 'unknown', ''])
@@ -33,7 +33,7 @@ test('TTS maps only the narrow input to the selected account route and returns u
     assert.equal(init?.redirect, 'error');
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-private-key');
     assert.equal(new Headers(init?.headers).get('accept'), 'audio/wav');
-    assert.deepEqual(JSON.parse(String(init?.body)), { model: STEP_TTS_MODEL, input: input.text,
+    assert.deepEqual(JSON.parse(String(init?.body)), { model: 'stepaudio-3-tts', input: input.text,
       voice: input.voice, response_format: 'wav', stream: false, return_url: false });
     return response();
   });

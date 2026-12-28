@@ -660,7 +660,7 @@ try {
   await checkShell(verifyRestart ? 'restart' : 'deletion');
   progress('requesting normal app quit with B still running');
   const bridgeDescriptor = join(root, 'bvr', 'host.json');
-  if (verifyRestart) assert.ok((await stat(bridgeDescriptor)).isFile(), 'Expected a BVR bridge descriptor before normal quit');
+  if (verifyRestart) await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Startup must not publish the retired bridge');
   const activePort = await readOptional(join(profile, 'DevToolsActivePort'));
   releasePipes = releaseExitedFixturePipes(app);
   releaseInspector = releaseExitedFixtureInspector(app, { ...identity, browserPort: fixtureBrowserPort(activePort) });
@@ -678,8 +678,7 @@ try {
   if (packagedResident) await waitFor('retirement of the shared Resident host', () => !alive(routes[0].pid));
   await bounded('Playwright shutdown', contextClosed);
   if (verifyRestart) {
-    await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Normal quit must retire the BVR bridge descriptor');
-    progress('normal quit removed the BVR bridge descriptor');
+    await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'The retired bridge must remain absent');
   }
   if (verifyShellIsolation) {
     await checkShell('normal quit');

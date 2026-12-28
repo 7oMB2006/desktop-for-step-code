@@ -366,6 +366,20 @@ async function verify(mode) {
     });
     await background();
     await waitForNewSessionButton(page);
+    // agent_end clears isStreaming before agent_settled finalizes the memory turn.
+    await page.evaluate(() => {
+      window.desktop.onEvent(event => {
+        const run = window.memoryFixtureRun;
+        if (!run || run.runtimeId !== event.runtimeId) return;
+        if (event.type === 'message_end' && event.message?.role === 'assistant') {
+          const content = event.message.content;
+          const reply = typeof content === 'string' ? content
+            : content?.filter(part => part.type === 'text').map(part => part.text).join('\n');
+          if (reply === run.expected) run.replied = true;
+        }
+        if (event.type === 'agent_settled' && run.replied) run.settled = true;
+      });
+    });
     page.setDefaultTimeout(15000);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await app.evaluate(({ BrowserWindow }, narrow) => {
@@ -397,6 +411,7 @@ async function verify(mode) {
     const expected = answer(tag === 'TASK-FIRST' ? 'TASK-SECOND' : tag);
     const replies = state => state.messages.filter(m => m.role === 'assistant' && text(m) === expected).length;
     const priorReplies = replies(before);
+    await page.evaluate(run => { window.memoryFixtureRun = run; }, { runtimeId: before.runtimeId, expected });
     await page.evaluate(message => window.desktop.command('prompt', { message }), input);
     if (['TASK-GATE', 'TASK-HOLD', 'TASK-FIRST', 'TASK-REVOKE'].includes(tag)) {
       const limit = Date.now() + 15000;
@@ -424,7 +439,8 @@ async function verify(mode) {
         await page.evaluate(q => window.desktop.command('extension_ui_response',
           { id: q.id, ...(q.method === 'confirm' ? { confirmed: true } : { value: q.options[0] }) }, q.runtimeId), q);
       }
-      return !state.state?.isStreaming && replies(state) > priorReplies;
+      return !state.state?.isStreaming && replies(state) > priorReplies
+        && await page.evaluate(() => window.memoryFixtureRun.settled);
     }, tag);
     assert.ok(!JSON.stringify(state.messages).includes(marker));
     const calls = requests(tag).slice(priorRequests);
@@ -574,6 +590,11 @@ async function verify(mode) {
     assert.ok(beforeSwap.notes[0]?.includes(ports.fact));
     await change({ action: 'save', target: portEntry.target, id: portEntry.id, value: { ...ports, fact: swapped }, days: 0 });
     const [afterSwap] = await prompt('TASK-SWAPPED 本地开发时前端和后端各用哪个端口？');
+    if (!afterSwap.notes[0]?.includes(swapped)) {
+      const { entries, last } = await memory();
+      console.error(mode, 'port recall diagnostic', { last, notes: afterSwap.notes.length,
+        updated: entries.some(entry => entry.id === portEntry.id && entry.fact === swapped && entry.status === 'approved') });
+    }
     assert.ok(afterSwap.notes[0]?.includes(swapped) && !afterSwap.notes[0].includes(ports.fact));
     if (mode === 'legacy') {
       assert.ok(observers.some(row => row.tag === 'TASK-BRIEF'), 'An actual third-party observer must have run');

@@ -54,7 +54,7 @@ const [a, b] = sessions;
 const transcript = session => join(root, 'sessions', `${session.id}.jsonl`);
 const proxy = join(desktop, 'tests/fixtures/host-sdk-proxy.mjs');
 const sample = resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example');
-const jobs = new Set(), pids = new Set();
+const jobs = new Set(), generations = new Map();
 const providerErrors = [], pageErrors = [], textCalls = [], chatCalls = [];
 let phase = 'preparing disposable fixtures', app, page, server, held, sequence = 0;
 let releaseInitializePath;
@@ -100,7 +100,6 @@ const capture = async (session, plugin, previousLaunch) => {
   });
   assert.match(record.launchId, /^[a-z0-9_-]+$/i);
   assert.ok(validPid(record.pid) && validPid(record.sdkPid) && record.pid !== record.sdkPid);
-  pids.add(record.pid); pids.add(record.sdkPid);
   return { ...record, data: join(target, record.launchId) };
 };
 const ask = async (record, name, args) => {
@@ -112,12 +111,42 @@ const authDialog = () => page.getByRole('dialog', { name: '\u5141\u8bb8\u63d2\u4
 const approve = () => authDialog().getByRole('button', { name: '\u786e\u8ba4', exact: true }).click();
 const restart = id => restartIdleSessionFixture(page, id, 60000);
 
+const creation = "@{n='Started';e={$_.CreationDate.ToUniversalTime().Ticks.ToString()}}";
+async function waitForExit(label, records) {
+  // A replacement MCP process can reuse an old Windows PID before we observe shutdown.
+  const expected = records.flatMap(record => {
+    const children = generations.get(record);
+    assert.ok(children, 'Missing verified MCP generation');
+    return children;
+  });
+  let remaining = expected;
+  try {
+    await waitFor(label, async () => {
+      const active = remaining.filter(child => alive(child.pid));
+      if (!active.length) return true;
+      const filter = active.map(child => `ProcessId = ${child.pid}`).join(' OR ');
+      const { stdout } = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', [
+        "$ErrorActionPreference = 'Stop'",
+        `Get-CimInstance Win32_Process -Filter '${filter}' -Property ProcessId,CreationDate |`,
+        `  Select-Object ProcessId,${creation} | ConvertTo-Json -Compress`,
+      ].join('\n')], procOptions);
+      const rows = stdout.trim() ? [JSON.parse(stdout)].flat() : [];
+      for (const row of rows) assert.match(row.Started, /^\d+$/);
+      remaining = active.filter(child => rows.some(row => row.ProcessId === child.pid && row.Started === child.started));
+      return remaining.length === 0;
+    });
+  } catch (error) {
+    console.error('Remaining MCP process identities:', remaining);
+    throw error;
+  }
+}
+
 async function executionRoutes(owner, records) {
-  assert.ok(validPid(owner) && records.every(item => validPid(item.pid)));
+  assert.ok(validPid(owner) && records.every(item => validPid(item.pid) && validPid(item.sdkPid)));
   // Collect command lines only from the fixture's verified Electron descendants.
   const { stdout } = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', [
     "$ErrorActionPreference = 'Stop'",
-    `$roots = @(${records.map(item => item.pid).join(',')}); $owner = ${owner}`,
+    `$roots = @(${records.flatMap(item => [item.pid, item.sdkPid]).join(',')}); $owner = ${owner}`,
     '$parents = @{}; $selected = @{}',
     'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object {',
     '  $parents[[int]$_.ProcessId] = [int]$_.ParentProcessId',
@@ -130,11 +159,20 @@ async function executionRoutes(owner, records) {
     '  if ($id -ne $owner) { throw "Fixture process is not owned by this Electron instance" }',
     '}',
     '$filter = ($selected.Keys | ForEach-Object { "ProcessId = $_" }) -join " OR "',
-    'Get-CimInstance Win32_Process -Filter $filter -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine |',
-    '  Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress',
+    'Get-CimInstance Win32_Process -Filter $filter -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate |',
+    `  Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,${creation} | ConvertTo-Json -Compress`,
   ].join('\n')], procOptions);
   const rows = new Map([JSON.parse(stdout)].flat().map(row => [row.ProcessId, row]));
-  return Promise.all(records.map(async ({ pid, sdkPid }) => {
+  return Promise.all(records.map(async record => {
+    const { pid, sdkPid } = record;
+    assert.equal(rows.get(sdkPid)?.ParentProcessId, pid);
+    const children = [pid, sdkPid].map(pid => {
+      const started = rows.get(pid)?.Started;
+      assert.match(started, /^\d+$/);
+      return { pid, started };
+    });
+    if (generations.has(record)) assert.deepEqual(children, generations.get(record), 'Peer MCP generation changed');
+    else generations.set(record, children);
     const launcher = rows.get(rows.get(pid)?.ParentProcessId);
     if (legacyControl) {
       assert.ok(launcher?.ExecutablePath, 'Missing dedicated CLI');
@@ -500,7 +538,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   }
   assert.deepEqual(survivingBvr, bBvr);
   assert.deepEqual(survivingAudio, bAudio);
-  await waitFor('A original MCP children to exit', () => aRecords.every(item => !alive(item.pid) && !alive(item.sdkPid)));
+  await waitForExit('A original MCP children to exit', aRecords);
   if (legacyControl) await waitFor('A original dedicated CLI to exit', () => !alive(aBvr.hostPid));
   else await waitFor('A original Job to retire', () => disappeared(aBvr.job));
   assert.equal(held.destroyed, false, 'Restarting A interrupted the still-running B request');
@@ -524,7 +562,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   progress('checking shutdown and writing evidence');
   await closeDesktopFixtureAndWait(app);
   app = undefined;
-  await waitFor('all fixture MCP children to exit', () => [...pids].every(pid => !alive(pid)));
+  await waitForExit('all fixture MCP children to exit', [...generations.keys()]);
   await Promise.all([...jobs].map(job => waitFor('fixture Jobs to retire', () => disappeared(job))));
   await writeFile(join(evidence, legacyControl ? 'legacy-plugin-host-control.json' : 'resident-plugin-host.json'), JSON.stringify({
     status: 'passed', execution: legacyControl ? 'dedicated CLI control' : 'resident (Job-owned)', packaged: !staged, executablePath,

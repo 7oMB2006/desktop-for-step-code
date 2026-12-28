@@ -4,16 +4,24 @@ export interface PluginDesktopEntry {
   id: string;
   plugin: CapabilityPlugin;
   desktop: PluginDesktop;
+  frontend?: { entry: string; surface: 'window' | 'floating' };
 }
 
-export function getPluginDesktopEntries(catalog: CapabilityCatalog): PluginDesktopEntry[] {
+export function getPluginDesktopEntries(catalog: CapabilityCatalog, platform?: string): PluginDesktopEntry[] {
   const seen = new Set<string>();
   return catalog.plugins.flatMap(plugin => {
     const desktop = plugin.package?.desktop;
-    if (!plugin.id || seen.has(plugin.id) || plugin.package?.provenance !== 'recorded'
-      || !desktop?.pages.length) return [];
+    if (!plugin.id || seen.has(plugin.id) || plugin.package?.provenance !== 'recorded') return [];
     seen.add(plugin.id);
-    return [{ id: plugin.id, plugin, desktop }];
+    const entries: PluginDesktopEntry[] = desktop?.pages.length ? [{ id: plugin.id, plugin, desktop }] : [];
+    for (const entry of plugin.package.frontends ?? []) {
+      const surface = platform === 'win32' && entry.floating && entry.surfaces.includes('floating') ? 'floating'
+        : platform && entry.surfaces.includes('window') ? 'window' : undefined;
+      if (!surface) continue;
+      entries.push({ id: `${plugin.id}:${entry.id}`, plugin, frontend: { entry: entry.id, surface },
+        desktop: { title: `${plugin.name} · ${entry.title}`, surface: 'window', pages: [], icon: desktop?.icon } });
+    }
+    return entries;
   });
 }
 

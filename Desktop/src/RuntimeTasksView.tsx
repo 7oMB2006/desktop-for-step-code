@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Activity, ArrowLeft, CircleAlert, Folder, History, Plug, RotateCw, Search, Square, Terminal, X } from 'lucide-react';
+import { Activity, ArrowLeft, CircleAlert, Folder, History, RotateCw, Search, Square, Terminal, X } from 'lucide-react';
+import { PluginShortcutIcon } from './PluginActionGroup';
 import { IconButton } from './IconButton';
 import { WorkbenchSearch } from './WorkbenchSearch';
 import { ScrollThumb } from './ConversationScrollThumb';
@@ -134,7 +135,7 @@ export function RuntimeTasksView({ language, onBack, currentRuntimeId, onRestart
         <h2>{t('插件服务', 'Plugin services')}</h2>
         {services.map(service => <div className="runtime-task-item" key={service.taskId}>
           <div className="runtime-task-row">
-            <span className="workbench-item-mark"><Plug size={17}/></span>
+            <span className="workbench-item-mark"><PluginShortcutIcon icon={service.icon} desktop={{ icon: service.desktopIcon }}/></span>
             <div><strong>{service.pluginId}</strong><p><span className="runtime-live">{t('运行中', 'Running')}</span> · {t('端口', 'Port')}: {service.port} <span className="runtime-duration">· {t('运行时长', 'Running for')}: {runtimeTaskDuration(service.startedAt, now, language)}</span></p></div>
             <div className="runtime-task-actions">
               <IconButton title={t('重启', 'Restart')} disabled={pending} onClick={() => { setConfirmation(undefined); setServiceConfirmation({ service, action: 'restart' }); }}><RotateCw size={15}/></IconButton>

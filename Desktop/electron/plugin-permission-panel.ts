@@ -39,7 +39,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
         if (!capability.startsWith('account.') && !capability.startsWith('model.')) continue;
         const modelId = capability as PluginHostCapability;
         const models = capability.startsWith('account.') ? [''] :
-          stepHostModels(modelId).filter(model => !stepHostUnavailable(modelId, account, model));
+          stepHostModels(modelId, account).filter(model => !stepHostUnavailable(modelId, account, model));
         for (const model of models) {
           add({ ...base, caller: 'frontend', entry, workspace, capability, model });
           if (host.permissions.includes('agent.frontend'))
@@ -50,7 +50,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     if (agentWorkspace && binding?.configurationCurrent && binding.account?.id === account.id
       && (binding.mode === 'follow' || binding.mode === 'routed')) {
       for (const [capability, model] of Object.entries(binding.models)) {
-        if (!model || stepHostUnavailable(capability as PluginHostCapability, account, model)) continue;
+        if (!model || stepHostUnavailable(capability as PluginHostCapability, account, model, owner.pluginId)) continue;
         for (const caller of ['agent', 'background'] as const)
           add({ ...base, caller, entry: `mcp:${binding.consumer}`, workspace: agentWorkspace, capability, model });
       }

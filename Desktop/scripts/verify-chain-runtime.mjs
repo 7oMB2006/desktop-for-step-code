@@ -273,10 +273,15 @@ try {
   const notificationIndex = backgroundSnapshot.messages.findIndex(m => m.role === 'custom'
     && m.customType === 'agent-notification' && m.details?.agentId === backgroundLaneId
     && m.details.event === 'background_done');
-  const notificationText = page.locator(`.response-text[data-message-index="${notificationIndex}"]`);
+  const disclosure = page.locator(`.process-tool[data-message-index="${notificationIndex}"] details.tool-output`);
+  await disclosure.waitFor();
+  assert.equal(await disclosure.evaluate(node => node.open), false);
+  assert.equal(await page.locator(`.response-text[data-message-index="${notificationIndex}"]`).count(), 0);
+  await disclosure.locator('summary').click();
+  const notificationText = disclosure.locator('pre');
   await notificationText.waitFor({ timeout: 10000 });
   await page.waitForFunction(({ index, begin, end }) => {
-    const text = document.querySelector(`.response-text[data-message-index="${index}"]`)?.textContent ?? '';
+    const text = document.querySelector(`.process-tool[data-message-index="${index}"] pre`)?.textContent ?? '';
     return text.includes(begin) && text.includes(end);
   }, { index: notificationIndex, begin: backgroundBegin, end: backgroundEnd }, { timeout: 10000 });
   assertSafeBackgroundText(await notificationText.innerText(), 'rendered notification');
@@ -303,8 +308,11 @@ try {
       assert.equal(copied.length, 1, `copy button writes once through preload/IPC; captured=${copied.map(text => JSON.stringify(text.slice(0, 100))).join(', ')}`);
       return copied[0];
     };
-    assertSafeBackgroundText(await copyMessage(backgroundResponse.locator('.assistant-actions')
-      .getByRole('button', { name: '复制', exact: true })), 'copied background response');
+    const copied = await copyMessage(backgroundResponse.locator('.assistant-actions')
+      .getByRole('button', { name: '复制', exact: true }));
+    assert.ok(copied.includes(backgroundAck));
+    for (const part of [backgroundBegin, backgroundEnd, backgroundSentinel, '<agent-notification'])
+      assert.equal(copied.includes(part), false);
     phase('notification-looking user prose: submitting negative control');
     const controlBefore = backgroundSnapshot.messages.length;
     await page.evaluate(({ runtimeId, message }) => window.desktop.command('prompt', { message }, runtimeId),

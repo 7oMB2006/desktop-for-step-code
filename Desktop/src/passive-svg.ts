@@ -26,7 +26,7 @@ function passiveValue(value: string) {
 
 function passiveCss(css: string, inline = false) {
   if (css.includes('\\')) invalid('CSS syntax');
-  const root = parse(inline ? `svg {${css}}` : css);
+  const root = parse(inline ? `svg {${css}}` : css, { map: false });
   if (inline && (root.nodes.length !== 1 || root.first?.type !== 'rule')) invalid();
   const validate = (container: Container, level: 'sheet' | 'frames' | 'rule') => {
     for (const node of container.nodes ?? []) {
@@ -43,12 +43,13 @@ function passiveCss(css: string, inline = false) {
   validate(root, 'sheet');
 }
 
-// Unlike in-app <img> previews, an exported SVG can be opened as a document.
-export function exportableDiagramSvg(value: unknown): string {
-  if (typeof value !== 'string' || !value.startsWith('<svg') || Buffer.byteLength(value) > 800_000) return invalid();
+// Both untrusted chat fences and native exports must be self-contained. Parse
+// without a browser document or resource loader, even before validation.
+function passiveRoot(value: string) {
+  if (value.length > 800_000 || new TextEncoder().encode(value).length > 800_000 || /<!DOCTYPE/iu.test(value)) invalid();
   const doc = new DOMParser({ onError: () => invalid('XML syntax') }).parseFromString(value, 'image/svg+xml');
   const root = doc.documentElement;
-  if (!root || doc.childNodes.length !== 1 || root.localName !== 'svg' || root.namespaceURI !== svg) return invalid();
+  if (!root || root.localName !== 'svg' || root.namespaceURI !== svg) return invalid();
   const unchecked: XmlNode[] = [root];
   while (unchecked.length) {
     const node = unchecked.pop()!;
@@ -74,5 +75,38 @@ export function exportableDiagramSvg(value: unknown): string {
       for (let child = element.firstChild; child; child = child.nextSibling) unchecked.push(child);
     }
   }
+  return { doc, root };
+}
+
+export function exportableDiagramSvg(value: unknown): string {
+  if (typeof value !== 'string' || !value.startsWith('<svg')) return invalid();
+  const { doc, root } = passiveRoot(value);
+  if (doc.childNodes.length !== 1) return invalid();
   return new XMLSerializer().serializeToString(root);
+}
+
+export function conversationSvg(source: string) {
+  const { doc, root } = passiveRoot(source.trim());
+  for (const node of Array.from(doc.childNodes)) {
+    if (node === root || node.nodeType === 8 || node.nodeType === 3 && !node.textContent?.trim()) continue;
+    if (node.nodeType !== 7 || node.nodeName !== 'xml' || node !== doc.firstChild) invalid();
+  }
+  const number = (raw: string) => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu.test(raw) ? Number(raw) : NaN;
+  const box = root.getAttribute('viewBox')?.trim().split(/\s*,\s*|\s+/u).map(number);
+  if (box && (box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0)) invalid();
+  const dimension = (name: string) => {
+    const raw = root.getAttribute(name)?.trim();
+    if (!raw || raw === '100%') return;
+    const value = number(raw.replace(/px$/iu, ''));
+    if (!Number.isFinite(value) || value <= 0) invalid();
+    return value;
+  };
+  const w = dimension('width'), h = dimension('height');
+  const width = w ?? (box ? (h ?? box[3]) * box[2] / box[3] : 300);
+  const height = h ?? (box ? width * box[3] / box[2] : 150);
+  if (!(width > 0 && height > 0 && Math.max(width, height) <= 24_000 && width * height <= 32_000_000)) invalid();
+  root.setAttribute('width', String(width));
+  root.setAttribute('height', String(height));
+  if (!box) root.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  return { svg: new XMLSerializer().serializeToString(root), width, height };
 }

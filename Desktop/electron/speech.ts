@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { SpeechConfig, SpeechSettings } from '../src/speech';
+import { defaultStepAudio, stepHostModels } from '../src/step-host-catalog';
 import { stepAccount, type StepAccount } from './step-model-account';
 import { STEP_ASR_MODEL, StepAsrError, transcribeStepAudio } from './step-asr';
 
@@ -17,7 +18,8 @@ export function speechSettings(auth: Auth, applied: Auth = auth, changing = fals
   const value = saved(auth);
   let account: StepAccount | undefined;
   try { account = stepAccount(applied, changing); } catch {}
-  return { ...value.config, revision: value.revision, hasKey: Boolean(value.key),
+  return { ...value.config, model: value.config.source === 'follow' ? defaultStepAudio('model.asr', account) : value.config.model,
+    revision: value.revision, hasKey: Boolean(value.key),
     acknowledged: value.acknowledged === true && value.consentVersion === CONSENT_VERSION,
     followAvailable: Boolean(account), followChannel: account?.channel, followRegion: account?.region };
 }
@@ -30,7 +32,7 @@ export function validateSpeechConfig(raw: unknown): SpeechConfig {
     return v.trim();
   };
   const endpoint = string(value.endpoint, 2048), model = string(value.model, 300), language = string(value.language, 20);
-  if (!model || (value.source === 'follow' && model !== STEP_ASR_MODEL)) throw new Error('Unsupported speech model');
+  if (!model || (value.source === 'follow' && !stepHostModels('model.asr').includes(model))) throw new Error('Unsupported speech model');
   if (language && !/^[a-zA-Z-]{2,20}$/.test(language)) throw new Error('Invalid speech language');
   if (value.source !== 'follow') {
     let url: URL;
@@ -128,7 +130,7 @@ export class SpeechService {
       let text: string;
       if (destination.account) {
         text = await transcribeStepAudio(destination.account, { data: Buffer.from(bytes).toString('base64'), mimeType: 'audio/wav' },
-          signal, this.request, destination.model, destination.language);
+          signal, this.request, undefined, destination.language);
       } else {
         const form = new FormData();
         form.set('file', new Blob([new Uint8Array(bytes)], { type: 'audio/wav' }), 'dictation.wav');

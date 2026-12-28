@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, RotateCcw, Save } from 'lucide-react';
 import type { SpeechBridge, SpeechConfig, SpeechSettings as Settings } from './speech';
 import { DisclosureChevron } from './DisclosureChevron';
+import { defaultStepAudio } from './step-host-catalog';
+import { RealtimeVoice } from './RealtimeVoice';
 import './speech.css';
 
 export function SpeechSettings({ bridge, language }: { bridge: SpeechBridge; language: string }) {
@@ -43,14 +45,15 @@ export function SpeechSettings({ bridge, language }: { bridge: SpeechBridge; lan
       if (alive.current) setError(failure instanceof Error && failure.message.includes('speech:conflict') ? 'conflict' : 'save');
     } finally { saving.current = false; if (alive.current) setBusy(false); }
   };
-  return <section className="speech-settings" aria-labelledby="speech-settings-title">
+  return <><section className="speech-settings" aria-labelledby="speech-settings-title">
     <h3 id="speech-settings-title" data-settings-anchor="speech">{t('语音听写', 'Voice dictation')}</h3>
     {!value ? <><p className="muted" role="status">{error ? t('无法读取听写设置。', 'Could not load dictation settings.') : t('加载中…', 'Loading…')}</p>
       {error && <button disabled={busy} onClick={() => void reload()}><RotateCcw size={15}/>{t('重试', 'Retry')}</button>}</> : <>
       <fieldset disabled={busy}>
         <label>{t('识别服务', 'Speech service')}<span className="appearance-select"><select aria-label={t('识别服务', 'Speech service')} value={value.source} onChange={event => {
           const source = event.target.value as SpeechConfig['source'];
-          patch({ source, model: source === 'follow' ? 'stepaudio-2.5-asr' : '', endpoint: '' });
+          patch({ source, model: source === 'follow' ? defaultStepAudio('model.asr',
+            { channel: value.followChannel, region: value.followRegion }) : '', endpoint: '' });
           setKey('');
         }}>
           <option value="follow">{t('跟随 DFSC 账户', 'Use DFSC account')}</option>
@@ -82,5 +85,8 @@ export function SpeechSettings({ bridge, language }: { bridge: SpeechBridge; lan
         {saved && <span role="status"><Check size={14}/>{t('已保存', 'Saved')}</span>}</div>
       <p className="muted">{t('连续听写会在录音期间分段上传音频，识别文字陆续写入草稿；短暂停顿或约 4 秒后产生一次请求。', 'Continuous dictation uploads audio during recording and appends recognized phrases to your draft, with a request after a short pause or about every 4 seconds.')}</p>
     </>}
-  </section>;
+  </section>
+    {bridge.realtimeVoice && value?.followAvailable && value.followRegion === 'cn' && value.followChannel &&
+      <RealtimeVoice invoke={bridge.realtimeVoice} channel={value.followChannel} language={language}/>}
+  </>;
 }

@@ -166,17 +166,19 @@ export class BrowserTabs {
       load: tab.info.error ? 'failed' : tab.info.loading ? 'loading' : 'loaded' } as const;
   }
   async startPlaywright(owner: string, worker: string, { url, scope }: { url: string; scope: AutomationScope }, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void, isolatedRun?: () => boolean) {
-    if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
+    takeReveal: () => boolean, onUserStop: () => void, authorized: () => boolean, isolatedRun: boolean,
+    control: (signal: AbortSignal) => Promise<boolean>) {
+    if (signal?.aborted || this.disposed || this.automation.has(worker) || !authorized()) throw new Error('Preview cannot start');
     const signedIn = scope.kind === 'public' && scope.signedIn;
     const publicProxy = scope.kind === 'public' && !signedIn ? await (this.publicProxy ??= new PublicBrowserProxy()).start() : undefined;
-    if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
+    if (signal?.aborted || this.disposed || this.automation.has(worker) || !authorized()) throw new Error('Preview cannot start');
     let tab = !isolatedRun && scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
       && value.automationScope?.kind === 'local' && value.automationScope.origin === scope.origin
-      && value.info.url === url && !value.info.error && !value.playwright && !value.isolatedPreview) : undefined;
+      && value.info.url === url && !value.info.error && !value.playwright && !value.isolatedPreview
+      && this.handoffs.get(owner)?.id !== value.info.id) : undefined;
     tab ??= this.createTab(owner, url, { automationScope: scope, activate: false, publicProxy, profile: signedIn ? 'agent' : undefined });
     if (isolatedRun) tab.isolatedPreview = true;
-    return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop, isolatedRun);
+    return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop, authorized, undefined, control);
   }
   private handoffOrigin(tab: Tab) {
     if (tab.owner.startsWith('ssh:')) return;
@@ -239,7 +241,8 @@ export class BrowserTabs {
       });
   }
   private async connectPlaywright(target: Tab, worker: string, scope: AutomationScope, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void, authorized?: () => boolean, onDetach?: () => void) {
+    takeReveal: () => boolean, onUserStop: (() => void) | undefined, authorized: () => boolean, onDetach?: () => void,
+    control?: (signal: AbortSignal) => Promise<boolean>) {
     const contents = target.view.webContents;
     const lease = new PlaywrightPreview(contents, scope, () => {
       if (target.playwright !== lease) return;
@@ -253,7 +256,7 @@ export class BrowserTabs {
         target.info.playwrightBusy = undefined;
         this.changed();
       }
-    }, authorized);
+    }, authorized, control);
     target.playwright = lease;
     target.attached = scope.kind === 'attached' ? scope : undefined;
     target.onPlaywrightUserStop = onUserStop;
@@ -269,6 +272,7 @@ export class BrowserTabs {
     try {
       await target.initialLoad;
       if (target.info.error || signal?.aborted) throw new Error('Browser page did not load');
+      lease.assertAuthorized();
       await lease.start(this.playwrightViewport(target));
       if (target.playwright !== lease || signal?.aborted) throw new Error('Playwright preview permission ended');
       lease.assertAuthorized();

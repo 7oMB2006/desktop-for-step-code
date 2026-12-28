@@ -875,9 +875,7 @@ export function createCapabilitySettings(upstream, options) {
         const bytes = await optionalFile(directory, 'dfsc.plugin.json', 65536);
         const metadata = bytes && JSON.parse(bytes.toString('utf8'));
         if (!record(metadata)) continue;
-        const sidebar = Array.isArray(metadata.frontends) && metadata.frontends.some(entry =>
-          record(entry) && Array.isArray(entry.surfaces) && entry.surfaces.includes('sidebar'));
-        if (!metadata.desktop && !sidebar && !record(metadata.webui)) continue;
+        if (!metadata.desktop && !metadata.frontends?.length && !record(metadata.webui)) continue;
         const presentation = await pluginPresentation(directory, iconBudget);
         // Navigation is inert, bounded data. The receipt supplies the expected
         // fingerprint; opening documents or performing an action still verifies it.

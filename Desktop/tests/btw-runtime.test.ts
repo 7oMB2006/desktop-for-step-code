@@ -56,7 +56,7 @@ test('native side questions stream on the applied route, remain transient, and c
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const profile = await mkdtemp(join(tmpdir(), 'desktop-btw-'));
   const workspace = join(profile, 'workspace'); await mkdir(workspace);
-  await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n');
+  await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, apiKey: 'isolated-btw-key',
     models: [{ id: 'fixture', name: 'Applied model', contextWindow: 100000, maxTokens: 2048 }],

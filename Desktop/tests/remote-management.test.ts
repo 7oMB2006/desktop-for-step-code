@@ -38,8 +38,7 @@ const callback = (name: string) => {
   return property.initializer.getText(file);
 };
 const methods = ['capabilityMutate', 'pluginConfiguration', 'pluginSaveConfiguration',
-  'pluginHostSettings', 'pluginSaveHostSettings', 'bvrConfiguration', 'bvrSaveConfiguration',
-  'bvrCheckEnvironment', 'capabilityImportSkill', 'prepareStepPage', 'saveMcp', 'login', 'logout'];
+  'pluginHostSettings', 'pluginSaveHostSettings', 'capabilityImportSkill', 'prepareStepPage', 'saveMcp', 'login', 'logout'];
 const clauses: string[] = [];
 const collect = (node: ts.Node) => {
   if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && methods.includes(node.expression.text))
@@ -87,7 +86,7 @@ async function fixture() {
   const write = async (kind: string) => { await state.beforeWrite?.(); state.writes.push(kind); return {}; };
   const service = {
     available: true, runtimeAvailable: true,
-    catalog: async () => ({ plugins: [{ id: 'bilibili-video-research' }] }),
+    catalog: async () => ({ plugins: [] }),
     configuration: async (_input: unknown, save: unknown) => save ? write('configuration') : {},
     hostSettings: async (_input: unknown, save: unknown) => save ? write('host-settings') : {},
     importSkill: async () => write('import'),
@@ -106,7 +105,7 @@ async function fixture() {
       let settingsMutation = false;
       const transition = false, undoBusy = false, updateInstalling = false, quitting = false, quitPending = false;
       const cronWakeLaunches = { get busy() { return state.cronLaunching === true; } };
-      const speechSaving = false, speech = { cancel() {} };
+      const speechSaving = false, speech = { cancel() {} }, realtimeVoice = { cancel() {} };
       const providerApplication = undefined, providerSettingsPending = false;
       const sessionNavigation = { busy: false }, miniNavigation = { busy: false };
       const pluginWindows = undefined, miniChat = undefined, miniMethods = new Set();
@@ -121,7 +120,6 @@ async function fixture() {
       const pluginHosts = { invalidate() {}, async resumeDeferred() {} };
       const flushBindingNotifications = () => {};
       const admin = { request: async type => write(type) };
-      const bvrSettings = { save: async () => write('bvr') };
       const dialog = { async showOpenDialog() { return { canceled: false, filePaths: ['fixture-skill'] }; } };
       const stepPage = { prepare: async action => action('fixture-bundle', 'fixture-home') };
       const diagnoseCapabilityMutation = async (_method, _input, action) => action(() => {});
@@ -169,7 +167,6 @@ const nextStartSaves: [string, ...unknown[]][] = [
 ];
 const saves: [string, ...unknown[]][] = [
   ['pluginSaveHostSettings', { ref: 'fixture' }],
-  ['bvrSaveConfiguration', {}],
   ['saveMcp', 'fixture-tools', { command: 'never-run', args: [], enabled: false }, {}],
   ['capabilityImportSkill'],
   ['prepareStepPage'],

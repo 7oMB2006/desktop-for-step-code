@@ -119,12 +119,13 @@ for (const [profile, endpoint, channel, region] of [
       assert.equal(options?.redirect, 'error');
       assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer fixture-account-secret');
       assert.deepEqual(JSON.parse(String(options?.body)), { audio: { data: Buffer.from(wav()).toString('base64'), input: {
-        transcription: { model: STEP_ASR_MODEL, language: 'zh', enable_itn: true }, format: { type: 'wav' },
+        transcription: { model: profile === 'step_plan' ? 'stepaudio-3-asr-max' : STEP_ASR_MODEL, language: 'zh', enable_itn: true }, format: { type: 'wav' },
       } } });
       return new Response('data: {"type":"transcript.text.delta","delta":"partial"}\n\ndata: {"type":"transcript.text.done","text":"final transcript"}\n\ndata: [DONE]\n\n');
     });
     const settings = speechSettings(data);
     assert.equal(settings.followChannel, channel); assert.equal(settings.followRegion, region);
+    assert.equal(settings.model, profile === 'step_plan' ? 'stepaudio-3-asr-max' : STEP_ASR_MODEL);
     const { id } = service.begin(data);
     assert.equal(await service.transcribe(id, wav()), 'final transcript');
     assert.equal(calls.length, 1);

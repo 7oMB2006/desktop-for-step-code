@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { Check, Film, ImageOff, ImagePlus, LoaderCircle, RotateCcw, Trash2 } from 'lucide-react';
 import type { DesktopBridge } from './contracts';
 import { DEFAULT_BACKGROUND_OPTIONS, type BackgroundOptions, type CustomBackgroundState } from './custom-background';
@@ -140,6 +140,7 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
     <label className="custom-background-slider" key={key} htmlFor={`${id}-${key}`}>
       <span><span>{label}</span><output>{options[key]}{unit}</output></span>
       <input id={`${id}-${key}`} type="range" min={min} max={max} step={1} value={options[key]} aria-valuetext={`${options[key]}${unit}`}
+        style={{ '--slider-fill': `${100 * (options[key] - min) / (max - min)}%` } as CSSProperties}
         onChange={event => stage({ [key]: Number(event.target.value) })}
         onPointerUp={() => commit()} onPointerCancel={() => commit()} onBlur={() => commit()}
         onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) commit(); }}/>

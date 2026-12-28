@@ -2,7 +2,7 @@ import { copyFile, mkdir, readdir, realpath, stat, symlink } from 'node:fs/promi
 import { join, resolve } from 'node:path';
 
 export async function prepareAgentPreviewFixture(profile) {
-  const runtimeSource = await realpath(resolve('runtime'));
+  const runtimeSource = await realpath(resolve(process.env.DESKTOP_VERIFY_RUNTIME || 'runtime'));
   const runtime = join(profile, 'runtime');
   const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
   await mkdir(runtime);

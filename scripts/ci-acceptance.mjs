@@ -39,6 +39,7 @@ const sharedAcceptanceGroups = {
     'verify-plugin-shell.mjs',
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
+    'verify-plugin-activity.mjs',
     'verify-external-connectors.mjs',
     'verify-provider-review.mjs',
     // Both source and package rounds exercise their own built browser assets.
@@ -232,14 +233,10 @@ export const localOnly = [
   'verify-resident-step-executor.mjs',
   'verify-resident-switch-performance.mjs',
   'verify-windows-resident-job.mjs',
-  // Cross-repository/native fixtures require explicit isolated paths and/or a prepared BVR checkout.
+  // Cross-repository/native fixtures require explicit isolated paths.
   // Native plugin protocol and consumer coverage also run in plugin-skeleton-native.test.ts.
-  'verify-bvr-electron.mjs',
-  'verify-bvr-host.mjs',
-  'verify-bvr-settings-electron.mjs',
   'verify-plugin-starter.mjs',
   'verify-plugin-center-package.mjs',
-  'verify-plugin-center-manual.mjs',
   // Hidden source Electron with explicit build/evidence paths and targeted lifecycle faults.
   'verify-plugin-removal-electron.mjs',
   // Large-package timing matrices require a controlled local filesystem baseline.

@@ -23,11 +23,15 @@ export const MAX_QUOTE_LENGTH = 20000;
 export const MAX_PROMPT_LENGTH = 100000;
 export const MAX_ANNOTATION_LENGTH = 4000;
 
+export function quoteDiagramKind(quote: Pick<ChatQuote, 'markdown'>) {
+  return /^`{3,}svg\n/u.test(quote.markdown) ? 'svg' : 'mermaid';
+}
+
 export function sameQuoteSelection(a: ChatQuote, b: ChatQuote) {
   return a.origin === b.origin && a.role === b.role
     && (a.entryId || b.entryId ? a.entryId === b.entryId : a.messageIndex === b.messageIndex) && a.text === b.text
     && a.diagramIndex === b.diagramIndex
-    && (a.diagramIndex === undefined || (a.blockIndex ?? 0) === (b.blockIndex ?? 0))
+    && (a.diagramIndex === undefined || (a.blockIndex ?? 0) === (b.blockIndex ?? 0) && quoteDiagramKind(a) === quoteDiagramKind(b))
     && (a.annotation !== undefined) === (b.annotation !== undefined)
     && (a.annotation === undefined || ((a.blockIndex ?? 0) === (b.blockIndex ?? 0)
       && a.startOffset === b.startOffset && a.endOffset === b.endOffset));
@@ -39,8 +43,9 @@ export function fencedSelection(text: string, language = '') {
   return `${fence}${language}\n${text}\n${fence}`;
 }
 
-function mermaidFailurePrefix(language: 'zh' | 'en') {
-  return language === 'zh' ? 'Mermaid \u6e32\u67d3\u5931\u8d25\u7c7b\u578b\uff1a' : 'Mermaid render failure: ';
+function diagramFailurePrefix(language: 'zh' | 'en', markdown: string) {
+  const label = quoteDiagramKind({ markdown }) === 'svg' ? 'SVG' : 'Mermaid';
+  return language === 'zh' ? `${label} \u6e32\u67d3\u5931\u8d25\u7c7b\u578b\uff1a` : `${label} render failure: `;
 }
 
 const mermaidSyntaxPrefixes = {
@@ -59,7 +64,7 @@ export function quotePrompt(draft: string, quotes: readonly ChatQuote[], languag
       : '';
     const prefix = mermaidSyntaxPrefixes[language];
     const detail = quote.diagramFailure === 'syntax' ? quote.diagramSyntax : undefined;
-    const diagnostic = quote.diagramFailure ? `\n${mermaidFailurePrefix(language)}${quote.diagramFailure}`
+    const diagnostic = quote.diagramFailure ? `\n${diagramFailurePrefix(language, quote.markdown)}${quote.diagramFailure}`
       + (detail ? `\n${prefix.line}${detail.line}` : '')
       + (detail?.hint ? `\n${prefix.hint}${mermaidSyntaxHints[detail.hint][language]}` : '') : '';
     return `${label}\n${quote.markdown.split('\n').map(line => `> ${line}`).join('\n')}${diagnostic}${annotation}`;
@@ -102,10 +107,10 @@ export function quotePresentation(text: string) {
     const markdown = excerpt.join('\n');
     let diagramFailure: MermaidFailure | undefined;
     let diagramSyntax: MermaidSyntaxDetail | undefined;
-    const prefix = mermaidFailurePrefix(language);
+    const prefix = diagramFailurePrefix(language, markdown);
     if (lines[cursor]?.startsWith(prefix)) {
       const failure = lines[cursor++].slice(prefix.length);
-      if (!isMermaidFailure(failure)) return null;
+      if (!isMermaidFailure(failure) || quoteDiagramKind({ markdown }) === 'svg' && failure !== 'render') return null;
       diagramFailure = failure;
     }
     const syntaxPrefix = mermaidSyntaxPrefixes[language];

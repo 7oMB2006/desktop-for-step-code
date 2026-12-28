@@ -223,8 +223,8 @@ try {
   assert.ok((await stats()).prompts.filter(({ permission }) => permission === 'model.tts').every(({ detail }) => detail.includes('Step Plan · cn')));
   await guest.locator('#synth-model').selectOption('stepaudio-3-tts');
   await guest.getByRole('button', { name: '生成语音', exact: true }).click();
-  await guest.locator('#synth-status').getByText(/无法/u).waitFor();
-  assert.equal((await stats()).speech.length, 2);
+  await wait(async () => (await stats()).speech.length === 3, 'StepAudio 3 synthesis via Plan');
+  assert.equal((await stats()).speech[2].model, 'stepaudio-3-tts');
   const reads = (await stats()).reads;
   await guest.locator('body').click({ button: 'right', position: { x: 20, y: 20 } });
   await wait(() => guest.isClosed(), 'revoked voice grant closes the data page');

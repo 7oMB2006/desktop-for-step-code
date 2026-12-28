@@ -297,7 +297,7 @@ test('attachment IDs address saved inputs on the authenticated source branch onl
   }
 });
 
-test('only an unstopped Full Access desktop turn can show an existing local service automatically', async () => {
+test('all permission tiers can display an isolated local preview in a live desktop turn', async () => {
   let run: { stoppedByUser?: boolean } | undefined = {};
   const opened: string[] = [];
   const f = await fixture(undefined, undefined, undefined, (_, url) => opened.push(url), undefined, undefined, () => run);
@@ -311,17 +311,19 @@ test('only an unstopped Full Access desktop turn can show an existing local serv
     f.a.permissionPreset = 'full-access';
     f.a.runActive = true;
     assert.equal((await request('http://192.168.1.2/')).status, 400);
-    assert.equal((await request()).status, 200);
-    assert.equal(f.a.pendingUI.size, 0);
-    for (const state of [{ stoppedByUser: true }, undefined, {}]) {
+    for (const preset of ['full-access', 'ask', 'approve-for-me'] as const) {
+      f.a.permissionPreset = preset;
+      assert.equal((await request()).status, 200);
+      assert.equal(f.a.pendingUI.size, 0);
+    }
+    for (const state of [{ stoppedByUser: true }, undefined]) {
       run = state;
-      if (state && !state.stoppedByUser) f.a.permissionPreset = 'approve-for-me';
       const pending = request();
       for (let i = 0; !f.a.pendingUI.size && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
       f.approve(false);
       assert.equal((await pending).status, 400);
     }
-    assert.deepEqual(opened, [url]);
+    assert.deepEqual(opened, [url, url, url]);
   } finally { f.a.runActive = false; await f.close(); }
 });
 

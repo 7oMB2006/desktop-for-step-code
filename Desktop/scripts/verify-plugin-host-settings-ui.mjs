@@ -64,12 +64,13 @@ try {
   await form.getByRole('status').filter({ hasText: '请为已选来源的能力补选模型' }).waitFor();
   await save.and(page.locator(':disabled')).waitFor();
   await tts.click();
-  assert.equal(await page.getByRole('menuitemradio', { name: /stepaudio-3-tts.*当前渠道未确认支持/ }).isDisabled(), true);
+  assert.equal(await page.getByRole('menuitemradio', { name: 'stepaudio-3-tts', exact: true }).isEnabled(), true);
   await page.getByRole('menuitemradio', { name: 'stepaudio-2.5-tts', exact: true }).click();
   await bind('文本', 'Step Plan', 'step-3.7-flash');
   await bind('视频理解', 'Step Plan', 'step-3.7-flash');
   await bind('图片理解', 'Step Plan', 'step-3.7-flash');
-  await bind('语音识别', 'Step Plan', 'stepaudio-2.5-asr');
+  await bind('语音识别', 'Step Plan', 'stepaudio-3-asr-max');
+  await pick(model('语音识别'), 'stepaudio-2.5-asr');
   assert.match(await tts.innerText(), /stepaudio-2\.5-tts/);
   await page.screenshot({ path: `${output}/follow-unsaved.png` });
   await save.click();

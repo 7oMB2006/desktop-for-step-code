@@ -296,10 +296,6 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   pluginBackgroundVisible?(): Promise<boolean>;
   capabilityMutate(input: import('./capabilities').CapabilityMutation): Promise<import('./capabilities').CapabilityResult>;
   capabilityImportSkill(): Promise<import('./capabilities').CapabilityResult | null>;
-  bvrConfiguration(): Promise<import('./bvr-settings').BvrConfiguration>;
-  bvrSaveConfiguration(input: import('./bvr-settings').BvrConfigurationInput): Promise<import('./bvr-settings').BvrConfiguration>;
-  bvrCheckEnvironment(input: import('./bvr-settings').BvrConfigurationInput): Promise<import('./bvr-settings').BvrEnvironmentCheck>;
-  bvrChoosePath(kind: import('./bvr-settings').BvrPathKind): Promise<string | null>;
   stepPageState(): Promise<StepPagePreparation>;
   prepareStepPage(): Promise<StepPagePreparation>;
   cronList(): Promise<CronOverview>;

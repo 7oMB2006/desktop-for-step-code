@@ -61,7 +61,7 @@ test('native template inputs keep source, model expansion and queued receipts th
     await mkdir(join(profile, 'agent', 'skills', 'fixture-skill'), { recursive: true });
     await writeFile(join(profile, 'agent/prompts/bvr.md'), '---\ndescription: Template input fixture\n---\nBVR_TEMPLATE_BODY: $ARGUMENTS\n');
     await writeFile(join(profile, 'agent/skills/fixture-skill/SKILL.md'), '---\nname: fixture-skill\ndescription: Fixture skill\n---\nSKILL_BODY_SENTINEL\n');
-    await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n');
+    await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
     await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
       baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, api: 'openai-completions',
       apiKey: 'local-fixture-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 1024 }],

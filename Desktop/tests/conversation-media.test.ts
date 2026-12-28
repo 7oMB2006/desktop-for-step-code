@@ -10,14 +10,15 @@ import mermaid from 'mermaid';
 import { parseHTML } from 'linkedom';
 import { mkdtemp } from '../scripts/test-profile.mjs';
 import { createMarkdownBlockReader, remarkPreparedBlock } from '../src/markdown-blocks';
-import { conversationImageReference, mermaidFence } from '../src/conversation-media';
+import { conversationImageReference, diagramFence } from '../src/conversation-media';
 import { readConversationImage } from '../electron/conversation-images';
 import { selectionMarkdown } from '../src/selection-markdown';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits, diagramPngSize } from '../src/diagram-view';
-import { exportableDiagramSvg } from '../electron/diagram-export';
+import { conversationSvg, exportableDiagramSvg } from '../src/passive-svg';
+import { fencedSelection, quotePresentation, quotePrompt, sameQuoteSelection } from '../src/chat-quotes';
 import { mermaidSyntaxDetailFromError } from '../src/mermaid-diagnostics';
 
-function diagrams(text: string, segmented = false): string[] {
+function diagrams(text: string, segmented = false, kind = 'mermaid', stableEnd = true): string[] {
   const result: string[] = [];
   const blocks = segmented ? createMarkdownBlockReader()(text)! : [{ text, tree: undefined }];
   for (const block of blocks) {
@@ -25,8 +26,8 @@ function diagrams(text: string, segmented = false): string[] {
       children: block.text,
       remarkPlugins: block.tree ? [[remarkPreparedBlock, block.tree]] : [],
       components: { pre: ({ node, children }) => {
-        const source = mermaidFence(node, block.text);
-        if (source !== undefined) result.push(source);
+        const fence = diagramFence(node, block.text, stableEnd);
+        if (fence?.kind === kind) result.push(fence.source);
         return React.createElement('pre', {}, children);
       } },
     }));
@@ -45,6 +46,42 @@ test('Mermaid activates on actual fence closure in regular and segmented Markdow
     assert.deepEqual(diagrams('1. Nested\n\n   ```mermaid\n   graph TD\n   A --> B\n   ```', segmented), ['graph TD\nA --> B']);
     assert.deepEqual(diagrams('> ```mermaid\n> graph TD\n> A --> B\n> ```', segmented), ['graph TD\nA --> B']);
     assert.deepEqual(diagrams('`mermaid`\n\n```text\nflowchart TD\n```', segmented), []);
+  }
+});
+
+test('SVG requires a closed, stable, explicitly labelled Markdown fence', () => {
+  const source = '<svg viewBox="0 0 30 10"><text>A &amp; B</text></svg>';
+  for (const segmented of [true, false]) {
+    const open = `Before\n\n\`\`\`SVG\n${source}`;
+    assert.deepEqual(diagrams(open, segmented, 'svg'), []);
+    assert.deepEqual(diagrams(`${open}\n\`\`\``, segmented, 'svg', false), []);
+    assert.deepEqual(diagrams(`${open}\n\`\`\``, segmented, 'svg'), [source]);
+    assert.deepEqual(diagrams(`> ~~~svg\n> ${source}\n> ~~~`, segmented, 'svg'), [source]);
+    assert.deepEqual(diagrams(`${source}\n\n${fencedSelection(source, 'xml')}`, segmented, 'svg'), []);
+  }
+});
+
+test('SVG previews normalize dimensions without changing quoted code or activating resources', () => {
+  const source = '<?xml version="1.0"?>\n<svg viewBox="-1 2 50 25"><defs><linearGradient id="s"/></defs>'
+    + '<rect width="50" height="25" fill="url(#s)"/></svg>';
+  const diagram = conversationSvg(source);
+  assert.deepEqual([diagram.width, diagram.height], [50, 25]);
+  assert.match(exportableDiagramSvg(diagram.svg), /fill="url\(#s\)"/);
+  assert.match(conversationSvg('<svg width="48px" height="24"/>').svg, /viewBox="0 0 48 24"/);
+  assert.equal(conversationSvg('<svg width="100" viewBox="0 0 20 10"/>').height, 50);
+  for (const invalid of ['<svg><rect></svg>', '<svg/><svg/>', '<html/>', '<svg width="24001"/>',
+    '<svg viewBox="0 0 0 2"/>', '<svg viewBox="0,,0,8,8"/>', '<svg width="9000" height="9000"/>',
+    '<svg xmlns="urn:other"/>', '<!DOCTYPE svg><svg/>',
+    '<?xml-stylesheet href="https://example.test/"?><svg/>']) assert.throws(() => conversationSvg(invalid), invalid);
+  const quote = { id: '1', role: 'assistant' as const, messageIndex: 1, diagramIndex: 0,
+    startOffset: 0, endOffset: source.length, text: source, markdown: fencedSelection(source, 'svg') };
+  assert.equal(sameQuoteSelection(quote, { ...quote, markdown: fencedSelection(source, 'mermaid') }), false);
+  for (const language of ['en', 'zh'] as const) {
+    const prompt = quotePrompt('Fix', [{ ...quote, diagramFailure: 'render' }], language);
+    assert.ok(prompt.includes('SVG') && !prompt.includes('Mermaid'));
+    const parsed = quotePresentation(prompt)!.quotes[0];
+    assert.equal(parsed.markdown, quote.markdown);
+    assert.equal(parsed.diagramFailure, 'render');
   }
 });
 
@@ -111,6 +148,10 @@ test('quoting rich media keeps diagram source and the original image reference',
   picture.setAttribute('alt', 'Output [1]');
   fragment.append(diagram, picture);
   assert.equal(selectionMarkdown(fragment, ''), '```mermaid\ngraph TD\nA --> B\n```\n\n' + String.raw`![Output \[1\]](<./diagram%20one.png>)`);
+  diagram.removeAttribute('data-mermaid-source');
+  diagram.setAttribute('data-svg-source', '<svg><title>```</title></svg>');
+  picture.remove();
+  assert.equal(selectionMarkdown(fragment, ''), '````svg\n<svg><title>```</title></svg>\n````');
 });
 
 test('diagram fit preserves aspect ratio and clipboard downscaling is bounded', () => {
@@ -156,6 +197,9 @@ test('SVG export accepts local vector paint and rejects active or network-depend
     '<style>svg { background: image-set("https://example.test/image.png" 1x) }</style>',
     '<g style="fill:u\\72l(https://example.test/paint.svg#id)"/>', '<?xml-stylesheet href="https://example.test/css"?>',
     '<filter><feImage href="https://example.test/image.png"/></filter>',
-  ]) assert.throws(() => exportableDiagramSvg(wrap(body)), /Unsupported SVG export/u, body);
+  ]) {
+    assert.throws(() => exportableDiagramSvg(wrap(body)), /Unsupported SVG export/u, body);
+    assert.throws(() => conversationSvg(wrap(body)), body);
+  }
   assert.throws(() => exportableDiagramSvg(plain + '<svg/>'));
 });

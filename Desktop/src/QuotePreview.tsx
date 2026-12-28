@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { LocateFixed, PencilLine, X } from 'lucide-react';
-import { MAX_ANNOTATION_LENGTH, type ChatQuote } from './chat-quotes';
+import { MAX_ANNOTATION_LENGTH, quoteDiagramKind, type ChatQuote } from './chat-quotes';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { ComposerReferenceChip } from './ComposerContextBar';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
@@ -30,7 +30,8 @@ function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight
     <div ref={scroll} id={scrollId} className="quote-excerpt" tabIndex={0}
       role="region" aria-label={`${name} ${index + 1}`}>
       <div className="quote-excerpt-content">
-        {quote.diagramIndex !== undefined && <div className="quote-diagram-meta">Mermaid{diagnostic && `: ${diagnostic.summary}`}</div>}
+        {quote.diagramIndex !== undefined && <div className="quote-diagram-meta">
+          {quoteDiagramKind(quote) === 'svg' ? 'SVG' : 'Mermaid'}{diagnostic && `: ${diagnostic.summary}`}</div>}
         {diagnostic && diagnostic.hint && <div className="mermaid-diagnostic-hint">{diagnostic.hint}</div>}
         {quote.text}
       </div>

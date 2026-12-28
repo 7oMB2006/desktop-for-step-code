@@ -133,6 +133,9 @@ export function pluginUpdateErrorText(error: unknown, zh: boolean) {
 }
 
 export function capabilityWarningText(value: string, zh: boolean) {
+  if (value === 'capability:plugin-permissions-unavailable') return zh
+    ? '插件已更新，但无法保存授权。请重启后检查插件权限。'
+    : 'The plugin was updated, but permissions could not be saved. Restart and check plugin permissions.';
   if (value === 'capability:plugin-storage-incomplete') return zh
     ? '插件已卸载，但插件存储未完全清除。无需重复卸载。' : 'Plugin uninstalled, but some plugin storage may remain. Do not repeat removal.';
   return /^capability:[a-z-]+(?:; diagnostic:[a-f0-9]{12})?$/u.test(value)

@@ -15,6 +15,9 @@ const labels: Record<PluginHostCapability, [string, string]> = {
   'model.text': ['文本', 'Text'], 'model.video': ['视频理解', 'Video understanding'],
   'model.asr': ['语音识别', 'Speech recognition'], 'model.tts': ['语音合成', 'Speech synthesis'],
   'model.image': ['图片理解', 'Image understanding'],
+  'model.audio': ['音频生成', 'Audio generation'], 'model.music': ['音乐生成', 'Music generation'],
+  'model.transcription': ['文件转写', 'File transcription'], 'model.realtime': ['实时语音对话', 'Realtime voice'],
+  'model.audiochat': ['语音对话', 'Voice chat'],
 };
 function runtimeLabel(status: PluginHostRuntime['status'], zh: boolean) {
   const values: Record<PluginHostRuntime['status'], [string, string]> = {
@@ -33,7 +36,8 @@ function runtimeLabel(status: PluginHostRuntime['status'], zh: boolean) {
   };
   return values[status][zh ? 0 : 1];
 }
-export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, formId, runtimeKey, onState, onSaved }: {
+export function PluginHostSettingsForm({ bridge, pkg, pluginId, language, busy, visible, formId, runtimeKey, onState, onSaved }: {
+  pluginId?: string;
   bridge: Bridge; pkg: PluginPackage; language: string; busy: boolean; visible: boolean; formId: string; runtimeKey: string;
   onState(value: { dirty: boolean; pending: boolean; ready: boolean }): void; onSaved(): Promise<void>;
 }) {
@@ -95,7 +99,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
   const modelUnavailable = (id: PluginHostCapability, model: string): StepHostUnavailable | undefined => {
     if (source?.channel === 'service')
       return id === 'model.text' && serviceChoice?.selector === model ? undefined : 'model-not-adapted';
-    const reason = source && stepHostUnavailable(id, source, model);
+    const reason = source && stepHostUnavailable(id, source, model, pluginId);
     if (reason || model !== STEP_5_MODEL) return reason;
     const catalog = accountReady && account?.step5Catalog;
     if (catalog !== 'listed') return catalog || 'account-catalog-missing';
@@ -235,7 +239,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
     setIndependentRows(direct ? rows : []);
     const next: PluginHostModels = {};
     if (!direct && account) for (const id of rows) {
-      const eligible = stepHostModels(id).filter(model => !stepHostUnavailable(id, account, model)
+      const eligible = stepHostModels(id, account, pluginId).filter(model => !stepHostUnavailable(id, account, model, pluginId)
         && (model !== STEP_5_MODEL || account.step5Catalog === 'listed'));
       const selected = eligible.find(model => model === models[id]) ?? eligible[0];
       if (selected) next[id] = selected;
@@ -351,7 +355,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
                   { value: 'independent', label: t('由插件配置', 'Set by plugin'), disabled: true },
                   { value: '', label: t('选择模型', 'Select a model'), disabled: true },
                   ...(service && selected ? [{ value: models[id]!, label: serviceChoice?.model ?? t('不可用', 'Unavailable'), disabled: true }] : []),
-                  ...stepHostModels(id).filter(value => value === models[id] || modelUnavailable(id, value) !== 'plan-preview-retired').map(value => {
+                  ...stepHostModels(id, account, pluginId).filter(value => value === models[id] || modelUnavailable(id, value) !== 'plan-preview-retired').map(value => {
                     const reason = modelUnavailable(id, value);
                     return { value, label: reason ? `${value} · ${unavailable(reason)}` : value, disabled: Boolean(reason) };
                   }),

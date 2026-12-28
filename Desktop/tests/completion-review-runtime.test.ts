@@ -209,7 +209,7 @@ test('pinned RPC performs one same-route review with tools, persists provenance,
     } else answer(response, { content: content.includes('Review verification evidence') ? 'Reviewed after reading evidence.' : 'Initial result.' }, 'stop');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n');
+  await writeFile(join(profile, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     apiKey: 'isolated-review-key', models: [{ id: 'fixture', name: 'Review fixture', contextWindow: 100000, maxTokens: 2048 }],

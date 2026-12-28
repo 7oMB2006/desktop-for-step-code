@@ -51,6 +51,8 @@ export interface RuntimeTaskReport {
 }
 
 export interface ManagedRuntimeService {
+  icon?: import('./capabilities').CapabilityPluginIcon;
+  desktopIcon?: import('./capabilities').PluginDesktop['icon'];
   taskId: string;
   pluginId: string;
   startedAt: number;

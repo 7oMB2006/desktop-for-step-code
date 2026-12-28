@@ -19,6 +19,7 @@ export const fixtureAccountChoice = { channel: fixtureAccount.channel, region: f
 export const selectFixtureAccount = (ticket: unknown) => ticket === fixtureAccountChoice.ticket ? fixtureAccount : undefined;
 
 export async function hostService(t: Pick<TestContext, 'after'>, options: {
+  pluginId?: string; asrModel?: string;
   capabilities?: Capability[]; independentCapabilities?: Capability[]; model?: string;
   routing?: HostRouting;
   independentTools?: true;
@@ -39,7 +40,7 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
   const directory = join(root, 'plugins', 'example');
   await mkdir(directory, { recursive: true });
   if (options.packageDirectory) await cp(options.packageDirectory, directory, { recursive: true });
-  const manifest = { id: 'dfsc-host-example', mcpServers: { example: { command: options.command ?? 'node',
+  const manifest = { id: options.pluginId ?? 'dfsc-host-example', mcpServers: { example: { command: options.command ?? 'node',
     args: options.serverWrapper ? [options.serverWrapper, 'dist/server.mjs'] : ['dist/server.mjs'],
     ...(options.settings ? { env: { STEPFUN_API_KEY: 'DFSC_INDEPENDENT_PLUGIN' } } : {}) } } };
   await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
@@ -78,7 +79,7 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
   const store = new PluginHostBindingStore(root);
   const account = pluginHostAccount(state.auth)!.binding;
   const models: PluginHostModels = Object.fromEntries((options.capabilities ?? ['model.text']).map(id =>
-    [id, id === 'model.asr' ? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-3.7-flash']));
+    [id, id === 'model.asr' ? options.asrModel ?? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-3.7-flash']));
   if (options.configured !== false) await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', account, models });
   const policies = new PluginPermissions(root);
   if (options.policies) await policies.load();

@@ -9,7 +9,8 @@ import type { FrontendAttachment } from './plugin-frontend-ipc';
 
 const scheme = 'dfsc-frontend';
 const maxInstances = 8;
-const nativeInterval = 34;
+const moveInterval = 16;
+const shapeInterval = 34;
 export const registerPluginFrontendScheme = (...additional: Parameters<typeof protocol.registerSchemesAsPrivileged>[0]) => protocol.registerSchemesAsPrivileged([{
   scheme, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
 }, ...additional]);
@@ -63,7 +64,7 @@ export class PluginFrontends {
         const pending = run.pending;
         run.pending = undefined;
         if (pending && Date.now() >= (run.holdUntil ?? 0)) this.position(run, pending);
-      }, nativeInterval);
+      }, moveInterval);
     });
     ipcMain.on('dfsc-frontend-shape', (event, value: unknown) => {
       const run = this.authorized(event);
@@ -74,7 +75,7 @@ export class PluginFrontends {
       run.shapeTimer ??= setTimeout(() => {
         run.shapeTimer = undefined;
         this.applyShape(run, run.pendingShape);
-      }, nativeInterval);
+      }, shapeInterval);
     });
     ipcMain.on('dfsc-frontend-close', event => {
       const run = this.authorized(event);

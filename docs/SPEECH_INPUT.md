@@ -1,12 +1,25 @@
 # Native Voice Dictation
 
+## StepAudio 3 voice chat
+
+General settings also offers a separate, explicit live call on the applied China Step Plan
+or China API account. It uses a main-process WebSocket and server VAD, not the dictation
+provider. Microphone access is restricted to the main window after opening the call;
+leaving the page, hiding the window or reaching three minutes stops capture.
+The current reply is not submitted to the coding conversation.
+
+The interactive `desktop_audio` session tool uses the session's Step account and local
+confirmation, never the microphone. It supports sound generation, music, public HTTPS file
+transcription, and voice chat or a spoken response from a workspace PCM16 mono 16 kHz WAV.
+Generated audio is written to a new workspace file. Pending jobs require an explicit query.
+
 ## Architecture
 
 The main-window microphone is a core Desktop input feature, not an installed
 plugin or Agent tool. Settings live under General. V1 does not add a MiniChat
 microphone, live voice conversation, model download or third-party code loader.
 
-Native dictation, the generic plugin host provider and the legacy BVR bridge
+Native dictation and the generic plugin host provider
 share `electron/step-asr.ts`. All use the same official-account routing resolver
 in `electron/step-model-account.ts`. Plugin receipt/lease/confirmation checks
 remain in their existing brokers. Native capture has its own explicit consent,
@@ -24,8 +37,11 @@ The supported profiles map to the same four fixed routes as plugin consumers:
 | `platform_cn` | `https://api.stepfun.com/v1` | API |
 | `platform_oversea` | `https://api.stepfun.ai/v1` | API |
 
-Each account-backed ASR call uses `/audio/asr/sse` and the dedicated
-`stepaudio-2.5-asr` model, not the chat model. Unknown host-account models are
+Account-backed composer dictation uses `/audio/asr/sse` and the dedicated
+`stepaudio-3-asr-max` model for China Step Plan or `stepaudio-2.5-asr` elsewhere,
+not the chat model. Catalyst prefers `stepaudio-3-asr` on China Step Plan for videos
+without captions, independently of dictation. Follow mode resolves the applied account at recording start,
+including for older read-only model settings. Unknown host-account models are
 rejected. There is no retry, Plan-to-API fallback, alternate account or
 automatic independent-service fallback. An unavailable/expired account fails
 closed. Routing support is not proof of real-account ASR entitlement or billing.
@@ -52,8 +68,8 @@ This is near-real-time segmented dictation over the existing HTTP/SSE or
 multipart route, not bidirectional WebSocket or per-word streaming. Hard
 phrase boundaries can affect recognition accuracy; very quiet speech can
 miss the energy threshold. Latency includes phrase detection and provider
-processing. The Step Plan audio integration documentation, checked on
-2026-11-09, explicitly limits its ASR to `stepaudio-2.5-asr` over HTTP/SSE.
+processing. The 2026-12-28 China personal Step Plan announcement lists
+`stepaudio-3-asr-max` for HTTP/SSE, distinct from asynchronous file recognition.
 No unsupported Plan WebSocket route or different billable API is guessed.
 
 Consent version 2 explicitly covers uploads **during** recording and possible
@@ -139,7 +155,7 @@ From `Desktop/`:
 
 ```powershell
 corepack pnpm typecheck
-corepack pnpm exec tsx --test tests/speech.test.ts tests/speech-segments.test.ts tests/speech-main.test.ts tests/plugin-host-broker.test.ts tests/bvr-bridge.test.ts
+corepack pnpm exec tsx --test tests/speech.test.ts tests/speech-segments.test.ts tests/speech-main.test.ts tests/plugin-host-broker.test.ts tests/catalyst-webui-settings.test.ts
 corepack pnpm build
 $env:DESKTOP_SPEECH_EVIDENCE = 'D:\DFSC-Preview-QA\native-speech-20261109'
 node scripts/verify-speech.mjs

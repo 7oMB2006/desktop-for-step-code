@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { bvrFollowsSessionAccount, bvrRequiresDedicatedRuntime } from '../electron/bvr-settings';
-import { installationReceipt, packageFingerprint, writePrivateJson, writeReceipts } from '../electron/plugin-files.mjs';
 import { ResidentRuntime } from '../electron/resident-runtime';
 import { isolatedEnvironment } from '../electron/runtime';
 import { mkdtemp, removeTestProfile, retainTestProfile } from '../scripts/test-profile.mjs';
 
 const legacyFollow = JSON.stringify({ schemaVersion: 2, mode: 'dfsc', hostAccess: 'confirm' });
-const bvrId = 'bilibili-video-research';
 
 async function fixture(t: test.TestContext, requireResident = false) {
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-resident-bvr-')));
@@ -171,104 +168,10 @@ test('resident transport keeps stale frames fenced across 500 lane lifecycles', 
   assert.equal(switches, 200);
 });
 
-async function installFixture(profile: string, consumer = 'bvr', disabled = false) {
-  const folder = 'bvr-market-install';
-  const directory = join(profile, 'plugins', folder);
-  await mkdir(join(directory, 'server'), { recursive: true });
-  const manifest = { id: bvrId, version: '0.2.0',
-    mcpServers: { [consumer]: { command: 'node', args: ['server/start.mjs'], ...(disabled ? { enabled: false } : {}) } } };
-  const sidecar = join(directory, 'dfsc.host.json'), launcher = join(directory, 'server', 'start.mjs');
-  const payload = 'throw new Error("The routing proof must not execute the plugin");\n';
-  await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
-  await writeFile(sidecar, JSON.stringify({
-    schemaVersion: 1, hostApiVersion: 1, consumer: { kind: 'mcp-stdio', server: consumer },
-    capabilities: ['model.video'],
-  }));
-  await writeFile(launcher, payload);
-  const record = async () => {
-    const receipt = installationReceipt({ name: folder }, { name: 'fixture', kind: 'local', path: profile },
-      manifest, await packageFingerprint(directory));
-    await writeReceipts(profile, { version: 1, installations: [{ ...receipt, state: 'installed' }] });
-  };
-  return { directory, manifest, sidecar, launcher, payload, record };
-}
-
-test('legacy BVR Follow DFSC declines resident open; independent mode can share a host without a session PID', async t => {
-  const { profile, config, attempt } = await fixture(t);
-  await writeFile(config, legacyFollow);
-  const follow = attempt('follow');
-  assert.equal(await follow.bound, false, 'openBound returns false so SessionRuntimes starts the dedicated CLI');
-  assert.equal(follow.rpc.isResident, false);
-  await assert.rejects(stat(join(profile, 'sessions')), { code: 'ENOENT' }, 'no resident host was started');
-
-  await writeFile(config, JSON.stringify({ schemaVersion: 2, mode: 'independent' }));
-  const a = attempt('a'), b = attempt('b');
-  assert.deepEqual(await Promise.all([a.bound, b.bound]), [true, true]);
-  const [hostA, hostB] = await Promise.all([a.rpc.request('pid', {}, 5000), b.rpc.request('pid', {}, 5000)]);
-  assert.ok(Number.isSafeInteger(hostA) && hostA > 0);
-  assert.equal(hostA, hostB);
-  assert.equal(a.rpc.pid, undefined);
-  assert.equal(b.rpc.pid, undefined);
-});
-
-test('the recorded generic BVR consumer permits resident open without changing the legacy opt-in', async t => {
-  const { profile, config, attempt } = await fixture(t);
-  await writeFile(config, legacyFollow);
-  const installed = await installFixture(profile);
-  const receiptless = attempt('receiptless');
-  assert.equal(await receiptless.bound, false, 'the sidecar and claimed 0.2.0 version are not proof');
-
-  await installed.record();
-  const a = attempt('a'), b = attempt('b');
-  assert.deepEqual(await Promise.all([a.bound, b.bound]), [true, true]);
-  assert.equal(await a.rpc.request('pid'), await b.rpc.request('pid'));
-  assert.equal(await bvrFollowsSessionAccount(profile), true, 'actual bridge consent was not changed');
-  assert.equal(await readFile(config, 'utf8'), legacyFollow);
-  assert.equal(await bvrRequiresDedicatedRuntime(profile, installed.directory), false);
-  assert.equal(await bvrRequiresDedicatedRuntime(profile, join(profile, 'other-root')), true);
-
-  await writeFile(installed.launcher, `${installed.payload}// modified\n`);
-  assert.equal(await attempt('stale').bound, false, 'the next open revalidates the entire BVR payload');
-  await writeFile(installed.launcher, installed.payload);
-  assert.equal(await bvrRequiresDedicatedRuntime(profile), false);
-
-  await unlink(installed.sidecar);
-  await installed.record();
-  assert.equal(await attempt('downgraded').bound, false, 'a valid receipt with no hosted consumer is legacy');
-});
-
-test('ambiguous, differently bound and in-transaction BVR installations do not bypass the legacy route', async t => {
-  const { profile, config } = await fixture(t);
-  await writeFile(config, legacyFollow);
-  const anotherConsumer = await installFixture(profile, 'other');
-  await anotherConsumer.record();
-  assert.equal(await bvrRequiresDedicatedRuntime(profile), true, 'the sidecar must bind the BVR consumer');
-  const installed = await installFixture(profile);
-  await installed.record();
-  assert.equal(await bvrRequiresDedicatedRuntime(profile), false);
-  await writePrivateJson(profile, 'update-transaction.json', {});
-  assert.equal(await bvrRequiresDedicatedRuntime(profile), true);
-  await unlink(join(profile, 'desktop-plugins', 'update-transaction.json'));
-
-  const duplicate = join(profile, 'plugins', 'receiptless-copy');
-  await mkdir(duplicate);
-  await writeFile(join(duplicate, 'step.plugin.json'), JSON.stringify(installed.manifest));
-  assert.equal(await bvrRequiresDedicatedRuntime(profile), true, 'even an unrecorded second native installation is ambiguous');
-});
-
-test('a verified generic BVR with its only service disabled does not activate the legacy PID route', async t => {
-  const { profile, config, attempt } = await fixture(t);
-  await writeFile(config, legacyFollow);
-  await (await installFixture(profile, 'bvr', true)).record();
-  assert.equal(await attempt('disabled').bound, true);
-  assert.equal(await bvrFollowsSessionAccount(profile), true);
-});
-
-test('Cron recovery cannot borrow an open BVR-compatible resident lane or change its permission', async t => {
+test('Cron recovery cannot borrow an open resident lane or change its permission', async t => {
   const { profile, config, attempt, prepare } = await fixture(t);
   await writeFile(config, legacyFollow);
-  await (await installFixture(profile)).record();
-  const peer = attempt('bvr-peer');
+  const peer = attempt('peer');
   assert.equal(await peer.bound, true);
   const host = await peer.rpc.request('pid');
   for (const [key, value] of [

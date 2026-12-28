@@ -1,13 +1,13 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { CircleAlert, CodeXml, Maximize2, Quote, Workflow } from 'lucide-react';
-import { MermaidRenderError, renderConversationMermaid, standaloneMermaidUrl, type MermaidTheme, type RenderedMermaid } from './mermaid-renderer';
+import { MermaidRenderError, renderConversationMermaid, renderConversationSvg, standaloneDiagramUrl, type MermaidTheme, type RenderedDiagram } from './mermaid-renderer';
 import { isMermaidFailure, mermaidDiagnosticText, parseMermaidSyntaxDetail, type MermaidFailure, type MermaidSyntaxDetail } from './mermaid-diagnostics';
-import { fencedSelection, type ChatQuote } from './chat-quotes';
+import { fencedSelection, quoteDiagramKind, type ChatQuote } from './chat-quotes';
 import { conversationImageReference, isConversationRasterUrl } from './conversation-media';
 import './conversation-media.css';
 
-export type OpenConversationImage = (src: string, name: string, anchor: HTMLElement, kind?: 'mermaid') => void;
+export type OpenConversationImage = (src: string, name: string, anchor: HTMLElement, kind?: 'diagram') => void;
 
 type ImageProps = {
   language: 'zh' | 'en';
@@ -19,15 +19,17 @@ export const diagramQuoteLabel = (language: ImageProps['language']) =>
   language === 'zh' ? '\u5f15\u7528\u8fd9\u5f20\u56fe\u8ffd\u95ee' : 'Quote this diagram';
 
 const proseBlocks = '.response-text, .user > .message-body';
-const diagramBlocks = '[data-mermaid-source]';
+// Stored diagram indices predate SVG. Keep each language's ordinal independent.
+const diagramBlocks = { mermaid: '[data-mermaid-source]', svg: '[data-svg-source]' };
 
 export function captureDiagramQuote(root: HTMLElement | null, anchor: HTMLElement): ChatQuote | undefined {
   if (!root?.contains(anchor)) return;
-  const diagram = anchor.closest<HTMLElement>(diagramBlocks);
+  const diagram = anchor.closest<HTMLElement>('[data-mermaid-source], [data-svg-source]');
   const block = diagram?.closest<HTMLElement>(proseBlocks);
   const article = block?.closest('.message');
   const message = block?.closest<HTMLElement>('[data-message-index]');
-  const source = diagram?.dataset.mermaidSource;
+  const kind = diagram?.dataset.svgSource !== undefined ? 'svg' : 'mermaid';
+  const source = diagram?.dataset.svgSource ?? diagram?.dataset.mermaidSource;
   if (!diagram || !block || !article || !message || !source?.trim()) return;
   const diagnostic = diagram.querySelector<HTMLElement>('[data-mermaid-failure]')?.dataset;
   const failure = diagnostic?.mermaidFailure;
@@ -35,11 +37,11 @@ export function captureDiagramQuote(root: HTMLElement | null, anchor: HTMLElemen
     ? parseMermaidSyntaxDetail({ line: Number(diagnostic.mermaidLine), hint: diagnostic.mermaidHint }, source) : undefined;
   const messageIndex = Number(message.dataset.messageIndex);
   const blockIndex = [...article.querySelectorAll(proseBlocks)].indexOf(block);
-  const diagramIndex = [...block.querySelectorAll(diagramBlocks)].indexOf(diagram);
+  const diagramIndex = [...block.querySelectorAll(diagramBlocks[kind])].indexOf(diagram);
   if (!Number.isSafeInteger(messageIndex) || messageIndex < 0 || blockIndex < 0 || diagramIndex < 0) return;
   return { id: crypto.randomUUID(), messageIndex, entryId: message.dataset.messageEntryId,
     role: article.classList.contains('user') ? 'user' : 'assistant', text: source,
-    markdown: fencedSelection(source, 'mermaid'), blockIndex, diagramIndex, startOffset: 0, endOffset: source.length,
+    markdown: fencedSelection(source, kind), blockIndex, diagramIndex, startOffset: 0, endOffset: source.length,
     ...(isMermaidFailure(failure) ? { diagramFailure: failure } : {}), ...(syntax ? { diagramSyntax: syntax } : {}) };
 }
 
@@ -47,8 +49,8 @@ export function findQuotedDiagram(message: HTMLElement, quote: ChatQuote) {
   if (quote.diagramIndex === undefined) return;
   const block = message.closest('.message')?.querySelectorAll<HTMLElement>(proseBlocks)[quote.blockIndex ?? 0];
   if (block?.closest('[data-message-index]') !== message) return;
-  const diagram = block.querySelectorAll<HTMLElement>(diagramBlocks)[quote.diagramIndex];
-  if (diagram?.dataset.mermaidSource === quote.text) return diagram;
+  const diagram = block.querySelectorAll<HTMLElement>(diagramBlocks[quoteDiagramKind(quote)])[quote.diagramIndex];
+  if ((diagram?.dataset.svgSource ?? diagram?.dataset.mermaidSource) === quote.text) return diagram;
 }
 
 export function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = true) {
@@ -70,10 +72,10 @@ export function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = tr
 }
 
 export function PreviewImage({ src, alt, reference, onError, openImage, language, diagram }: ImageProps & {
-  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedMermaid;
+  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedDiagram;
 }) {
   const show = (anchor: HTMLElement) => diagram
-    ? openImage(standaloneMermaidUrl(diagram), alt, anchor, 'mermaid')
+    ? openImage(standaloneDiagramUrl(diagram), alt, anchor, 'diagram')
     : openImage(src, alt, anchor);
   return <img src={src} alt={alt} loading={diagram ? undefined : 'lazy'} decoding="async" role="button" tabIndex={0}
     width={diagram?.width} height={diagram?.height} draggable={diagram ? false : undefined}
@@ -162,14 +164,14 @@ function MermaidErrorSource({ source, line, copy }: { source: string; line: numb
   </span></pre>;
 }
 
-export function MermaidBlock({ source, fallback, copy, language, openImage }: ImageProps & {
-  source: string; fallback: ReactNode; copy: ReactNode;
+export function DiagramBlock({ kind, source, fallback, copy, language, openImage }: ImageProps & {
+  kind: 'mermaid' | 'svg'; source: string; fallback: ReactNode; copy: ReactNode;
 }) {
   const anchor = useRef<HTMLDivElement>(null);
   const near = useNearViewport(anchor);
   const onQuote = useContext(ConversationDiagramQuote);
   const theme = useSyncExternalStore(observeDiagramTheme, readDiagramTheme, serverDiagramTheme);
-  const [result, setResult] = useState<{ source: string; diagram?: RenderedMermaid; failure?: MermaidFailure; syntax?: MermaidSyntaxDetail }>();
+  const [result, setResult] = useState<{ source: string; diagram?: RenderedDiagram; failure?: MermaidFailure; syntax?: MermaidSyntaxDetail }>();
   const [sourceMode, setSourceMode] = useState(false);
   const diagram = result?.source === source ? result.diagram : undefined;
   const layout = diagram && (diagram.height > diagram.width * 1.15 ? 'portrait'
@@ -178,7 +180,8 @@ export function MermaidBlock({ source, fallback, copy, language, openImage }: Im
   const syntax = failure === 'syntax' ? result?.syntax : undefined;
   const diagnostic = failure && mermaidDiagnosticText(failure, syntax, language);
   const zh = language === 'zh';
-  const name = zh ? 'Mermaid \u56fe\u8868' : 'Mermaid diagram';
+  const label = kind === 'svg' ? 'SVG' : 'Mermaid';
+  const name = zh ? `${label} \u56fe\u8868` : `${label} diagram`;
   const toggle = sourceMode ? (zh ? '\u663e\u793a\u56fe\u8868' : 'Show diagram') : (zh ? '\u67e5\u770b\u6e90\u7801' : 'View source');
   const expand = zh ? '\u653e\u5927\u56fe\u8868' : 'Expand diagram';
   const quoteLabel = diagramQuoteLabel(language);
@@ -187,27 +190,29 @@ export function MermaidBlock({ source, fallback, copy, language, openImage }: Im
   useEffect(() => {
     if (!near) return;
     let disposed = false;
-    void renderConversationMermaid(source, theme).then(
+    const render = kind === 'svg' ? renderConversationSvg : renderConversationMermaid;
+    void render(source, theme).then(
       diagram => { if (!disposed) setResult({ source, diagram }); },
       error => { if (!disposed) setResult(error instanceof MermaidRenderError
         ? { source, failure: error.reason, syntax: error.syntax } : { source, failure: 'render' }); },
     );
     return () => { disposed = true; };
-  }, [near, source, theme]);
+  }, [kind, near, source, theme]);
   return <div ref={anchor} className={diagram ? 'message-mermaid' : undefined}
-    data-mermaid-source={source} data-mermaid-layout={layout} data-mermaid-source-view={sourceMode || undefined}
+    data-mermaid-source={kind === 'mermaid' ? source : undefined} data-svg-source={kind === 'svg' ? source : undefined}
+    data-mermaid-layout={layout} data-mermaid-source-view={sourceMode || undefined}
     data-mermaid-state={diagram ? 'ready' : result?.source === source ? 'fallback' : 'loading'}>
     {diagram ? <>
       <div className="message-mermaid-header">
-        <span>Mermaid</span>
+        <span>{label}</span>
         <button type="button" className="icon-button" aria-label={toggle} data-tooltip={toggle}
           onClick={() => setSourceMode(!sourceMode)}>{sourceMode ? <Workflow size={15}/> : <CodeXml size={15}/>}</button>
         {copy}
         {quoteAction}
         <button type="button" className="icon-button" aria-label={expand} data-tooltip={expand} disabled={sourceMode}
-          onClick={event => openImage(standaloneMermaidUrl(diagram), name, event.currentTarget, 'mermaid')}><Maximize2 size={15}/></button>
+          onClick={event => openImage(standaloneDiagramUrl(diagram), name, event.currentTarget, 'diagram')}><Maximize2 size={15}/></button>
       </div>
-      {sourceMode ? <pre><code className="language-mermaid">{source}</code></pre>
+      {sourceMode ? <pre><code className={`language-${kind}`}>{source}</code></pre>
         : <PreviewImage src={diagram.src} alt={name} diagram={diagram} language={language} openImage={openImage}
           onError={() => setResult({ source, failure: 'render' })}/>}
     </> : <>{diagnostic && <div className="message-mermaid-diagnostic" data-mermaid-failure={failure}

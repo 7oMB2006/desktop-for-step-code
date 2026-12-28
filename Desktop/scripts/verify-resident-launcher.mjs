@@ -98,13 +98,8 @@ function RegisteredProfile {
     Join-Path $root $registration.name
 }
 $previousProfile = $null
-$previousBridgeHash = $null
 if ([IO.File]::Exists($receipt)) {
     $previousProfile = RegisteredProfile
-    $previousBridge = Join-Path $previousProfile 'step-runtime\bvr\host.json'
-    if ([IO.File]::Exists($previousBridge)) {
-        $previousBridgeHash = Sha256File $previousBridge
-    }
 }
 $process = & $env:DFSC_LAUNCHER_SMOKE_SCRIPT @mode
 if ($process -isnot [Diagnostics.Process]) { throw 'Launcher did not return one owned process' }
@@ -133,28 +128,14 @@ try {
         if ($windows.Count -eq 1) {
             $window = $windows[0]
             if ([DfscLauncherSmoke]::IsWindowVisible($window)) { $record.stayedHidden = $false }
-            if ((Test-Path -LiteralPath $config -PathType Leaf) -and (Test-Path -LiteralPath $bridge -PathType Leaf)) {
-                $bridgeHash = Sha256File $bridge
-                if ($bridgeHash -ne $previousBridgeHash) {
-                    try {
-                        $descriptor = Get-Content -LiteralPath $bridge -Raw | ConvertFrom-Json
-                        $address = [regex]::Match([string]$descriptor.url, '\Ahttp://127[.]0[.]0[.]1:([1-9][0-9]{0,4})\z')
-                        if ($descriptor.version -ne 1 -or [string]$descriptor.token -cnotmatch '\A[a-f0-9]{64}\z' -or
-                            -not $address.Success -or [int]$address.Groups[1].Value -gt 65535) { throw 'Invalid bridge descriptor' }
-                        $port = [int]$address.Groups[1].Value
-                    } catch { throw 'Fresh fixture bridge descriptor is invalid' }
-                    $listenerQuery = @{ LocalAddress = '127.0.0.1'; LocalPort = $port; State = 'Listen'; OwningProcess = $process.Id }
-                    $listeners = @(Get-NetTCPConnection @listenerQuery -ErrorAction SilentlyContinue)
-                    if ($listeners.Count -ne 1) { throw 'Fresh fixture bridge must belong to the launcher-owned process' }
-                    $record.bridgeListenerOwned = $true
-                    $record.profileInitialized = $true
-                    break
-                }
+            if ((Test-Path -LiteralPath $config -PathType Leaf) -and -not (Test-Path -LiteralPath $bridge)) {
+                $record.profileInitialized = $true
+                break
             }
         } else { $window = [IntPtr]::Zero }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (-not $record.profileInitialized) { throw 'The isolated profile, fresh bridge and hidden main window did not become ready' }
+    if (-not $record.profileInitialized) { throw 'The isolated profile, retired bridge absence and hidden main window did not become ready' }
     if (-not $record.stayedHidden) { throw 'The background launch exposed or focused the fixture window' }
     $launchEnv = $process.StartInfo.EnvironmentVariables
     $record.environmentMatches = $launchEnv['DESKTOP_TEST_USER_DATA'] -eq $profile -and
@@ -186,8 +167,6 @@ finally {
                 Start-Sleep -Milliseconds 100
             } while ($true)
             $record.exited = $true
-            # Session-end is not the normal app quit path; observe file retirement separately.
-            $record.bridgeDescriptorLeftAfterSessionEnd = Test-Path -LiteralPath $bridge -PathType Leaf
         } catch { $record.cleanupError = $_.Exception.Message }
     }
     $record | ConvertTo-Json -Compress
@@ -253,8 +232,8 @@ async function verify() {
       uncertain = !result.exited;
       assert.ok(result.exited && !result.cleanupError, result.cleanupError ?? stderr.trim());
       assert.ok(!result.error && result.legacy === legacy && result.stayedHidden && result.profileInitialized
-        && result.environmentMatches && result.bridgeListenerOwned && result.sessionEndMessagePosted
-        && typeof result.bridgeDescriptorLeftAfterSessionEnd === 'boolean' && result.exitCode === 0,
+        && result.environmentMatches && result.sessionEndMessagePosted
+        && result.exitCode === 0,
         result.error ?? 'Fixture did not demonstrate hidden startup and owned Windows session-end');
       const registration = JSON.parse(await readFile(join(fixture, 'resident-verification-profile', 'profile.json'), 'utf8'));
       assert.equal(result.profileName, registration.name);

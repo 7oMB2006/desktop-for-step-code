@@ -58,7 +58,7 @@ export function DiagramPreviewActions({ src, image, language, quote }: {
         const context = canvas.getContext('2d');
         if (!context) throw new Error('Missing canvas context');
         context.drawImage(svg, 0, 0, size.width, size.height);
-        ok = await bridge.imageAction('copy', canvas.toDataURL('image/png'), 'mermaid-diagram.png');
+        ok = await bridge.imageAction('copy', canvas.toDataURL('image/png'), 'diagram.png');
         if (!ok) throw new Error('Clipboard write failed');
       }
       if (alive.current && ok) setFeedback({ action, ok: true });

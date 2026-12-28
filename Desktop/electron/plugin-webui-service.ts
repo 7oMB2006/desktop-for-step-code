@@ -11,6 +11,8 @@ import { capabilityFailureCode } from './capability-failure.mjs';
 import type { BackgroundSource } from './plugin-background';
 
 type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
+  icon?: import('../src/capabilities').CapabilityPluginIcon;
+  desktopIcon?: import('../src/capabilities').PluginDesktop['icon'];
   background?: boolean;
   storage?: 'directories-v1';
   settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
@@ -69,7 +71,8 @@ export class PluginWebuiServices {
   managedTasks() {
     return [...this.active.values()].filter(service =>
       service.child.exitCode === null && service.child.signalCode === null)
-      .map(({ taskId, target, startedAt, port }) => ({ taskId, pluginId: target.id, startedAt, port }));
+      .map(({ taskId, target, startedAt, port }) => ({ taskId, pluginId: target.id, startedAt, port,
+        ...(target.icon && { icon: target.icon }), ...(target.desktopIcon && { desktopIcon: target.desktopIcon }) }));
   }
 
   taskIdentity(taskId: string) {
@@ -98,15 +101,16 @@ export class PluginWebuiServices {
     if ([...this.owned].some(service => service.target.id === id)) throw fail('webui-in-use');
   }
 
-  hasRemovalService(target: { id: string; instance?: string; fingerprint: string }) {
+  maintenanceTask(target: { id: string; instance?: string; fingerprint: string; root: string }) {
     const matches = [...this.owned].filter(service => service.target.id === target.id);
-    if (matches.some(({ target: owner }) => owner.instance !== target.instance || owner.fingerprint !== target.fingerprint))
+    if (matches.length > 1 || matches.some(({ target: owner }) => owner.instance !== target.instance
+      || owner.fingerprint !== target.fingerprint || owner.root !== target.root))
       throw fail('webui-in-use');
-    return matches.length > 0;
+    return matches[0]?.taskId;
   }
 
-  async stopForRemoval(target: { id: string; instance?: string; fingerprint: string }) {
-    if (!this.hasRemovalService(target)) return;
+  async stopForMaintenance(target: { id: string; instance?: string; fingerprint: string; root: string }) {
+    if (!this.maintenanceTask(target)) return;
     try {
       await this.closeInstance(target.instance!);
       this.assertUnused(target.id);

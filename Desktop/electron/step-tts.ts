@@ -1,5 +1,5 @@
 import { stepHostRoute, type StepAccount } from './step-model-account';
-import { STEP_TTS_MODEL, stepTtsUnavailable } from '../src/step-host-catalog';
+import { defaultStepAudio, STEP_TTS_MODEL, stepTtsUnavailable } from '../src/step-host-catalog';
 import { HostClientError, LIMITS } from '../../examples/plugins/host-client/protocol.mjs';
 import type { Inputs, Results } from '../../examples/plugins/host-client/protocol.mjs';
 
@@ -13,7 +13,7 @@ export function supportsStepTts(account: Pick<StepAccount, 'channel' | 'region'>
 }
 
 export async function synthesizeStepSpeech(account: StepAccount, input: Inputs['model.tts'],
-  signal: AbortSignal, request: typeof fetch = fetch, model = STEP_TTS_MODEL): Promise<Results['model.tts']> {
+  signal: AbortSignal, request: typeof fetch = fetch, model: string = defaultStepAudio('model.tts', account)): Promise<Results['model.tts']> {
   signal.throwIfAborted();
   if (!supportsStepTts(account, model) || account.expires <= Date.now() + 1000) fail('CAPABILITY_UNAVAILABLE');
   const mimeType = formats[input.format];

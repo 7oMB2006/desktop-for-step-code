@@ -32,7 +32,7 @@ function fixture(previous: PluginUpdateOperation | null) {
     },
   };
   const create = new Function('operation', 'bridge', 'state', 'pluginRemovalInProgress', `
-    const updateOperation = { current: false }, bvrState = { pending: false }, alive = { current: true };
+    const updateOperation = { current: false }, formState = { pending: false }, alive = { current: true };
     const nativeRemovals = true, removalPanel = undefined, language = 'en';
     const setPending = value => state.pending = value;
     const setError = value => state.error = value;

@@ -17,6 +17,9 @@ export function hasPluginPermissions(pkg: CapabilityPlugin['package']) {
 const names: Record<string, [string, string]> = {
   'model.text': ['文本', 'Text'], 'model.image': ['识图', 'Vision'], 'model.video': ['视频', 'Video'],
   'model.asr': ['语音识别', 'ASR'], 'model.tts': ['语音合成', 'TTS'], 'account.voices': ['音色', 'Voices'],
+  'model.audio': ['音频生成', 'Audio generation'], 'model.music': ['音乐生成', 'Music generation'],
+  'model.transcription': ['文件转写', 'File transcription'], 'model.realtime': ['实时语音对话', 'Realtime voice'],
+  'model.audiochat': ['语音对话', 'Voice chat'],
   'account.usage': ['账户用量', 'Account usage'], 'account.models': ['模型列表', 'Model list'],
 };
 function selection(group: Source, share: string[]) {

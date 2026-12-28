@@ -279,6 +279,21 @@ test('removal partial mutation has unknown outcome and still restores released s
   assert.equal(result.sessions[0].restoration, 'restored');
 });
 
+test('update requires separate one-shot shutdown consent even when no conversation needs release', async () => {
+  const f = fixture({ workers: [] });
+  f.checked.frontendRunning = true;
+  const first = await f.coordinator.preflight(request);
+  assert.equal(first.readiness, 'ready');
+  assert.equal(first.frontendRunning, true);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false }), /operation-denied/);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false, closeFrontend: true }), /stale/);
+  assert.equal(f.counts().mutations, 0);
+  const next = await f.coordinator.preflight(request);
+  const result = await f.coordinator.apply({ token: next.token, release: false, closeFrontend: true });
+  assert.equal(result.frontendStopped, true);
+  assert.equal(result.installation, 'committed');
+});
+
 test('running frontend requires explicit, single-use consent; queued removal does not silently stop it', async () => {
   const f = fixture({ removal: true, workers: [] });
   f.checked.frontendRunning = true;

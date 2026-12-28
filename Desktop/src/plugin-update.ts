@@ -48,7 +48,7 @@ export const pluginRemovalInProgress = (operation?: PluginUpdateOperation) =>
   || operation?.phase === 'applying' || operation?.phase === 'restoring';
 export interface PluginUpdateBridge {
   pluginUpdatePreflight(input: PluginUpdateRequest): Promise<PluginUpdatePreflight>;
-  pluginUpdateApply(input: { token: string; release: boolean }): Promise<PluginUpdateOperation>;
+  pluginUpdateApply(input: { token: string; release: boolean; closeFrontend?: true }): Promise<PluginUpdateOperation>;
   pluginUpdateOperation(input: { pluginId: string }): Promise<PluginUpdateOperation | null>;
 }
 export interface PluginRemovalRequest { id: string; ref: string }

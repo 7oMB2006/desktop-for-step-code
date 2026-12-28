@@ -243,7 +243,7 @@ client 禁止 HTTP 重定向，并核对响应结构，不将原始错误体转�
 且 MIME 必须与所请求的 mp3/wav/pcm 一致。
 能力申请不证明账户实际支持该能力或模型，未知组合必须明确不可用。
 
-当前 Step TTS 适配已接入，默认 `stepaudio-2.5-tts`，另可选择 `stepaudio-3-tts`；
+国内 Step Plan 新预设默认 `stepaudio-3-tts`，其他渠道默认 `stepaudio-2.5-tts`。已有选择不变；
 `step-tts-2` / `step-tts-mini` 仅适配国内。沿用当前官方账户的地区和 Plan/API，
 不沿用聊天模型。Step 接口单次文本最多 1000 个 Unicode 字符，比通用 wire 上限更窄；
 超出时明确拒绝，不偷偷拆成多个计费请求。音频内联返回，不包括文件上传、
@@ -286,7 +286,7 @@ broker 已实现这些预算及取消/撤销，生产启动链按能力标记启
 ## 下一阶段门槛
 
 通用模式选择/授权状态界面及同队列写入已接入候选源码；
-仍须完整 Electron/实包付费确认流程、真实账户权益验收及 BVR 旧桥退场。
+仍须完整 Electron/实包付费确认流程和真实账户权益验收。[BVR 旧桥已退役](BVR_HOST_BRIDGE.md)。
 原生启动绑定、全局 transport/来源核验和主动撤销已接入候选源码，
 实际 runtime/SDK 回归使用隔离 provider，不能替代真实权益验收；
 Cron 恢复不自动接线；TTS 已有受限生产适配，但真实账户和付费权益仍待验收。

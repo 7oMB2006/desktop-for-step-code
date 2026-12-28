@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EventEmitter, once } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -24,6 +24,9 @@ async function service(t, approved, options = {}) {
   // Compile the actual main-process service, not the offline mock host.
   const entry = join(helper, 'service.mjs');
   await build({ entryPoints: [resolve('../../../Desktop/tests/fixtures/plugin-host-service.ts')],
+    // This job installs the example only, not Desktop's development dependencies.
+    alias: { ws: fileURLToPath(import.meta.resolve('ws')) },
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
     outfile: entry, bundle: true, platform: 'node', format: 'esm', target: 'node24' });
   const { hostService } = await import(pathToFileURL(entry).href);
   const { serverEntry, ...configuration } = options;

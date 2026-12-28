@@ -9,6 +9,7 @@ import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, validateHostGroups, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
+import { verifiedPermissionUpdate, type PermissionUpdate } from './plugin-permission-update';
 import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, packageFingerprint, PluginFileError,
   readReceipts, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
@@ -68,7 +69,8 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
-    beforeFrontendReplacement?(id: string): void | Promise<void>;
+    beforeFrontendReplacement?(id: string, update?: { permissions?: PermissionUpdate }):
+      void | Promise<void> | ((committed: boolean) => Promise<void>);
     clearPluginStorage?(pluginId: string, instance: string): Promise<void>;
     onBindingsChanged?(instance: string, guest: boolean): void;
     onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
@@ -498,6 +500,7 @@ export class CapabilityService {
           : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
         const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          icon: plugin.icon, desktopIcon: plugin.package?.desktop?.icon,
           storage: webui.storage,
           background: webui.host?.permissions.includes(backgroundPermission),
           settings: identity && protocol ? { protocol,
@@ -750,7 +753,7 @@ export class CapabilityService {
         if (account && account.channel !== 'service' && models) {
           const choice = this.options.hostAccountChoice?.();
           for (const [capability, model] of Object.entries(models)) {
-            const reason = stepHostUnavailable(capability as keyof typeof models, choice ?? account, model);
+            const reason = stepHostUnavailable(capability as keyof typeof models, choice ?? account, model, descriptor.id);
             if (reason === 'model-not-shared') throw new Error('capability:host-unavailable');
             if (reason) throw new Error(`capability:${model === STEP_5_MODEL ? reason : 'invalid-configuration'}`);
           }
@@ -852,26 +855,30 @@ export class CapabilityService {
     const installed = (await this.library.reference(input.ref)).descriptor;
     const candidate = (await this.library.reference(input.candidate)).descriptor;
     if (!installed.source || !installed.marketplace || !installed.instance) throw new Error('capability:stale');
-    return { installed, candidate, version: plugin.update.version!,
+    const community = catalog.marketplaces.some(item => item.kind === 'git'
+      && resolve(this.options.root, 'marketplaces', item.name, 'plugins', installed.id) === resolve(candidate.root)
+      && /^https:\/\/github\.com\/7oMB2006\/dfsc-community-plugins(?:\.git)?\/?$/iu.test(item.origin ?? ''));
+    return { installed, candidate, community, version: plugin.update.version!,
       expected: { name: installed.name, marketplace: installed.marketplace,
         expectedSource: installed.source, expectedInstance: installed.instance,
         expectedOldFingerprint: installed.fingerprint, expectedFingerprint: candidate.fingerprint,
         expectedVersion: plugin.update.version!, expectedOldVersion: plugin.version! } };
   }
   preflightUpdate(input: PluginUpdateRequest): Promise<PluginUpdateCompatibility & {
-    stamp: string; version: string; identity: string; scope: 'theme' | 'runtime';
+    stamp: string; version: string; identity: string; scope: 'theme' | 'runtime'; frontendRunning?: true;
   }> {
     if (!input || Object.keys(input).some(key => !['id', 'ref', 'candidate'].includes(key))
       || ![input.id, input.ref, input.candidate].every(value => typeof value === 'string' && value.length <= 128))
       throw new Error('capability:invalid-input');
     input = { ...input };
     return this.enqueue(async () => {
-      this.webuiServices.assertUnused(input.id);
       const { expected, version, installed, candidate } = await this.updateExpected(input);
+      const task = this.webuiServices.maintenanceTask(installed);
       const report = await this.request('plugin-update-preflight', { input: { action: 'plugin-update', ...input, ...expected } });
       const theme = await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
         && await dataOnlyThemeFingerprint(candidate.root, input.id) === candidate.fingerprint;
-      return { ...report, version, identity: digest(JSON.stringify(expected)), scope: theme ? 'theme' : 'runtime' };
+      return { ...report, version, identity: digest(JSON.stringify([expected, task])), scope: theme ? 'theme' : 'runtime',
+        ...(task && { frontendRunning: true as const }) };
     });
   }
   private async removalExpected(input: PluginRemovalRequest) {
@@ -886,7 +893,7 @@ export class CapabilityService {
       if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
         || isAgentTeamOriginalReceipt(descriptor.id, descriptor.fingerprint)))
         throw new Error('capability:plugin-state-preservation-required');
-      const frontendRunning = this.webuiServices.hasRemovalService(descriptor) ? true as const : undefined;
+      const frontendRunning = this.webuiServices.maintenanceTask(descriptor) ? true as const : undefined;
       // A failed removal can leave an intact package with a revoked, removing receipt.
       const retry = descriptor.provenance === 'unknown' && (await readReceipts(this.options.root)).installations.find(item =>
         item.state === 'removing' && item.folder === descriptor.name && item.id === descriptor.id && item.fingerprint === descriptor.fingerprint);
@@ -918,9 +925,7 @@ export class CapabilityService {
         ? await this.hostBindings.current(descriptor, scope) : undefined;
       return { name: plugin.name, root: descriptor.root, services: services.map(item => item.name),
         stamp: digest(JSON.stringify([descriptor.root, descriptor.id, descriptor.instance, descriptor.fingerprint,
-          services, configuration, binding, await optionalFile(this.options.root, 'config.toml', 1024 * 1024),
-          ...(input.id === 'bilibili-video-research'
-            ? [await optionalFile(this.options.root, 'bvr/config.json', 1024 * 1024)] : [])])) };
+          services, configuration, binding, await optionalFile(this.options.root, 'config.toml', 1024 * 1024)])) };
     }));
   }
   remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string; frontendRunning?: true; clearStorage?: true },
@@ -939,12 +944,14 @@ export class CapabilityService {
     input = JSON.parse(request);
     return this.enqueue(async () => {
       this.assertHealthy();
-      if (input.action === 'plugin-update' || input.action === 'plugin-remove' && !checked?.frontendRunning)
+      if ((input.action === 'plugin-update' || input.action === 'plugin-remove') && !checked?.frontendRunning)
         this.webuiServices.assertUnused(input.id);
       capabilityPolicy(input.action);
       let expected: Record<string, string> | undefined;
       let themeId: string | undefined;
       let removal: Awaited<ReturnType<CapabilityService['removalExpected']>> | undefined;
+      let updatingService: Awaited<ReturnType<CapabilityService['updateExpected']>>['installed'] | undefined;
+      let permissions: PermissionUpdate | undefined;
       const fingerprint = await this.themeRemovalFingerprint(input);
       const installation = await this.installExpected(input);
       if (fingerprint && input.action === 'plugin-remove') {
@@ -958,8 +965,14 @@ export class CapabilityService {
         const update = await this.updateExpected(input);
         if (!checked && update.expected.expectedOldVersion === update.version) throw new Error('capability:operation-denied');
         const { installed, candidate } = update;
-        if (checked && digest(JSON.stringify(update.expected)) !== checked.identity) throw new Error('capability:stale');
+        // A restarted service is a different process, even for the same installed version.
+        const task = this.webuiServices.maintenanceTask(installed);
+        if (checked && (Boolean(task) !== Boolean(checked.frontendRunning)
+          || digest(JSON.stringify([update.expected, task])) !== checked.identity)) throw new Error('capability:stale');
+        if (task && checked?.frontendRunning) updatingService = installed;
         expected = { ...update.expected, ...(checked ? { expectedConfiguration: checked.stamp } : {}) };
+        if (checked && update.community && semver.gt(update.version, update.expected.expectedOldVersion))
+          permissions = await verifiedPermissionUpdate(installed, candidate).catch(() => undefined);
         if (await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
           && await dataOnlyThemeFingerprint(candidate.root, input.id) === candidate.fingerprint)
           themeId = input.id;
@@ -985,6 +998,7 @@ export class CapabilityService {
       const release = await guard?.(policy, recheck);
       let desktopInvalidated = false;
       let hookInstallationsChanged = false;
+      let finishUpdate: ((committed: boolean) => Promise<void>) | void = undefined;
       try {
         // Recovery is a different operation, guarded by the actual journal owner.
         // Neither a mutation nor a follow-up catalog read may perform it implicitly.
@@ -999,8 +1013,9 @@ export class CapabilityService {
           expected ??= { expectedFingerprint: descriptor.fingerprint, expectedSource: descriptor.source };
         }
         await this.initializeStorage();
-        if (removal && checked?.frontendRunning) {
-          await this.webuiServices.stopForRemoval(removal.descriptor);
+        const serviceOwner = removal?.descriptor ?? updatingService;
+        if (serviceOwner && checked?.frontendRunning) {
+          await this.webuiServices.stopForMaintenance(serviceOwner);
           checked.frontendProgress?.('stopped');
           await recheck?.();
         }
@@ -1014,13 +1029,20 @@ export class CapabilityService {
           hookInstallationsChanged = true;
           if (input.action !== 'plugin-install') {
             this.invalidateHookInstallations(input.id);
-            await this.options.beforeFrontendReplacement?.(input.id);
+            finishUpdate = await this.options.beforeFrontendReplacement?.(input.id,
+              input.action === 'plugin-update' ? { permissions } : undefined);
           }
         }
         checked?.frontendProgress?.('writing');
         try {
           const result: CapabilityResult = await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
             policy.scope === 'runtime');
+          if (finishUpdate) {
+            const finish = finishUpdate;
+            finishUpdate = undefined;
+            try { await finish(true); }
+            catch { return { ...result, warnings: ['capability:plugin-permissions-unavailable', ...result.warnings] }; }
+          }
           if (removal && checked?.clearStorage) {
             // Package removal has committed. A cleanup error must not turn it into an uncertain uninstall.
             try {
@@ -1039,8 +1061,11 @@ export class CapabilityService {
         }
       } finally {
         if (desktopInvalidated) this.desktopRevision++;
-        try { release?.(); }
-        finally { if (hookInstallationsChanged) this.options.afterHookPluginChange?.(); }
+        try { await finishUpdate?.(false); }
+        finally {
+          try { release?.(); }
+          finally { if (hookInstallationsChanged) this.options.afterHookPluginChange?.(); }
+        }
       }
     });
   }

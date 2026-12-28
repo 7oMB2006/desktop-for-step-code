@@ -465,7 +465,7 @@ Plugin browsing stays available during running tasks. Verified new installations
 service switches and generic configuration saves do not revoke live host leases.
 New services and changed settings require a service restart, without forcing one
 during the running task. Keep current-session restart
-guarded. Host authorization/BVR binding changes and occupied package replacement
+guarded. Host authorization changes and occupied package replacement
 still require their specific safe-application checks; editable drafts remain usable.
 
 Plugins use a main-view catalog and a separate detail level, not a split sidebar
@@ -485,8 +485,7 @@ claim to unload skills or commands.
 Details retain an accessible back action, sticky tabs, a shared trackless thumb
 and a persistent save/restart footer. Main navigation preserves local plugin
 configuration and conversation drafts; leaving a dirty plugin detail requires
-confirmation. BVR has independent address/key/model fields for its main model
-and ASR connection. Saved keys are never loaded into renderer inputs. Generic
+confirmation. Saved keys are never loaded into renderer inputs. Generic
 plugins may declare bounded settings with a verified native configuration consumer;
 unsupported plugins retain raw MCP controls in technical Settings. Arbitrary
 plugin code never executes in the Desktop renderer. Package Markdown and images are read on demand
@@ -596,7 +595,7 @@ Escape and explicit close restore the anchor; outside dismissal preserves the
 clicked control's focus. Keep the panel bounded in short/narrow windows, preserve
 complete focus gutters, and reject dismissed or stale-package results.
 
-Plugin authoring, fixed layout, control/copy conventions and the BVR mapping
+Plugin authoring, fixed layout and control/copy conventions
 are documented in `docs/PLUGIN_AUTHORING.md`. `examples/plugins` separates a
 native-installable resource starter from a host-owned React field template.
 `examples/community/text-workbench` and `examples/community/desktop-companion`
@@ -1250,6 +1249,13 @@ and omit raw parser output.
 The renderer is bundled, loaded on demand and does not activate diagram links.
 Copying the reply preserves the original Markdown.
 
+Explicitly labelled, closed `svg` fences use the same inline controls, image
+viewer and quote flow. Preserve authored colors and keep the original source
+for copying and quoting. Only preview self-contained, passive SVG as an image,
+never as page markup. Check it before preview and again on native export.
+Unsupported or invalid SVG stays as code. Raw HTML, XML fences and file
+references do not opt into this behavior.
+
 Inline diagrams are unframed and transparent. Portrait figures center within
 their reading column with the compact controls directly above them. Other
 diagrams align with the start of the prose; source view follows the ordinary
@@ -1412,7 +1418,7 @@ Each tab reserves a fixed icon slot for the website favicon, with a globe fallba
 
 The Desktop Agent tool `desktop_open_preview` opens an explicit loopback HTTP URL in the calling conversation, reusing the same URL when already open there. A background conversation remembers the opened panel without taking focus or replacing the visible conversation's panel. Newly opened preview pages cannot navigate the top-level tab or create popups outside the preview origin unless the user explicitly takes the tab elsewhere; web resource loading remains subject to the usual browser rules. The tool acknowledges a tab and its current load state, not successful rendering or verification. It adds no Playwright runtime dependency, MCP registration, remote debugging endpoint or page automation.
 
-In a local interactive Desktop turn, Full Access permits both `desktop_open_preview` and `desktop_playwright` to open loopback HTTP services without confirmation, regardless of who started the listener or when. Other permission tiers still require confirmation. A user stop or takeover prevents another automatic opening or connection in that turn.
+In a local interactive Desktop turn, all permission tiers can display an isolated loopback HTTP preview and inspect it without confirmation. Anonymous public HTTPS browsing, including following a direct same-site URL, also needs no confirmation. Starting `desktop_playwright` grants no input authority. Ask and Approve for Me confirm the first interaction (including local navigation) per connection; Full Access can interact directly. An Agent profile remains view-only under its own site authorization. A user stop or takeover prevents another automatic opening or connection in that turn. Automatic recovery continues the same turn, including its browser choice, connection, decisions and panel visibility.
 
 `desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
 

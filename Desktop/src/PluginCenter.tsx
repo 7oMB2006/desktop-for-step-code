@@ -6,7 +6,6 @@ import type { CapabilityTarget, PluginTab } from './capability-command';
 import { capabilityNeedsIdle } from './capability-locks';
 import { capabilityWarningText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure, CapabilityPluginIconView, capabilityErrorText, type CapabilityBridge } from './CapabilitySettings';
-import { BvrConfigurationForm, type BvrSettingsBridge } from './BvrConfigurationForm';
 import { PluginConfigurationForm } from './PluginConfigurationForm';
 import type { CustomBackgroundState } from './custom-background';
 import { PluginHostSettingsForm } from './PluginHostSettingsForm';
@@ -47,7 +46,7 @@ function isCommunityMarketplace(market: CapabilityCatalog['marketplaces'][number
   return market.kind === 'git' && /^(?:(?:git\+)?https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)?7omb2006\/dfsc-community-plugins(?:\.git)?\/?$/iu.test(market.origin ?? '');
 }
 
-export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<import('./contracts').DesktopBridge,
+export type PluginCenterBridge = CapabilityBridge & Pick<import('./contracts').DesktopBridge,
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
   | 'pluginHostSettings' | 'pluginSaveHostSettings'>
   & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge
@@ -146,7 +145,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [mcpRevision, setMcpRevision] = useState(0);
   const [repositoryPending, setRepositoryPending] = useState(false);
   const [repositoryRevision, setRepositoryRevision] = useState(0);
-  const [bvrState, setBvrState] = useState({ dirty: false, pending: false, ready: false });
+  const [formState, setFormState] = useState({ dirty: false, pending: false, ready: false });
   const backgroundState = customBackgroundState;
   const [confirmation, setConfirmation] = useState<{
     title: string; description?: string; source?: string; confirmLabel?: string; install?: boolean; action(): void;
@@ -179,7 +178,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const repositoryQueries = useRef(new Map<string, Promise<PluginStarSnapshot>>());
   const repositorySnapshots = useRef(new Map<string, PluginStarSnapshot>());
   const id = useId();
-  const formId = `${id}-bvr`;
+  const formId = `${id}-configuration`;
   const mcpKey = settings && JSON.stringify(Object.entries(settings.mcp).sort(([a], [b]) => a.localeCompare(b))
     .map(([name, server]) => [name, server.command, server.args, server.url, server.cwd,
       server.enabled !== false, [...server.configuredSecrets ?? []].sort()]));
@@ -240,7 +239,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     return result.installation === 'committed';
   };
   const requestRemoval = async (plugin: CapabilityPlugin) => {
-    if (operation.current || updateOperation.current || bvrState.pending) return;
+    if (operation.current || updateOperation.current || formState.pending) return;
     if (removalPanel?.automatic && pluginRemovalInProgress(removalPanel.operation)) {
       if (removalPanel.pluginId === plugin.id) setRemovalOpen(true);
       else setError(capabilityErrorText('capability:removal-already-waiting', language === 'zh'));
@@ -387,7 +386,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       setUpdateStates(current => ({ ...current, [pluginId]: { phase: 'assistance', version: preflight.version, detailsAvailable: true } }));
     }
     try {
-      const result = await bridge.pluginUpdateApply({ token: preflight.token, release: preflight.readiness === 'needs-release' });
+      const result = await bridge.pluginUpdateApply({ token: preflight.token, release: preflight.readiness === 'needs-release',
+        ...(preflight.frontendRunning && { closeFrontend: true }) });
       return acceptOperation(pluginId, name, result);
     } catch (error) {
       // A lost IPC reply is not proof that installation failed. Only accept the
@@ -424,7 +424,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     })),
     checking: checkingUpdates,
     onCheck: async () => {
-      if (operation.current || updateOperation.current || bvrState.pending) return;
+      if (operation.current || updateOperation.current || formState.pending) return;
       operation.current = true; setCheckingUpdates(true); setError('');
       try {
         const result = await bridge.capabilityMutate({ action: 'plugin-check-updates' });
@@ -447,11 +447,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           const preflight = await bridge.pluginUpdatePreflight!({ id: pluginId, ref: plugin.package.ref, candidate: candidate.ref });
           const setup = preflight.changes.some(change => change.code === 'configuration-added' || change.code === 'host-reconfigure');
           const local = catalog.available.some(item => item.localSource && item.package?.ref === candidate.ref);
-          if (preflight.readiness === 'ready' && !setup && !local) return await applyPreflight(pluginId, plugin.name, preflight);
+          if (preflight.readiness === 'ready' && !preflight.frontendRunning && !setup && !local)
+            return await applyPreflight(pluginId, plugin.name, preflight);
           if (alive.current) {
             setUpdatePanels(current => ({ ...current, [pluginId]: { pluginId, name: plugin.name, preflight, running: false } }));
             setUpdateStates(current => ({ ...current, [pluginId]: { phase: preflight.readiness === 'blocked' ? 'blocked' : 'assistance',
-              version, detailsAvailable: true, summary: local && preflight.readiness === 'ready' && !setup
+              version, detailsAvailable: true, summary: preflight.frontendRunning && preflight.readiness !== 'blocked'
+                ? t('更新前需要关闭此插件的后台服务', 'This plugin’s background service must stop before updating')
+                : local && preflight.readiness === 'ready' && !setup
                 ? t('确认安装本地变更', 'Confirm local changes') : preflight.status === 'compatible' && !setup
                 ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
                 : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));
@@ -490,14 +493,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       }
     },
   } : undefined);
-  const isBvr = entry?.installed?.id === 'bilibili-video-research';
   const isPreinstalledMarketEntry = entry?.available?.runtimePreinstalled === true;
   const isInstalledStepPage = entry?.installed?.id === 'steppage';
   const isStepPage = isPreinstalledMarketEntry || isInstalledStepPage;
   const isPreinstalledStepPage = isPreinstalledMarketEntry || Boolean(isInstalledStepPage && preinstalledStepPage);
   const isCustomBackground = entry?.installed?.package?.hostConfiguration === 'custom-background-v1';
   const updating = Boolean(updates && Object.values(updates.items).some(pluginUpdatePending));
-  const operationLocked = pending || loading || bvrState.pending || updating || updateBusy || Boolean(updates?.checking);
+  const operationLocked = pending || loading || formState.pending || updating || updateBusy || Boolean(updates?.checking);
   const locked = busy || operationLocked;
   const mutationLocked = (input: CapabilityMutation) => operationLocked || busy && capabilityNeedsIdle(input, catalog);
   const installLocked = (item: Entry) => !item.available || mutationLocked({ action: 'plugin-install',
@@ -534,9 +536,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       setDetailTab('frontends');
     } finally { setOpeningWebui(false); }
   };
-  const configurationLocked = operationLocked || busy && Boolean(isBvr || configurationPackage?.hostSettingsAvailable);
-  const hasConfigurationForm = Boolean(isBvr || configurationPackage?.configurationAvailable || configurationPackage?.hostSettingsAvailable);
-  const canEditBvr = Boolean(hasConfigurationForm && bvrState.ready);
+  const configurationLocked = operationLocked || busy && Boolean(configurationPackage?.hostSettingsAvailable);
+  const hasConfigurationForm = Boolean(configurationPackage?.configurationAvailable || configurationPackage?.hostSettingsAvailable);
+  const canEditConfiguration = Boolean(hasConfigurationForm && formState.ready);
   const refresh = async (refreshRepositories = false) => {
     if (operation.current) return;
     operation.current = true; setLoading(true); setError('');
@@ -557,10 +559,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     else setLocalRevision(value => value + 1);
   }), [bridge, language]);
   useEffect(() => {
-    if (!active || !localRevision || operationLocked || bvrState.dirty || confirmation || updatePanelId) return;
+    if (!active || !localRevision || operationLocked || formState.dirty || confirmation || updatePanelId) return;
     setLocalRevision(0);
     void refresh();
-  }, [active, localRevision, operationLocked, bvrState.dirty, confirmation, updatePanelId]);
+  }, [active, localRevision, operationLocked, formState.dirty, confirmation, updatePanelId]);
   useEffect(() => {
     const previous = observedMcp.current;
     observedMcp.current = { active, bridge, key: mcpKey };
@@ -613,7 +615,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     navigate(() => {
       setSelected(target.pluginId && catalog?.plugins.some(plugin => plugin.id === target.pluginId) ? `i:${target.pluginId}` : undefined);
       setDetailTab(target.detail ?? 'config');
-      setBvrState({ dirty: false, pending: false, ready: false });
+      setFormState({ dirty: false, pending: false, ready: false });
       setTab(target.tab ?? 'installed'); setQuery(target.query ?? ''); setAdding(Boolean(target.source)); setSource(target.source ?? '');
     });
   }, [target, Boolean(catalog)]);
@@ -690,14 +692,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     return () => { current = false; };
   }, [active, nativeUpdates, bridge, updatePanelId, attentionOperationId]);
   const navigate = (action: () => void) => {
-    if (pending || bvrState.pending || updating || updateBusy || checkingUpdates) return;
-    if (hasConfigurationForm && bvrState.dirty) setConfirmation({ title: t('放弃未保存的插件配置？', 'Discard unsaved plugin configuration?'), action });
+    if (pending || formState.pending || updating || updateBusy || checkingUpdates) return;
+    if (hasConfigurationForm && formState.dirty) setConfirmation({ title: t('放弃未保存的插件配置？', 'Discard unsaved plugin configuration?'), action });
     else action();
   };
   const choose = (item: Entry, trigger?: HTMLButtonElement, page = 'config') => navigate(() => {
     if (trigger) listTrigger.current = trigger;
     setSelected(item.key); setDetailTab(page);
-    setBvrState({ dirty: false, pending: false, ready: false });
+    setFormState({ dirty: false, pending: false, ready: false });
   });
   const perform = async (input: CapabilityMutation) => {
     if (operation.current || mutationLocked(input)) return;
@@ -709,7 +711,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       setWarnings(result.warnings);
       if (capabilityNeedsIdle(input, catalog) || input.action === 'plugin-install'
         || input.action === 'plugin-toggle' || input.action === 'mcp-toggle') setChanged(true);
-      if (input.action === 'plugin-remove') { setSelected(undefined); setBvrState({ dirty: false, pending: false, ready: false }); }
+      if (input.action === 'plugin-remove') { setSelected(undefined); setFormState({ dirty: false, pending: false, ready: false }); }
       if (input.action === 'marketplace-add') { setAdding(false); setSource(''); }
       const next = await bridge.capabilityCatalog();
       if (alive.current) {
@@ -755,8 +757,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const reloadControl = (plugin: CapabilityPlugin) => canReload(plugin) && plugin.package
     ? <PluginReloadControl bridge={bridge as PluginCenterBridge & PluginReloadBridge}
       plugin={{ id: plugin.id, name: plugin.name, ref: plugin.package.ref }} language={language} active={active}
-      disabled={operationLocked || bvrState.dirty}
-      disabledReason={bvrState.dirty ? t('请先保存或放弃配置更改', 'Save or discard configuration edits first')
+      disabled={operationLocked || formState.dirty}
+      disabledReason={formState.dirty ? t('请先保存或放弃配置更改', 'Save or discard configuration edits first')
         : operationLocked ? t('插件操作处理中，请稍候', 'A plugin operation is in progress') : undefined}
       onFinished={state => {
         const failed = state.sessions.filter(item => item.phase === 'failed').length;
@@ -858,10 +860,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     void worker(); void worker();
     return () => { valid = false; };
   }, [active, bridge, repositoryKey, repositoryRevision]);
-  const back = () => navigate(() => { setSelected(undefined); setBvrState({ dirty: false, pending: false, ready: false }); });
+  const back = () => navigate(() => { setSelected(undefined); setFormState({ dirty: false, pending: false, ready: false }); });
   const navigateUpdate = (action: () => void) => navigate(() => {
-    if (hasConfigurationForm && bvrState.dirty) {
-      setBvrState({ dirty: false, pending: false, ready: false });
+    if (hasConfigurationForm && formState.dirty) {
+      setFormState({ dirty: false, pending: false, ready: false });
       setConfigurationRevision(value => value + 1);
     }
     action();
@@ -1128,7 +1130,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       <ScrollThumb scrollRef={catalogScroll} scrollId={`${id}-catalog-scroll`} language={language === 'zh' ? 'zh' : 'en'}
         label={t('插件目录滚动', 'Plugin catalog scroll')} className="workbench-scroll-thumb" contentSelector=".pc-catalog-content" messageCount={shown.length}/>
     </div> : <section className="pc-detail">
-      <div className="pc-detail-navigation"><button onClick={back} disabled={pending || bvrState.pending}><ArrowLeft size={15}/>{t('全部插件', 'All plugins')}</button><span>/</span><span>{entry.name}</span>
+      <div className="pc-detail-navigation"><button onClick={back} disabled={pending || formState.pending}><ArrowLeft size={15}/>{t('全部插件', 'All plugins')}</button><span>/</span><span>{entry.name}</span>
         {messages}
         <button className="icon-button" aria-label={t('返回会话', 'Back to conversation')} onClick={onBack}><X size={16}/></button></div>
       <div className="pc-detail-workspace"><div ref={scroll} id={`${id}-scroll`} className="pc-detail-scroll"><div className="pc-detail-document">
@@ -1188,16 +1190,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                 'Now built into Appearance. Removing this legacy plugin will not delete or disable your background.')}</p>
               {onAppearance && <button type="button" disabled={operationLocked} onClick={onAppearance}><Settings size={15}/>{t('外观设置', 'Appearance settings')}</button>}
             </section>
-              : configurationPackage?.hostSettingsAvailable ? <PluginHostSettingsForm key={`${configurationPackage.ref}:${configurationRevision}`} bridge={bridge} pkg={configurationPackage}
+              : configurationPackage?.hostSettingsAvailable ? <PluginHostSettingsForm pluginId={entry.installed?.id} key={`${configurationPackage.ref}:${configurationRevision}`} bridge={bridge} pkg={configurationPackage}
               language={language} busy={operationLocked} formId={formId} runtimeKey={`${runtimeId ?? ''}:${observationRevision}`} visible={active && detailTab === 'config'}
-              onState={setBvrState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
-              : isBvr ? <BvrConfigurationForm key={configurationRevision} bridge={bridge} language={language} busy={operationLocked} formId={formId} visible={active && detailTab === 'config'}
-              onState={setBvrState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
+              onState={setFormState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
               : isStepPage ? <StepPageSettings bridge={bridge} language={language} config={settings?.mcp.steppage__steppage} busy={locked}
                 preinstalled={isPreinstalledStepPage} onPrepared={stepPagePrepared} onRestart={runtimeId ? restart : undefined}/>
                 : configurationPackage?.configurationAvailable ? <PluginConfigurationForm key={`${configurationPackage.ref}:${configurationRevision}`} bridge={bridge} pkg={configurationPackage}
                   language={language} busy={operationLocked} formId={formId} visible={active && detailTab === 'config'}
-                  onState={setBvrState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
+                  onState={setFormState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
                 : <section className="pc-form-section"><h3>{t('服务配置', 'Service configuration')}</h3><p className="pc-body-copy">
                   {entry.installed ? servers(entry.installed).length
                     ? t('此插件暂未提供专用配置表单。MCP 启动参数与环境变量可在 MCP 设置中管理。', 'This plugin has no dedicated form. Manage MCP launch options and environment variables in MCP settings.')
@@ -1275,7 +1275,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           {showPermissions && configurationPackage && bridge.pluginPermissions && <div id={`${id}-permissions-panel`}
             role="tabpanel" aria-labelledby={`${id}-detail-permissions`} hidden={detailTab !== 'permissions'}>
             {active && detailTab === 'permissions' && <PluginPermissionPanel key={`${configurationPackage.ref}:${runtimeId}`}
-              pkgRef={configurationPackage.ref} language={language} request={bridge.pluginPermissions}/>}
+              pkgRef={configurationPackage.ref} pluginName={entry.name} language={language} request={bridge.pluginPermissions}/>}
           </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
@@ -1284,14 +1284,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends', 'permissions'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends', 'permissions'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !formState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && formState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
-          disabled={!canEditBvr || !bvrState.dirty || configurationLocked}
-          title={busy && (isBvr || configurationPackage?.hostSettingsAvailable)
+          disabled={!canEditConfiguration || !formState.dirty || configurationLocked}
+          title={busy && (configurationPackage?.hostSettingsAvailable)
             ? t('宿主授权变更需等待任务结束，未保存内容会保留', 'Wait for the task to finish before changing host authorization; edits are preserved') : undefined}><Save size={14}/>{t('保存配置', 'Save configuration')}</button>}
           {(changed || !(entry.installed && canReload(entry.installed))) &&
-            <button disabled={locked || !runtimeId || bvrState.dirty} onClick={() => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh')))}><RotateCcw size={14}/>{t('重启当前会话', 'Restart current session')}</button>}</div></footer>
+            <button disabled={locked || !runtimeId || formState.dirty} onClick={() => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh')))}><RotateCcw size={14}/>{t('重启当前会话', 'Restart current session')}</button>}</div></footer>
     </section>}
     {active && pluginNotice && <div className="pc-reload-notice"><NoticeToast notice={pluginNotice}
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setPluginNotice(null)} onDetails={() => {}}/></div>}

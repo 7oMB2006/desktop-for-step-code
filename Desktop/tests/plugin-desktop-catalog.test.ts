@@ -114,7 +114,7 @@ test('passive navigation discovers recorded sidebar frontends without a workspac
   }
   await f.save();
   const navigation = await f.manager.desktopCatalog();
-  assert.deepEqual(navigation.plugins.map((plugin: { id: string }) => plugin.id), ['sidebar-tools']);
+  assert.deepEqual(navigation.plugins.map((plugin: { id: string }) => plugin.id).sort(), ['only-window', 'sidebar-tools']);
   const projected = await new PluginLibrary(f.root).project(navigation, { partial: true });
   assert.equal(projected.plugins[0].package?.desktop, undefined);
   assert.deepEqual(rightRailPluginEntries(projected).map(({ id, entry, title }) => ({ id, entry, title })), [{

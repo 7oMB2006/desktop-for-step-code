@@ -6,6 +6,22 @@ import registerDesktopSessions from '../electron/desktop-sessions.mjs';
 const embedded = 'desktop_playwright';
 const external = 'playwright__playwright__browser_console_messages';
 
+test('audio discovery checks plugin tools independently of browser availability', () => {
+  type Start = (event: { prompt: string; systemPrompt: string }) => { systemPrompt: string } | undefined;
+  const handlers: Start[] = [];
+  registerDesktopSessions({ registerCommand() {}, registerTool() {}, on(name: string, handler: Start) {
+    if (name === 'before_agent_start') handlers.push(handler);
+  } },
+    { url: 'http://127.0.0.1', token: 'fixture' });
+  const start: Start = event => handlers.reduce<ReturnType<Start>>((previous, handler) =>
+    handler({ ...event, ...previous }) ?? previous, undefined);
+  for (const prompt of ['你能调用step3audio系列的模型吗', 'StepAudio 3', '语音合成']) {
+    const result = start({ prompt, systemPrompt: 'base' });
+    assert.match(result?.systemPrompt ?? '', /^base\n.*plugin tools.*Do not spend quota/u);
+  }
+  assert.equal(start({ prompt: '列出聊天模型', systemPrompt: 'base' }), undefined);
+});
+
 test('preview grants stay private to one child and expire with the parent turn', async t => {
   const requests: any[] = [];
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
@@ -41,8 +57,8 @@ test('preview grants stay private to one child and expire with the parent turn',
   assert.equal(grant(), undefined);
 });
 
-function fixture(t: TestContext) {
-  t.mock.method(globalThis, 'fetch', async () => Response.json(null));
+function fixture(t: TestContext, context: () => unknown = () => null) {
+  t.mock.method(globalThis, 'fetch', async () => Response.json(context()));
   const previous = { ...process.env };
   Object.assign(process.env, { DESKTOP_PLAYWRIGHT_PREVIEW: '1', DESKTOP_SESSION_URL: 'http://127.0.0.1',
     DESKTOP_SESSION_TOKEN: 'fixture' });
@@ -53,10 +69,29 @@ function fixture(t: TestContext) {
   } finally { process.env = previous; }
   return {
     start: () => handlers.get('before_agent_start')!({ systemPrompt: '' }),
+    settle: () => handlers.get('agent_settled')!(),
     call: (toolName: string, confirm?: () => Promise<boolean>) =>
       handlers.get('tool_call')!({ toolName }, { hasUI: !!confirm, ui: { confirm } }),
   };
 }
+
+test('display and inspection share a browser route across retry, never across turns', async t => {
+  let turnId = 'first';
+  const f = fixture(t, () => ({ turnId }));
+  await f.start();
+  assert.equal(await f.call('desktop_open_preview'), undefined);
+  await f.start();
+  assert.equal((await f.call(external, async () => assert.fail('automatic fallback'))).block, true);
+  turnId = 'second';
+  await f.start();
+  assert.equal(await f.call(external, async () => true), undefined);
+  await f.start();
+  assert.equal((await f.call(embedded)).block, true);
+  assert.equal((await f.call('desktop_open_preview')).block, true);
+  await f.settle();
+  await f.start();
+  assert.equal(await f.call(embedded), undefined);
+});
 
 test('built-in verification stays in the same browser even if the model calls external Playwright', async t => {
   const f = fixture(t), confirm = async () => assert.fail('fallback must not prompt');

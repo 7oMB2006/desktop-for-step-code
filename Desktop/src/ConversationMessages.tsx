@@ -63,9 +63,9 @@ import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser
 import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { attachmentPresentation, pastedTextReferenceId } from './attachment-references';
 import { PastedTextAttachment } from './PastedTextAttachment';
-import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, MermaidBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
+import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, DiagramBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
-import { mermaidFence } from './conversation-media';
+import { diagramFence } from './conversation-media';
 import { ProcessPageControls, ProcessPageMemory, useGroupContent, useProcessPage } from './ProcessPage';
 import { TranscriptArticle, transcriptSlots, useTranscriptWindow } from './transcript-window';
 import type { ReadingPosition } from './session-reading';
@@ -266,10 +266,11 @@ function MediaPre({ node, children, language, openImage, onError }: Pick<BodyPro
   node?: Element; children: ReactNode;
 }) {
   const { text, stableEnd } = useContext(MarkdownSource);
-  const source = mermaidFence(node, text, stableEnd);
+  const fence = diagramFence(node, text, stableEnd);
   const fallback = <pre>{children}</pre>;
-  if (source === undefined) return fallback;
-  return <MermaidBlock key={source} source={source} fallback={fallback} language={language} openImage={openImage}
+  if (!fence) return fallback;
+  const { kind, source } = fence;
+  return <DiagramBlock key={`${kind}:${source}`} kind={kind} source={source} fallback={fallback} language={language} openImage={openImage}
     copy={<CopyButton text={source} label={language === 'zh' ? '\u590d\u5236\u6e90\u7801' : 'Copy source'} language={language} onError={onError}/>}/>;
 }
 // Layout-only parent updates must not parse the entire saved Markdown history.
@@ -479,6 +480,16 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
       <div className="process-tool-status">{state === 'done' && <Check size={12}/>}<span>{historical ? historicalStatus : status}</span></div>
     </div>}</div>
   </details>;
+}
+
+export function AgentNotification({ report, language, stateKey, index }: {
+  report: string; language: string; stateKey?: string; index: number;
+}) {
+  return <div className="process-tool" data-message-index={index}>
+    <ToolDetails className="tool-output" stateKey={stateKey} label={language === 'zh' ? '子代理通知' : 'Subagent notification'}>
+      <pre>{report}</pre>
+    </ToolDetails>
+  </div>;
 }
 
 function ToolDetails({ className, stateKey, label, defaultExpanded = false, children }: {
@@ -737,6 +748,8 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
       ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review'
       ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
+      : item.type === 'agent-notification'
+      ? <AgentNotification key={item.key} index={item.index} report={item.report} language={props.language} stateKey={disclosureKey(item)}/>
       : item.type === 'cron'
       ? <CronMessage key={item.key} notice={item.notice} index={item.index} language={props.language} onLayoutChange={props.onLayoutChange}/>
       : item.type === 'tool'

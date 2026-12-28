@@ -8,6 +8,7 @@ import type { PluginHostAccountBinding } from './plugin-host-contract.mjs';
 import type { PluginHostModels } from '../src/capabilities';
 import { StepAsrError, transcribeStepAudio } from './step-asr';
 import { synthesizeStepSpeech } from './step-tts';
+import { StepAudio } from './step-audio';
 import { STEP_5_MODEL, step5CatalogCode, stepHostUnavailable, type Step5CatalogUnavailable } from '../src/step-host-catalog';
 import { checkStep5Catalog } from './plugin-host-models';
 import type { HostProvider, HostProviderSnapshot } from './plugin-host-broker';
@@ -43,13 +44,18 @@ async function body(response: Response) {
   return Buffer.concat(chunks).toString('utf8');
 }
 export class StepPluginHostProvider implements HostProvider {
+  private audio: StepAudio;
+  releaseAudio(owner: string, capability?: 'model.music' | 'model.transcription' | 'model.realtime') {
+    this.audio.release(owner, capability);
+  }
   private salt = randomBytes(32);
   private accounts = new WeakMap<HostProviderSnapshot, NonNullable<ReturnType<typeof pluginHostAccount>>>();
   constructor(private pool: Pick<SessionRuntimes, 'workers'>,
     private auth: () => Record<string, unknown>, private changing: () => boolean,
     private request: typeof fetch = fetch,
-    private recordImageFailure?: (details: ImageFailureDiagnostic) => void | Promise<void>) {}
+    private recordImageFailure?: (details: ImageFailureDiagnostic) => void | Promise<void>) { this.audio = new StepAudio(request); }
   invalidateAccount() {
+    this.audio.release();
     this.salt = randomBytes(32);
     this.accounts = new WeakMap();
   }
@@ -88,7 +94,7 @@ export class StepPluginHostProvider implements HostProvider {
     if (selected.account.expires <= Date.now() + 1000) return 'account-expired';
     if (!sharedStepAccount(this.auth(), { ...binding, accountId: binding.id })) return 'account-unavailable';
   }
-  async read(worker: SessionRuntime, models: PluginHostModels, binding?: PluginHostAccountBinding): Promise<HostProviderSnapshot> {
+  async read(worker: SessionRuntime, models: PluginHostModels, binding?: PluginHostAccountBinding, pluginId?: string): Promise<HostProviderSnapshot> {
     if (this.pool.workers.get(worker.id) !== worker) return fail('STALE_CONTEXT');
     if (this.changing()) return fail('BUSY');
     if (binding?.channel === 'service') {
@@ -107,7 +113,7 @@ export class StepPluginHostProvider implements HostProvider {
     const restriction = sharedStepRoute(this.auth(), source);
     const capabilities = CAPABILITIES.map(id => {
       const model = models[id];
-      const reason = stepHostUnavailable(id, restriction, model);
+      const reason = stepHostUnavailable(id, restriction, model, pluginId);
       if (model && !reason) return { id, available: true, model, ...source };
       unavailable[id] = reason ?? 'model-not-selected';
       return { id, available: false, reason: 'CAPABILITY_UNAVAILABLE' as const };
@@ -133,7 +139,7 @@ export class StepPluginHostProvider implements HostProvider {
     return reason ? Object.fromEntries(candidates.map(item => [item.id, reason])) : {};
   }
   async invoke(snapshot: HostProviderSnapshot, invocation: Invocation, signal: AbortSignal,
-    revalidate?: () => Promise<void>): Promise<Results[Capability]> {
+    revalidate?: () => Promise<void>, owner?: string): Promise<Results[Capability]> {
     if (snapshot.textChoice) {
       await revalidate?.();
       return invokeText(this.auth(), snapshot.textChoice, invocation, this.request, signal);
@@ -154,6 +160,11 @@ export class StepPluginHostProvider implements HostProvider {
         await revalidate();
       }
       if (this.accounts.get(snapshot) !== selection || !this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
+    }
+    switch (invocation.capability) {
+      case 'model.audio': case 'model.music': case 'model.transcription': case 'model.realtime': case 'model.audiochat':
+        if (!owner) throw new HostClientError('STALE_CONTEXT');
+        return this.audio.invoke(account, owner, invocation, signal);
     }
     if (invocation.capability === 'model.tts')
       return synthesizeStepSpeech(account, invocation.input, signal, this.request, supported.model);

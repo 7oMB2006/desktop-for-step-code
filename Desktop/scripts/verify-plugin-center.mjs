@@ -593,6 +593,25 @@ try {
     await action.waitFor({ state: 'hidden' });
 
     await loadNative();
+    await native.evaluate(() => window.pluginCenterTest.startUpdateFrontend());
+    await startUpdate();
+    await dialog.getByText(/更新前需要关闭此插件的后台服务/).waitFor();
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 0);
+    await action.getByRole('button').click();
+    await dialog.getByRole('button', { name: '关闭服务并更新', exact: true }).click();
+    await native.waitForFunction(() => window.pluginCenterTest.updateCounts().attempts === 1);
+    await native.evaluate(() => window.pluginCenterTest.releaseUpdate());
+    await dialog.getByText('新版已安装', { exact: true }).waitFor();
+
+    await loadNative('blocked');
+    await native.evaluate(() => window.pluginCenterTest.startUpdateFrontend());
+    await startUpdate();
+    await dialog.getByText(/更新条件满足前，不会关闭服务/).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: /关闭服务/ }).count(), 0);
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 0);
+
+    await loadNative();
     await native.evaluate(() => window.pluginCenterTest.updateNeedsSetup());
     await startUpdate();
     await dialog.getByText('确认更新插件', { exact: true }).waitFor();
@@ -622,7 +641,7 @@ try {
     await dirtyDialog.getByRole('button', { name: '取消', exact: true }).click();
     if (await dialog.isVisible()) await closeUpdate();
     assert.equal(await runtime.inputValue(), 'D:\\Unsaved\\BVR', 'Canceling discard keeps the unsaved draft');
-    assert.equal(await native.evaluate(() => window.pluginCenterTest.configuration().runtimeDirectory), 'D:\\Tools\\BVR');
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.configuration().values.runtimeDirectory), 'D:\\Tools\\BVR');
     await requestWithDirtyDraft();
     await dirtyDialog.getByRole('button', { name: '确认', exact: true }).click();
     await dirtyDialog.waitFor({ state: 'hidden' });
@@ -932,35 +951,29 @@ try {
   assert.equal(await github.getAttribute('href'), 'https://github.com/7oMB2006/Bilibili-Video-Research');
   assert.equal(await github.getAttribute('target'), '_blank');
   await open();
-  await page.getByRole('button', { name: '独立配置', exact: true }).click();
   await page.getByLabel('API Key', { exact: true }).fill('fixture-main-key');
-  await page.getByLabel('ASR API Key', { exact: true }).fill('fixture-asr-key');
-  await page.getByLabel('接口地址', { exact: true }).fill('https://api.stepfun.com/v1');
-  await page.getByLabel('ASR 接口地址', { exact: true }).fill('https://api.stepfun.ai/step_plan/v1');
   await page.getByLabel('语音识别模型', { exact: true }).fill('separate-asr-model');
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
   await page.getByRole('dialog').waitFor();
   await page.getByRole('button', { name: '取消', exact: true }).click();
-  assert.equal(await page.getByLabel('ASR API Key', { exact: true }).inputValue(), 'fixture-asr-key');
+  assert.equal(await page.getByLabel('API Key', { exact: true }).inputValue(), 'fixture-main-key');
   await page.getByRole('button', { name: '返回会话', exact: true }).click();
   assert.equal(await page.getByLabel('会话草稿').inputValue(), '保留会话草稿');
   await page.getByRole('button', { name: '插件市场', exact: true }).click();
-  assert.equal(await page.getByLabel('ASR API Key', { exact: true }).inputValue(), 'fixture-asr-key', 'Main navigation preserves configuration drafts');
+  assert.equal(await page.getByLabel('API Key', { exact: true }).inputValue(), 'fixture-main-key', 'Main navigation preserves configuration drafts');
   await page.getByRole('tab', { name: '能力', exact: true }).click();
   await page.getByRole('tab', { name: '使用说明', exact: true }).click();
   assert.equal(await center.locator('.pc-detail-footer:visible').count(), 1, 'Document browsing retains unsaved draft status');
   await page.getByRole('tab', { name: '配置', exact: true }).click();
   assert.equal(await page.getByLabel('API Key', { exact: true }).inputValue(), 'fixture-main-key', 'Detail tabs preserve drafts');
   await page.getByRole('button', { name: '选择BVR 运行目录', exact: true }).click();
-  assert.equal(await page.getByLabel('BVR 运行目录', { exact: true }).inputValue(), 'D:\\Chosen\\BVR');
-  await page.getByRole('button', { name: '检查环境', exact: true }).click();
-  await page.getByRole('status').filter({ hasText: /Node.js/ }).waitFor();
+  assert.equal(await page.getByLabel('BVR 运行目录', { exact: true }).inputValue(), 'D:\\Chosen\\Example');
   await page.getByRole('button', { name: '保存配置', exact: true }).click();
   await page.waitForFunction(() => window.pluginCenterTest.counts().saves === 1);
-  await page.waitForFunction(() => document.querySelector('.pc-secret input')?.value === '');
+  await page.waitForFunction(() => document.querySelector('.pc-generic-form input[type=password]')?.value === '');
   const saved = await page.evaluate(() => window.pluginCenterTest.configuration());
-  assert.equal(saved.asrApiBase, 'https://api.stepfun.ai/step_plan/v1');
-  assert.equal(saved.asrModel, 'separate-asr-model');
+  assert.equal(saved.hasSecret.key, true);
+  assert.equal(saved.values.model, 'separate-asr-model');
   assert.doesNotMatch(JSON.stringify(saved), /fixture-main-key|fixture-asr-key/);
   await page.getByRole('button', { name: '重启当前会话', exact: true }).click();
   assert.equal(await page.evaluate(() => window.pluginCenterTest.counts().restarts), 1);
@@ -971,7 +984,7 @@ try {
       await page.locator('.pc-detail-scroll').evaluate(element => { element.scrollTop = 0; });
       await page.waitForTimeout(280);
       await page.screenshot({ path: `${output}/${theme}-${width}-connections.png` });
-      await page.locator('.pc-disclosure > summary').click();
+      await page.locator('.pc-generic-form .cap-disclosure > summary').click();
       await page.waitForTimeout(280);
       const fields = center.locator('input:visible');
       for (const field of await fields.all()) {
@@ -985,17 +998,17 @@ try {
         elements.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className));
       assert.deepEqual(overflow, []);
       await page.screenshot({ path: `${output}/${theme}-${width}.png` });
-      await page.locator('.pc-disclosure > summary').click();
+      await page.locator('.pc-generic-form .cap-disclosure > summary').click();
       await page.waitForTimeout(280);
     }
   }
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.locator('.pc-disclosure > summary').click();
-  assert.equal(await page.locator('.pc-disclosure .cap-disclosure-body').evaluate(element => element.getAnimations().length), 0);
+  await page.locator('.pc-generic-form .cap-disclosure > summary').click();
+  assert.equal(await page.locator('.pc-generic-form .cap-disclosure-body').evaluate(element => element.getAnimations().length), 0);
   await page.getByLabel('语音识别模型', { exact: true }).fill('stale-change');
   await page.evaluate(() => window.pluginCenterTest.stale());
   await page.getByRole('button', { name: '保存配置', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: /配置已被其他操作更改/ }).waitFor();
+  await page.getByRole('alert').filter({ hasText: /配置已被其他操作更新/ }).waitFor();
   assert.equal(await page.getByLabel('语音识别模型', { exact: true }).inputValue(), 'stale-change');
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
   await page.getByRole('button', { name: '确认', exact: true }).click();

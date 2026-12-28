@@ -47,7 +47,7 @@ async function inventory(directory, prefix = '') {
   }
   return result;
 }
-const counts = { source: 0, desktop: 0, runtime: 0, terminal: 0, extraResources: 0, bvr: 0, plugin: 0 };
+const counts = { source: 0, desktop: 0, runtime: 0, terminal: 0, extraResources: 0 };
 for (const [key, expected] of Object.entries(receipt.sourceHashes)) {
   assert.equal(hash(await readFile(join(root, key))), expected, key);
   counts.source++;
@@ -86,21 +86,12 @@ for (const resource of config.extraResources) {
 for (const [key, expected] of Object.entries(receipt.desktopRuntimeHelpers)) {
   assert.equal(hash(await readFile(join(resources, 'runtime', key))), expected, key);
 }
-for (const [directory, entries, counter] of [
-  ['bvr-runtime', receipt.bvrHashes, 'bvr'], ['bvr-local-preview', receipt.pluginHashes, 'plugin'],
-]) {
-  for (const [key, expected] of Object.entries(entries)) {
-    assert.equal(hash(await readFile(join(output, directory, key))), expected, key);
-    counts[counter]++;
-  }
-}
 const installer = `Desktop.for.Step.Code.Setup.${manifest.version}.exe`;
 const sha256 = hash(await readFile(join(output, installer)));
 await mkdir(join(output, 'acceptance'), { recursive: true });
 await writeFile(join(output, 'acceptance/package-integrity.json'), JSON.stringify({
   version: manifest.version, installer, sha256, counts, desktopBase: receipt.desktopBase,
-  bvrBase: receipt.bvrBase, includesUncommittedFeatureChanges: true,
-  runtimePin: runtime.commit, localBvrRuntimeIsNotPortable: receipt.localBvrRuntimeIsNotPortable,
+  includesUncommittedFeatureChanges: true, runtimePin: runtime.commit,
   scope: 'File integrity only; native application acceptance and real billing are separate.',
 }, null, 2) + '\n');
 await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  ${installer}\n`);

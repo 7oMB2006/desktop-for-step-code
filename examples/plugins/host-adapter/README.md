@@ -25,7 +25,7 @@ Node、磁盘、账户凭据或网络。示例默认独立连接，未实现跟�
    已被提供商接收的请求无法撤销计费。
 
 字段组件没有自己的保存按钮，外层 `<form id={formId}>` 提交，底栏通过
-`form={formId}` 关联。外层的异步实现以 `BvrConfigurationForm.tsx` 为参考，
+`form={formId}` 关联。外层的异步实现以 `PluginConfigurationForm.tsx` 为参考，
 不能用一个永远成功的模拟保存函数冒充接入。
 
 最小公开接口形状可以是：
@@ -48,5 +48,4 @@ type SaveConfiguration = {
 ```
 
 这不是现有通用 IPC 类型，只是新适配器的设计起点。
-当前能运行的完整参考是 BVR 的 `bvrConfiguration` /
-`bvrSaveConfiguration` / `bvrCheckEnvironment` / `bvrChoosePath` 四个窄接口。
+已有通用配置接口为 `pluginConfiguration`、`pluginSaveConfiguration` 和 `pluginChoosePath`。

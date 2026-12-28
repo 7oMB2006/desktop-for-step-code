@@ -664,9 +664,18 @@ try {
   assert.equal(await native.getByRole('button', { name: 'Previous document', exact: true }).count(), 1);
   await native.screenshot({ path: join(output, 'native-window-dark.png') });
   checks.push('full production main opens and reuses the sandboxed native renderer; narrow IPC denies conversations, prompts, preferences, mutations, browser and foreign/private documents; settings route and preference refresh remain isolated');
-  const explicitlyClosed = native.waitForEvent('close');
-  await native.getByRole('button', { name: 'Close plugin window', exact: true }).click();
-  await explicitlyClosed;
+  const closeButton = native.getByRole('button', { name: 'Close plugin window', exact: true });
+  let clickedClose = false;
+  await native.exposeFunction('recordPluginCloseClick', () => { clickedClose = true; });
+  await closeButton.evaluate(button => button.addEventListener('click', event => {
+    if (event.isTrusted) void window.recordPluginCloseClick();
+  }, { capture: true, once: true }));
+  // The window can be destroyed after dispatch but before Playwright receives the click reply.
+  await Promise.all([native.waitForEvent('close'), closeButton.click().catch(error => {
+    if (!/Target page, context or browser has been closed/.test(error.message)) throw error;
+  })]);
+  assert.ok(clickedClose, 'The visible close button received the click before the renderer closed');
+  assert.ok(await app.evaluate(({ BrowserWindow }, id) => !BrowserWindow.fromId(id), nativeId));
   assert.ok(await app.evaluate(({ BrowserWindow }, id) => !BrowserWindow.fromId(id).isDestroyed(), mainId));
   const reopened = app.waitForEvent('window');
   await openAction(fixturePlugins[2]);

@@ -3,7 +3,7 @@ import { mermaidSyntaxDetailFromError, type MermaidFailure, type MermaidSyntaxDe
 import { normalizeAccent, type ColorScheme } from './theme';
 
 export type MermaidTheme = { scheme: ColorScheme; accent?: string };
-export type RenderedMermaid = { src: string; width: number; height: number; background: string };
+export type RenderedDiagram = { src: string; width: number; height: number; background: string };
 const maxTextSize = 12_000;
 type MermaidEngine = typeof import('mermaid')['default'];
 type MermaidDiagram = Awaited<ReturnType<MermaidEngine['mermaidAPI']['getDiagramFromText']>>;
@@ -24,15 +24,21 @@ let engine: Promise<MermaidEngine> | undefined;
 let flowchartDecisions: Promise<void> | undefined;
 let tail: Promise<unknown> = Promise.resolve();
 let nextId = 0;
-const cache = new Map<string, RenderedMermaid>();
-const pending = new Map<string, Promise<RenderedMermaid>>();
+const cache = new Map<string, RenderedDiagram>();
+const pending = new Map<string, Promise<RenderedDiagram>>();
 const cacheLimit = 2_000_000;
 let cachedSize = 0;
 
 const diagramBackground = (scheme: ColorScheme) => scheme === 'dark' ? '#202020' : '#fff';
 const svgToUrl = (root: Element) => diagramUrlPrefix + encodeURIComponent(new XMLSerializer().serializeToString(root));
 
-export function standaloneMermaidUrl({ src, background }: RenderedMermaid): string {
+export async function renderConversationSvg(source: string, { scheme }: MermaidTheme): Promise<RenderedDiagram> {
+  const { conversationSvg } = await import('./passive-svg');
+  const { svg, width, height } = conversationSvg(source);
+  return { src: diagramUrlPrefix + encodeURIComponent(svg), width, height, background: diagramBackground(scheme) };
+}
+
+export function standaloneDiagramUrl({ src, background }: RenderedDiagram): string {
   // Keep the transcript image transparent; only materialize a backed copy for preview and export.
   const root = new DOMParser().parseFromString(decodeURIComponent(src.slice(diagramUrlPrefix.length)), 'image/svg+xml').documentElement;
   const box = root.getAttribute('viewBox')?.trim().split(/[\s,]+/u);
@@ -112,7 +118,7 @@ export class MermaidRenderError extends Error {
   constructor(readonly reason: MermaidFailure, readonly syntax?: MermaidSyntaxDetail) { super(reason); }
 }
 
-export function renderConversationMermaid(source: string, { scheme, accent: themeAccent }: MermaidTheme): Promise<RenderedMermaid> {
+export function renderConversationMermaid(source: string, { scheme, accent: themeAccent }: MermaidTheme): Promise<RenderedDiagram> {
   // Keep configuration owned by Desktop, including in-document configuration.
   const reject = (reason: MermaidFailure) => Promise.reject(new MermaidRenderError(reason));
   if (source.length > maxTextSize) return reject('limit');

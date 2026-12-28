@@ -15,8 +15,9 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 | `StepPluginHostProvider` | 插件显式选定的官方账户和能力模型、窄请求及结果规范化 | 真实账户权益验收、其他提供商 |
 | SDK 示例 | 自包含 stdio 服务通过真实 broker 调用及拒绝测试 | 正式市场发布及用户安装验收 |
 
-`step-model-account.ts` 从 BVR 原桥提取四条既有账户路由。旧版 BVR 仍可使用原桥，
-社区市场的 BVR 0.2.0 则使用通用宿主协议；旧 opt-in 或安装状态均不继承为付费授权。
+`step-model-account.ts` 保留四条账户路由。[BVR 专属桥已退役](BVR_HOST_BRIDGE.md)。
+Catalyst 的 MCP 绑定在国内 Step Plan 优先提供 `stepaudio-3-asr`，仍需共享、选择和授权；
+旧 BVR 的配置及授权不继承，通用前端能力目录不变。
 「跟随账户」绑定的是所选账户和插件能力配置的模型，不跟着当前会话的聊天模型切换。
 社区包、作者仓库和外部运行时的版本及验收边界见
 [市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
@@ -71,6 +72,13 @@ hosted 初始化/目录错误规范化，不把原始错误中的上下文转发
 单个调用取消不会取消另一个仍在等待的确认用户；最后一个等待者取消后结束确认。
 确认后和返回结果前再次核对身份、账户、已应用模型及修订。
 
+插件权限页的持久决定与上述租约确认分开。通过宿主预检的同一安装实例升级时，
+仅对原 HTTPS 社区市场、同一来源、版本递增且资源符合本地 `origin/main`
+锁文件的包，沿用连续声明的同入口、同调用方、同能力的持久决定（包括禁止与每次询问）。
+市场替换的 README 按该提交的分发副本校验。工作区、账户、地区、计费渠道和模型仍逐项匹配。
+新权限、移除后重新加入的权限、本地替换和无法核实的来源均不继承。
+这不会恢复已撤销的授权、转移临时许可、续签租约或自动选择账户。
+
 `invalidate(worker?)` 撤销指定 runtime 或全部租约，并中止已开始和排队的请求。
 过期和 `close()` 同样中止。即使 provider 忽略取消，调用方和并发槽位也会按截止时间退出。
 取消不保证已送达提供商的请求不产生费用。
@@ -114,10 +122,13 @@ DFSC 只有一个官方账户槽位。来源绑定保存于主进程；同槽位
 | `model.text` | 插件设置选定的适配模型，`/chat/completions` |
 | `model.video` | 插件设置单独选择，受渠道/地区的视觉模型目录限制 |
 | `model.image` | 插件设置单独选择，受同一视觉模型目录限制；单张 JPEG/PNG/WebP，内联 base64，解码后最多 10 MiB；单独授权 |
-| `model.asr` | 专用 `stepaudio-2.5-asr`，同渠道 `/audio/asr/sse`；本适配器仅接受 WAV |
+| `model.asr` | `stepaudio-2.5-asr`，国内另支持 `stepaudio-3-asr-max`，同渠道 `/audio/asr/sse`；本适配器仅接受 WAV |
 | `model.tts` | 专用模型，沿用同账户、同地区、同 Plan/API 渠道的 `/audio/speech`；MP3/WAV/PCM 内联结果 |
 
-TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允许选择 `stepaudio-3-tts`。
+按 2026-12-28 国内个人 Step Plan 公告，国内 Plan 新预设优先 `stepaudio-3-asr-max` 和
+`stepaudio-3-tts`，使用套餐 Credit。保留原有 2.5 选择，不覆盖已绑定模型或扩大单模型共享。
+其他渠道默认 2.5；国内外开放平台也可选择 `stepaudio-3-tts`。失败不切换模型或计费渠道。
+异步 `stepaudio-3-asr` 不走 SSE，不作为识别候选。
 国内开放平台额外适配 `step-tts-2`、`step-tts-mini`，海外不开放这两个未列入当地文档的模型。
 设置页使用通用模型菜单保存到原 `models['model.tts']` 修订，不继承聊天模型或新增付费授权。
 模型菜单和宿主调用共用 `Desktop/src/step-host-catalog.ts`。新渠道或模型须按官方
@@ -162,8 +173,29 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 非 Step 账户、过期账户和未知专用模型不自动回退。
 没有重试、任意 URL、任意 header、输出路径、计费渠道切换或偷偷调用独立 Key。
 
-流式 TTS、实时双向语音、音色复刻和音乐生成不属于本轮，不开放宿主能力，
-也不继承普通 TTS 的授权。
+### StepAudio 3
+
+国内 Step Plan 和国内按量 API 使用各自固定端点。下列能力分别声明、选模和授权，
+不继承 TTS/ASR 权限。MCP 使用 `dfsc.host.json` 与新版 host-client；前端在
+`permissions` 声明对应 ID，调用参数为 `{model, parameters}`，其中 `parameters` 与 MCP `input` 相同。
+宿主更新后，旧插件仍需自行声明和实现入口；没有开放音色复刻、任意请求或麦克风权限。
+
+| 权限 | 模型 | 输入和输出 |
+| --- | --- | --- |
+| `model.audio` | `stepaudio-3-gen` | `{instruction}`，最多 500 字符；返回内联 MP3 |
+| `model.audiochat` | `stepaudio-3-chat` | `{audio:{mimeType,data},prompt?}`，WAV/MP3 Base64；返回文字 |
+| `model.music` | `stepaudio-3-music` | `{caption,lyrics?,instrumental?}`，纯器乐不传歌词；最终返回 MP3 |
+| `model.transcription` | `stepaudio-3-asr` | `{url,format,channels?}`，提供方读取公网 HTTPS 音频，格式 wav/mp3/ogg/m4a；最终返回文字 |
+| `model.realtime` | `stepaudio-3-realtime` | `{action:"open",voice,instructions?}` 返回 `session`，后续使用该句柄 |
+
+音乐和转写提交返回 `{type:"pending",job}`。间隔至少 5 秒用同能力和 `{job}` 查询，
+不要重新提交。任务句柄保存在主进程内存，绑定调用方、渠道、模型和账户；MCP 还绑定启动租约。
+最长 24 小时，退出、租约撤销或账户失效后不可复用。网络中断后提交结果不明时不要自动重发。
+
+实时对话使用 `{session,action:"send",pcm}` 传 PCM16 Base64（每块最多 96000 字节），
+`commit` 提交一轮，或 `text` 附 `text` 发文本；`read` 取出增量 `{pcm,text,done}`，
+`interrupt` 打断，`close` 释放。每次操作仍走权限和用量检查，频繁收发前可由用户选择会话授权。
+同一调用方限一个连接，空闲 90 秒关闭。插件不能通过该接口打开宿主麦克风。
 
 ## 请求预算
 

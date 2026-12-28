@@ -3,7 +3,7 @@ import { visibleInputBlocks } from './ultracode-input';
 import { isUserMessage } from './user-message';
 import { cronMessage, type CronNotice } from './cron-message';
 import { isAutoResumeMessage, isGuardRequest } from './auto-resume-message';
-import { safeSubagentDisplayName, subagentDisplayCall, subagentDisplayMessage } from './subagent-redact';
+import { redactSensitiveText, safeSubagentDisplayName, subagentDisplayCall, subagentDisplayMessage } from './subagent-redact';
 import { isReviewInput, reviewResult, type CompletionReview } from './completion-review';
 import { commandOutcomePresentation, readCommandOutcome } from './command-outcome';
 import { parseToolPatch } from './turn-changes';
@@ -50,17 +50,27 @@ export function createConversationEntriesReader() {
 }
 
 export type ResponseItem =
+  | { type: 'agent-notification'; report: string; index: number; key: string }
   | { type: 'completion-review'; result?: CompletionReview; index: number; key: string }
   | { type: 'auto-resume'; manual?: true; index: number; key: string }
   | { type: 'cron'; notice: CronNotice; index: number; key: string }
   | { type: 'thinking' | 'text' | 'image'; block: Content; index: number; key: string }
   | { type: 'tool'; call?: Content; result?: Message; index: number; key: string };
 
+const isAgentNotification = (message: Message) =>
+  message.role === 'custom' && message.customType === 'agent-notification';
+
 export function responsePresentation(items: IndexedMessage[]) {
   const content: ResponseItem[] = [];
   const pending = new Map<string, Extract<ResponseItem, { type: 'tool' }>>();
   for (const { message, index } of items) {
     if (message.display === false) continue;
+    if (isAgentNotification(message)) {
+      const report = messageText(message).trim().replace(/^<agent-notification\b[^>]*>/u, '')
+        .replace(/<\/agent-notification>$/u, '').trim();
+      if (report) content.push({ type: 'agent-notification', report: redactSensitiveText(report), index, key: `${index}:notification` });
+      continue;
+    }
     if (isReviewInput(message) || reviewResult(message)) {
       content.push({ type: 'completion-review', result: reviewResult(message), index, key: `${index}:completion-review` });
       continue;
@@ -103,6 +113,7 @@ export function responsePresentation(items: IndexedMessage[]) {
     lastTextIndex: content.reduce((last, item, position) =>
       item.type === 'text' && item.block.text?.trim() ? position : last, -1),
     text: items.filter(item => item.message.display !== false && item.message.role !== 'toolResult'
+      && !isAgentNotification(item.message)
       && !isAutoResumeMessage(item.message) && !isGuardRequest(item.message) && !isReviewInput(item.message) && !reviewResult(item.message))
       .map(item => messageText(item.message)).filter(Boolean).join('\n\n'),
   };

@@ -6,7 +6,7 @@ import { responsePresentation } from './conversation-presentation';
 import { CronMessage } from './CronMessage';
 import { AutoResumeMessage } from './AutoResumeMessage';
 import { CompletionReviewNote } from './CompletionReviewNote';
-import { Tool, Text } from './ConversationMessages';
+import { AgentNotification, Tool, Text } from './ConversationMessages';
 import { redactSubagentMessages, redactSensitiveLines, redactSensitiveText } from './subagent-redact';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { SubagentStatusIcon } from './SubagentStatusIcon';
@@ -36,6 +36,7 @@ function SubagentTranscript({ task, ...props }: { task: SubagentDisplayTask } & 
       : item.type === 'cron' ? <CronMessage key={item.key} notice={item.notice} index={item.index} language={props.language}/>
       : item.type === 'auto-resume' ? <AutoResumeMessage key={item.key} index={item.index} language={props.language} manual={item.manual}/>
       : item.type === 'completion-review' ? <CompletionReviewNote key={item.key} index={item.index} result={item.result} language={props.language}/>
+      : item.type === 'agent-notification' ? <AgentNotification key={item.key} index={item.index} report={item.report} language={props.language}/>
       : item.type === 'image' ? null
         : <div className="lane-text" key={item.key}><Text text={item.block.text ?? ''} {...props}/></div>)}
   </>;

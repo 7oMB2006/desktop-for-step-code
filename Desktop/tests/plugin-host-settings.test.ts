@@ -13,7 +13,7 @@ import { textChoices } from '../electron/plugin-text-resources';
 
 async function fixture(t: test.TestContext, settings = true, available = true,
   options: Pick<NonNullable<Parameters<typeof hostService>[1]>,
-    'capabilities' | 'independentCapabilities' | 'independentTools' | 'profile' | 'request' | 'routing'> = {}) {
+    'pluginId' | 'capabilities' | 'independentCapabilities' | 'independentTools' | 'profile' | 'request' | 'routing'> = {}) {
   const f = await hostService(t, { configured: false, settings, ...options });
   await f.broker.close();
   let invalidations = 0;
@@ -37,6 +37,33 @@ async function fixture(t: test.TestContext, settings = true, available = true,
     ...(input.mode === 'account' ? { accountTicket: f.provider.choice()?.ticket } : {}), ...input });
   return { ...f, service, raw, ref, save, internals, invalidations: () => invalidations };
 }
+test('Catalyst SDK offers standard ASR 3 first but reopens with the saved model', async t => {
+  const f = await fixture(t, false, true, { pluginId: 'catalyst', capabilities: ['model.asr', 'model.video'] });
+  const read = () => f.service.hostSettings({ ref: f.ref }, undefined, true);
+  const initial = await read();
+  const asr = bindingProjection(initial, f.descriptor.id).capabilities.find(row => row.id === 'model.asr')!;
+  assert.equal(asr.candidates[0], 'stepaudio-3-asr');
+  assert.equal(asr.source, 'off');
+  for (const model of [asr.candidates[0], 'stepaudio-2.5-asr']) {
+    const state = await read();
+    const proposal = bindingProposal(state, { mode: 'account', revision: bindingProjection(state, f.descriptor.id).revision,
+      models: { 'model.asr': model, 'model.video': 'step-3.7-flash' } });
+    await f.service.hostSettings({ ref: f.ref }, proposal, true);
+    const saved = bindingProjection(await read(), f.descriptor.id);
+    assert.equal(saved.capabilities.find(row => row.id === 'model.asr')?.model, model);
+    assert.equal(saved.capabilities.find(row => row.id === 'model.video')?.model, 'step-3.7-flash');
+  }
+  assert.equal(f.calls.length, 0);
+});
+test('a different package cannot claim Catalyst ASR by proposing its model name', async t => {
+  const f = await fixture(t, false, true, { capabilities: ['model.asr'] });
+  const initial = await f.service.hostSettings({ ref: f.ref }, undefined, true);
+  const asr = bindingProjection(initial, f.descriptor.id).capabilities[0];
+  assert.ok(!asr.candidates.includes('stepaudio-3-asr'));
+  await assert.rejects(f.save({ mode: 'account', revision: initial.revision, models: { 'model.asr': 'stepaudio-3-asr' } }),
+    /invalid-configuration/);
+  assert.equal(f.calls.length, 0);
+});
 test('SDK shared pool proposal saves without a Step ticket, reads back and rejects a stale pool revision', async t => {
   const f = await fixture(t, false, true, { routing: { version: 1, groups: [
     { id: 'text', required: ['model.text'], optional: [], sources: ['host'], sameAccount: true },

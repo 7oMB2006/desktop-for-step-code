@@ -5,8 +5,8 @@ import type { PluginCaller, PluginDecision, PluginLimits, PluginPermissionReques
 import { PluginConfigurationEnumField } from './PluginConfigurationForm';
 import { capabilityErrorText } from './CapabilitySettings';
 
-export function PluginPermissionPanel({ pkgRef, request, language }: {
-  pkgRef: string; request: DesktopBridge['pluginPermissions']; language: string;
+export function PluginPermissionPanel({ pkgRef, pluginName, request, language }: {
+  pkgRef: string; pluginName: string; request: DesktopBridge['pluginPermissions']; language: string;
 }) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const [state, setState] = useState<PluginPermissionSnapshot>();
@@ -16,8 +16,13 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
   const [limits, setLimits] = useState<PluginLimits>({});
   const [refresh, setRefresh] = useState(false);
   const serial = useRef(0);
-  const confirmation = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (review) confirmation.current?.scrollIntoView({ block: 'nearest' }); }, [review]);
+  const confirmation = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = confirmation.current;
+    if (!review || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [review]);
   const run = async (input: PluginPermissionRequest) => {
     const seq = ++serial.current;
     setPending(true); setError(''); setReview(undefined);
@@ -63,6 +68,11 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
   const size = (bytes: number | null) => bytes === null ? t('无法统计', 'Unavailable')
     : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1048576).toFixed(1)} MiB`;
   const reviewed = review?.action === 'change' && state?.rows.find(row => row.id === review.id);
+  const reviewTitle = review?.action === 'change' ? t('确认授权', 'Confirm permission')
+    : review?.action === 'revoke' ? t('撤销全部授权', 'Revoke all permissions')
+    : review?.action === 'clear-cache' ? t('清除缓存', 'Clear cache')
+    : review?.action === 'clear-data' ? t('删除托管数据', 'Delete managed data')
+    : t('清除偏好', 'Clear preferences');
   return <div className="pc-host-form">
     <div className="pc-section-title"><h3>{t('模型和账户权限', 'Model and account permissions')}</h3>
       <button className="icon-button" disabled={pending} aria-label={t('刷新权限', 'Refresh permissions')} onClick={read}>
@@ -72,21 +82,32 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
       <p className="pc-host-runtime">{state.channel ? `${state.channel === 'plan' ? 'Step Plan' : 'Step API'} · ${state.region}`
         : t('未连接账户', 'No account connected')}
         <span>{state.shared ? t('当前工作区', 'Current workspace') : t('未共享该来源', 'Source not shared')}</span></p>
-      {review && <div ref={confirmation} className="pc-reload-review" role="alert">
-        <p>{reviewed ? `${callers[reviewed.caller]} · ${reviewed.entry} · ${reviewed.capability} ${reviewed.destination ?? reviewed.model} · ${t(
-          '允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}`
+      <dialog ref={confirmation} className="pc-dialog" aria-label={reviewTitle}
+        onCancel={event => { event.preventDefault(); setReview(undefined); }}>
+        {review && <>
+        <header><h2>{reviewTitle}</h2></header>
+        <p><strong>{pluginName}</strong></p>
+        {reviewed ? <>
+          <p>{callers[reviewed.caller]} · {reviewed.entry}<br/>
+            {reviewed.capability} · {reviewed.destination || reviewed.model || t('只读', 'Read only')}</p>
+          <p>{t('允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}</p>
+        </> : <p>{review.action === 'change' ? t('权限已变化，请刷新。', 'Permissions changed. Refresh to continue.')
           : review.action === 'clear' ? state.backgroundAdjustments
             ? t('清除此插件的所有偏好和壁纸调节记录？当前壁纸保持不变。此操作无法撤销。',
               'Erase all preferences and wallpaper adjustments for this plugin? The current wallpaper stays unchanged. This cannot be undone.')
             : t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
           : review.action === 'clear-data' ? t('永久删除此插件的托管数据？偏好、缓存和旧版目录会保留。', 'Permanently delete managed data? Preferences, cache and legacy files will remain.')
           : review.action === 'clear-cache' ? t('清除此插件的缓存？下次运行可能需要重新下载。', 'Clear this plugin’s cache? Files may need to be downloaded again.')
-          : t('撤销所有入口的授权并中止调用？已产生的费用无法撤回。', 'Revoke all access and abort requests? Incurred charges cannot be reversed.')}</p>
-        <button onClick={() => setReview(undefined)}>{t('取消', 'Cancel')}</button>
-        <button onClick={() => void run(review)}>{review.action === 'change' && review.decision === 'allow'
-          ? t('持续允许', 'Always allow') : t('确认', 'Confirm')}</button>
-      </div>}
-      <fieldset className="pc-form-fields" disabled={pending || !!review}>
+          : t('撤销所有入口的授权并中止调用？已产生的费用无法撤回。', 'Revoke all access and abort requests? Incurred charges cannot be reversed.')}</p>}
+        <footer>
+          <button onClick={() => setReview(undefined)}>{t('取消', 'Cancel')}</button>
+          <button className="primary" disabled={pending || (review.action === 'change' && !reviewed)}
+            onClick={() => void run(review)}>{review.action === 'change'
+              ? choices.find(choice => choice.value === review.decision)?.label : t('确认', 'Confirm')}</button>
+        </footer>
+        </>}
+      </dialog>
+      <fieldset className="pc-form-fields" disabled={pending}>
         {available.length > 0 && <div className="pc-mode">{available.map(key => <button key={key} aria-pressed={key === source}
           onClick={() => setCaller(key)}>{callers[key]}</button>)}</div>}
         {source === 'background' && <p className="pc-hint">{t('后台不会弹出询问。未明确允许时拒绝调用。',
@@ -97,7 +118,7 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
             <div className="pc-host-route-state">{row.destination || row.model || t('只读', 'Read only')}</div>
             <div className="pc-host-route-field"><PluginConfigurationEnumField
               field={{ label: `${row.entry} · ${row.capability} ${row.model}`, options: choices }}
-              disabled={pending || !row.shared || !!review} value={row.decision ?? 'reset'} onChange={value => {
+              disabled={pending || !row.shared} value={row.decision ?? 'reset'} onChange={value => {
                 const input = { ...target, action: 'change' as const, id: row.id, decision: value as PluginDecision | 'reset' };
                 if (value === 'allow' || value === 'session') setReview(input);
                 else void run(input);

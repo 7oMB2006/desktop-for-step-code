@@ -121,7 +121,7 @@ test(`${process.platform} RPC without trusted stop observes independent service 
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
     await writeFile(join(profile, 'config.toml'),
-      'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+      'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
     await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
       api: 'openai-completions', baseUrl: origin, apiKey: 'background-command-fixture',
       models: [{ id: 'fixture', name: 'Background command fixture', contextWindow: 100000, maxTokens: 2048 }],

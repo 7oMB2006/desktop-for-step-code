@@ -16,6 +16,7 @@ export class FrontendFailure extends Error {
 }
 
 export type FrontendBinding = {
+  readonly activityCurrent?: () => boolean;
   readonly viewId: string;
   readonly pluginId: string;
   readonly instance: string;
@@ -46,6 +47,7 @@ function readGrantKey(binding: FrontendBinding) {
 }
 
 export type FrontendOperation = {
+  audio?: { owner: string; release(): void };
   invoke: (signal: AbortSignal, publish: (event: FrontendEvent) => void) => Promise<unknown>;
   description: string;
   target?: { model: string; reservation: PluginLimits };
@@ -61,7 +63,9 @@ export function frontendScope(binding: FrontendBinding, capability: FrontendPerm
   return { ...readScope, pluginId, instance, fingerprint, entry, caller, capability, model };
 }
 type View = {
+  activity?: { id: string; last?: import('../src/plugin-frontend-capabilities.mjs').ActivityState };
   binding: FrontendBinding;
+  audio: Map<string, { capability: FrontendPermission; exact?: string; agent?: string; release(): void }>;
   requests: Map<string, AbortController>;
   permissions: Map<string, { capability: FrontendPermission; exact?: string }>;
   seen: Set<string>;
@@ -76,7 +80,7 @@ type View = {
 };
 type Confirm = (binding: FrontendBinding, permission: FrontendPermission, description: string,
   signal: AbortSignal, scope?: PermissionScope, advance?: boolean) => Promise<boolean | PluginDecision | 'once' | 'cancel'>;
-type Prepare = (binding: FrontendBinding, request: FrontendRequest) => FrontendOperation;
+type Prepare = (binding: FrontendBinding, request: FrontendRequest, agentRequest?: string) => FrontendOperation;
 const reject = (error: FrontendError): FrontendReply<never> => ({ ok: false, error });
 const refusal = (error: unknown) => error instanceof FrontendFailure ? error.code : 'PROVIDER_FAILED';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -122,6 +126,11 @@ export class PluginFrontendBroker {
     policies?.onRevoke((pluginId, instance, capability, exact) => {
       for (const view of this.views.values()) {
         if (view.binding.pluginId !== pluginId || instance && view.binding.instance !== instance) continue;
+        for (const [key, audio] of view.audio) {
+          if (capability && audio.capability !== capability || exact && audio.exact !== exact) continue;
+          view.audio.delete(key);
+          audio.release();
+        }
         for (const [id, controller] of view.requests) {
           const target = view.permissions.get(id);
           if (!capability || target?.capability === capability && (!exact || target.exact === exact))
@@ -133,7 +142,7 @@ export class PluginFrontendBroker {
 
   bind(id: string, binding: FrontendBinding) {
     if (this.views.has(id)) throw new FrontendFailure('STALE_CONTEXT');
-    this.views.set(id, { binding, requests: new Map(), permissions: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
+    this.views.set(id, { binding, audio: new Map(), requests: new Map(), permissions: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
   }
   lookup(id: string) {
     const view = this.views.get(id);
@@ -211,6 +220,7 @@ export class PluginFrontendBroker {
     } };
   }
   private permission(view: View, permission: FrontendPermission) {
+    if (permission === 'agent.activity' && view.activity) return true;
     const target = frontendScope(view.binding, permission, '', view.response ? 'agent' : 'frontend');
     if (target && this.policies) {
       const decision = this.policies.decision(target);
@@ -261,6 +271,8 @@ export class PluginFrontendBroker {
     if (!view) return;
     this.views.delete(id);
     view.lifetime.abort(new FrontendFailure('STALE_CONTEXT'));
+    for (const audio of view.audio.values()) audio.release();
+    view.audio.clear();
     for (const request of view.requests.values()) request.abort(new FrontendFailure('STALE_CONTEXT'));
     emit(view, { id, status: 'invalidated' });
   }
@@ -286,6 +298,10 @@ export class PluginFrontendBroker {
       return await withAbort(() => completion, lifetime);
     } finally {
       view.response = undefined;
+      for (const [key, audio] of view.audio) if (audio.agent === waiter.id) {
+        view.audio.delete(key);
+        audio.release();
+      }
       if (view.instruction === instruction) view.instruction = undefined;
       if (lifetime.aborted && this.lookup(id) === view) emit(view, { id: instruction.id, status: 'cancelled' });
       finished.abort(new FrontendFailure('STALE_CONTEXT'));
@@ -308,10 +324,24 @@ export class PluginFrontendBroker {
   invalidate(match: (binding: FrontendBinding) => boolean = () => true) {
     for (const [id, view] of this.views) if (match(view.binding)) this.revoke(id);
   }
+  activity(state: import('../src/plugin-frontend-capabilities.mjs').ActivityState) {
+    for (const [id, view] of this.views) {
+      const active = view.activity;
+      if (!active || this.lookup(id) !== view) continue;
+      if (!view.binding.activityCurrent?.()) { this.revoke(id); continue; }
+      if (active.last === state) continue;
+      active.last = state;
+      emit(view, { id: active.id, status: 'activity', state });
+    }
+  }
   cancel(id: string, request: unknown): FrontendReply {
     if (!isFrontendId(request)) return reject('INVALID_REQUEST');
     const view = this.lookup(id);
     if (!view) return reject('STALE_CONTEXT');
+    if (view.activity?.id === request) {
+      view.activity = undefined;
+      return { ok: true, value: true };
+    }
     const pending = view.requests.get(request);
     pending?.abort(new FrontendFailure('CANCELLED'));
     return { ok: true, value: Boolean(pending) };
@@ -323,6 +353,10 @@ export class PluginFrontendBroker {
     if (!request) return reject('INVALID_REQUEST');
     if (!view.binding.declaration.permissions.includes(request.permission)) return reject('UNDECLARED');
     if (view.seen.has(request.id)) return reject('REPLAY');
+    if (request.permission === 'agent.activity') {
+      if (view.activity || [...view.permissions.values()].some(p => p.capability === 'agent.activity')) return reject('BUSY');
+      if (!view.binding.activityCurrent?.()) return reject('UNAVAILABLE');
+    }
     if (this.permission(view, request.permission) === false) return reject('DENIED');
     if (view.requests.size >= 2 || this.active >= maxConcurrent || view.seen.size >= maxRequests) return reject('BUSY');
     view.seen.add(request.id);
@@ -344,7 +378,8 @@ export class PluginFrontendBroker {
     };
     let operation: FrontendOperation | undefined;
     try {
-      operation = this.prepare(view.binding, request);
+      const agent = view.response?.id;
+      operation = this.prepare(view.binding, request, agent);
       const prepared = operation;
       if (request.permission === 'model.text' && operation.target?.model.startsWith('dfsc-'))
         this.textRequests.set(controller, operation.target.model);
@@ -353,7 +388,8 @@ export class PluginFrontendBroker {
         view.response ? 'agent' : 'frontend');
       view.permissions.set(request.id, { capability: request.permission, exact: scope && permissionId(scope) });
       const policies = this.policies;
-      if (policies && !scope && !request.permission.startsWith('agent.') && request.permission !== 'appearance.background.apply')
+      if (policies && !scope && !request.permission.startsWith('agent.') && request.permission !== 'appearance.background.apply'
+        && request.permission !== 'frontend.open')
         throw new FrontendFailure('DENIED');
       if (scope && policies) {
         const current = () => !signal.aborted && this.lookup(id) === view
@@ -388,11 +424,18 @@ export class PluginFrontendBroker {
       emit(view, { id: request.id, status: 'running' });
       const result = await withAbort(() => {
         assertCurrent();
+        if (prepared.audio) view.audio.set(prepared.audio.owner, {
+          capability: request.permission, exact: scope && permissionId(scope), agent, release: prepared.audio.release,
+        });
         return prepared.invoke(signal, event => {
           if (!signal.aborted && this.lookup(id) === view) emit(view, event);
         });
       }, signal);
       assertCurrent();
+      if (request.permission === 'agent.activity') {
+        if (!view.binding.activityCurrent?.()) throw new FrontendFailure('STALE_CONTEXT');
+        view.activity = { id: request.id };
+      }
       emit(view, { id: request.id, status: 'succeeded' });
       if (waiter && view.response === waiter && !waiter.signal.aborted
         && result && typeof result === 'object' && 'mimeType' in result && result.mimeType === 'audio/wav'

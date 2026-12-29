@@ -624,3 +624,15 @@
 .pc-webui-actions button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .pc-webui-actions button[aria-disabled="true"] { opacity: .6; cursor: default; }
 .pc-webui-service .cap-error { margin: 0; }
+
+.pc-native-step > p { max-width: 76ch; color: var(--muted); overflow-wrap: anywhere; }
+.pc-native-package { display: grid; gap: 12px; border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-block: 16px; }
+.pc-native-package > :is(dl, p) { margin: 0; }
+.pc-native-package dl > div { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block: 4px; }
+.pc-native-package dt, .pc-native-package p { color: var(--muted); }
+.pc-native-package dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.pc-native-package h3 { overflow-wrap: anywhere; min-width: 0; }
+.pc-native-package h3 small { font-weight: normal; }
+.pc-native-field { display: grid; justify-items: start; gap: 7px; min-width: 0; }
+.pc-native-field select { width: 100%; min-width: 0; }
+.pc-native-actions { display: flex; flex-wrap: wrap; gap: 8px; }

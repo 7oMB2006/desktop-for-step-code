@@ -11,6 +11,7 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { launchNativeStepElectronDirect } from './launch-native-step-electron.ts';
 import { installNativeStepFirstSendTrace } from './native-step-first-send.mjs';
+import { verifyNativeStepMarket } from './native-step-market-smoke.mjs';
 import { installNativeStepRuntimeObserver } from './native-step-runtime-observer.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
@@ -18,7 +19,8 @@ import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mj
 import { sha256File } from './verification-artifacts.mjs';
 import { approvedWriteInput, durationInput, nextInput, ordinaryInput, rollbackDurationInput, startNativeStepProvider, writeInput } from './fixtures/native-step-provider.mjs';
 
-const [originalArg, preparedArg] = process.argv.slice(2);
+const [originalArg, preparedArg, mode] = process.argv.slice(2);
+assert.ok(mode === undefined || mode === '--market');
 assert.ok(originalArg && preparedArg, 'Pass official with-deps source and its prepared local directory');
 const [original, prepared] = await Promise.all([originalArg, preparedArg].map(path => realpath(resolve(path))));
 for (const file of ['index.ts', 'package.json', 'package-lock.json'])
@@ -105,6 +107,7 @@ async function waitForFixture<T>(label: string, check: () => T | undefined | Pro
 
 async function launch() {
   unlock = profile.lock();
+  const developerLaunch = mode !== '--market' || process.platform === 'linux';
   try {
     const launcher = process.platform === 'win32'
       ? { launch: (options: NonNullable<Parameters<typeof electron.launch>[0]>) => launchNativeStepElectronDirect(electron, options) }
@@ -112,8 +115,8 @@ async function launch() {
     app = await launchDesktopAcceptance(launcher, { cwd: sourceCwd, executablePath: executable || undefined,
       args: [...(executable ? [] : [project]), '--disable-background-networking',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'], timeout: 60000,
-      env: { ...environment, [nativeStepProfileVariable]: profile.root, DESKTOP_TEST_USER_DATA: profile.desktop,
-        DESKTOP_TEST_OFFLINE_STEP_CATALOG: '1' } }, { controller: {} });
+      env: { ...environment, ...(developerLaunch ? { [nativeStepProfileVariable]: profile.root } : {}),
+        DESKTOP_TEST_USER_DATA: profile.desktop, DESKTOP_TEST_OFFLINE_STEP_CATALOG: '1' } }, { controller: {} });
     appProcess = app.process();
   } catch (error) {
     if (error instanceof AggregateError) safeToClean = false;
@@ -277,29 +280,7 @@ function checked(...checks: string[]) {
   console.log(checks.join(', '));
 }
 
-try {
-  await launch();
-  await sendFirstOrdinary();
-  const seeded = await settled(ordinaryInput);
-  const id = seeded.state?.sessionId, file = seeded.state?.sessionFile;
-  assert.ok(id && file && seeded.runtimeId);
-  assert.equal(seeded.nativeStepExtension, undefined);
-  await waitForFixture('ordinary session MCP handshake', async () => {
-    const mcp = await page.evaluate(async runtimeId => (await window.desktop.summary(runtimeId)).mcp, seeded.runtimeId);
-    return mcp.some(server => server.name === 'fixture' && server.status === 'connected') ? true : undefined;
-  });
-  assert.equal((await page.evaluate(runtimeId => window.desktop.clm(runtimeId), seeded.runtimeId)).sessionId, id);
-  await send(writeInput);
-  await page.getByRole('button', { name: 'Deny this call' }).click({ timeout });
-  await settled(writeInput);
-  await assert.rejects(readFile(join(workspace, 'approval.txt')), { code: 'ENOENT' });
-  await send(approvedWriteInput);
-  await page.getByRole('button', { name: 'Approve this call' }).click({ timeout });
-  await settled(approvedWriteInput);
-  assert.equal(await readFile(join(workspace, 'approval.txt'), 'utf8'), 'fixture only');
-  await close();
-  checked('ordinary-session', 'MCP-handshake', 'Ask-deny', 'Ask-approve', 'CLM-session');
-
+async function verifyDeveloperProfile(id: string, file: string) {
   stage = 'official-package';
   await select(file, prepared);
   await launch();
@@ -395,6 +376,38 @@ try {
   await assertRejectedReopen(id, /runtime exited|extension|could not open|could not reconnect/i, [true]);
   await close();
   checked('refused-extension-no-fallback');
+}
+
+try {
+  await launch();
+  await sendFirstOrdinary();
+  const seeded = await settled(ordinaryInput);
+  const id = seeded.state?.sessionId, file = seeded.state?.sessionFile;
+  assert.ok(id && file && seeded.runtimeId);
+  assert.equal(seeded.nativeStepExtension, undefined);
+  await waitForFixture('ordinary session MCP handshake', async () => {
+    const mcp = await page.evaluate(async runtimeId => (await window.desktop.summary(runtimeId)).mcp, seeded.runtimeId);
+    return mcp.some(server => server.name === 'fixture' && server.status === 'connected') ? true : undefined;
+  });
+  assert.equal((await page.evaluate(runtimeId => window.desktop.clm(runtimeId), seeded.runtimeId)).sessionId, id);
+  await send(writeInput);
+  await page.getByRole('button', { name: 'Deny this call' }).click({ timeout });
+  await settled(writeInput);
+  await assert.rejects(readFile(join(workspace, 'approval.txt')), { code: 'ENOENT' });
+  await send(approvedWriteInput);
+  await page.getByRole('button', { name: 'Approve this call' }).click({ timeout });
+  await settled(approvedWriteInput);
+  assert.equal(await readFile(join(workspace, 'approval.txt'), 'utf8'), 'fixture only');
+  await close();
+  checked('ordinary-session', 'MCP-handshake', 'Ask-deny', 'Ask-approve', 'CLM-session');
+
+  if (mode === '--market') {
+    stage = 'marketplace';
+    await verifyNativeStepMarket({ id, prepared, confirmPackage, root: fixturePath, desktop: profile.desktop, fixture, getPage: () => page,
+      getApp: () => app!, launch, close, openSession, send, settled, duration, starts, alive, assertRejectedReopen, checked, report, timeout });
+  } else {
+    await verifyDeveloperProfile(id, file);
+  }
   fixture.assertHealthy();
   passed = true;
 } finally {

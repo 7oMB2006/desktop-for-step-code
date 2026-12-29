@@ -175,6 +175,7 @@ const bridge: DesktopBridge = {
   btwAsk: input => invoke('btwAsk', input),
   btwCancel: input => invoke('btwCancel', input),
   btwClear: input => invoke('btwClear', input),
+  nativeStepMarket: action => invoke('nativeStepMarket', action),
   capabilityCatalog: () => invoke('capabilityCatalog'),
   draftSkills: () => invoke('draftSkills'),
   capabilitySkillDetail: id => invoke('capabilitySkillDetail', id),

@@ -82,7 +82,7 @@ export function SessionStatus({ snapshot, title, onError, revision = 0, busy }: 
       <dl>
         {row(t('状态', 'State'), runtimeState, <Activity size={14}/>)}
         {snapshot.nativeStepExtension && row(t('原生扩展', 'Native extension'), <>
-          <strong>{snapshot.nativeStepExtension.name}</strong>
+          <strong>{snapshot.nativeStepExtension.name}{snapshot.nativeStepExtension.version && ` · v${snapshot.nativeStepExtension.version}`}</strong>
           <small>{t('独立 Step CLI', 'Dedicated Step CLI')} · <code>{snapshot.nativeStepExtension.sha256.slice(0, 12)}</code></small>
         </>)}
         {row(t('模型', 'Model'), <><strong>{model?.name ?? missing}</strong>

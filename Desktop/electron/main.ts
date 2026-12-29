@@ -253,6 +253,8 @@ import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 import { NativeStepProfile, nativeStepProfileVariable } from './native-step-extension';
+import { NativeStepMarket } from './native-step-market';
+import type { NativeStepMarketAction } from '../src/native-step-market';
 
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
 const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
@@ -1458,7 +1460,7 @@ const projectMemory: ProjectMemory = new ProjectMemory(new ProjectMemoryStore(ap
   active: () => sessionDraft ? undefined : runtimes.active,
   draft: () => sessionDraft && !creatingDrafts.has(sessionDraft.id) ? sessionDraft.id : undefined,
   allowed: worker => runtimeManifest.patches?.includes('desktop-project-memory') === true
-    && !worker.mobileProposal && !worker.stopping && !worker.remoteAttached && !externallyOwned(worker)
+    && !worker.nativeStepExtension?.market && !worker.mobileProposal && !worker.stopping && !worker.remoteAttached && !externallyOwned(worker)
     && !worker.cronGated && !hasScheduledCron(worker.cron) && worker.launch?.goal?.status !== 'active'
     && !frontendAgent.fromFrontend(worker) && !providerSettingsPending && !providerApplyFailed && !settingsMutation,
   models: () => memoryModels(appliedAuthData, memoryCatalog(sessionDraft?.models ?? runtimes.active?.models)),
@@ -1479,24 +1481,29 @@ const projectMemory: ProjectMemory = new ProjectMemory(new ProjectMemoryStore(ap
   credentialMatches: (chat, nonce, proof) => memoryCredentialMatches(appliedAuthData, chat, nonce, proof),
   fetch: providerFetch,
 });
+// The Linux packaged test fixture still requires its verified developer launcher.
+const nativeStepMarket: NativeStepMarket | undefined = !nativeStepProfile ||
+  (backgroundAcceptance && runtimeManifest.layout === 'dfsc-linux-electron-fixture-v1' && !nativeStepSelection)
+  ? new NativeStepMarket(app.getPath('userData'), join(dataRoot, 'sessions'), assertNativeMarketReleased)
+  : undefined;
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   const queueWorker = runtimes.workers.get(event.runtimeId);
   if (queueWorker?.mobileProposal) return;
-  if (queueWorker) {
+  if (queueWorker && !queueWorker.nativeStepExtension?.market) {
     try { projectMemory.event(queueWorker, event); }
     catch { projectMemory.cancel(queueWorker); }
   }
   if (queueWorker && (event.type === 'agent_start' || event.type === 'desktop_exit'
     || event.type === 'message_start' && event.message?.role === 'user')) predictedTurns.clear(queueWorker);
-  if (queueWorker?.state?.sessionId && !queueWorker.failed && !queueWorker.interrupted && !queueWorker.stopping
+  if (queueWorker?.state?.sessionId && !queueWorker.nativeStepExtension?.market && !queueWorker.failed && !queueWorker.interrupted && !queueWorker.stopping
     && ((event.type === 'agent_end' && !event.desktopRecoveryPending || event.desktopRecoverySettled) && !event.desktopReviewPending
       || event.type === 'desktop_completion_review' && event.completed === true && !reviewActive(event.review))
     && suggestionFlags(appliedAuthData).next) {
     predictedTurns.finish(queueWorker, queueWorker.state.sessionId, suggestionTurn(queueWorker.messages));
   }
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
-  if (queueWorker) frontendAgent.event(queueWorker, event);
-  if (queueWorker && queueWorker === runtimes.active && !sessionDraft && !queueWorker.remoteAttached) {
+  if (queueWorker && !queueWorker.nativeStepExtension?.market) frontendAgent.event(queueWorker, event);
+  if (queueWorker && !queueWorker.nativeStepExtension?.market && queueWorker === runtimes.active && !sessionDraft && !queueWorker.remoteAttached) {
     const state = pluginActivity(queueWorker, event);
     if (state) frontendBroker.activity(state);
   }
@@ -1562,6 +1569,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
 }, residentConfigurable || residentRequested ? receive => residentRuntime?.create(receive)
   ?? new RpcProcess(receive, 256 * 1024 * 1024, true, windowsJobVerifier) : undefined, {
   windowsJobVerifier,
+  nativeStepMarket: nativeStepMarket ? target => nativeStepMarket.launch({ ...target, local: target.local && !preparingExternal }) : undefined,
   nativeStepExtension: nativeStepProfile ? target => nativeStepProfile.launch(target) : undefined,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !worker.nativeStepExtension && !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
@@ -1581,6 +1589,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     || miniNavigation.pending(worker.state?.sessionId) || externalPreparing.has(worker) || externalTasks.retains(worker)
     || workerSessions.retains(worker),
   event: (worker, event) => {
+    if (worker.nativeStepExtension?.market) return conversationTiming.event(worker, event);
     event = workerSessions.event(worker, event);
     try {
       cronHistory.event(worker, event, sessionOwnedCron);
@@ -1631,6 +1640,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   stepPlan,
   initializeModel: async (worker, restoring) => {
     const history = restoring ? await worker.rpc.request('get_entries') : undefined;
+    if (worker.nativeStepExtension?.market) return;
     let expected = history ? savedSessionModel(history.entries ?? [], history.leafId ?? null) : activeDefaultModel();
     const current = worker.state?.model;
     if (!expected && current && stepPlan() && isStepPreview(current))
@@ -3772,9 +3782,18 @@ async function readProjectTaskWorktrees(project: string): Promise<ProjectTaskWor
     };
   });
 }
+function nativeExtensionSessions() {
+  try {
+    const ids = new Set(nativeStepMarket?.list().flatMap(pkg => pkg.enabled && pkg.sessionId ? [pkg.sessionId] : []));
+    if (nativeStepSession) ids.add(nativeStepSession);
+    return ids;
+  } catch { return; } // Unreadable assignments cannot be authorized remotely.
+}
 function remoteSessions() {
+  const native = nativeExtensionSessions();
+  if (!native) return [];
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
-    && session.id !== nativeStepSession && !preferences.archivedSessionIds?.includes(session.id))
+    && !native.has(session.id) && !preferences.archivedSessionIds?.includes(session.id))
     .map(session => {
       const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === session.id && worker.status === 'connected' && !worker.cronGated);
       const workspace = worker?.cwd ?? session.cwd;
@@ -3791,9 +3810,10 @@ function remoteProjects() {
   }));
 }
 function webSessions() {
-  if (!externalTasks.sessionIndexAvailable) return [];
+  const native = nativeExtensionSessions();
+  if (!native || !externalTasks.sessionIndexAvailable) return [];
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
-    && session.id !== nativeStepSession && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id)
+    && !native.has(session.id) && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id)
     && ![...runtimes.workers.values()].some(worker => worker.state?.sessionId === session.id && externallyOwned(worker)))
     .map(({ id, cwd, name, modified }) => ({ id, cwd, name, modified }));
 }
@@ -4202,6 +4222,109 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
   }
 }
 const openingSessions = new Map<string, Promise<SessionRuntime>>();
+let managingNativeStepMarket = false;
+function assertNativeMarketReleased(target: { id: string; path: string }) {
+  assertCronOwnerNotOpening(target.id);
+  runtimes.assertSessionReleased(target.id, target.path);
+  if (openingSessions.has(target.id) || sessionNavigation.pending(target.id) || miniNavigation.pending(target.id)
+    || externalTasks.ownsSession(target.id) || runtimes.workerForSavedSession(target.id, target.path))
+    throw new Error(preferences.language === 'zh' ? '请先关闭此会话的运行时。' : 'Close the runtime for this conversation first.');
+}
+async function manageNativeStepMarket(market: NativeStepMarket, action: NativeStepMarketAction, current: () => boolean) {
+  const zh = preferences.language === 'zh';
+  const t = (cn: string, en: string) => zh ? cn : en;
+  const assertCurrent = (mutation = true) => {
+    if (!current() || mutation && (transition || settingsMutation || undoBusy || deletingArchived || capabilityGate.active))
+      throw new Error(t('请等待当前桌面操作完成，然后重试。', 'Wait for the current Desktop operation to finish and try again.'));
+  };
+  if (!action || typeof action !== 'object' || !['list', 'install', 'enable', 'disable', 'select', 'uninstall', 'release', 'runtimeFolder'].includes(action.type))
+    throw new Error('Invalid native Step marketplace operation');
+  assertCurrent(action.type !== 'list');
+  const sessions = (await listSessions()).filter(session => session.path && !isTaskWorktreePath(session.cwd) && !preferences.workspaceSessionRedirects?.[session.id]
+    && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id));
+  assertCurrent(action.type !== 'list');
+  if (action.type === 'install') {
+    const choice = await dialog.showOpenDialog(window, { properties: ['openDirectory'],
+      title: t('选择本地 Step 扩展包', 'Select a local Step extension package') });
+    if (choice.canceled || choice.filePaths.length !== 1) return null;
+    assertCurrent();
+    market.install(choice.filePaths[0]);
+  } else if (action.type === 'release' || action.type === 'enable') {
+    const session = sessions.find(item => item.id === text(action.sessionId, 80));
+    if (!session || await verifyTaskSession(session.id, session.cwd, true))
+      throw new Error(t('请选择已保存的本机会话。', 'Choose a saved local conversation.'));
+    assertCurrent();
+    if (action.type === 'release') {
+      assertCronOwnerNotOpening(session.id);
+      runtimes.assertSessionReleased(session.id, session.path);
+      const worker = runtimes.workerForSavedSession(session.id, session.path);
+      if (worker) {
+        const check = () => {
+          assertCurrent();
+          if (sessionNavigation.pending(session.id) || miniNavigation.pending(session.id) || openingSessions.has(session.id)
+            || worker === runtimes.active || worker === miniView.worker || worker.status !== 'connected'
+            || worker.state?.sessionId !== session.id || worker.operations || externallyOwned(worker)
+            || externalTasks.ownsSession(session.id) || pendingMessages.list(worker).length)
+            throw new Error(t('请先在主窗口和小窗切换到其他会话，并等待此会话完成。',
+              'Switch to another conversation in both windows and let this conversation finish first.'));
+        };
+        check();
+        if (worker.mutating) throw new Error('Session operation in progress');
+        worker.mutating = true;
+        try {
+          await runtimes.assertIdle(worker, { stopHost: true, verifyState: true });
+          check();
+          await runtimes.remove(worker);
+        } finally { worker.mutating = false; }
+      }
+    } else {
+      const name = text(action.name, 214);
+      const trust = market.prepareEnable(name, text(action.sha256, 64), session);
+      const visible = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '�');
+      const answer = await dialog.showMessageBox(window, {
+        type: 'warning', defaultId: 0, cancelId: 0,
+        message: t('允许此版本运行本地代码？', 'Allow this revision to run local code?'),
+        detail: [name + '@' + trust.revision.version, 'SHA-256 ' + trust.revision.sha256, visible(trust.revision.source),
+          visible((session.name || session.firstMessage || session.id).slice(0, 100)) + '\n' + session.id + '\n' + visible(session.cwd),
+          t('此扩展拥有当前操作系统用户的文件和网络权限。独立进程不提供安全沙箱。仅信任你已审查的代码和依赖。',
+            'This extension runs with your OS user’s file and network permissions. The separate process is not a security sandbox. Trust only code and dependencies you have reviewed.')].join('\n\n'),
+        buttons: [t('取消', 'Cancel'), t('信任此版本并启用', 'Trust this revision and enable')],
+        noLink: true,
+      });
+      if (answer.response !== 1) return null;
+      assertCurrent();
+      trust.enable();
+    }
+  } else if (action.type !== 'list') {
+    if (!('name' in action)) throw new Error('Invalid native Step marketplace operation');
+    const name = text(action.name, 214), sha256 = text(action.sha256, 64);
+    if (action.type === 'runtimeFolder') {
+      const error = await shell.openPath(market.settingsFolder(name, sha256));
+      if (error) throw new Error(t('无法打开独立 Step 配置目录。', 'Could not open the separate Step configuration folder.'));
+    } else {
+      if (action.type === 'uninstall') {
+        const answer = await dialog.showMessageBox(window, {
+          type: 'warning', defaultId: 0, cancelId: 0, noLink: true,
+          message: t(`卸载 ${name} 及其本地版本历史？`, `Uninstall ${name} and its local revision history?`),
+          detail: t('原始包、会话和独立 Step 配置将保留。', 'The original package, conversations and separate Step configuration are kept.'),
+          buttons: [t('取消', 'Cancel'), t('卸载', 'Uninstall')],
+        });
+        if (answer.response !== 1) return null;
+        assertCurrent();
+      }
+      market.change(name, sha256, action.type, action.type === 'select' ? text(action.revision, 64) : undefined);
+    }
+  }
+  return {
+    packages: market.list(),
+    sessions: sessions.map(session => ({
+      id: session.id, label: (session.name || session.firstMessage || session.id).slice(0, 100), cwd: session.cwd,
+      open: Boolean(runtimes.workerForSavedSession(session.id, session.path)
+        || runtimes.hasSessionRetirement(session.id, session.path) || openingSessions.has(session.id)),
+    })),
+  };
+}
+
 function trackSessionOpening(id: string, pending: Promise<SessionRuntime>) {
   openingSessions.set(id, pending);
   void pending.finally(() => { if (openingSessions.get(id) === pending) openingSessions.delete(id); }).catch(() => {});
@@ -6637,6 +6760,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         try {
           const result = await runtimes.resumeGuard(worker, id, preferences.language === 'zh', current, () => {
             pendingMessages.resumed(worker);
+            if (worker.nativeStepExtension?.market) return;
             dispatched = { playwrightRevealed: false,
               githubAllowed: !worker.launch?.plan && !worker.launch?.ultracode
                 && (!worker.launch?.goal || worker.launch.goal.status === 'complete'),
@@ -6734,12 +6858,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             const provider = text(data.provider, 200), modelId = text(data.modelId, 300);
             const model = worker.models.find(model => model.provider === provider && model.id === modelId);
             if (!model) throw new Error('Unknown model');
-            const configured = providerModelNames([model], appliedAuthData)[0];
+            const configured = worker.nativeStepExtension?.market ? model : providerModelNames([model], appliedAuthData)[0];
             if (worker.modelUnavailable) {
               projectMemory.dispose(worker);
               await runtimes.recoverModel(worker, configured);
               publishModelSelection(worker);
-              await rememberModel(configured).catch(error => crashLog.record('remember-model', error));
+              if (!worker.nativeStepExtension?.market) await rememberModel(configured).catch(error => crashLog.record('remember-model', error));
               return;
             }
             modelSelections.select(worker, { ...configured, thinkingLevels: modelThinkingLevels(configured) });
@@ -6747,7 +6871,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           if (!runtimes.isBusy(worker)) await modelSelections.apply(worker);
           if (type === 'set_model') {
             const selected = worker.pendingModel?.model ?? worker.state?.model;
-            if (selected) await rememberModel(selected);
+            if (selected && !worker.nativeStepExtension?.market) await rememberModel(selected);
           }
           return;
         }
@@ -6906,7 +7030,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               await runtimes.preparePrompt(worker, '/init');
               payload.message = await projectInstructionsMessage(worker.cwd, '/init');
             }
-            if (type === 'prompt' && surface === 'main' && !projectRules
+            if (type === 'prompt' && surface === 'main' && !projectRules && !worker.nativeStepExtension?.market
               && !(payload.message as string).trimStart().startsWith('/'))
               localPreviewRuns.set(worker, { playwrightRevealed: false,
                 githubAllowed: !promptLaunch?.plan && !promptLaunch?.planArmed && !promptLaunch?.ultracode && !promptLaunch?.ultracodeArmed
@@ -8648,6 +8772,17 @@ else app.whenReady().then(async () => {
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
     const currentRenderer = () => !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+    if (method === 'nativeStepMarket') {
+      const current = () => surface === 'main' && generation !== undefined && currentRenderer() && !quitting && !quitPending
+        && !updateInstalling;
+      if (!nativeStepMarket || !current() || args.length !== 1) throw new Error('Native Step marketplace is unavailable');
+      await startup;
+      if (args[0]?.type === 'list') return manageNativeStepMarket(nativeStepMarket, args[0], current);
+      if (managingNativeStepMarket) throw new Error('A native Step marketplace operation is already in progress');
+      managingNativeStepMarket = true;
+      try { return await manageNativeStepMarket(nativeStepMarket, args[0], current); }
+      finally { managingNativeStepMarket = false; }
+    }
     if (method === 'projectMemory' || method === 'changeProjectMemory') {
       const current = () => surface === 'main' && generation !== undefined && currentRenderer() && !quitting && !quitPending;
       const change = method === 'changeProjectMemory' ? args[0] : undefined;
@@ -8710,6 +8845,7 @@ else app.whenReady().then(async () => {
         || typeof id !== 'string' || id.length > 80) return;
       const auth = appliedAuthData, draft = selectedDraft(surface);
       const worker = draft ? undefined : runtimes.workers.get(selectedRuntime(surface) ?? '');
+      if (worker?.nativeStepExtension?.market) return;
       const senderWindow = surface === 'mini' ? miniChat?.window : window;
       const valid = () => !settingsMutation && !providerSettingsPending && !providerApplyFailed
         && !officialAccountChanging && !quitting && !quitPending && !updateInstalling && appliedAuthData === auth

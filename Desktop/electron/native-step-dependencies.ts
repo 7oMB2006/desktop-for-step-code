@@ -1,6 +1,6 @@
 import { satisfies, valid, validRange } from 'semver';
 
-const npmName = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+export const npmName = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const sha512 = /^sha512-[a-zA-Z0-9+/]{86}==$/;
 const dependencyError = 'Native Step dependencies require a local npm v3 lock and a flat node_modules tree prepared offline with installation scripts disabled';
 
@@ -34,7 +34,14 @@ function lockedRequirements(manifest: Record<string, unknown>, pin: Record<strin
 
 // npm verifies tarball integrity during the separate offline preparation. Here
 // the original lock and all materialized bytes become part of the reviewed digest.
-export function validateNativeStepDependencies(files: ReadonlyMap<string, Buffer | null>, manifest: Record<string, unknown>) {
+export function validateNativeStepDependencies(files: ReadonlyMap<string, Buffer | null>, manifest: Record<string, unknown>, market = false) {
+  if (market) {
+    rejectLifecycleScripts(manifest);
+    for (const path of files.keys()) {
+      if (/(?:\.(?:node|dll|dylib|exe|so(?:\.\d+)*|wasm)|(?:^|\/)binding\.gyp)$/iu.test(path))
+        throw new Error('Native Step packages must be JavaScript-only; native binaries and build files are unsupported');
+    }
+  }
   const required = dependencies(manifest);
   if (!Object.keys(required).length && !files.has('node_modules')) return;
   if (!Object.keys(required).length || files.get('node_modules') !== null) throw new Error(dependencyError);
@@ -58,6 +65,7 @@ export function validateNativeStepDependencies(files: ReadonlyMap<string, Buffer
     const metadata = json(files, `${path}/package.json`);
     if (!metadata || metadata.name !== name || metadata.version !== pin.version)
       throw new Error(`Native Step dependency ${name}@${pin.version} is missing or differs from its lock`);
+    if (market) rejectLifecycleScripts(metadata);
     if (pin.hasInstallScript === true) throw new Error(`Native Step dependency ${name} requires an installation script`);
     installed.set(name, { version: pin.version, required: lockedRequirements(metadata, pin) });
   }
@@ -86,4 +94,11 @@ export function validateNativeStepDependencies(files: ReadonlyMap<string, Buffer
     if (scoped && parts.length === 1 && bytes === null && [...reachable].some(id => id.startsWith(`${name}/`))) continue;
     if (!reachable.has(name) || /\.node$/i.test(path)) throw new Error('Native Step dependency tree contains unreviewed paths or native binaries');
   }
+}
+
+function rejectLifecycleScripts(manifest: Record<string, unknown>) {
+  const scripts = record(manifest.scripts);
+  if (scripts && Object.keys(scripts).some(name =>
+    /^(?:preinstall|install|postinstall|prepublish|prepublishOnly|preprepare|prepare|postprepare|prepack|postpack|dependencies)$/u.test(name)))
+    throw new Error('Native Step packages with installation lifecycle scripts are unsupported');
 }

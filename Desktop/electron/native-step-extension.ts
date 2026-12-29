@@ -9,8 +9,8 @@ import type { NativeStepExtensionStatus } from '../src/contracts';
 
 export const nativeStepProfileVariable = 'DFSC_NATIVE_STEP_EXTENSION_PROFILE';
 
-const digestPattern = /^[a-f0-9]{64}$/;
-const sessionIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+export const digestPattern = /^[a-f0-9]{64}$/;
+export const sessionIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const maxExtensionBytes = 1024 * 1024;
 const maxPackageBytes = 4 * maxExtensionBytes;
 const maxPackageEntries = 128;
@@ -52,11 +52,11 @@ export interface SessionTarget {
   local: boolean;
 }
 
-function samePath(left: string, right: string) {
+export function samePath(left: string, right: string) {
   return relative(left, right) === '';
 }
 
-function realDirectory(path: string) {
+export function realDirectory(path: string) {
   const canonical = realpathSync.native(path);
   const info = lstatSync(path);
   if (!info.isDirectory() || info.isSymbolicLink() || !samePath(path, canonical))
@@ -64,7 +64,7 @@ function realDirectory(path: string) {
   return canonical;
 }
 
-function readLocalFile(file: string, limit: number) {
+export function readLocalFile(file: string, limit: number) {
   const info = lstatSync(file);
   if (!info.isFile() || info.nlink !== 1 || !samePath(file, realpathSync.native(file)))
     throw new Error('Select a regular local file without links');
@@ -80,16 +80,21 @@ function readLocalFile(file: string, limit: number) {
   } finally { closeSync(fd); }
 }
 
-function sha256(bytes: Buffer) {
+export function sha256(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function packageFiles(root: string) {
+export function packageFiles(root: string, market = false) {
   const files = new Map<string, Buffer | null>();
   let count = 0;
   let remaining = maxPackageBytes;
   const walk = (directory: string, prefix: string) => {
-    for (const name of readdirSync(realDirectory(directory)).sort()) {
+    const names = readdirSync(realDirectory(directory)).sort();
+    if (market && new Set(names.map(name => name.normalize('NFC').toLowerCase())).size !== names.length)
+      throw new Error('Native Step package contains colliding paths');
+    for (const name of names) {
+      if (market && (/[<>:"|?*\x00-\x1f]|[. ]$/u.test(name) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(name)))
+        throw new Error('Native Step package contains a non-portable path');
       if (++count > maxPackageEntries) throw new Error('Local package has too many entries');
       if (/^\.git$/i.test(name) || /^node_modules$/i.test(name) && (prefix || name !== 'node_modules') || /[:\\]/.test(name))
         throw new Error('Select a local package without Git metadata or nested dependency directories');
@@ -114,16 +119,38 @@ function packageFiles(root: string) {
   if (['skills', 'prompts', 'themes'].some(key => manifest.pi[key] !== undefined &&
     !(Array.isArray(manifest.pi[key]) && manifest.pi[key].length === 0)))
     throw new Error('This prototype accepts extension-only packages');
-  validateNativeStepDependencies(files, manifest);
+  validateNativeStepDependencies(files, manifest, market);
   return files;
+}
+
+export function packageDigest(files: ReadonlyMap<string, Buffer | null>) {
+  const content = Array.from(files, ([name, bytes]) => [name, bytes === null ? null : sha256(bytes)]);
+  return sha256(Buffer.from(JSON.stringify(content)));
+}
+
+export function writePackage(root: string, files: ReadonlyMap<string, Buffer | null>) {
+  for (const [name, bytes] of files) {
+    const file = join(root, name);
+    if (bytes === null) mkdirSync(file, { mode: 0o700 });
+    else writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 });
+  }
+}
+
+export function nativeStepLaunch(extension: NativeStepExtensionStatus, sessionId: string, session: string,
+  entry: string, runtime: string, sessions: string, parent: NodeJS.ProcessEnv): NativeStepLaunch {
+  const environment = Object.fromEntries(Object.entries(parent).filter(([key]) => osVariables.test(key)));
+  return {
+    sessionId, extension,
+    args: ['--session', session, '--no-extensions', '--no-approve', '--no-update-check', '--extension', entry],
+    env: { ...isolatedEnvironment(runtime, environment), STEP_CODING_AGENT_SESSION_DIR: sessions },
+  };
 }
 
 function readSource(path: string): LocalSource {
   const name = basename(path);
   if (lstatSync(path).isDirectory()) {
     const files = packageFiles(path);
-    const content = Array.from(files, ([name, bytes]) => [name, bytes === null ? null : sha256(bytes)]);
-    return { revision: { kind: 'package', name, sha256: sha256(Buffer.from(JSON.stringify(content))) }, files };
+    return { revision: { kind: 'package', name, sha256: packageDigest(files) }, files };
   }
   if (extname(path) !== '.mjs') throw new Error('Select a standalone .mjs file or a local Step package directory');
   const file = readLocalFile(path, maxExtensionBytes);
@@ -156,7 +183,7 @@ function readState(file: string): ProfileState {
   return state;
 }
 
-function sessionHeader(file: string) {
+export function sessionHeader(file: string) {
   const fd = openSync(file, 'r');
   try {
     const buffer = Buffer.alloc(16 * 1024);
@@ -256,13 +283,7 @@ export class NativeStepProfile {
         writeFileSync(staged, snapshot.file, { mode: 0o600 });
         const syntax = spawnSync(process.execPath, ['--check', staged], { env: {}, stdio: 'ignore', timeout: 10000, windowsHide: true });
         if (syntax.status !== 0) throw new Error('Native extension has invalid JavaScript syntax or could not be checked');
-      } else {
-        for (const [name, bytes] of snapshot.files) {
-          const file = join(staging, name);
-          if (bytes === null) mkdirSync(file, { mode: 0o700 });
-          else writeFileSync(file, bytes, { mode: 0o600 });
-        }
-      }
+      } else writePackage(staging, snapshot.files);
       try { this.verify(current); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -301,12 +322,7 @@ export class NativeStepProfile {
     if (header.sessionId !== state.sessionId || !samePath(header.cwd, state.cwd))
       throw new Error('The native extension session identity changed');
     const entry = this.verify(state.current);
-    const environment = Object.fromEntries(Object.entries(parent).filter(([key]) => osVariables.test(key)));
-    return {
-      sessionId: state.sessionId,
-      extension: { name: state.current.name, sha256: state.current.sha256 },
-      args: ['--session', session, '--no-extensions', '--no-approve', '--no-update-check', '--extension', entry],
-      env: { ...isolatedEnvironment(this.runtime, environment), STEP_CODING_AGENT_SESSION_DIR: this.sessions },
-    };
+    return nativeStepLaunch({ name: state.current.name, sha256: state.current.sha256 },
+      state.sessionId, session, entry, this.runtime, this.sessions, parent);
   }
 }

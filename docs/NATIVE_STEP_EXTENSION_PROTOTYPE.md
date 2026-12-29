@@ -192,3 +192,31 @@ node --import tsx scripts/verify-native-step-extension-electron.ts "$original" "
 DFSC_NATIVE_STEP_TEST_ENTRY="$runtime/step/dist/bundle/step.js" \
   node --import tsx --test --test-concurrency=1 tests/native-step-extension.test.ts tests/clm-runtime.test.ts
 ```
+
+## Local packages in the Desktop plugin center
+
+Open **Plugins → Native Step extensions → Install or upgrade from folder** and choose the original package directory. Desktop uses the Step CLI's package-relative `package.json` → `pi.extensions` selection. Local extension-only directories are supported. The ordinary marketplace continues to install its existing DFSC plugins. The native tab has no online catalog, archive importer or package-script runner.
+
+For packages with dependencies, prepare the directory outside Desktop with the project's npm v3 lockfile and an already populated npm cache:
+
+```sh
+npm ci --offline --omit=dev --ignore-scripts --no-bin-links
+```
+
+Desktop checks the declared npm ranges, locked versions and integrity fields against the flat materialized runtime dependency tree. The SHA-256 in the UI covers the source, lock and installed bytes. The offline npm preparation verifies tarball integrity against the lock. The Desktop digest identifies the exact snapshot reviewed for authorization. Linked directories, install lifecycle scripts and common native binaries or build files are rejected. The original selected folder stays untouched.
+
+Imports and revision switches are disabled by default. Select one saved local conversation and choose **Review and enable**. Review the exact version, digest, local source and workspace in the confirmation. Use **Open assigned conversation** to start the dedicated CLI. Model settings belong in the separate Step configuration folder linked on the card. Configure a model there before sending a prompt. Desktop does not project its account, provider keys, MCP plugins, browser grants or plugin-host credentials to this CLI. Static desktop instructions can still apply to the selected conversation. RPC confirmation, select, input and notifications are supported entry points. Custom TUI integrations and remote or scheduled ownership of this conversation are outside this flow.
+
+A native extension runs with the operating system permissions of the Desktop user. Process and configuration isolation limit accidental sharing and faults. The extension can still read files or use the network as that user. Review its source and dependencies before authorizing it.
+
+For an active assignment, switch the main window and MiniChat away, finish any work or approvals, then choose **Close idle runtime**. Desktop checks the runtime has stopped before allowing changes. Disable and reopen to return to the ordinary route. A changed installed snapshot is refused before execution. To recover, disable or select and explicitly authorize an intact historical revision. Uninstall removes only the managed snapshots and assignment. The original directory, conversation and separate Step settings are preserved.
+
+### Reproduce the marketplace smoke
+
+Use the same staged runtime, official `with-deps` fixture, isolated test profile and background packaged Electron launcher as above. Add `--market` to the end of the smoke command:
+
+```sh
+node --import tsx scripts/verify-native-step-extension-electron.ts '/absolute/official with-deps' '/absolute/prepared with-deps' --market
+```
+
+Set `DESKTOP_VERIFY_EXE` for the built artifact, `DFSC_NATIVE_STEP_EVIDENCE` for a JSON report and optionally `DFSC_NATIVE_STEP_MARKET_SCREENSHOT` for a screenshot of the synthetic profile. The automation supplies the native directory picker and message-box answers to exercise the renderer, preload and main-process management path in the background. Native picker presentation and window focus require platform UI verification. Run the same command with the native Windows NSIS-installed and unpacked executables and the native macOS ZIP-extracted app after review. The previous developer-profile CI checks cover their own commit and flow.

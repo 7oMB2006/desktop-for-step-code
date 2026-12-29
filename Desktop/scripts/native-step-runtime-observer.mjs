@@ -24,7 +24,7 @@ export function installNativeStepRuntimeObserver({ app }, cwd) {
       if (!command.includes('--mode') || !command.some(arg => /[\\/]step[\\/]dist[\\/]bundle[\\/]step\.js$/.test(arg))) return child;
       routeStarts.workspaceCLI++;
       const start = { launcherPid: child.pid, cliPid: job ? undefined : child.pid, job,
-        native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) };
+        native: command.some(arg => /[\\/](?:revisions|native-step-market)[\\/]/.test(arg)) };
       starts.push(start);
       if (job) {
         const stdout = child.stdout;

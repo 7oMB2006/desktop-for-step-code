@@ -521,8 +521,8 @@ function fileSha256(path) {
  * 为什么绕这一圈：node 的 child_process（execFileSync / spawnSync，stdio
  * ignore / inherit / pipe、windowsVerbatimArguments 均试过）直接启动这个
  * NSIS 安装器必崩，退出码 3221225477（0xC0000005 访问冲突）；同一条命令
- * 经 PowerShell Start-Process 发出则退出码 0，安装产物完整。安装器本身
- * 没有问题，是 node 侧拉起方式的问题。
+ * 经 PowerShell Start-Process 发出曾成功并完整安装。托管 CI 上同一路径也
+ * 出现过 0xC0000005，不能仅凭退出码判定崩溃原因。
  */
 function startProcess(file, { args = [], wait = true, timeout } = {}) {
   const argList = args.length > 0 ? ` -ArgumentList ${args.map(psQuote).join(',')}` : '';

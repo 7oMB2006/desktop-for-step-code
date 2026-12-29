@@ -17,15 +17,18 @@ export const approvedWriteInput = 'DFSC fixture approved write';
 export async function startNativeStepProvider() {
   const observations = new Map();
   const errors = [];
+  const counts = { modelList: 0, completions: 0, rejected: 0 };
   let sequence = 0;
   const server = createServer(async (request, response) => {
     try {
       if (request.method === 'GET' && request.url === '/v1/models') {
+        counts.modelList++;
         response.writeHead(200, { 'content-type': 'application/json' });
         return response.end(JSON.stringify({ data: [{ id: 'fixture', object: 'model' }] }));
       }
       assert.equal(request.url, '/v1/chat/completions');
       assert.equal(request.method, 'POST');
+      counts.completions++;
       assert.ok(request.headers.authorization === 'Bearer local-fixture-only', 'Mock provider received unexpected authorization');
       let body = '';
       for await (const part of request) {
@@ -51,6 +54,7 @@ export async function startNativeStepProvider() {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
     } catch (error) {
+      counts.rejected++;
       errors.push(error instanceof SyntaxError ? new Error('Mock provider received malformed JSON') : error);
       if (!response.headersSent) response.writeHead(500);
       response.end();
@@ -61,6 +65,7 @@ export async function startNativeStepProvider() {
   const port = server.address().port;
   return {
     observations,
+    counts: () => ({ ...counts }),
     assertHealthy: () => assert.deepEqual(errors, []),
     async setup(root, config = '') {
       await mkdir(root, { recursive: true });

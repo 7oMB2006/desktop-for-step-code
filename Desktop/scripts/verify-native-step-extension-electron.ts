@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright';
@@ -10,6 +10,7 @@ import { createNativeStepProfile, fingerprintNativeStepSource, nativeStepProfile
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { launchNativeStepElectronDirect } from './launch-native-step-electron.ts';
+import { installNativeStepFirstSendTrace } from './native-step-first-send.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
@@ -69,7 +70,7 @@ const report = { target, platform: process.platform, arch: process.arch, electro
   package: fingerprintNativeStepSource(prepared).sha256, runtimePin: runtimeManifest.commit,
   cliSha256: await sha256File(join(runtime, runtimeManifest.entry)),
   appAsarSha256: executable ? await sha256File(join(runtime, '../app.asar')) : undefined,
-  checks: [] as string[] };
+  checks: [] as string[], firstSendFailure: undefined as Record<string, unknown> | undefined };
 
 const osEnvironment = /^(?:PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|TEMP|TMP|TMPDIR|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|LANG|LC_ALL|DISPLAY|XAUTHORITY|XDG_(?:RUNTIME_DIR|CURRENT_DESKTOP|DATA_HOME|CONFIG_HOME|CACHE_HOME)|DBUS_SESSION_BUS_ADDRESS)$/i;
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => osEnvironment.test(name)));
@@ -136,8 +137,11 @@ async function launch() {
     const spawn = cp.spawn;
     const starts: RuntimeStart[] = [];
     Reflect.set(app, Symbol.for('native-step-smoke-processes'), starts);
+    const routeStarts = { resident: 0, workspaceCLI: 0 };
+    Reflect.set(app, Symbol.for('native-step-smoke-route-starts'), routeStarts);
     cp.spawn = function (...args: Parameters<typeof spawn>) {
       const child = Reflect.apply(spawn, this, args) as ReturnType<typeof spawn>;
+      if (child.pid && Array.isArray(args[1]) && args[1].includes('--desktop-resident-stdio')) routeStarts.resident++;
       if (!Array.isArray(args[1]) || typeof args[2]?.cwd !== 'string' || path.relative(cwd, args[2].cwd) !== '' || !child.pid) return child;
       let command = args[1] as string[];
       let job: string | undefined;
@@ -148,6 +152,7 @@ async function launch() {
         job = frame.job;
       }
       if (!command.includes('--mode') || !command.some(arg => /[\\/]step[\\/]dist[\\/]bundle[\\/]step\.js$/.test(arg))) return child;
+      routeStarts.workspaceCLI++;
       const start: RuntimeStart = { launcherPid: child.pid, cliPid: job ? undefined : child.pid, job,
         native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) };
       starts.push(start);
@@ -208,6 +213,62 @@ async function send(input: string) {
   await composer.fill(input, { timeout });
   await submitSessionFixture(page, () => page.getByRole('button', { name: 'Send', exact: true }).click({ timeout }));
 }
+async function sendFirstOrdinary() {
+  const before = await snapshot();
+  const ipcAvailable = await app!.evaluate(installNativeStepFirstSendTrace).catch(() => false);
+  await page.evaluate(() => {
+    const click = { seen: false, trusted: false, inputPresent: false };
+    Reflect.set(window, Symbol.for('native-step-first-send-click'), click);
+    document.addEventListener('click', event => {
+      if (click.seen || !(event.target instanceof Element) || !event.target.closest('.composer-action-button')) return;
+      click.seen = true;
+      click.trusted = event.isTrusted;
+      click.inputPresent = Boolean(document.querySelector<HTMLTextAreaElement>('.composer > .composer-input')?.value.trim());
+    }, { capture: true });
+  }).catch(() => {});
+  const stopTrace = () => app!.evaluate(({ app }) => ({
+    ipc: Reflect.get(app, Symbol.for('native-step-first-send-trace'))?.(),
+    routes: Reflect.get(app, Symbol.for('native-step-smoke-route-starts')),
+  })).catch(() => undefined);
+  try { await send(ordinaryInput); }
+  catch (error) {
+    const after = await snapshot().catch(() => undefined);
+    const ui = await page.evaluate(() => {
+      const banner = document.querySelector('.app-error-banner[role="alert"]');
+      const menu = document.querySelector<HTMLButtonElement>('.composer .composer-action-button');
+      return {
+        click: Reflect.get(window, Symbol.for('native-step-first-send-click')),
+        banner: !banner ? 'none' : banner.getAttribute('data-kind') === 'workspace' ? 'workspace' : 'error',
+        button: !menu ? 'missing' : menu.disabled ? 'disabled' : 'enabled',
+        preparing: menu?.getAttribute('data-action') === 'cancel',
+      };
+    }).catch(() => undefined);
+    const trace = await stopTrace();
+    report.firstSendFailure = {
+      ipcAvailable, ...trace, ui,
+      draftInitiallyPresent: Boolean(before.draftId),
+      draftUnchanged: Boolean(before.draftId && before.draftId === after?.draftId),
+      workspaceMatchesFixture: Boolean(before.preferences.workspace && relative(workspace, before.preferences.workspace) === ''),
+      workspaceIssue: Boolean(before.startupWorkspaceIssue),
+      isolatedTask: Boolean(before.draftTaskWorkspace),
+      residentSelected: before.runtimeExecution?.active === 'resident',
+      askSelected: before.permissionPreset === 'ask',
+      fixtureModelAvailable: before.models.some(model => model.provider === 'fixture' && model.id === 'fixture'),
+      fixtureModelSelected: before.state?.model?.provider === 'fixture' && before.state.model.id === 'fixture',
+      modelIssue: Boolean(after?.state?.modelAvailabilityIssue),
+      runtimeBound: Boolean(after?.runtimeId && after.state?.sessionId),
+      startupModelReady: after?.state?.desktopStartup?.modelReady,
+      startupTargetBound: after?.state?.desktopStartup?.targetBound,
+      startupDiscovery: after?.state?.desktopStartup?.discovery,
+      startupCleanupConfirmed: after?.state?.desktopStartup?.cleanupConfirmed,
+      providerRequests: fixture.counts(),
+      providerObservedTurn: fixture.observations.has(ordinaryInput),
+    };
+    console.error('Ordinary cold-send diagnostic:', JSON.stringify(report.firstSendFailure));
+    throw error;
+  }
+  await stopTrace();
+}
 function settled(input: string) {
   return waitForSessionFixtureSnapshot(page, value => !value.state?.isStreaming
     && value.messages.some(message => message.role === 'assistant' && JSON.stringify(message.content).includes(`${input} done`)),
@@ -251,7 +312,7 @@ function checked(...checks: string[]) {
 
 try {
   await launch();
-  await send(ordinaryInput);
+  await sendFirstOrdinary();
   const seeded = await settled(ordinaryInput);
   const id = seeded.state?.sessionId, file = seeded.state?.sessionFile;
   assert.ok(id && file && seeded.runtimeId);

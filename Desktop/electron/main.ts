@@ -413,8 +413,10 @@ const testUserData = (() => {
       sshPreview ? 'DFSC SSH Preview Data' : developmentSource ? 'DFSC Windows Development Data' : 'DFSC Runtime Tasks Preview Data')
       : nativeStepProfile?.desktop ?? requestedProfile;
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
+    // Electron creates its default userData directory when queried. Check the
+    // same protected path without creating it before applying the test override.
     return residentPreviewProfile(profile, [
-      app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
+      join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
     ], { allowParentAlias: releaseBound && !releaseRehearsal && !developmentSource });
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();

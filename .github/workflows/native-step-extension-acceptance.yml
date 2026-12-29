@@ -95,8 +95,12 @@ jobs:
         run: |
           if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) { throw 'Expected Windows x64 hardware' }
           $output = Join-Path $env:RUNNER_TEMP 'dfsc-native-step-nsis'
+          $defaultProfile = Join-Path $env:APPDATA 'Desktop for Step Code'
+          if (Test-Path -LiteralPath $defaultProfile) { throw 'Default Desktop userData existed before NSIS verification' }
           node scripts/package-verification.mjs $output
           if ($LASTEXITCODE -ne 0) { throw 'NSIS package or embedded payload verification failed' }
+          if (Test-Path -LiteralPath $defaultProfile) { throw 'NSIS verification created default Desktop userData' }
+          Write-Host 'Default Desktop userData was absent before and after NSIS verification.'
           Copy-Item -LiteralPath (Join-Path $output 'package/installer-runtime.json') -Destination (Join-Path $env:RUNNER_TEMP 'dfsc-native-step-evidence/installer-runtime.json')
 
       - name: Install the verified NSIS payload on the disposable runner

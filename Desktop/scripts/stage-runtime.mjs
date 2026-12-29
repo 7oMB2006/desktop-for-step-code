@@ -17,13 +17,18 @@ const ciDefault = args[0] === '--ci-default';
 const rollback = args[0] === '--rollback-v018';
 const releaseRehearsal = args[0] === '--rehearse-v030';
 const sshHost = args[0] === '--ssh-host';
+const linuxElectronFixture = args[0] === '--linux-electron-fixture';
 if (ciDefault && args.length !== 1) throw new Error('CI default staging takes no source or output overrides');
 if ((rollback || releaseRehearsal) && (process.platform !== 'win32' || process.arch !== 'x64' || args.length !== 3
   || !isAbsolute(args[1]) || !isAbsolute(args[2]) || basename(args[2]) !== 'runtime'))
   throw new Error(`Use ${args[0]} <absolute ${rollback ? 'v018' : 'v030'} checkout> <new absolute runtime directory> on Windows x64`);
-if (ciDefault || rollback || releaseRehearsal || sshHost) args.shift();
+if (ciDefault || rollback || releaseRehearsal || sshHost || linuxElectronFixture) args.shift();
 if (args.length > 2 || args.some(arg => arg.startsWith('--'))) throw new Error('Unexpected runtime staging arguments');
-if (sshHost) {
+if (linuxElectronFixture) {
+  if (process.platform !== 'linux' || process.arch !== 'x64' || process.versions.node.split('.')[0] !== '24'
+    || args.length !== 2 || args.some(arg => !isAbsolute(arg)) || resolve(args[1]) === resolve('runtime'))
+    throw new Error('Use --linux-electron-fixture with an absolute patched checkout and a fresh isolated output on Linux x64 with Node 24');
+} else if (sshHost) {
   if (args.length !== 2) throw new Error('Usage: pnpm stage:ssh-host <patched Step Code source> <new output directory>');
   if (!(process.platform === 'linux' && process.arch === 'x64' || process.platform === 'darwin' && process.arch === 'arm64'))
     throw new Error('Stage the SSH host natively on Linux x64 or macOS ARM64');
@@ -32,7 +37,7 @@ if (sshHost) {
 const upstream = resolve(args[0] ?? (ciDefault ? '../Step-Code' : process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code'));
 const runtime = resolve(args[1] ?? 'runtime');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
-const selected = ciDefault ? defaultRuntimeBaseline : rollback ? rollbackRuntimeBaseline : releaseRehearsal ? windowsReleaseBaseline : undefined;
+const selected = ciDefault || linuxElectronFixture ? defaultRuntimeBaseline : rollback ? rollbackRuntimeBaseline : releaseRehearsal ? windowsReleaseBaseline : undefined;
 const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline(selected,
   { allowEvaluation: !selected, allowCandidate: !selected, releaseRehearsal });
 const evaluation = baseline === evaluationRuntimeBaseline;
@@ -99,7 +104,7 @@ for (const [name, relative, expected] of layered ? [] : patchedFiles) {
   }
   patchedSourceHashes[name] = hash;
 }
-if (sshHost || isolatedBaseline) await mkdir(runtime);
+if (sshHost || isolatedBaseline || linuxElectronFixture) await mkdir(runtime);
 else {
   const existing = await lstat(runtime).catch(error => {
     if (error.code !== 'ENOENT') throw error;
@@ -166,7 +171,7 @@ if (!alreadyStaged) await cp(process.execPath, stagedNode);
 if (!matchingLicense) {
   // The Node distribution ships its own license, which is the exact copy for the
   // bundled binary; the version-tagged remote file is the fallback for a bare node.
-  const licenseText = await readFile(join(dirname(process.execPath), sshHost ? '../LICENSE' : 'LICENSE'), 'utf8').catch(() => undefined)
+  const licenseText = await readFile(join(dirname(process.execPath), sshHost || linuxElectronFixture ? '../LICENSE' : 'LICENSE'), 'utf8').catch(() => undefined)
     ?? await (async () => {
       const licenseResponse = await fetch(`https://raw.githubusercontent.com/nodejs/node/${process.version}/LICENSE`);
       if (!licenseResponse.ok) throw new Error('Unable to obtain the matching Node distribution license');
@@ -285,6 +290,7 @@ await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstrea
   windowsWorkerReadSha256, windowsWorkerEditSha256, workerRestrictedSha256, workerCasesSha256,
   entry: 'step/dist/bundle/step.js',
   ...(sshHost ? { layout: 'dfsc-ssh-host-v1' } : {}),
+  ...(linuxElectronFixture ? { layout: 'dfsc-linux-electron-fixture-v1' } : {}),
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
 if (rollback || release) {
   const { checkWindowsRuntime } = await import('./release-runtime.mjs');

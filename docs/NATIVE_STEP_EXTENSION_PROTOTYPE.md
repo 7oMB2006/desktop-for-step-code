@@ -1,8 +1,8 @@
 # Native Step Code extensions in a DFSC development profile
 
-This source-development prototype runs one reviewed local Step package or standalone `.mjs` extension in one saved local conversation. Windows x64 uses the repository's `v030` pin (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`). The macOS selector uses `v018` (`5309624e5deff3d8fee031f0853fe7e07bc68801`). Stage the checkout selected for your platform and build with the repository's [source instructions](../README.md#build-from-source).
+This developer-profile prototype runs one reviewed local Step package or standalone `.mjs` extension in one saved local conversation. Windows x64 uses the repository's `v030` pin (`ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239`). The macOS selector uses `v018` (`5309624e5deff3d8fee031f0853fe7e07bc68801`). Stage the checkout selected for your platform and build with the repository's [source instructions](../README.md#build-from-source).
 
-The pinned CLI loads the original factory with `--extension` and runs its Extension API in the dedicated JSONL RPC process. A local package keeps its `package.json`, `pi.extensions` paths and exclusions, and source files. DFSC passes the reviewed directory to Step Code for resource resolution. The [package fixture](../Desktop/scripts/fixtures/native-step-package/package.json) declares the standard `pi-package` keyword, a TypeScript hook, and an exact exclusion. The developer entrance accepts up to 128 package entries and 4 MiB, with package-relative declarations and regular files. This workflow is for extension-only packages without external runtime dependencies or links. It runs no install scripts.
+The pinned CLI loads the original factory with `--extension` and runs its Extension API in the dedicated JSONL RPC process. A local package keeps its `package.json`, `pi.extensions` paths and exclusions, source files, and any admitted local dependencies. DFSC passes the reviewed directory to Step Code for resource resolution. The [package fixture](../Desktop/scripts/fixtures/native-step-package/package.json) declares the standard `pi-package` keyword, a TypeScript hook, and an exact exclusion. The package limit is 128 entries and 4 MiB, including dependencies. The prototype accepts extension-only packages with package-relative declarations and regular files.
 
 Step Code's existing package manager handles CLI package sources and resource enablement. DFSC's ordinary Plugin Center continues to use its existing MCP, Hooks, frontend and broker paths. Windows Resident admission requires a dedicated CLI for external executable extensions. The developer profile selects that dedicated transport before starting the saved session and surfaces startup failures on that path.
 
@@ -29,6 +29,8 @@ corepack pnpm native-extension launch <profile>
 
 The native process reads Step configuration from the `runtime` directory printed by `status`. For a local provider, use that directory's `models.json` and set `defaultProvider` and `defaultModel` in its `config.toml`. Use a dummy value for `apiKey` if your local OpenAI-compatible server ignores it. Reopen the bound conversation in Desktop to start its dedicated process. `status` reports the saved selection and digest. A successful launch and actual extension behavior must be checked in the conversation. Step Code stops startup if a selected extension fails to load. To apply source changes, install the new revision with its new digest and repeat the enable and launch steps.
 
+The **Context → Status** view shows the package name, digest prefix and dedicated CLI route for the running conversation. The same profile can be launched with a compatible unpacked Desktop executable using `corepack pnpm native-extension launch <profile> <absolute-executable>`. On macOS, pass the executable inside `Contents/MacOS`.
+
 To revoke, close this Desktop instance, run `disable`, and relaunch. To return to the previous reviewed digest, close Desktop, run `rollback`, then explicitly `enable` again when ready. The developer profile lock keeps ordinary commands from modifying the selection while the launcher is running. If the launcher is forcibly terminated, check that the Desktop instance and its CLI have exited before removing the stale `native-step-extension.lock` from that developer profile.
 
 ```text
@@ -42,6 +44,18 @@ The developer launcher uses a separate Desktop profile. An enabled selection is 
 
 Native code runs with the OS user's permissions. It can access files, subprocesses and the network available to that user. A separate process isolates runtime failures and provides no sandbox for malicious code. The extension process gets an allowlisted OS environment and its own Step configuration directory. DFSC supplies neither its Desktop account payload nor its collaboration or broker tokens to that process. Use local mock configuration without credentials when evaluating an extension.
 
+## Prepare dependencies offline
+
+DFSC consumes a reviewed, already materialized package directory. The developer authorizes dependency acquisition separately from runtime execution. Run npm in a fresh copy of the package using a cache you populated with the reviewed artifacts. These commands show the official `with-deps` example's single runtime dependency. The original `index.ts`, `package.json` and `package-lock.json` are copied unchanged.
+
+```sh
+npm cache add --cache /absolute/npm-cache --ignore-scripts https://registry.npmjs.org/ms/-/ms-2.1.3.tgz
+cd '/absolute/work/扩展 with deps'
+npm ci --cache /absolute/npm-cache --offline --ignore-scripts --omit=dev --no-audit --no-fund --no-bin-links
+```
+
+npm checks the lock's tarball integrity during preparation. DFSC checks the v3 lock, installed package names and versions, and that each installed version satisfies both the manifest and lock requirements. It pins the original lock and every materialized file in the reviewed digest and rechecks that digest at launch. A missing dependency fails before DFSC starts Step. This prototype accepts packages locked to npmjs.org tarballs with SHA-512 integrity. It rejects links, nested dependency trees, unlisted packages, native addons and lock entries that require an installation script. DFSC executes no npm commands or lifecycle scripts.
+
 ## Offline verification
 
 Run the suite from `Desktop/` with a built, patched CLI bundle. On Windows, point to the staged `runtime/step/dist/bundle/step.js` so the dedicated worker can use the staged Job files. On Linux, the suite can use the bundle from the isolated patched `v018` or `v030` upstream checkout. The command below is for a POSIX shell.
@@ -51,3 +65,34 @@ DFSC_NATIVE_STEP_TEST_ENTRY=/absolute/path/to/step.js node --import tsx --test t
 ```
 
 The real RPC test starts a loopback streaming provider and loads the same package in the standalone CLI and the DFSC saved-session entry. It checks the tool result seen by the provider and verifies that the excluded extension never runs. It covers acceptance and cancellation of an RPC confirmation, ownership of its response, the following turn, sibling sessions, other projects, failed extension startup, and the install, disable, upgrade and rollback flows. The suite skips the real RPC case if no bundle is supplied.
+
+The dependency check takes the stock Step entry from an unmodified upstream checkout, the DFSC-patched Step entry, the official example directory and the prepared copy. The upstream example is `packages/coding-agent/examples/extensions/with-deps` at both pins. With `v018` on Linux, use the stock unbundled `apps/cli/dist/main.js` entry. With `v030`, the stock `packages/coding-agent/dist/bundle/step.js` works on Linux. The equivalent DFSC bundle is staged under `runtime/step/dist/bundle/step.js`. The check compares the unchanged source and manifests, tests a clear failure when `ms` is absent, and verifies that rollback restores the same reviewed dependency tree in a disabled state. After explicitly enabling that revision, `parse_duration("1.5s")` must return `1500` milliseconds.
+
+```sh
+node --import tsx scripts/verify-native-step-extension-dependencies.ts \
+  '/absolute/stock/step.js' '/absolute/desktop/runtime/step/dist/bundle/step.js' \
+  '/absolute/Step-Code/packages/coding-agent/examples/extensions/with-deps' '/absolute/work/扩展 with deps'
+```
+
+The Electron smoke runner uses the background acceptance launcher and creates its own profile and workspace with spaces and non-ASCII names. It uses the official package for the duration tool and a separate synthetic extension for confirmation. It checks the renderer status, disabled restart, approval denial, MCP handshake, CLM session identity, process exit and a refused extension startup with no ordinary replay. For a source build, omit `DESKTOP_VERIFY_EXE`. For an unpacked package, set it to the executable, using the native Windows or macOS build on that operating system. No account or production profile is needed.
+
+```powershell
+$env:DESKTOP_VERIFY_EXE = 'C:\test builds\验证\win-unpacked\Desktop for Step Code.exe'
+node --import tsx scripts/verify-native-step-extension-electron.ts 'C:\Step-Code\packages\coding-agent\examples\extensions\with-deps' 'C:\test builds\扩展 with deps'
+```
+
+```sh
+DESKTOP_VERIFY_EXE='/absolute/test builds/验证/Desktop for Step Code.app/Contents/MacOS/Desktop for Step Code' \
+  node --import tsx scripts/verify-native-step-extension-electron.ts '/absolute/Step-Code/packages/coding-agent/examples/extensions/with-deps' '/absolute/work/扩展 with deps'
+```
+
+On Linux x64 use a private X display and an isolated D-Bus Secret Service with an unlocked test collection. Build `Desktop/dist` normally. Stage the patched `v018` checkout into a fresh scratch directory named `runtime` and assemble the fixture from the pinned Electron distribution. The fixture only starts in background acceptance mode.
+
+```sh
+node scripts/stage-runtime.mjs --linux-electron-fixture '/absolute/patched-v018' '/absolute/fixture/runtime'
+node scripts/stage-native-step-electron-fixture.mjs '/absolute/fixture/runtime' '/absolute/fixture/package'
+DESKTOP_VERIFY_EXE='/absolute/fixture/package/linux-unpacked/Desktop for Step Code' \
+  node --import tsx scripts/verify-native-step-extension-electron.ts '/absolute/Step-Code/packages/coding-agent/examples/extensions/with-deps' '/absolute/work/扩展 with deps'
+```
+
+For the Linux source fixture set `DFSC_NATIVE_STEP_RUNTIME` to the same staged runtime and leave `DESKTOP_VERIFY_EXE` unset. The Linux fixture exercises the actual Electron and packaged `app.asar` entry points. The native Windows and macOS packaging, Job retirement and OS behavior need their own runs.

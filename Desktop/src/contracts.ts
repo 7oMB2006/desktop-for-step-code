@@ -42,6 +42,8 @@ export interface RuntimeExecutionState {
   available: boolean;
 }
 export interface Snapshot { runtimeExecution?: RuntimeExecutionState }
+export interface NativeStepExtensionStatus { name: string; sha256: string }
+export interface Snapshot { nativeStepExtension?: NativeStepExtensionStatus }
 export interface RuntimeStartupTiming {
   processReadyMs: number;
   sessionRestoreMs: number;

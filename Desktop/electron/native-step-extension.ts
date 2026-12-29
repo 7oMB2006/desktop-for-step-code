@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isolatedEnvironment } from './runtime.ts';
 import { managedSessionFile } from './session-deletion.ts';
+import { validateNativeStepDependencies } from './native-step-dependencies.ts';
+import type { NativeStepExtensionStatus } from '../src/contracts';
 
 export const nativeStepProfileVariable = 'DFSC_NATIVE_STEP_EXTENSION_PROFILE';
 
@@ -38,6 +40,7 @@ interface ProfileState {
 
 export interface NativeStepLaunch {
   sessionId: string;
+  extension: NativeStepExtensionStatus;
   args: string[];
   env: NodeJS.ProcessEnv;
 }
@@ -88,8 +91,8 @@ function packageFiles(root: string) {
   const walk = (directory: string, prefix: string) => {
     for (const name of readdirSync(realDirectory(directory)).sort()) {
       if (++count > maxPackageEntries) throw new Error('Local package has too many entries');
-      if (/^(node_modules|\.git)$/i.test(name) || /[:\\]/.test(name))
-        throw new Error('Select a self-contained local package without vendor or Git metadata directories');
+      if (/^\.git$/i.test(name) || /^node_modules$/i.test(name) && (prefix || name !== 'node_modules') || /[:\\]/.test(name))
+        throw new Error('Select a local package without Git metadata or nested dependency directories');
       const path = join(directory, name);
       const key = `${prefix}${name}`;
       if (lstatSync(path).isDirectory()) {
@@ -109,10 +112,9 @@ function packageFiles(root: string) {
     || !entry.replace(/^[!+-]/, '') || /^[!+-]?[/\\]/.test(entry) || /[:\\\0]|\.\./.test(entry)))
     throw new Error('The local package must declare package-relative pi.extensions paths');
   if (['skills', 'prompts', 'themes'].some(key => manifest.pi[key] !== undefined &&
-    !(Array.isArray(manifest.pi[key]) && manifest.pi[key].length === 0))
-    || ['dependencies', 'optionalDependencies', 'bundledDependencies', 'bundleDependencies'].some(key =>
-      manifest[key] && Object.keys(manifest[key]).length))
-    throw new Error('This prototype accepts extension-only packages with no external runtime dependencies');
+    !(Array.isArray(manifest.pi[key]) && manifest.pi[key].length === 0)))
+    throw new Error('This prototype accepts extension-only packages');
+  validateNativeStepDependencies(files, manifest);
   return files;
 }
 
@@ -302,6 +304,7 @@ export class NativeStepProfile {
     const environment = Object.fromEntries(Object.entries(parent).filter(([key]) => osVariables.test(key)));
     return {
       sessionId: state.sessionId,
+      extension: { name: state.current.name, sha256: state.current.sha256 },
       args: ['--session', session, '--no-extensions', '--no-approve', '--no-update-check', '--extension', entry],
       env: { ...isolatedEnvironment(this.runtime, environment), STEP_CODING_AGENT_SESSION_DIR: this.sessions },
     };

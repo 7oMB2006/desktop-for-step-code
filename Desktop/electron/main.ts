@@ -391,13 +391,17 @@ const nativeStepProfile = (() => {
   const path = process.env[nativeStepProfileVariable];
   if (path === undefined) return;
   try {
-    if (app.isPackaged || !process.env.DESKTOP_DEV_URL || requestedProfile !== undefined || workerOnly)
-      throw new Error('Native Step extensions require the separate source development profile');
     const profile = new NativeStepProfile(path);
+    if (workerOnly || !app.isPackaged && !process.env.DESKTOP_DEV_URL && !backgroundAcceptance
+      || requestedProfile !== undefined && (!backgroundAcceptance || realpathSync.native(requestedProfile) !== profile.desktop))
+      throw new Error('Native Step extensions require their separate developer profile');
     profile.assertLauncher(process.ppid);
     return profile;
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
+if (runtimeSetup.manifest?.layout === 'dfsc-linux-electron-fixture-v1'
+  && (process.platform !== 'linux' || !backgroundAcceptance || !nativeStepProfile))
+  refuseResidentPackage('The Linux Electron fixture requires background acceptance with a native extension developer profile');
 const nativeStepSelection = nativeStepProfile?.status();
 const nativeStepSession = nativeStepSelection?.enabled ? nativeStepSelection.sessionId : undefined;
 const testUserData = (() => {
@@ -3891,6 +3895,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     windowPresentationRevision: presentationRevisions[surface],
     residentPermissionPresets: residentPermissionPresets(),
     firstRun: { required: firstRun.required },
+    nativeStepExtension: worker?.status === 'connected' ? worker.nativeStepExtension : undefined,
     quitReview: quitReview.state,
     runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
     statusAccount: statusAccount(appliedAuthData), suggestions: suggestionFlags(appliedAuthData),

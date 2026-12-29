@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { realpathSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { createNativeStepProfile, fingerprintNativeStepSource, NativeStepProfile, nativeStepProfileVariable } from '../electron/native-step-extension.ts';
 
 const usage = `Usage from Desktop:
@@ -8,7 +12,7 @@ const usage = `Usage from Desktop:
   pnpm native-extension disable <profile>
   pnpm native-extension rollback <profile>
   pnpm native-extension status <profile>
-  pnpm native-extension launch <profile>`;
+  pnpm native-extension launch <profile> [absolute-packaged-executable]`;
 
 function status(profile: NativeStepProfile) {
   const selection = profile.status();
@@ -19,7 +23,8 @@ function status(profile: NativeStepProfile) {
 async function main() {
   const [command, path, ...args] = process.argv.slice(2);
   const counts = new Map([['init', 0], ['fingerprint', 0], ['install', 3], ['enable', 1], ['disable', 0], ['rollback', 0], ['status', 0], ['launch', 0]]);
-  if (!path || counts.get(command ?? '') !== args.length || command === 'enable' && args[0] !== '--trust-local-code')
+  const executable = command === 'launch' && args.length === 1 ? args[0] : undefined;
+  if (!path || !executable && counts.get(command ?? '') !== args.length || command === 'enable' && args[0] !== '--trust-local-code')
     throw new Error(usage);
   if (command === 'init') return status(createNativeStepProfile(path));
   if (command === 'fingerprint') return console.log(JSON.stringify(fingerprintNativeStepSource(path), null, 2));
@@ -30,7 +35,20 @@ async function main() {
     process.once('exit', unlock);
     process.env[nativeStepProfileVariable] = profile.root;
     status(profile);
-    await import('./dev.mjs');
+    if (!executable) {
+      await import('./dev.mjs');
+      return;
+    }
+    if (!isAbsolute(executable) || !statSync(executable).isFile()) throw new Error('Choose an absolute packaged Desktop executable');
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|ELECTRON_NO_ASAR|NODE_OPTIONS|NODE_PATH)$/i.test(key)) delete env[key];
+    const child = spawn(realpathSync.native(executable), [], { env, stdio: 'inherit', windowsHide: true });
+    const interrupt = () => { child.kill(); };
+    process.once('SIGINT', interrupt);
+    try {
+      const [code] = await once(child, 'exit');
+      process.exitCode = code ?? 1;
+    } finally { process.removeListener('SIGINT', interrupt); }
     return;
   }
   try {

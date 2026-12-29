@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,6 +19,49 @@ const packageSource = fileURLToPath(new URL('../scripts/fixtures/native-step-pac
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const prose = (content: unknown): string => typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '';
+
+test('native dependency admission pins the physical npm tree and rejects incomplete or redirected packages', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-native-dependency ')));
+  try {
+    const manifest = { name: 'extension-fixture', version: '1.0.0', dependencies: { fixture: '^1.0.0' },
+      pi: { extensions: ['./index.ts'] } };
+    const lockPath = join(root, 'package-lock.json');
+    const tree = join(root, 'node_modules', 'fixture');
+    const packagePath = join(tree, 'package.json');
+    const entry = join(tree, 'index.js');
+    const pin = { version: '1.0.0', resolved: 'https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz',
+      integrity: `sha512-${createHash('sha512').update('fixture').digest('base64')}` };
+    const lock = (dependency = pin, required = manifest.dependencies) => JSON.stringify({ lockfileVersion: 3, packages: {
+      '': { name: manifest.name, version: manifest.version, dependencies: required }, 'node_modules/fixture': dependency,
+    } });
+    await writeFile(join(root, 'package.json'), JSON.stringify(manifest));
+    await writeFile(join(root, 'index.ts'), 'export default function fixture() {}');
+    await writeFile(lockPath, lock());
+    assert.throws(() => fingerprintNativeStepSource(root), /node_modules/);
+    await mkdir(tree, { recursive: true });
+    await writeFile(packagePath, JSON.stringify({ name: 'fixture', version: '1.0.0' }));
+    await writeFile(entry, 'module.exports = 1;');
+    const accepted = fingerprintNativeStepSource(root).sha256;
+    await writeFile(entry, 'module.exports = 2;');
+    assert.notEqual(fingerprintNativeStepSource(root).sha256, accepted);
+    await writeFile(lockPath, lock(pin, { fixture: '^2.0.0' }));
+    assert.throws(() => fingerprintNativeStepSource(root), /does not satisfy its locked requirement/);
+    await writeFile(lockPath, lock({ ...pin, resolved: 'file:../fixture' }));
+    assert.throws(() => fingerprintNativeStepSource(root), /local npm v3 lock/);
+    await writeFile(lockPath, lock({ ...pin, integrity: 'sha512-invalid' }));
+    assert.throws(() => fingerprintNativeStepSource(root), /local npm v3 lock/);
+    await writeFile(lockPath, lock(Object.assign({}, pin, { hasInstallScript: true })));
+    assert.throws(() => fingerprintNativeStepSource(root), /requires an installation script/);
+    await writeFile(lockPath, lock());
+    await writeFile(packagePath, JSON.stringify({ name: 'fixture', version: '1.0.1' }));
+    assert.throws(() => fingerprintNativeStepSource(root), /differs from its lock/);
+    await writeFile(packagePath, JSON.stringify({ name: 'fixture', version: '1.0.0' }));
+    const realTree = join(root, 'redirect target');
+    await rename(tree, realTree);
+    await symlink(realTree, tree, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => fingerprintNativeStepSource(root), /without links|without redirects/);
+  } finally { await removeTestProfile(root); }
+});
 
 test('native extension profile pins bytes, scopes launch, and saves disabled upgrades and rollback', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-native-step-')));
@@ -186,7 +229,7 @@ test('the same offline Step package runs through the CLI and the DFSC saved-sess
     };
     const assertRead = (label: string, marker?: string) => {
       const value = observed.get(`Read fixture: ${label}`);
-      assert.ok(value?.includes('ordinary local file'), `Expected native read result at the provider for ${label}, got ${value}`);
+      assert.ok(value && value.includes('ordinary local file'), `Expected native read result at the provider for ${label}, got ${value}`);
       if (marker) assert.match(value, new RegExp(marker));
       else assert.doesNotMatch(value, /NATIVE_STEP_(?:PACKAGE_)?TOOL_RESULT/);
     };

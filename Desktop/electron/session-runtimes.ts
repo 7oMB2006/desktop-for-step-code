@@ -15,7 +15,7 @@ import { activeHistory, type BranchOperation } from './session-branching';
 import { feedbackHistory, type FeedbackHistory } from './feedback-history';
 import { guardStopReason, lastGuardTool, sessionTranscript, sessionTranscriptState } from './session-transcript';
 import { canResumeGuard, guardPrompt } from './guard-recovery';
-import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
+import type { BackgroundLaneActivity, Message, Model, ModelSelection, NativeStepExtensionStatus, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
 import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
@@ -161,7 +161,7 @@ export interface RuntimeStartupDiagnostic {
   phaseMs: number;
 }
 export interface SessionRuntime {
-  nativeStepExtension?: boolean;
+  nativeStepExtension?: NativeStepExtensionStatus;
   instructionNames?: string[];
   id: string;
   cwd: string;
@@ -847,7 +847,7 @@ export class SessionRuntimes {
       mobileProposal,
     };
     if (existing) this.clearHookState(worker);
-    worker.nativeStepExtension = nativeStep ? true : undefined;
+    worker.nativeStepExtension = nativeStep?.extension;
     worker.cronScopeDirectory = env.DESKTOP_CRON_SCOPE_DIR ?? existing?.cronScopeDirectory;
     worker.cronGated = env.DESKTOP_CRON_RECOVERY === '1';
     worker.status = 'connecting';

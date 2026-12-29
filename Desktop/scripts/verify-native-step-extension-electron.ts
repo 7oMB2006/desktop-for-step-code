@@ -156,6 +156,7 @@ async function launch() {
       const start: RuntimeStart = { launcherPid: child.pid, cliPid: job ? undefined : child.pid, job,
         native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) };
       starts.push(start);
+      try { Reflect.get(app, Symbol.for('native-step-first-send-worker'))?.(child, job); } catch {}
       // Observe the launcher's first JSONL line without replacing, pausing or consuming the RPC stream.
       if (job && child.stdout) {
         const stdout = child.stdout;

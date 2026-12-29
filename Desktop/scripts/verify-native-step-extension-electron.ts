@@ -11,6 +11,7 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { launchNativeStepElectronDirect } from './launch-native-step-electron.ts';
 import { installNativeStepFirstSendTrace } from './native-step-first-send.mjs';
+import { installNativeStepRuntimeObserver } from './native-step-runtime-observer.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
@@ -131,53 +132,7 @@ async function launch() {
   page = await app.firstWindow();
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('textbox', { name: 'Message', exact: true }).waitFor({ timeout });
-  await app.evaluate(({ app }, cwd) => {
-    const cp = process.getBuiltinModule('node:child_process')!;
-    const path = process.getBuiltinModule('node:path')!;
-    const spawn = cp.spawn;
-    const starts: RuntimeStart[] = [];
-    Reflect.set(app, Symbol.for('native-step-smoke-processes'), starts);
-    const routeStarts = { resident: 0, workspaceCLI: 0 };
-    Reflect.set(app, Symbol.for('native-step-smoke-route-starts'), routeStarts);
-    cp.spawn = function (...args: Parameters<typeof spawn>) {
-      const child = Reflect.apply(spawn, this, args) as ReturnType<typeof spawn>;
-      if (child.pid && Array.isArray(args[1]) && args[1].includes('--desktop-resident-stdio')) routeStarts.resident++;
-      if (!Array.isArray(args[1]) || typeof args[2]?.cwd !== 'string' || path.relative(cwd, args[2].cwd) !== '' || !child.pid) return child;
-      let command = args[1] as string[];
-      let job: string | undefined;
-      const spec = command.indexOf('-Spec');
-      if (spec !== -1) {
-        const frame = JSON.parse(Buffer.from(command[spec + 1], 'base64').toString('utf8'));
-        command = frame.args ?? [];
-        job = frame.job;
-      }
-      if (!command.includes('--mode') || !command.some(arg => /[\\/]step[\\/]dist[\\/]bundle[\\/]step\.js$/.test(arg))) return child;
-      routeStarts.workspaceCLI++;
-      const start: RuntimeStart = { launcherPid: child.pid, cliPid: job ? undefined : child.pid, job,
-        native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) };
-      starts.push(start);
-      try { Reflect.get(app, Symbol.for('native-step-first-send-worker'))?.(child, job); } catch {}
-      // Observe the launcher's first JSONL line without replacing, pausing or consuming the RPC stream.
-      if (job && child.stdout) {
-        const stdout = child.stdout;
-        let prefix = '';
-        const onData = (chunk: Buffer) => {
-          prefix += chunk.toString('utf8');
-          const end = prefix.indexOf('\n');
-          if (end < 0 && prefix.length < 512) return;
-          stdout.off('data', onData);
-          if (end < 0 || end >= 512) return;
-          try {
-            const value = JSON.parse(prefix.slice(0, end));
-            if (value.type === 'dfsc_runtime_job' && value.job === job && Number.isSafeInteger(value.pid) && value.pid > 0)
-              start.cliPid = value.pid;
-          } catch { /* Failed launch diagnostics are handled by the Desktop transport. */ }
-        };
-        stdout.on('data', onData);
-      }
-      return child;
-    } as typeof spawn;
-  }, workspace);
+  await app.evaluate(installNativeStepRuntimeObserver, workspace);
 }
 
 function starts() {
@@ -190,18 +145,29 @@ async function close() {
     if (app && appProcess) {
       const closing = app;
       const child = appProcess;
-      let owned: RuntimeStart[] | undefined;
-      try { owned = await starts(); }
+      let observation: { owned?: RuntimeStart[]; failures?: number } | undefined;
+      try {
+        observation = await closing.evaluate(({ app }) => ({
+          owned: Reflect.get(app, Symbol.for('native-step-smoke-processes')),
+          failures: Reflect.get(app, Symbol.for('native-step-smoke-route-starts'))?.observerFailures,
+        }));
+      }
       finally {
         app = undefined;
         appProcess = undefined;
         if (child.exitCode === null && child.signalCode === null) await closeDesktopFixtureAndWait(closing);
       }
+      const owned = observation?.owned;
       assert.ok(owned, 'Unable to certify the owned runtime processes before shutdown');
       const pids = new Set(owned.flatMap(({ launcherPid, cliPid }) => cliPid ? [launcherPid, cliPid] : [launcherPid]));
       if (fixtureChild) pids.add(fixtureChild);
       await waitForFixture('owned runtime and child exit', () => [...pids].every(pid => !alive(pid)) ? true : undefined);
       for (const { job } of owned) if (job) await verifyJob(job, false);
+      assert.equal(observation?.failures, 0, 'Runtime process observer must complete without errors');
+      if (process.platform === 'win32') {
+        assert.ok(owned.every(start => start.job && start.cliPid && start.cliPid !== start.launcherPid),
+          'Each observed Windows CLI must report a distinct PID through its Job acknowledgment');
+      }
       fixtureChild = undefined;
     }
   } catch (error) { safeToClean = false; throw error; }

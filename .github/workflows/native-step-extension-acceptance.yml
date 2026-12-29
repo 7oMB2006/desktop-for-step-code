@@ -242,7 +242,7 @@ jobs:
           node --import tsx scripts/verify-native-step-extension-electron.ts "$FIXTURE_SOURCE" "$FIXTURE_PREPARED"
           printf 'packagedElectron=passed\n' >> "$result"
           export DFSC_NATIVE_STEP_TEST_ENTRY="$DFSC_PACKAGED_RUNTIME/step/dist/bundle/step.js"
-          node --import tsx --test --test-concurrency=1 tests/native-step-extension.test.ts tests/clm-runtime.test.ts
+          node --import tsx --test --test-concurrency=1 scripts/native-step-runtime-observer.test.mjs tests/native-step-extension.test.ts tests/clm-runtime.test.ts
           printf 'nativeStepAndCLM=passed\n' >> "$result"
 
       - name: Retain only checksums and redacted evidence

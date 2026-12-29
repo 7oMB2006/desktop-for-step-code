@@ -9004,10 +9004,6 @@ else app.whenReady().then(async () => {
           && rendererGenerations.get(senderId) === generation && !quitting && !quitPending && !updateInstalling,
       }); }
       catch (error) {
-        if (method === 'createDraftSession' && backgroundAcceptance && nativeStepProfile && testUserData) {
-          // The acceptance observer sees the original stack before IPC normalizes the error.
-          try { Reflect.get(app, Symbol.for('native-step-first-send-original-error'))?.(error); } catch {}
-        }
         const failure = new Error(error instanceof Error ? error.message : 'Desktop operation failed');
         if (method === 'capabilityMutate') Object.assign(failure, { details: capabilityFailureDetails(error) });
         throw failure;

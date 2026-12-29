@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
+import { launchNativeStepElectronDirect } from '../scripts/launch-native-step-electron';
 import { createNativeStepProfile, fingerprintNativeStepSource, NativeStepProfile } from '../electron/native-step-extension';
 import { isolatedEnvironment, RpcProcess } from '../electron/runtime';
 import { SessionRuntimes } from '../electron/session-runtimes';
@@ -19,6 +21,29 @@ const packageSource = fileURLToPath(new URL('../scripts/fixtures/native-step-pac
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const prose = (content: unknown): string => typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '';
+
+test('Windows Playwright shell launch is replaced with one direct child of the profile lock owner', async context => {
+  const executablePath = resolve('测试 package', 'Desktop for Step Code.exe');
+  const flag = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
+  const originalSpawn = childProcess.spawn;
+  const child = {} as ReturnType<typeof originalSpawn>;
+  const spy = context.mock.method(childProcess, 'spawn', () => child);
+  const shellOptions = { shell: true, cwd: resolve('测试 workspace') };
+  const command = `"${executablePath}" "--inspect=0" "--remote-debugging-port=0" "${flag}"`;
+  const error = new Error('simulated debugger connection failure');
+  await assert.rejects(launchNativeStepElectronDirect({
+    async launch() {
+      assert.equal(childProcess.spawn('unrelated', [], shellOptions), child);
+      assert.equal(childProcess.spawn(command, [], shellOptions), child);
+      throw error;
+    },
+  }, { executablePath, args: [flag] }), error);
+  assert.deepEqual(spy.mock.calls.map(call => call.arguments), [
+    ['unrelated', [], shellOptions],
+    [executablePath, ['--inspect=0', '--remote-debugging-port=0', flag], { ...shellOptions, shell: false }],
+  ]);
+  assert.equal(childProcess.spawn, spy);
+});
 
 test('native dependency admission pins the physical npm tree and rejects incomplete or redirected packages', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-native-dependency ')));

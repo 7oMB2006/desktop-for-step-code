@@ -9,6 +9,7 @@ import { _electron as electron, type ElectronApplication, type Page } from 'play
 import { createNativeStepProfile, fingerprintNativeStepSource, nativeStepProfileVariable } from '../electron/native-step-extension.ts';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { launchNativeStepElectronDirect } from './launch-native-step-electron.ts';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
@@ -103,7 +104,10 @@ async function waitForFixture<T>(label: string, check: () => T | undefined | Pro
 async function launch() {
   unlock = profile.lock();
   try {
-    app = await launchDesktopAcceptance(electron, { cwd: sourceCwd, executablePath: executable || undefined,
+    const launcher = process.platform === 'win32'
+      ? { launch: (options: NonNullable<Parameters<typeof electron.launch>[0]>) => launchNativeStepElectronDirect(electron, options) }
+      : electron;
+    app = await launchDesktopAcceptance(launcher, { cwd: sourceCwd, executablePath: executable || undefined,
       args: [...(executable ? [] : [project]), '--disable-background-networking',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'], timeout: 60000,
       env: { ...environment, [nativeStepProfileVariable]: profile.root, DESKTOP_TEST_USER_DATA: profile.desktop,
@@ -113,7 +117,12 @@ async function launch() {
     if (error instanceof AggregateError) safeToClean = false;
     throw error;
   }
-  const identity = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, executable: process.execPath, electron: process.versions.electron }));
+  const identity = await app.evaluate(({ app }) => ({
+    packaged: app.isPackaged, executable: process.execPath, electron: process.versions.electron,
+    pid: process.pid, parentPid: process.ppid,
+  }));
+  assert.equal(identity.pid, appProcess.pid, 'Playwright must own the Electron process itself');
+  assert.equal(identity.parentPid, process.pid, 'Electron must be a direct child of the fixture profile lock owner');
   assert.equal(identity.packaged, Boolean(executable));
   if (executable) assert.equal(await realpath(identity.executable), executable);
   report.electron = identity.electron;

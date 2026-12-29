@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime.ts';
 import { SessionRuntimes, type WorkerTransport } from '../electron/session-runtimes.ts';
@@ -20,6 +20,12 @@ let engine = process.execPath;
 let desktopEntry = await realpath(resolve(desktopArg));
 if (packaged) {
   const runtime = desktopEntry;
+  if (process.env.DESKTOP_VERIFY_EXE) {
+    const executable = await realpath(resolve(process.env.DESKTOP_VERIFY_EXE));
+    const sibling = await realpath(join(dirname(executable),
+      process.platform === 'darwin' ? '../Resources/runtime' : 'resources/runtime'));
+    assert.equal(relative(sibling, runtime), '', 'The CLI runtime must belong to the selected Electron executable');
+  }
   const staged = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
   const { manifest } = await readRuntimeBaseline(defaultRuntimeBaseline);
   assert.equal(staged.commit, manifest.commit);

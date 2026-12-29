@@ -121,8 +121,8 @@ jobs:
           node scripts/verify-residue.mjs install-ci-fixture --disposable-account $installer $receipt
           if ($LASTEXITCODE -ne 0) { throw 'Isolated NSIS installation or installed payload verification failed' }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs/Desktop for Step Code'
-          "DESKTOP_VERIFY_EXE=$(Join-Path $installed 'Desktop for Step Code.exe')" >> $env:GITHUB_ENV
-          "DFSC_PACKAGED_RUNTIME=$(Join-Path $installed 'resources/runtime')" >> $env:GITHUB_ENV
+          "DFSC_INSTALLED_EXE=$(Join-Path $installed 'Desktop for Step Code.exe')" >> $env:GITHUB_ENV
+          "DFSC_INSTALLED_RUNTIME=$(Join-Path $installed 'resources/runtime')" >> $env:GITHUB_ENV
 
       - name: Record Windows installer failure evidence
         if: ${{ !cancelled() && steps.windows_install.outcome == 'failure' && steps.windows_install.outputs.started != '' }}
@@ -184,9 +184,10 @@ jobs:
         run: |
           unpacked="$RUNNER_TEMP/dfsc-native-step-nsis/package/win-unpacked"
           export DESKTOP_VERIFY_EXE="$unpacked/Desktop for Step Code.exe"
+          export DFSC_PACKAGED_RUNTIME="$unpacked/resources/runtime"
           result="$RUNNER_TEMP/dfsc-native-step-evidence/unpacked-verification.txt"
           failed=0
-          if node --import tsx scripts/verify-native-step-extension-dependencies.ts --packaged-runtime "$unpacked/resources/runtime" "$FIXTURE_SOURCE" "$FIXTURE_PREPARED"; then
+          if node --import tsx scripts/verify-native-step-extension-dependencies.ts --packaged-runtime "$DFSC_PACKAGED_RUNTIME" "$FIXTURE_SOURCE" "$FIXTURE_PREPARED"; then
             printf 'unpackedCLI=passed\n' > "$result"
           else
             printf 'unpackedCLI=failed\n' > "$result"
@@ -230,6 +231,10 @@ jobs:
           PACKAGE_ROUTE: ${{ matrix.platform == 'win32' && 'installed' || 'zip-extracted' }}
           DFSC_NATIVE_STEP_EVIDENCE: ${{ runner.temp }}/dfsc-native-step-evidence/${{ matrix.platform == 'win32' && 'installed' || 'zip-extracted' }}-electron.json
         run: |
+          if [ "$PACKAGE_ROUTE" = installed ]; then
+            export DESKTOP_VERIFY_EXE="${DFSC_INSTALLED_EXE:?Missing installed executable}"
+            export DFSC_PACKAGED_RUNTIME="${DFSC_INSTALLED_RUNTIME:?Missing installed runtime}"
+          fi
           : "${DESKTOP_VERIFY_EXE:?Missing packaged executable}" "${DFSC_PACKAGED_RUNTIME:?Missing packaged runtime}"
           result="$RUNNER_TEMP/dfsc-native-step-evidence/$PACKAGE_ROUTE-verification.txt"
           node --import tsx scripts/verify-native-step-extension-dependencies.ts --packaged-runtime "$DFSC_PACKAGED_RUNTIME" "$FIXTURE_SOURCE" "$FIXTURE_PREPARED"

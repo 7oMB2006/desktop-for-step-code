@@ -252,6 +252,7 @@ import { attachmentPresentation } from '../src/attachment-references';
 import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
+import { NativeStepProfile, nativeStepProfileVariable } from './native-step-extension';
 
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
 const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
@@ -386,13 +387,27 @@ let workerOnly = workerEndpoint !== undefined;
 let attachDesktop!: () => void;
 const desktopRequested = new Promise<void>(resolve => { attachDesktop = resolve; });
 let workerNetworkStarted = false;
+const nativeStepProfile = (() => {
+  const path = process.env[nativeStepProfileVariable];
+  if (path === undefined) return;
+  try {
+    if (app.isPackaged || !process.env.DESKTOP_DEV_URL || requestedProfile !== undefined || workerOnly)
+      throw new Error('Native Step extensions require the separate source development profile');
+    const profile = new NativeStepProfile(path);
+    profile.assertLauncher(process.ppid);
+    return profile;
+  } catch (error) { return refuseResidentPackage((error as Error).message); }
+})();
+const nativeStepSelection = nativeStepProfile?.status();
+const nativeStepSession = nativeStepSelection?.enabled ? nativeStepSelection.sessionId : undefined;
 const testUserData = (() => {
-  if (!isolatedPreview && !(residentDaily && requestedProfile))
+  if (!nativeStepProfile && !isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    const automatic = (taskPreview || developmentSource || sshPreview) && requestedProfile === undefined;
+    const automatic = !nativeStepProfile && (taskPreview || developmentSource || sshPreview) && requestedProfile === undefined;
     const profile = automatic ? join(app.getPath('appData'),
-      sshPreview ? 'DFSC SSH Preview Data' : developmentSource ? 'DFSC Windows Development Data' : 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+      sshPreview ? 'DFSC SSH Preview Data' : developmentSource ? 'DFSC Windows Development Data' : 'DFSC Runtime Tasks Preview Data')
+      : nativeStepProfile?.desktop ?? requestedProfile;
     if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
     return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
@@ -400,7 +415,7 @@ const testUserData = (() => {
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
-const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
+const isolatedWindowsShell = process.platform === 'win32' && (nativeStepProfile || isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
   : sshPreview ? 'community.stepcode.desktop.ssh-preview'
   : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
@@ -1541,14 +1556,17 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
 }, residentConfigurable || residentRequested ? receive => residentRuntime?.create(receive)
   ?? new RpcProcess(receive, 256 * 1024 * 1024, true, windowsJobVerifier) : undefined, {
   windowsJobVerifier,
+  nativeStepExtension: nativeStepProfile ? target => nativeStepProfile.launch(target) : undefined,
   stopResident: async () => { await residentRuntime?.stopEmpty(); },
-  desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
+  desktopHookAllowed: worker => !worker.nativeStepExtension && !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
   desktopHookEvent: runtimeHookEvent,
-  desktopHookPacket: (worker, transport, event) => desktopHookBridge.receive(worker, transport, event),
+  desktopHookPacket: (worker, transport, event) => !worker.nativeStepExtension && desktopHookBridge.receive(worker, transport, event),
   desktopHookQueueRejected: (worker, receipt) => { pendingMessages.rejected(worker, receipt); },
-  desktopHookOpened: openRuntimeHooks,
-  desktopHookBeforeSubmit: (worker, origin) => desktopHookBridge.ensureAdmission(worker, origin),
+  desktopHookOpened: worker => { if (!worker.nativeStepExtension) openRuntimeHooks(worker); },
+  desktopHookBeforeSubmit: async (worker, origin) => {
+    if (!worker.nativeStepExtension) await desktopHookBridge.ensureAdmission(worker, origin);
+  },
   desktopHookExternalApproval: worker => externalTasks.retains(worker) || !!workerSessions.approvalOwner(worker, true),
   desktopHookLocalGoalApproval: (worker, transport) => desktopHookBridge.issueLocalGoalApproval(worker, transport),
   backgroundAvailable: () => runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
@@ -1592,7 +1610,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   beforePrompt: (worker, message) => modelSelections.prepare(worker, message),
   hasRememberedFullAccess: async (cwd, projectTrusted) =>
     await admin.request('has_remembered_full_access', { cwd, projectTrusted }, 3000) === true,
-  pluginsReady: worker => pluginHosts.attach(worker),
+  pluginsReady: async worker => { if (!worker.nativeStepExtension) await pluginHosts.attach(worker); },
   pluginsReset: worker => pluginHosts.invalidate(worker),
   language: () => preferences.language,
   validateWorkspace: validateRuntimeWorkspace,
@@ -1624,12 +1642,12 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
       DFSC_HOOK_BRIDGE_V1: hookExecutionAvailable ? '1' : '0',
       ...(runtimeManifest.patches?.includes('desktop-async-startup') ? { DFSC_ASYNC_STARTUP_V1: '1' } : {}),
       ...(runtimeManifest.patches?.includes('desktop-plugin-host-launch') ? { DFSC_RUNTIME_HOST_V1: '1' } : {}) },
-      args: [...launch.args, '--extension', join(runtimeRoot, 'project-instructions.mjs'),
+      args: [...launch.args, ...(nativeStepProfile ? ['--no-extensions'] : []), '--extension', join(runtimeRoot, 'project-instructions.mjs'),
         '--extension', join(runtimeRoot, 'runtime-compile-cache.mjs'),
         '--extension', join(runtimeRoot, 'desktop-web-search.mjs')] };
   },
-  memoryBind: worker => memoryScopes.bind(worker),
-  memorySubmit: (worker, input) => projectMemory.submit(worker, input),
+  memoryBind: async worker => { if (!worker.nativeStepExtension) await memoryScopes.bind(worker); },
+  memorySubmit: (worker, input) => worker.nativeStepExtension ? undefined : projectMemory.submit(worker, input),
   dispose: worker => {
     projectMemory.dispose(worker);
     desktopHookBridge.cancel(worker, true);
@@ -2261,6 +2279,7 @@ const remote: RemoteManager = new RemoteManager({
   createSession: workspace => prepareRemoteSession(undefined, workspace, 'feishu-session'),
   worker: (runtimeId, sessionId) => {
     const worker = runtimes.require(runtimeId);
+    if (worker.nativeStepExtension) throw new Error('Native Step extension sessions require local Desktop navigation');
     if (isTaskWorktreePath(worker.cwd)) throw new Error('Task worktrees are available in the local Desktop window');
     if (externallyOwned(worker)) throw new Error('This session belongs to an external task');
     if (worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
@@ -3749,7 +3768,7 @@ async function readProjectTaskWorktrees(project: string): Promise<ProjectTaskWor
 }
 function remoteSessions() {
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
-    && !preferences.archivedSessionIds?.includes(session.id))
+    && session.id !== nativeStepSession && !preferences.archivedSessionIds?.includes(session.id))
     .map(session => {
       const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === session.id && worker.status === 'connected' && !worker.cronGated);
       const workspace = worker?.cwd ?? session.cwd;
@@ -3768,7 +3787,7 @@ function remoteProjects() {
 function webSessions() {
   if (!externalTasks.sessionIndexAvailable) return [];
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
-    && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id)
+    && session.id !== nativeStepSession && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id)
     && ![...runtimes.workers.values()].some(worker => worker.state?.sessionId === session.id && externallyOwned(worker)))
     .map(({ id, cwd, name, modified }) => ({ id, cwd, name, modified }));
 }
@@ -6657,18 +6676,17 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             : 'Project trust saved. Restart the runtime to apply; existing sessions were not restarted.' });
         return result;
       }
-      const clearsResident = type === 'prompt' && worker.rpc.isResident && typeof data.message === 'string'
+      const clearsBoundSession = type === 'prompt' && (worker.rpc.isResident || worker.nativeStepExtension) && typeof data.message === 'string'
         && data.message.trim() === '/clear'
         && (data.files === undefined || Array.isArray(data.files) && !data.files.length)
         && (data.images === undefined || Array.isArray(data.images) && !data.images.length);
-      if (type === 'new_session' || clearsResident) {
+      if (type === 'new_session' || clearsBoundSession) {
         const openFresh = () => {
           const project = workerProject(worker);
           return connect(project ? primaryWorkspace(project) : worker.cwd, undefined, false, false, surface, undefined, project ?? null);
         };
-        if (!clearsResident) return openFresh();
-        // A resident lane cannot replace its bound session. Only the local
-        // composer may turn this alias into navigation on its own surface.
+        if (!clearsBoundSession) return openFresh();
+        // Only the local composer can turn this alias into navigation on its own surface.
         const owner = readingOwner();
         const sessionId = worker.state?.sessionId, rpc = worker.rpc;
         const assertSelected = () => {

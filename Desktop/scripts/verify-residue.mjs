@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { residueTestSafetyIssues } from './residue-test-safety.mjs';
 import { requireVisibleDesktop } from './desktop-acceptance.mjs';
+import { sha256File, sha256Tree } from './verification-artifacts.mjs';
 
 /**
  * Install / uninstall residue verification.
@@ -56,10 +57,8 @@ import { requireVisibleDesktop } from './desktop-acceptance.mjs';
  *   so drift can be attributed instead of merely detected.
  * - The install directory is judged on its contents, because an empty root
  *   directory left behind is known NSIS behaviour rather than a leak.
- * - Registry uninstall entries are matched on DisplayName *values*, obtained
- *   with `reg query /s /v DisplayName`. A plain `reg query <Uninstall>` lists
- *   only GUID subkey names, so an app-name filter over those lines can never
- *   match and the check stays green even while the app is installed.
+ * - Registry uninstall entries are matched on their DisplayName values. The
+ *   uninstall registry subkeys themselves are named by GUID.
  * - Two checks were deleted rather than tuned to pass, because a check on a
  *   path the program never writes is worse than no check:
  *     · `HKCU\Software\<app>` — the NSIS template (installer.nsh) only writes
@@ -149,28 +148,32 @@ function treeFiles(root) {
 }
 
 /**
- * 本应用的卸载注册表项数量；查询失败返回 null 而不是 0——0 会被判定为
- * 「已清理」，那会让一次查询失败伪装成 PASS。
- *
- * 必须 /s /v DisplayName：不带 /s 的 `reg query <Uninstall>` 只输出 GUID 子键名
- * （如 4ce36081-0c28-53d2-b28c-ef7f38214c22），应用名只存在于子键内的
- * DisplayName 值里。老代码用应用名去匹每一行文本，永远不中，于是安装状态下
- * 这一项也报 0/removed。
+ * 按每个注册表子键的 DisplayName 统计卸载记录。查询失败时返回 null，避免
+ * 将未知状态视为没有安装记录。
  */
 function uninstallEntryCount() {
-  const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall';
-  let out;
+  // The uninstall root can be absent on a fresh hosted runner. Distinguish
+  // a missing registry key from a failed/inaccessible query.
+  const command = [
+    "$ErrorActionPreference = 'Stop'; $count = 0",
+    "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall')",
+    'if ($null -ne $key) { try {',
+    '  foreach ($name in $key.GetSubKeyNames()) {',
+    '    $item = $key.OpenSubKey($name)',
+    '    if ($null -eq $item) { throw "Uninstall entries changed during inspection" }',
+    "    try { if (([string]$item.GetValue('DisplayName')).Contains('Desktop for Step Code')) { $count++ } } finally { $item.Close() }",
+    '  }',
+    '} finally { $key.Close() } }',
+    '[Console]::WriteLine($count)',
+  ].join('\n');
   try {
-    out = execFileSync('reg', ['query', key, '/s', '/v', 'DisplayName'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', command], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 15000,
+    }).trim();
+    return /^\d+$/.test(out) ? Number(out) : null;
   } catch {
     return null;
   }
-  let count = 0;
-  for (const line of out.split(/\r?\n/)) {
-    const match = line.match(/^\s*DisplayName\s+REG_\S+\s+(.+?)\s*$/i);
-    if (match && match[1].includes(APP_NAME)) count += 1;
-  }
-  return count;
 }
 
 function registryState() {
@@ -521,11 +524,11 @@ function fileSha256(path) {
  * 经 PowerShell Start-Process 发出则退出码 0，安装产物完整。安装器本身
  * 没有问题，是 node 侧拉起方式的问题。
  */
-function startProcess(file, { args = [], wait = true } = {}) {
+function startProcess(file, { args = [], wait = true, timeout } = {}) {
   const argList = args.length > 0 ? ` -ArgumentList ${args.map(psQuote).join(',')}` : '';
   const waitFlag = wait ? ' -Wait' : '';
   const command = `try { $proc = Start-Process -FilePath ${psQuote(file)}${argList}${waitFlag} -PassThru -ErrorAction Stop } catch { Write-Error $_; exit 1 }; if ($null -ne $proc -and $null -ne $proc.ExitCode) { exit $proc.ExitCode }; exit 0`;
-  return execFileSync(powershellExe(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], { stdio: 'inherit', windowsHide: true });
+  return execFileSync(powershellExe(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], { stdio: 'inherit', windowsHide: true, timeout });
 }
 
 /**
@@ -606,6 +609,32 @@ if (command === 'snapshot') {
   for (const [key, value] of Object.entries(isolatedRuntimeEnv(target))) {
     console.log(`$env:${key} = "${value}"`);
   }
+} else if (command === 'install-ci-fixture') {
+  if (process.platform !== 'win32' || process.arch !== 'x64'
+    || process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted'
+    || process.env.DESKTOP_ACCEPTANCE_MODE !== 'isolated-ci') {
+    throw new Error('Installing the NSIS fixture requires a disposable GitHub-hosted Windows x64 runner');
+  }
+  const [acknowledgment, installer, receipt, ...extra] = args.slice(1);
+  if (acknowledgment !== '--disposable-account' || !installer || !receipt || extra.length)
+    throw new Error('Expected install-ci-fixture --disposable-account <setup.exe> <installer-runtime.json>');
+  requireSafeResidueTestState(args);
+  requireVisibleDesktop('Native installer may present system dialogs');
+  const expected = JSON.parse(readFileSync(receipt, 'utf8'));
+  if (expected.embeddedPayload !== true || await sha256File(installer) !== expected.installerSha256)
+    throw new Error('Installer does not match its verified NSIS receipt');
+  startProcess(installer, { args: ['/S', '/currentuser'], timeout: 180000 });
+  const exe = join(PATHS.installDir, `${APP_NAME}.exe`);
+  await waitFor('isolated installation to finish', () => {
+    const done = existsSync(exe) && existsSync(findUninstaller() ?? '');
+    return { done, files: Number(done) };
+  });
+  if (await sha256File(exe) !== expected.executableSha256
+    || await sha256File(join(PATHS.installDir, 'resources/app.asar')) !== expected.appAsarSha256
+    || await sha256Tree(join(PATHS.installDir, 'resources/runtime')) !== expected.runtimeTreeSha256) {
+    throw new Error('Installed executable, app.asar or runtime differs from the embedded NSIS payload');
+  }
+  console.log('The installed native executable, app.asar and runtime match the verified NSIS payload.');
 } else if (command === 'verify') {
   const installerIndex = args.indexOf('--installer');
   const installer = installerIndex >= 0 ? args[installerIndex + 1] : null;
@@ -795,6 +824,7 @@ if (command === 'snapshot') {
   console.log('    node scripts/verify-residue.mjs diff <before.json> <after.json>');
   console.log('    node scripts/verify-residue.mjs env [target-dir]');
   console.log('    node scripts/verify-residue.mjs verify --installer <setup.exe> --disposable-account');
+  console.log('    node scripts/verify-residue.mjs install-ci-fixture --disposable-account <setup.exe> <installer-runtime.json>');
   console.log('    node scripts/verify-residue.mjs upgrade --from <v1.exe> --to <v2.exe> --baseline-files N --disposable-account');
   console.log('    node scripts/verify-residue.mjs upgrade-diff <5 snapshots> --baseline-files N');
   process.exit(2);

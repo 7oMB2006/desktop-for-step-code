@@ -8,9 +8,11 @@ const text = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter(part => part.type === 'text').map(part => part.text).join('\n') : '';
 
 export const durationInput = 'DFSC fixture duration';
+export const rollbackDurationInput = 'DFSC fixture duration after rollback';
 export const nextInput = 'DFSC fixture next turn';
 export const ordinaryInput = 'DFSC fixture ordinary conversation';
 export const writeInput = 'DFSC fixture approval';
+export const approvedWriteInput = 'DFSC fixture approved write';
 
 export async function startNativeStepProvider() {
   const observations = new Map();
@@ -24,16 +26,21 @@ export async function startNativeStepProvider() {
       }
       assert.equal(request.url, '/v1/chat/completions');
       assert.equal(request.method, 'POST');
+      assert.ok(request.headers.authorization === 'Bearer local-fixture-only', 'Mock provider received unexpected authorization');
       let body = '';
-      for await (const part of request) body += part;
-      const { messages, tools } = JSON.parse(body);
+      for await (const part of request) {
+        body += part;
+        assert.ok(body.length < 2 * 1024 * 1024, 'Fixture request exceeds its size limit');
+      }
+      const { messages, tools, model } = JSON.parse(body);
+      assert.ok(model === 'fixture', 'Mock provider received an unexpected model');
       const from = messages.findLastIndex(message => message.role === 'user' && text(message.content).startsWith('DFSC fixture '));
       const input = from < 0 ? '' : text(messages[from].content);
       const result = messages.slice(from + 1).find(message => message.role === 'tool');
       const available = (tools ?? []).map(tool => tool.function.name);
       observations.set(input, { available, result: result && text(result.content) });
-      const call = input === durationInput ? { name: 'parse_duration', arguments: '{"duration":"1.5s"}' }
-        : input === writeInput ? { name: 'write_file', arguments: '{"path":"approval.txt","content":"fixture only"}' } : undefined;
+      const call = input === durationInput || input === rollbackDurationInput ? { name: 'parse_duration', arguments: '{"duration":"1.5s"}' }
+        : input === writeInput || input === approvedWriteInput ? { name: 'write_file', arguments: '{"path":"approval.txt","content":"fixture only"}' } : undefined;
       const tool = call && !result && available.includes(call.name);
       const id = `fixture-${++sequence}`;
       const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: call }] }
@@ -44,7 +51,7 @@ export async function startNativeStepProvider() {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
     } catch (error) {
-      errors.push(error);
+      errors.push(error instanceof SyntaxError ? new Error('Mock provider received malformed JSON') : error);
       if (!response.headersSent) response.writeHead(500);
       response.end();
     }

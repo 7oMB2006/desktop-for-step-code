@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright';
 import { createNativeStepProfile, fingerprintNativeStepSource, nativeStepProfileVariable } from '../electron/native-step-extension.ts';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
-import { durationInput, nextInput, ordinaryInput, startNativeStepProvider, writeInput } from './fixtures/native-step-provider.mjs';
+import { sha256File } from './verification-artifacts.mjs';
+import { approvedWriteInput, durationInput, nextInput, ordinaryInput, rollbackDurationInput, startNativeStepProvider, writeInput } from './fixtures/native-step-provider.mjs';
 
 const [originalArg, preparedArg] = process.argv.slice(2);
 assert.ok(originalArg && preparedArg, 'Pass official with-deps source and its prepared local directory');
@@ -23,6 +26,14 @@ const executable = process.env.DESKTOP_VERIFY_EXE && await realpath(resolve(proc
 const runtime = await realpath(executable
   ? join(dirname(executable), process.platform === 'darwin' ? '../Resources/runtime' : 'resources/runtime')
   : resolve(process.env.DFSC_NATIVE_STEP_RUNTIME ?? join(project, 'runtime')));
+const runtimeManifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
+const { manifest: pin } = await readRuntimeBaseline(defaultRuntimeBaseline);
+assert.equal(runtimeManifest.commit, pin.commit, 'Smoke test requires the platform default Step Code pin');
+assert.equal(runtimeManifest.platform, process.platform);
+assert.equal(runtimeManifest.arch, process.arch);
+assert.equal(runtimeManifest.entry, 'step/dist/bundle/step.js');
+const evidence = process.env.DFSC_NATIVE_STEP_EVIDENCE;
+assert.ok(evidence === undefined || isAbsolute(evidence), 'Use an absolute evidence file path');
 const fixturePath = await realpath(await mkdtemp(join(tmpdir(), 'DFSC packaged 扩展 ')));
 const profile = createNativeStepProfile(join(fixturePath, 'developer profile 设置'));
 const workspace = join(fixturePath, 'workspace 项目');
@@ -49,11 +60,45 @@ let appProcess: ChildProcess | undefined;
 let page: Page;
 let unlock: (() => void) | undefined;
 let safeToClean = true;
-let failed = false;
+let stage = 'ordinary-session';
+let passed = false;
 const timeout = 40000;
 const target = executable ? 'packaged Electron' : 'source Electron';
-const report = { target, platform: process.platform, launches: 0, package: fingerprintNativeStepSource(prepared).sha256,
-  versions: JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8')).commit };
+const report = { target, platform: process.platform, arch: process.arch, electron: '', launches: 0,
+  package: fingerprintNativeStepSource(prepared).sha256, runtimePin: runtimeManifest.commit,
+  cliSha256: await sha256File(join(runtime, runtimeManifest.entry)),
+  appAsarSha256: executable ? await sha256File(join(runtime, '../app.asar')) : undefined,
+  checks: [] as string[] };
+
+const osEnvironment = /^(?:PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|TEMP|TMP|TMPDIR|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|LANG|LC_ALL|DISPLAY|XAUTHORITY|XDG_(?:RUNTIME_DIR|CURRENT_DESKTOP|DATA_HOME|CONFIG_HOME|CACHE_HOME)|DBUS_SESSION_BUS_ADDRESS)$/i;
+const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => osEnvironment.test(name)));
+type RuntimeStart = { launcherPid: number; cliPid?: number; native: boolean; job?: string };
+const windowsJob = join(runtime, 'windows-hook-job.exe');
+if (process.platform === 'win32') assert.equal(await sha256File(windowsJob), runtimeManifest.windowsHookJobSha256);
+const execute = promisify(execFile);
+
+async function verifyJob(job: string, live: boolean) {
+  assert.match(job, /^Local\\DFSC-[0-9a-f-]{36}$/i);
+  const probe = execute(windowsJob, ['--verify', job], { windowsHide: true, timeout: 15000, maxBuffer: 4096 });
+  if (live) await assert.rejects(probe, { code: 30 }, 'The native Job must be nonempty before closing the app');
+  else await probe;
+}
+
+function alive(pid: number) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+  try { process.kill(pid, 0); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
+}
+
+async function waitForFixture<T>(label: string, check: () => T | undefined | Promise<T | undefined>, wait = 15000) {
+  const deadline = Date.now() + wait;
+  do {
+    const result = await check();
+    if (result !== undefined) return result;
+    await delay(50);
+  } while (Date.now() < deadline);
+  assert.fail(`Timed out waiting for ${label}`);
+}
 
 async function launch() {
   unlock = profile.lock();
@@ -61,55 +106,88 @@ async function launch() {
     app = await launchDesktopAcceptance(electron, { cwd: sourceCwd, executablePath: executable || undefined,
       args: [...(executable ? [] : [project]), '--disable-background-networking',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'], timeout: 60000,
-      env: { ...process.env, [nativeStepProfileVariable]: profile.root, DESKTOP_TEST_USER_DATA: profile.desktop,
+      env: { ...environment, [nativeStepProfileVariable]: profile.root, DESKTOP_TEST_USER_DATA: profile.desktop,
         DESKTOP_TEST_OFFLINE_STEP_CATALOG: '1' } }, { controller: {} });
     appProcess = app.process();
   } catch (error) {
     if (error instanceof AggregateError) safeToClean = false;
     throw error;
   }
-  assert.equal(await app.evaluate(({ app }) => app.isPackaged), Boolean(executable));
+  const identity = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, executable: process.execPath, electron: process.versions.electron }));
+  assert.equal(identity.packaged, Boolean(executable));
+  if (executable) assert.equal(await realpath(identity.executable), executable);
+  report.electron = identity.electron;
   report.launches++;
   page = await app.firstWindow();
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('textbox', { name: 'Message', exact: true }).waitFor({ timeout });
   await app.evaluate(({ app }, cwd) => {
     const cp = process.getBuiltinModule('node:child_process')!;
+    const path = process.getBuiltinModule('node:path')!;
     const spawn = cp.spawn;
-    const starts: Array<{ pid: number; native: boolean }> = [];
+    const starts: RuntimeStart[] = [];
     Reflect.set(app, Symbol.for('native-step-smoke-processes'), starts);
     cp.spawn = function (...args: Parameters<typeof spawn>) {
       const child = Reflect.apply(spawn, this, args) as ReturnType<typeof spawn>;
-      if (!Array.isArray(args[1]) || args[2]?.cwd !== cwd || !child.pid) return child;
+      if (!Array.isArray(args[1]) || typeof args[2]?.cwd !== 'string' || path.relative(cwd, args[2].cwd) !== '' || !child.pid) return child;
       let command = args[1] as string[];
+      let job: string | undefined;
       const spec = command.indexOf('-Spec');
       if (spec !== -1) {
         const frame = JSON.parse(Buffer.from(command[spec + 1], 'base64').toString('utf8'));
         command = frame.args ?? [];
+        job = frame.job;
       }
-      if (command.includes('--mode') && command.some(arg => /[\\/]step[\\/]dist[\\/]bundle[\\/]step\.js$/.test(arg)))
-        starts.push({ pid: child.pid, native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) });
+      if (!command.includes('--mode') || !command.some(arg => /[\\/]step[\\/]dist[\\/]bundle[\\/]step\.js$/.test(arg))) return child;
+      const start: RuntimeStart = { launcherPid: child.pid, cliPid: job ? undefined : child.pid, job,
+        native: command.some(arg => /[\\/]revisions[\\/]/.test(arg)) };
+      starts.push(start);
+      // Observe the launcher's first JSONL line without replacing, pausing or consuming the RPC stream.
+      if (job && child.stdout) {
+        const stdout = child.stdout;
+        let prefix = '';
+        const onData = (chunk: Buffer) => {
+          prefix += chunk.toString('utf8');
+          const end = prefix.indexOf('\n');
+          if (end < 0 && prefix.length < 512) return;
+          stdout.off('data', onData);
+          if (end < 0 || end >= 512) return;
+          try {
+            const value = JSON.parse(prefix.slice(0, end));
+            if (value.type === 'dfsc_runtime_job' && value.job === job && Number.isSafeInteger(value.pid) && value.pid > 0)
+              start.cliPid = value.pid;
+          } catch { /* Failed launch diagnostics are handled by the Desktop transport. */ }
+        };
+        stdout.on('data', onData);
+      }
       return child;
     } as typeof spawn;
   }, workspace);
 }
 
 function starts() {
-  return app!.evaluate(({ app }) => Reflect.get(app, Symbol.for('native-step-smoke-processes')) as Array<{ pid: number; native: boolean }>);
+  return app!.evaluate(({ app }) => Reflect.get(app, Symbol.for('native-step-smoke-processes')) as RuntimeStart[] | undefined);
 }
 
+let fixtureChild: number | undefined;
 async function close() {
   try {
     if (app && appProcess) {
       const closing = app;
       const child = appProcess;
-      const owned = await starts().catch(error => {
-        if (child.exitCode !== null || child.signalCode !== null) return [];
-        throw error;
-      }) ?? [];
-      app = undefined;
-      appProcess = undefined;
-      if (child.exitCode === null && child.signalCode === null) await closeDesktopFixtureAndWait(closing);
-      for (const { pid } of owned) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `CLI ${pid} must exit with Desktop`);
+      let owned: RuntimeStart[] | undefined;
+      try { owned = await starts(); }
+      finally {
+        app = undefined;
+        appProcess = undefined;
+        if (child.exitCode === null && child.signalCode === null) await closeDesktopFixtureAndWait(closing);
+      }
+      assert.ok(owned, 'Unable to certify the owned runtime processes before shutdown');
+      const pids = new Set(owned.flatMap(({ launcherPid, cliPid }) => cliPid ? [launcherPid, cliPid] : [launcherPid]));
+      if (fixtureChild) pids.add(fixtureChild);
+      await waitForFixture('owned runtime and child exit', () => [...pids].every(pid => !alive(pid)) ? true : undefined);
+      for (const { job } of owned) if (job) await verifyJob(job, false);
+      fixtureChild = undefined;
     }
   } catch (error) { safeToClean = false; throw error; }
   finally { if (safeToClean) { unlock?.(); unlock = undefined; } }
@@ -131,8 +209,35 @@ async function openSession(id: string) {
   await sessionButton(id).click({ timeout });
   return waitForSessionFixtureSnapshot(page, value => value.state?.sessionId === id && value.status === 'connected', 'bound fixture conversation', timeout);
 }
-function select(sessionFile: string, source: string) {
-  return profile.install(sessionFile, source, fingerprintNativeStepSource(source).sha256).then(() => profile.setEnabled(true));
+async function select(sessionFile: string, source: string) {
+  await profile.install(sessionFile, source, fingerprintNativeStepSource(source).sha256);
+  assert.equal(profile.status()?.enabled, false, 'New revisions must start disabled');
+  profile.setEnabled(true);
+}
+
+async function duration(input: string) {
+  await send(input);
+  const tool = await waitForSessionFixtureSnapshot(page, value => value.requests?.some(request => /parse_duration/.test(request.title ?? ''))
+    || fixture.observations.get(input)?.result !== undefined, 'duration tool result or its local approval', timeout);
+  if (tool.requests?.some(request => /parse_duration/.test(request.title ?? '')))
+    await page.getByRole('button', { name: 'Approve this call' }).click({ timeout });
+  await settled(input);
+  assert.match(fixture.observations.get(input)?.result ?? '', /1\.5s = 1500 milliseconds/);
+}
+
+async function assertRejectedReopen(id: string, message: RegExp, nativeAttempts: boolean[]) {
+  const count = (await starts())!.length;
+  await sessionButton(id).click({ timeout });
+  await page.getByRole('alert').filter({ hasText: message }).first().waitFor({ timeout });
+  await delay(500);
+  const current = await snapshot();
+  assert.notEqual(current.status === 'connected' && current.state?.sessionId, id);
+  assert.deepEqual((await starts())!.slice(count).map(start => start.native), nativeAttempts, 'Rejected startup must have no ordinary replay');
+}
+
+function checked(...checks: string[]) {
+  report.checks.push(...checks);
+  console.log(checks.join(', '));
 }
 
 try {
@@ -142,17 +247,23 @@ try {
   const id = seeded.state?.sessionId, file = seeded.state?.sessionFile;
   assert.ok(id && file && seeded.runtimeId);
   assert.equal(seeded.nativeStepExtension, undefined);
-  const legacy = await page.evaluate(async runtimeId => ({ mcp: (await window.desktop.summary(runtimeId)).mcp,
-    clm: await window.desktop.clm(runtimeId) }), seeded.runtimeId);
-  assert.ok(legacy.mcp.some(server => server.name === 'fixture' && server.status === 'connected'));
-  assert.equal(legacy.clm.sessionId, id);
+  await waitForFixture('ordinary session MCP handshake', async () => {
+    const mcp = await page.evaluate(async runtimeId => (await window.desktop.summary(runtimeId)).mcp, seeded.runtimeId);
+    return mcp.some(server => server.name === 'fixture' && server.status === 'connected') ? true : undefined;
+  });
+  assert.equal((await page.evaluate(runtimeId => window.desktop.clm(runtimeId), seeded.runtimeId)).sessionId, id);
   await send(writeInput);
   await page.getByRole('button', { name: 'Deny this call' }).click({ timeout });
   await settled(writeInput);
   await assert.rejects(readFile(join(workspace, 'approval.txt')), { code: 'ENOENT' });
-  console.log('Ordinary Desktop session, MCP handshake, Ask denial and CLM snapshot passed.');
+  await send(approvedWriteInput);
+  await page.getByRole('button', { name: 'Approve this call' }).click({ timeout });
+  await settled(approvedWriteInput);
+  assert.equal(await readFile(join(workspace, 'approval.txt'), 'utf8'), 'fixture only');
   await close();
+  checked('ordinary-session', 'MCP-handshake', 'Ask-deny', 'Ask-approve', 'CLM-session');
 
+  stage = 'official-package';
   await select(file, prepared);
   await launch();
   const native = await openSession(id);
@@ -163,27 +274,25 @@ try {
   await ownership.getByText(native.nativeStepExtension!.name, { exact: true }).waitFor({ timeout });
   assert.match(await ownership.innerText(), new RegExp(report.package.slice(0, 12)));
   await page.getByRole('button', { name: 'Close context' }).click({ timeout });
-  await send(durationInput);
-  const tool = await waitForSessionFixtureSnapshot(page, value => value.requests?.some(request => /parse_duration/.test(request.title ?? ''))
-    || fixture.observations.get(durationInput)?.result !== undefined, 'duration tool result or its local approval', timeout);
-  if (tool.requests?.some(request => /parse_duration/.test(request.title ?? '')))
-    await page.getByRole('button', { name: 'Approve this call' }).click({ timeout });
-  await settled(durationInput);
-  assert.match(fixture.observations.get(durationInput)?.result ?? '', /1\.5s = 1500 milliseconds/);
-  assert.equal((await starts()).filter(start => start.native).length, 1);
+  await duration(durationInput);
+  const [nativeStart, ...others] = (await starts())!.filter(start => start.native);
+  assert.equal(others.length, 0);
+  assert.ok(nativeStart?.cliPid && alive(nativeStart.cliPid), 'The actual dedicated Step CLI must be live');
   await close();
-  console.log('Desktop rendered native extension ownership and the official package returned 1500 ms. Its CLI exited.');
+  checked('extension-ownership', 'duration-1500ms', 'native-CLI-exit');
 
+  stage = 'disabled-restart';
   profile.setEnabled(false);
   await launch();
   assert.equal((await openSession(id)).nativeStepExtension, undefined);
   await send(ordinaryInput);
   await settled(ordinaryInput);
   assert.equal(fixture.observations.get(ordinaryInput)?.available.includes('parse_duration'), false);
-  assert.ok((await starts()).every(start => !start.native));
+  assert.ok((await starts())!.every(start => !start.native));
   await close();
-  console.log('Disable and restart restored the ordinary tool catalog.');
+  checked('disabled-restart');
 
+  stage = 'native-confirmation';
   await select(file, confirmPackage);
   await launch();
   await openSession(id);
@@ -205,28 +314,60 @@ try {
     ['NATIVE_STEP_CONFIRM_ACCEPTED', 'NATIVE_STEP_CONFIRM_DECLINED']);
   await send(nextInput);
   await settled(nextInput);
-  await close();
-  console.log('Native RPC confirmation accepted and cancelled through Desktop dialogs. The next prompt completed.');
+  checked('RPC-confirm', 'RPC-cancel', 'next-prompt');
 
+  if (process.platform === 'win32') {
+    stage = 'windows-job-retirement';
+    const [owner] = (await starts())!.filter(start => start.native);
+    assert.ok(owner?.job && owner.cliPid && owner.cliPid !== owner.launcherPid, 'Expected an identified Windows runtime Job and CLI');
+    await send('/native-step-fixture-child');
+    const child = await waitForFixture('synthetic CLI child to write its PID', async () => {
+      try { return JSON.parse(await readFile(join(workspace, 'fixture Windows child.json'), 'utf8')); }
+      catch (error) { if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    });
+    assert.equal(child.parent, owner.cliPid);
+    assert.ok(alive(child.pid), 'The owned child must be alive before Desktop quits');
+    fixtureChild = child.pid;
+    await verifyJob(owner.job, true);
+    assert.ok(alive(child.pid));
+  }
+  await close();
+  if (process.platform === 'win32') checked('windows-job-and-child-retired');
+
+  stage = 'rollback';
+  profile.rollback();
+  assert.equal(profile.status()?.current.sha256, report.package);
+  assert.equal(profile.status()?.enabled, false);
+  profile.setEnabled(true);
+  await launch();
+  assert.equal((await openSession(id)).nativeStepExtension?.sha256, report.package);
+  await duration(rollbackDurationInput);
+  await close();
+  checked('rollback-digest', 'rollback-disabled-by-default', 'rollback-duration-1500ms');
+
+  stage = 'tampered-dependency';
+  await writeFile(join(profile.root, 'revisions', report.package, 'node_modules', 'ms', 'index.js'), '\n// fixture change after review\n', { flag: 'a' });
+  await launch();
+  await assertRejectedReopen(id, /native extension content changed/i, []);
+  await close();
+  checked('tamper-refused-before-CLI');
+
+  stage = 'invalid-extension-startup';
   await select(file, bad);
   await launch();
-  const launchCount = (await starts()).length;
-  await sessionButton(id).click({ timeout });
-  await page.getByRole('alert').filter({ hasText: /runtime exited|extension|could not open|could not reconnect/i }).first().waitFor({ timeout });
-  await delay(500);
-  assert.notEqual((await snapshot()).status === 'connected' && (await snapshot()).state?.sessionId, id);
-  assert.deepEqual((await starts()).slice(launchCount).map(start => start.native), [true], 'Refused native startup must have no ordinary replay');
+  await assertRejectedReopen(id, /runtime exited|extension|could not open|could not reconnect/i, [true]);
   await close();
+  checked('refused-extension-no-fallback');
   fixture.assertHealthy();
-  console.log(JSON.stringify(report, null, 2));
-} catch (error) {
-  failed = true;
-  throw error;
+  passed = true;
 } finally {
   try { await close(); }
   finally {
     await fixture.close();
-    if (safeToClean && !failed) await removeTestProfile(fixturePath);
+    if (safeToClean) await removeTestProfile(fixturePath);
     else retainTestProfile(fixturePath);
+    const result = JSON.stringify({ ...report, passed: passed && safeToClean, ...(passed ? {} : { failedStage: stage }) }, null, 2);
+    if (evidence) await writeFile(evidence, result + '\n', { flag: 'wx' });
+    console.log(result);
   }
 }

@@ -22,7 +22,7 @@ try {
   const { dependencies, devDependencies, pnpm, packageManager, scripts, build: config, ...metadata } = manifest;
   await writeFile(join(stage, 'package.json'), JSON.stringify(metadata, null, 2));
   await writeFile(join(stage, 'macos-update.json'), JSON.stringify({ version: updateVersion, sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), sourceDirty: Boolean(execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).trim()) }));
-  await build({ projectDir: stage, targets: Platform.MAC.createTarget('dir', Arch.arm64), config: {
+  await build({ projectDir: stage, targets: Platform.MAC.createTarget('dir', Arch.arm64), publish: 'never', config: {
     ...config, npmRebuild: false,
     extraResources: [...config.extraResources, { from: 'macos-update.json', to: 'macos-update.json' }],
     electronVersion: devDependencies.electron,

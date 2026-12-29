@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, rename } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
 const [runtimeArg, out] = process.argv.slice(2);
 assert.ok(process.platform === 'linux' && process.arch === 'x64' && isAbsolute(runtimeArg ?? '') && isAbsolute(out ?? ''),
@@ -36,4 +37,4 @@ try {
     await cp(from === 'runtime' ? runtime : join(desktop, from), join(resources, to), { recursive: true, dereference: true });
   }
   console.log(executable);
-} finally { await rm(assembly, { recursive: true, force: true }); }
+} finally { await removeTestProfile(assembly); }

@@ -96,3 +96,99 @@ DESKTOP_VERIFY_EXE='/absolute/fixture/package/linux-unpacked/Desktop for Step Co
 ```
 
 For the Linux source fixture set `DFSC_NATIVE_STEP_RUNTIME` to the same staged runtime and leave `DESKTOP_VERIFY_EXE` unset. The Linux fixture exercises the actual Electron and packaged `app.asar` entry points. The native Windows and macOS packaging, Job retirement and OS behavior need their own runs.
+
+## Native package acceptance handoff
+
+The [acceptance workflow](../.github/workflows/native-step-extension-acceptance.yml) is for a separately authorized push of a reviewed commit to `ci/native-step-extension-acceptance`. It starts two independent jobs on GitHub-hosted Windows x64 and macOS ARM64. It checks out the exact pushed commit, stages the platform default pin and builds unsigned packages locally on each runner. Windows installs the verified NSIS artifact per user on the disposable runner and compares the installed executable, `app.asar` and Step runtime to the embedded payload. macOS hashes the distribution ZIP and runs the `.app` extracted from that ZIP. The existing packaging path requires ARM64 for macOS.
+
+Each job uses the packaged Node and Step entry for the standalone CLI check, then opens the installed or extracted Electron executable in a separate background fixture profile. It checks the original `with-deps` tool result, missing dependency, revision rollback, approval and denial, RPC confirmation and cancellation, the next prompt, disabled restart, dependency tampering before spawn and invalid-extension startup without replay. It checks the MCP handshake and CLM session identity in Electron, then runs the existing session-isolation, extension hook and CLM regression tests. On Windows it observes the CLI PID separately from its launcher, checks a live synthetic child and a nonempty Job, then checks that the launcher, CLI, child and Job retire. The macOS smoke observes dedicated CLI exit. The mock provider runs on loopback with a synthetic credential.
+
+The workflow accepts only the temporary branch push. A new workflow on a temporary branch can receive that push without adding a manual-dispatch workflow to the default branch. At baseline `6ae04dc0`, the repository's existing push triggers are the four explicit macOS branch names in `macos-integration.yml`. PR acceptance starts on PR events and `update-feed.yml` starts on release events or a separate manual dispatch. Use the exact temporary branch, without opening a PR, pushing tags or dispatching other workflows. Check those triggers again if rebasing onto a newer baseline. The workflow uses read-only checkout without persisted credentials and uploads only checksums and the allowlisted evidence files for seven days. Those files contain stage names, hashes and check outcomes. Test profiles, raw process logs, screenshots and binaries stay on the runner. A workflow definition or a partial artifact does not establish a pass.
+
+### Windows x64 local reproduction
+
+Use a clean isolated checkout, PowerShell 7, Node `24.16.0`, Corepack and full 7-Zip. Set `DFSC_NATIVE_SCRATCH` to an existing canonical build directory outside the checkout, using the machine's configured build output location. The `nsis package` and `扩展 with deps` paths must be fresh. This local route launches the unpacked executable whose bytes are checked against the NSIS payload. The hosted job performs the per-user installer step.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$root = (Get-Location).Path
+$scratch = $env:DFSC_NATIVE_SCRATCH
+$fixture = Join-Path $scratch '扩展 with deps'
+$cache = Join-Path $scratch 'fixture npm cache'
+$package = Join-Path $scratch 'nsis package'
+corepack enable pnpm
+node scripts/ci-step-code.mjs
+node scripts/ci-canvas-prebuild.mjs (Join-Path $scratch 'canvas')
+$env:npm_config_canvas_local_prebuilds = Join-Path $scratch 'canvas'
+Set-Location Step-Code
+corepack pnpm install --frozen-lockfile
+corepack pnpm build:offline
+Set-Location $root
+node scripts/prepare-native-step-fixture.mjs (Join-Path $root Step-Code) $fixture
+npm cache add --cache $cache --ignore-scripts https://registry.npmjs.org/ms/-/ms-2.1.3.tgz
+Set-Location -LiteralPath $fixture
+npm ci --cache $cache --offline --ignore-scripts --omit=dev --no-audit --no-fund --no-bin-links
+Set-Location (Join-Path $root Desktop)
+$env:electron_config_cache = Join-Path $scratch 'electron cache'
+corepack pnpm install --frozen-lockfile
+node ../scripts/ci-electron-prebuild.mjs $env:electron_config_cache
+node node_modules/electron/install.js
+corepack pnpm build
+corepack pnpm stage:runtime --ci-default
+node scripts/package-verification.mjs $package
+$env:DESKTOP_VERIFY_EXE = Join-Path $package 'package/win-unpacked/Desktop for Step Code.exe'
+$runtime = Join-Path $package 'package/win-unpacked/resources/runtime'
+$original = Join-Path $root 'Step-Code/packages/coding-agent/examples/extensions/with-deps'
+$env:DFSC_NATIVE_STEP_EVIDENCE = Join-Path $scratch 'windows-electron.json'
+node --import tsx scripts/verify-native-step-extension-dependencies.ts --packaged-runtime $runtime $original $fixture
+node --import tsx scripts/verify-native-step-extension-electron.ts $original $fixture
+$env:DFSC_NATIVE_STEP_TEST_ENTRY = Join-Path $runtime 'step/dist/bundle/step.js'
+node --import tsx --test --test-concurrency=1 tests/native-step-extension.test.ts tests/clm-runtime.test.ts
+```
+
+### macOS ARM64 local reproduction
+
+Use a clean isolated checkout on Apple Silicon with command-line developer tools, Node `24.16.0` and Corepack. Run the smoke in a disposable macOS account with an unlocked test Keychain for Electron safeStorage. Set `DFSC_NATIVE_SCRATCH` to an existing build directory outside the checkout. Start in the repository root. The extracted app stays in that scratch directory.
+
+```bash
+set -e
+test "$(uname -m)" = arm64
+root="$PWD"
+scratch="${DFSC_NATIVE_SCRATCH:?Set a canonical build directory outside the checkout}"
+fixture="$scratch/扩展 with deps"
+cache="$scratch/fixture npm cache"
+corepack enable pnpm
+node scripts/ci-step-code.mjs
+node scripts/ci-canvas-prebuild.mjs "$scratch/canvas"
+export npm_config_canvas_local_prebuilds="$scratch/canvas"
+(cd Step-Code && corepack pnpm install --frozen-lockfile && corepack pnpm build:offline)
+node scripts/prepare-native-step-fixture.mjs "$root/Step-Code" "$fixture"
+npm cache add --cache "$cache" --ignore-scripts https://registry.npmjs.org/ms/-/ms-2.1.3.tgz
+(cd "$fixture" && npm ci --cache "$cache" --offline --ignore-scripts --omit=dev --no-audit --no-fund --no-bin-links)
+cd Desktop
+export electron_config_cache="$scratch/electron cache"
+corepack pnpm install --frozen-lockfile
+node ../scripts/ci-electron-prebuild.mjs "$electron_config_cache"
+node node_modules/electron/install.js
+corepack pnpm build
+corepack pnpm stage:runtime --ci-default
+node scripts/package-macos.mjs
+node scripts/verify-macos-package.mjs
+node scripts/prepare-macos-release.mjs
+version="$(node -p 'require("./package.json").version')"
+archive_dir="$PWD/release/v$version"
+(cd "$archive_dir" && shasum -a 256 -c SHA256SUMS-macos-arm64.txt)
+mkdir "$scratch/验证 macOS app"
+ditto -x -k "$archive_dir/Desktop.for.Step.Code.$version.arm64.zip" "$scratch/验证 macOS app"
+bundle="$scratch/验证 macOS app/Desktop for Step Code.app"
+node scripts/verify-macos-package.mjs "$bundle"
+export DESKTOP_VERIFY_EXE="$bundle/Contents/MacOS/Desktop for Step Code"
+runtime="$bundle/Contents/Resources/runtime"
+original="$root/Step-Code/packages/coding-agent/examples/extensions/with-deps"
+export DFSC_NATIVE_STEP_EVIDENCE="$scratch/macos-electron.json"
+node --import tsx scripts/verify-native-step-extension-dependencies.ts --packaged-runtime "$runtime" "$original" "$fixture"
+node --import tsx scripts/verify-native-step-extension-electron.ts "$original" "$fixture"
+DFSC_NATIVE_STEP_TEST_ENTRY="$runtime/step/dist/bundle/step.js" \
+  node --import tsx --test --test-concurrency=1 tests/native-step-extension.test.ts tests/clm-runtime.test.ts
+```

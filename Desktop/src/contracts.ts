@@ -42,6 +42,8 @@ export interface RuntimeExecutionState {
   available: boolean;
 }
 export interface Snapshot { runtimeExecution?: RuntimeExecutionState }
+export interface NativeStepExtensionStatus { name: string; sha256: string; version?: string; market?: true }
+export interface Snapshot { nativeStepExtension?: NativeStepExtensionStatus }
 export interface RuntimeStartupTiming {
   processReadyMs: number;
   sessionRestoreMs: number;
@@ -265,6 +267,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   saveGlobalInstructions(content: string, revision: string): Promise<import('./global-instructions').GlobalInstructions>;
   projectInstructions(owner: import('./project-instructions').ProjectInstructionsOwner): Promise<import('./project-instructions').ProjectInstructionsStatus>;
   finishFirstRun(outcome: 'completed' | 'skipped'): Promise<Snapshot>;
+  nativeStepMarket: import('./native-step-market').NativeStepMarketBridge['nativeStepMarket'];
   capabilityCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
   draftSkills(): Promise<import('./composer-commands').ComposerCommand[]>;
   capabilitySkillDetail(id: string): Promise<import('./capabilities').CapabilitySkillDetail>;

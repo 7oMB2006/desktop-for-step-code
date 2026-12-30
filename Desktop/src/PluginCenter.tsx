@@ -1,3 +1,4 @@
+import { NativeStepMarket } from './NativeStepMarket';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, FolderOpen, FolderPlus, Link2, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
@@ -50,7 +51,7 @@ export type PluginCenterBridge = CapabilityBridge & Pick<import('./contracts').D
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
   | 'pluginHostSettings' | 'pluginSaveHostSettings'>
   & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge
-    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'pluginPermissions' | 'platform' | 'modelServicesSettings' | 'saveModelServices' | 'onEvent'>>;
+    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'pluginPermissions' | 'platform' | 'modelServicesSettings' | 'saveModelServices' | 'onEvent' | 'nativeStepMarket'>>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function FrontendDisclosure({ title, expanded, onToggle, children }: {
@@ -130,7 +131,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     lastWarnings.current = new Set(messages);
     setMessageWarnings(messages);
   };
-  const [tab, setTab] = useState<PluginTab | 'access'>('installed');
+  const [tab, setTab] = useState<PluginTab | 'access' | 'native-step'>('installed');
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
   const [localRevision, setLocalRevision] = useState(0);
@@ -916,7 +917,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .catch(error => setError(capabilityErrorText(error, language === 'zh')))
       .finally(() => { updateOperation.current = false; if (alive.current) setUpdateBusy(false); });
   });
-  const tabs: [PluginTab | 'access', string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  const tabs: [PluginTab | 'access' | 'native-step', string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  if (bridge.nativeStepMarket) tabs.push(['native-step', t('原生 Step 扩展', 'Native Step extensions')]);
   if (bridge.pluginPermissions && bridge.modelServicesSettings && bridge.saveModelServices)
     tabs.push(['access', t('权限与额度', 'Permissions & usage')]);
   const communityMarketplace = catalog?.marketplaces.find(isCommunityMarketplace);
@@ -962,7 +964,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
         {messages}
       </div>
-      <div className="workbench-actions">
+      {tab !== 'native-step' && <div className="workbench-actions">
         <WorkbenchSearch label={t('搜索插件', 'Search plugins')} clearLabel={t('清空搜索', 'Clear search')} value={query} onChange={setQuery}/>
         {updates ? <button type="button" className="pc-check-updates" disabled={operationLocked || updates.checking}
           aria-label={t('检查插件更新', 'Check plugin updates')} data-tooltip={t('检查插件更新', 'Check plugin updates')}
@@ -972,7 +974,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           <span>{updates.checking ? t('正在检查', 'Checking') : t('检查更新', 'Check updates')}</span></button>
           : <IconButton title={t('刷新插件目录', 'Refresh plugins')} disabled={pending || loading}
             onClick={() => void refresh(true)}><RefreshCw size={16} className={loading || pending ? 'pc-spin' : undefined}/></IconButton>}
-      </div>
+      </div>}
     </WorkbenchHeading>}
     {entry && <>
       {pending && <p className="cap-pending" role="status"><LoaderCircle size={14} className="pc-spin"/>{t('正在处理', 'Working')}</p>}
@@ -988,7 +990,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         onStepPageSetup={preinstalledStepPage ? trigger => choose(preinstalledStepPage, trigger) : undefined}
         reconnect={runtimeId ? () => { void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))); } : undefined}/>}
       <div className="pc-catalog-body" data-tab={tab} id={`${id}-catalog`} role="tabpanel" aria-labelledby={`${id}-${tab}`}>
-        {!catalog ? <div className="pc-list-empty">{loading ? t('加载中', 'Loading') : <button onClick={() => void refresh()}>{t('重试', 'Retry')}</button>}</div>
+        {tab === 'native-step' ? active && bridge.nativeStepMarket &&
+          <NativeStepMarket invoke={bridge.nativeStepMarket} language={language} openSession={onOpenSession}/>
+          : !catalog ? <div className="pc-list-empty">{loading ? t('加载中', 'Loading') : <button onClick={() => void refresh()}>{t('重试', 'Retry')}</button>}</div>
           : tab === 'access' ? active && <PluginAccess key={runtimeId} language={language} bridge={bridge} locked={operationLocked}
             plugins={shown.flatMap(item => item.installed ? [item.installed] : [])}
             open={(plugin, trigger) => choose(installed.find(item => item.installed === plugin)!, trigger, 'permissions')}/>

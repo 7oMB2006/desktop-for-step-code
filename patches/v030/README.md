@@ -2,13 +2,13 @@
 
 The [release pin](manifest.json) is the Windows x64 development default.
 macOS and the rollback control stay on `v018`. The release pin extends the
-12-layer public replay with four release overlays. It retains the selected
+12-layer public replay with five release overlays. It retains the selected
 personal role policy and adds official CN Step Plan DeepSeek effort discovery,
 run-scoped local Goal preview proofs, and separate subagent lookup and launch.
 The [dedicated candidate](../v030-candidate/manifest.json) stays unchanged.
 Neither identifies an official CLI binary. The public source manifest and
 source inventory hashes bind the base replay; the release pin additionally
-binds the policy, project-memory, session-image and prompt-undo patches, each resulting source blob and
+binds the policy, project-memory, session-image, prompt-undo and resident-child-cwd patches, each resulting source blob and
 intermediate tree, and the final tree. The memory overlay passes a private
 per-prompt probe only to the bundled session extension. A private transport
 wrapper projects references at the final HTTP send, below provider retries
@@ -23,6 +23,11 @@ The prompt-undo overlay exposes preview and conversation-only commit to the
 Desktop main session. File recovery remains with the Desktop snapshot store.
 
 ## Rehearse without switching
+
+The resident-child-cwd overlay allows built-in subagents to use existing real
+subdirectories of the parent's project. Redirected directories are rejected.
+Hook paths remain relative to the parent, and Workflow and plugin role scopes
+are unchanged.
 
 Start at the repository root on Windows x64 with Node 24.16.0. In a fresh,
 isolated Step Code checkout, detach at the release pin's `commit` and run

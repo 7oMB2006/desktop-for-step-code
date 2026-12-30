@@ -2901,8 +2901,8 @@ function App() {
         }
         firstSend.current = true;
         try {
-          if (!composerBusy && !attached.length && !sentQuotes.length && follow.current)
-            origin = captureGlide(scroll.current, sessionId, message);
+          if (!composerBusy && !sentQuotes.length && follow.current && attached.every(item => item.kind === 'image'))
+            origin = captureGlide(scroll.current, sessionId, message, attached.map(item => item.content));
           receipt = await composer.client.take(input);
           inputTaken = true;
         } finally {

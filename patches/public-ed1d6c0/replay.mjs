@@ -73,7 +73,7 @@ try {
       throw new Error('Unexpected Windows release overlay inputs');
     for (const [overlay, tree] of [[release.personalPolicy, release.personalPolicy.tree],
       [release.projectMemory, release.projectMemory.tree], [release.sessionImages, release.sessionImages.tree],
-      [release.promptUndo, release.tree]]) {
+      [release.promptUndo, release.promptUndo.tree], [release.childCwd, release.tree]]) {
       const patch = fileURLToPath(new URL(`../v030/${overlay.patchFile}`, import.meta.url));
       if (sha256(patch) !== overlay.patchSha256) throw new Error(`Unexpected bytes: ${overlay.patchFile}`);
       git('apply', '--cached', '--whitespace=error', patch);

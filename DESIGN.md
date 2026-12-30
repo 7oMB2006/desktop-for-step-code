@@ -1202,7 +1202,23 @@ Reference: https://github.com/openchamber/openchamber (MIT), README chat screens
 
 Layout refinement: sidebar 244px (224px compact, 260px wide), matched 62px navigation/header rhythm. Workspace and session groups form a continuous navigation stack. Transcript and composer share a 920px outer column with identical 32px gutters (1000px/36px on wide windows). User messages are right-aligned and content-sized; assistant output uses the reading column. The main conversation editor starts at 58px and grows with the draft up to 36% of the window height, capped at 320px, then scrolls internally. Compact composers retain their own limits. Runtime connection status appears only in the sidebar. Asset redesign is intentionally deferred.
 
-For a fresh local text send while following the conversation tail, glide from the editor to the admitted message over 285ms. Horizontal travel leads the rise; neither axis rebounds. Contract only the surface, never the text. Reserve the final row throughout and leave the working indicator in place. Queued, rich, oversized or delayed arrivals keep the short in-place transition. History does not replay sends. New input, manual scrolling, resize or navigation ends the glide; reduced motion skips both transitions.
+For a fresh local text or image send while following the conversation tail,
+glide from the editor and individual draft thumbnails to the admitted message
+over 285ms. Horizontal travel leads the rise; neither axis rebounds. Contract
+only the text surface, never its glyphs. With both images and text, let images
+lead the text by 34ms. Only inert paint copies leave the scroll viewport;
+the final row keeps its height and the working indicator stays in place.
+Queued, rich, oversized, clipped or delayed arrivals keep the short in-place
+transition. History does not replay sends. New input, manual scrolling, resize
+or navigation ends the glide; reduced motion skips both transitions.
+
+Display structured user images above the text; image-only messages have no
+empty bubble. Fit one image without cropping, upscaling or exceeding a 340px
+long edge. Multiple images use 88px square thumbnails with 8px gaps. Wrap to
+the available conversation width, keeping the original order and right
+alignment. Every image remains visible, including all nine in a nine-image
+send, with no overflow count. Each image keeps its own preview and keyboard
+focus target. Saved images use the existing history reader and the same layout.
 Transcript auto-follow yields immediately to upward wheel/touch gestures,
 backward scroll keys, scroll-handle manipulation and turn navigation. Reading
 does not resume merely because the transcript is less than 100 pixels from its

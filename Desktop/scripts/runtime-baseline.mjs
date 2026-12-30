@@ -50,7 +50,7 @@ export async function readRuntimeBaseline(name = process.env.DESKTOP_RUNTIME_BAS
         || !['desktop-background-task-rpc-v1', 'desktop-task-resources-v1', 'desktop-cli-task-jobs-v1'].every(id => patchIds.includes(id)))
         throw new Error(`Invalid ${release ? 'runtime release' : 'dedicated runtime candidate'} capabilities`);
       if (release) {
-        overlays.push(reviewed.personalPolicy, reviewed.projectMemory, reviewed.sessionImages, reviewed.promptUndo);
+        overlays.push(reviewed.personalPolicy, reviewed.projectMemory, reviewed.sessionImages, reviewed.promptUndo, reviewed.childCwd);
         tree = reviewed.tree;
       }
     }

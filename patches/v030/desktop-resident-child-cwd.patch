@@ -1,0 +1,144 @@
+diff --git a/packages/coding-agent/src/core/desktop-hooks.ts b/packages/coding-agent/src/core/desktop-hooks.ts
+index c0c103253cdef1921f9f6b554f29439d9e23e61d..487e88600e03181181c12a9d7480c101d189565c 100644
+--- a/packages/coding-agent/src/core/desktop-hooks.ts
++++ b/packages/coding-agent/src/core/desktop-hooks.ts
+@@ -106,6 +106,11 @@ export const DESKTOP_HOOK_CONFIRM_TIMEOUT_MS = 120_000;
+ const blocked = { kind: "block" } as const;
+ type BridgeBinding = { bridge: DesktopHookBridge };
+ const sessionBridges = new WeakMap<ReadonlySessionManager, BridgeBinding>();
++const residentChildRoots = new WeakMap<ReadonlySessionManager, string>();
++
++export function bindResidentChildRoot(manager: ReadonlySessionManager, parent: string): void {
++	residentChildRoots.set(manager, parent);
++}
+ let legacyBridge: BridgeBinding | undefined;
+ const scopeOwners = new WeakMap<DesktopHookScope, { bridge: DesktopHookBridge; lifetime: AbortSignal }>();
+ const stepFileTools = new WeakSet<object>();
+@@ -826,7 +831,9 @@ export async function guardDesktopToolCall(
+ 	try {
+ 		root = delegated
+ 			? realpathSync(cwd)
+-			: (process.env.DFSC_HOOK_CHILD_V1 === "1" && process.env.DFSC_HOOK_PROJECT_ROOT) || cwd;
++			: residentChildRoots.get(manager) ||
++				(process.env.DFSC_HOOK_CHILD_V1 === "1" && process.env.DFSC_HOOK_PROJECT_ROOT) ||
++				cwd;
+ 	} catch {
+ 		return deny("Desktop Hook project root is unavailable");
+ 	}
+diff --git a/packages/coding-agent/src/server/resident-subagents.ts b/packages/coding-agent/src/server/resident-subagents.ts
+index ef89f2364bf19644df6ed5926932404555b67e22..99318850fcd5649486d7c53b3a1936f5fa96caba 100644
+--- a/packages/coding-agent/src/server/resident-subagents.ts
++++ b/packages/coding-agent/src/server/resident-subagents.ts
+@@ -1,11 +1,11 @@
+ import { randomUUID } from "node:crypto";
+ import { EventEmitter } from "node:events";
+ import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+-import { join } from "node:path";
++import { isAbsolute, join, relative, sep } from "node:path";
+ import { PassThrough, Writable } from "node:stream";
+ import type { AgentSessionRuntimeHost } from "../core/agent-session-runtime.ts";
+ import { SUBAGENT_SESSION_ID_PREFIX, WORKFLOW_SESSION_ID_PREFIX } from "../core/child-session.ts";
+-import { desktopHookScopeOwner } from "../core/desktop-hooks.ts";
++import { bindResidentChildRoot, desktopHookScopeOwner } from "../core/desktop-hooks.ts";
+ import type { ToolDefinition } from "../core/extensions/types.ts";
+ import { withResidentAdmission } from "../core/resident-admission.ts";
+ import {
+@@ -21,10 +21,34 @@ import type { ResidentRoleTools } from "../features/subagent/plugin-role-worker.
+ import { authorizedPreview } from "../features/subagent/preview.ts";
+ import { bindResidentWorkflowAcl } from "../features/workflow/acl-extension.ts";
+ import { createRpcEndpoint } from "../modes/rpc/rpc-mode.ts";
++import { isPathContained } from "../step/path-containment.ts";
+ import { ResidentProcessOwner } from "../utils/resident-processes.ts";
+ 
+ const childDirectory = ".dfsc-resident-children";
+ 
++function childDirectoryFor(parent: string, input: StepSubagentRunInput): string {
++	if (input.cwd === parent) return parent;
++	const invalid = () => new Error("Resident subagent cwd must be an existing, non-redirected directory inside the parent workspace");
++	if (
++		input.parentCwd !== parent || input.workflowAcl || input.pluginRoleRuntime || input.agent.personalPolicy ||
++		input.agent.source !== "builtin" || !isAbsolute(input.cwd) || !isPathContained(parent, input.cwd)
++	) throw invalid();
++	try {
++		const root = realpathSync.native(parent);
++		if (relative(parent, root) !== "") throw invalid();
++		let path = root;
++		for (const part of relative(parent, input.cwd).split(sep)) {
++			path = join(path, part);
++			if (!lstatSync(path).isDirectory()) throw invalid();
++		}
++		const actual = realpathSync.native(input.cwd);
++		if (relative(path, actual) !== "" || !isPathContained(root, actual)) throw invalid();
++		return actual;
++	} catch {
++		throw invalid();
++	}
++}
++
+ export function isResidentChildPath(profileRoot: string, path: string): boolean {
+ 	const prefix = join(profileRoot, childDirectory).toLowerCase();
+ 	const target = path.toLowerCase();
+@@ -32,6 +56,7 @@ export function isResidentChildPath(profileRoot: string, path: string): boolean
+ }
+ 
+ interface ChildHistory {
++	cwd: string;
+ 	file: string;
+ 	callId: string;
+ 	live: boolean;
+@@ -135,7 +160,7 @@ export class ResidentSubagents {
+ 		tools?: ResidentRoleTools,
+ 	): Promise<ResidentSubagentTransport> {
+ 		const parentId = this.options.parent.getSessionId();
+-		const cwd = this.options.parent.getCwd();
++		const parentCwd = this.options.parent.getCwd();
+ 		const scope = input.desktopHookParentScope;
+ 		if (
+ 			this.retired ||
+@@ -143,7 +168,6 @@ export class ResidentSubagents {
+ 			input.signal?.aborted ||
+ 			input.parentSessionId !== parentId ||
+ 			!input.parentToolCallId ||
+-			input.cwd !== cwd ||
+ 			!scope ||
+ 			scope.sessionId !== parentId ||
+ 			!desktopHookScopeOwner(scope) ||
+@@ -152,9 +176,10 @@ export class ResidentSubagents {
+ 			Boolean(tools) !== Boolean(input.agent.personalPolicy || authorizedPreview(input)) ||
+ 			(tools && !authorizedPreview(input) &&
+ 				(input.agent.source !== "personal" || !isAuthorizedPluginRole(input.pluginRoleRuntime, input.agent))) ||
+-			(input.workflowAcl && (input.workflowAcl.baseCwd !== cwd || scope.source !== "workflow" || !scope.parentRunId))
++			(input.workflowAcl && (input.workflowAcl.baseCwd !== parentCwd || scope.source !== "workflow" || !scope.parentRunId))
+ 		)
+ 			throw new Error("Resident child has no current supported parent authority");
++		const cwd = childDirectoryFor(parentCwd, input);
+ 		assertValidSessionId(id);
+ 		if (!id.startsWith(input.workflowAcl ? WORKFLOW_SESSION_ID_PREFIX : SUBAGENT_SESSION_ID_PREFIX))
+ 			throw new Error("Invalid resident child session identity");
+@@ -163,7 +188,7 @@ export class ResidentSubagents {
+ 		if (realpathSync.native(directory).toLowerCase() !== directory.toLowerCase())
+ 			throw new Error("Resident child history directory was redirected");
+ 		const existing = this.children.get(id.toLowerCase());
+-		if (existing?.live || existing?.fenced || (existing && existing.callId !== input.parentToolCallId))
++		if (existing?.live || existing?.fenced || (existing && (existing.callId !== input.parentToolCallId || existing.cwd !== cwd)))
+ 			throw new Error("Resident child history is still owned or belongs to another dispatch");
+ 		if (!existing && this.children.size >= 4096) throw new Error("Resident child history limit reached");
+ 		const stored = existing && existsSync(existing.file) ? existing.file : undefined;
+@@ -197,7 +222,8 @@ export class ResidentSubagents {
+ 			header.parentToolCallId !== input.parentToolCallId
+ 		)
+ 			throw new Error("Resident child history does not match its parent dispatch");
+-		const history: ChildHistory = { file, callId: input.parentToolCallId, live: true, fenced: false };
++		bindResidentChildRoot(session, parentCwd);
++		const history: ChildHistory = { cwd, file, callId: input.parentToolCallId, live: true, fenced: false };
+ 		this.children.set(id.toLowerCase(), history);
+ 		const controller = new AbortController();
+ 		let resolveExit!: (code: number) => void;
+@@ -300,6 +326,7 @@ export class ResidentSubagents {
+ 			}
+ 			ownerAttempted = true;
+ 			owner = await ResidentProcessOwner.create(this.options.jobExecutable, cwd);
++			if (childDirectoryFor(parentCwd, input) !== cwd) throw new Error("Resident subagent cwd changed");
+ 			if (!current()) throw new Error("Resident child allocation cancelled");
+ 			const runtime = await run(async () => {
+ 				if (tools && !authorizedPreview(input)) {

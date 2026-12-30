@@ -17,7 +17,7 @@ await mkdir(sessions, { recursive: true });
 await writeFile(join(profile, 'step-runtime', 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 await writeFile(join(profile, 'step-runtime', 'models.json'), JSON.stringify({ providers: { fixture: {
   baseUrl: 'http://127.0.0.1:9/v1', api: 'openai-completions', apiKey: 'local-feedback-only',
-  models: [{ id: 'fixture', name: 'Feedback fixture', contextWindow: 32768, maxTokens: 2048 }],
+  models: [{ id: 'fixture', name: 'Feedback fixture', input: ['text', 'image'], contextWindow: 32768, maxTokens: 2048 }],
 } } }));
 await writeFile(join(sessions, 'feedback-history.jsonl'), [
   { type: 'session', version: 3, id: 'feedback-history', cwd: workspace, timestamp: new Date().toISOString() },
@@ -104,7 +104,8 @@ try {
             await original(event, 'composerRestore', { owner: { sessionId: snapshot.state.sessionId }, token: args[1].composerReceipt });
             throw new Error('Fixture prompt failure');
           }
-          fixture.queue.push({ role: 'user', content: args[1].message, timestamp: Date.now() });
+          const { images, message } = args[1];
+          fixture.queue.push({ role: 'user', content: images?.length ? [...images, { type: 'text', text: message }] : message, timestamp: Date.now() });
         }
         return {};
       }
@@ -116,7 +117,7 @@ try {
     const animate = Element.prototype.animate;
     Element.prototype.animate = function (...args) {
       const result = animate.apply(this, args);
-      if (this.matches('.message-glide') || result.id === 'user-arrival') { result.pause(); result.currentTime = 70; }
+      if (this.matches('.message-glide,.message-image-glide') || result.id === 'user-arrival') { result.pause(); result.currentTime = 70; }
       return result;
     };
   });
@@ -136,6 +137,40 @@ try {
     window.webContents.send('runtime-event', { type: 'message_start', message });
     window.webContents.send('runtime-event', { type: 'agent_start' });
   });
+  await input.evaluate(element => {
+    const transfer = new DataTransfer();
+    const canvas = document.createElement('canvas');
+    canvas.width = 120; canvas.height = 90;
+    const ctx = canvas.getContext('2d');
+    for (let i = 0; i < 9; i++) {
+      ctx.fillStyle = `hsl(${i * 40} 45% 50%)`;
+      ctx.fillRect(0, 0, 120, 90);
+      const bytes = Uint8Array.from(atob(canvas.toDataURL().split(',')[1]), c => c.charCodeAt(0));
+      transfer.items.add(new File([bytes], `${i}.png`, { type: 'image/png' }));
+    }
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.attachments .attachment-card.image img').length === 9);
+  await page.locator('.attachments img').evaluateAll(images => Promise.all(images.map(i => i.decode())));
+  await input.fill('九张图片');
+  await input.press('Enter');
+  await waitForPrompt();
+  await admit();
+  const album = page.locator('.user-message-images[data-image-count="9"]');
+  await album.waitFor();
+  assert.equal(await page.locator('body > .message-image-glide').count(), 9);
+  await page.evaluate(() => document.getAnimations().filter(a => ['image-glide', 'message-glide'].includes(a.id)).forEach(a => a.finish()));
+  await page.locator('body > .message-image-glide').first().waitFor({ state: 'detached' });
+  const checkAlbum = () => album.evaluate(el => {
+    const tiles = [...el.querySelectorAll('img')].map(i => i.getBoundingClientRect());
+    return tiles.length === 9 && tiles.every((tile, i) => tile.width > 0 && tile.left >= 0 && tile.right <= innerWidth
+      && tiles.slice(0, i).every(other => other.right <= tile.left || other.bottom <= tile.top));
+  });
+  assert.ok(await checkAlbum());
+  await album.locator('img').last().click();
+  await page.locator('.attachment-preview-image img').waitFor();
+  await page.keyboard.press('Escape');
+  await emit([{ type: 'agent_end', messages: [] }, { type: 'agent_settled' }]);
   await input.fill('发送后的轻量落定动画。');
   const source = await input.locator('.composer-text').boundingBox();
   await input.press('Enter');
@@ -219,7 +254,13 @@ try {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     await page.locator('.composer-wrap').screenshot({ path: `test-results/composer-native-scroll-${theme}.png` });
   }
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(560, 760));
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    win.setMinimumSize(560, 600);
+    win.setSize(560, 760);
+  });
+  await page.waitForFunction(() => innerWidth <= 600);
+  assert.ok(await checkAlbum());
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.locator('.composer-wrap').screenshot({ path: 'test-results/composer-native-scroll-narrow.png' });
   await input.fill('');

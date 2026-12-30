@@ -1218,8 +1218,8 @@ async function subagentScenario(projectA, projectB) {
       },
     });
   };
-  const start = (parent, peer, plan) => turn(parent, peer, plan.prompt, {
-    tool: 'subagent', args: { agent: 'general', task: plan.prompt },
+  const start = (parent, peer, plan, cwd) => turn(parent, peer, plan.prompt, {
+    tool: 'subagent', args: { agent: 'general', task: plan.prompt, cwd },
   });
   const approved = child(a, b, 'approved-child.txt');
   const denied = child(b, a, 'headless-child.txt');
@@ -1255,6 +1255,36 @@ async function subagentScenario(projectA, projectB) {
   const forged = await host.exchange({ op: 'open', key: randomUUID(), generation: 1, job: reserveJob(),
     cwd: b.cwd, sessionFile: childFile });
   assert.equal(forged.value.ok, false);
+
+  // The historical public image evaluation predates the v030 child cwd overlay.
+  const legacy = JSON.parse(await readFile(new URL('../../patches/public-e1f1f19/manifest.json', import.meta.url), 'utf8'));
+  const staged = JSON.parse(await readOptional(join(dirname(bundle), '../../../manifest.json')) ?? '{}');
+  if (staged.commit !== legacy.upstreamCommit || staged.patchSha256 !== legacy.patchSha256) {
+    const nested = join(a.cwd, '项目 nested');
+    await mkdir(nested);
+    const scoped = child(a, b, 'nested-child.txt');
+    const nestedRun = start(a, b, scoped, nested);
+    await ack(nestedRun);
+    const nestedDialog = await approval(nestedRun, scoped.args.path);
+    assert.equal(nestedDialog.desktopHook.path, `项目 nested/${scoped.args.path}`);
+    assert.equal(await readOptional(join(nested, scoped.args.path)), undefined);
+    confirm(a, nestedDialog);
+    await settled(nestedRun);
+    assert.equal(await readFile(join(nested, scoped.args.path), 'utf8'), scoped.args.content);
+    assert.equal(await readOptional(join(a.cwd, scoped.args.path)), undefined);
+    const redirect = join(a.cwd, 'redirect');
+    await symlink(b.cwd, redirect, 'junction');
+    for (const [i, cwd] of [b.cwd, redirect, join(a.cwd, 'missing'), join(nested, scoped.args.path)].entries()) {
+      const rejected = turn(a, b, `reject-child-cwd-${i}`, {
+        tool: 'subagent', args: { agent: 'general', task: `never-start-${i}`, cwd },
+      });
+      await ack(rejected);
+      await settled(rejected);
+      const event = host.events(a, rejected.from).find(e => e.type === 'tool_execution_end' && e.toolCallId === rejected.plan.id);
+      assert.ok(event?.isError);
+      assert.match(text(event.result.content), /Resident subagent cwd/);
+    }
+  }
 
   const list = owner => host.call(owner, 'desktop_subagents', { action: 'list', sessionId: owner.sessionId });
   const beginBackground = async (plan) => {

@@ -45,9 +45,9 @@ No model account or microphone permission is required.
 
 ## Local window extensions (unreleased)
 
-Minimum test host: a build containing these extensions (tested on the Windows
-`2.0.0-preview.6` development tree, not every build with this version).
-No public minimum release has been assigned. Both client and declaring plugin
+Planned minimum client: `2.0.0-preview.7`. An independently installed static
+package was verified on a Windows x64 Preview 7 development directory build,
+not a published installer. Both client and declaring plugin
 must be updated. Older hosts may reject the manifest. No automatic launch.
 
 All recorded third-party **static** entries may opt in. Managed WebUI cannot.

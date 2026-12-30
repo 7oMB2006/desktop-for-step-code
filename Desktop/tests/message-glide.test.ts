@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { glideFrames, matchesGlide } from '../src/message-glide';
+import { glideFrames, imageGlideFrames, matchesGlide } from '../src/message-glide';
 import type { Message } from '../src/contracts';
 
 test('send glide moves sideways first and both axes settle without overshooting', () => {
@@ -31,4 +31,30 @@ test('only a fresh matching local message on the originating session can glide',
   assert.ok(!matchesGlide(origin, 'one', { ...message, content: 'other' }, 200));
   assert.ok(!matchesGlide(origin, 'one', { ...message, role: 'assistant' }, 200));
   assert.ok(!matchesGlide(origin, 'one', { ...message, desktopSteered: true }, 200));
+});
+
+test('an image send matches its submitted payload in order, including a send without text', () => {
+  const first = { type: 'image', mimeType: 'image/png', data: 'a' };
+  const second = { type: 'image', mimeType: 'image/webp', data: 'b' };
+  const origin = { session: 'one', text: '', time: 100, images: [first, second] };
+  const message: Message = { role: 'user', content: [{ type: 'text', text: ' ' }, first, second] };
+  assert.ok(matchesGlide(origin, 'one', message, 200));
+  assert.ok(!matchesGlide(origin, 'one', { ...message, content: [second, first] }, 200));
+  assert.ok(!matchesGlide(origin, 'one', { ...message, content: [first, { ...second, data: undefined }] }, 200));
+  assert.ok(!matchesGlide({ ...origin, images: [] }, 'one', message, 200));
+  assert.ok(!matchesGlide(origin, 'one', { ...message, desktopImported: true }, 200));
+});
+
+test('image glide starts in the thumbnail bounds and settles without scaling the target', () => {
+  const source = { left: 40, top: 200, width: 50, height: 50 };
+  const target = { left: 140, top: 100, width: 140, height: 70 };
+  const frames = imageGlideFrames(source, target);
+  assert.deepEqual(frames[0], {
+    transform: 'translate3d(-100px, 100px, 0) translate(-25px,0px) scale(0.7142857142857143)',
+    clipPath: 'inset(0px 35px round 8.4px)',
+  });
+  assert.deepEqual(frames.at(-1), {
+    transform: 'translate3d(0px, 0px, 0) translate(0px,0px) scale(1)',
+    clipPath: 'inset(0px 0px round 8px)',
+  });
 });

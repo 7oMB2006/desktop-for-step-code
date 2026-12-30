@@ -73,13 +73,13 @@ export function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = tr
   return near;
 }
 
-export function PreviewImage({ src, alt, reference, onError, openImage, language, diagram }: ImageProps & {
-  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedDiagram;
+export function PreviewImage({ src, alt, reference, onError, openImage, language, diagram, eager }: ImageProps & {
+  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedDiagram; eager?: boolean;
 }) {
   const show = (anchor: HTMLElement) => diagram
     ? openImage(standaloneDiagramUrl(diagram), alt, anchor, 'diagram')
     : openImage(src, alt, anchor);
-  return <img src={src} alt={alt} loading={diagram ? undefined : 'lazy'} decoding="async" role="button" tabIndex={0}
+  return <img src={src} alt={alt} loading={diagram ? undefined : eager ? 'eager' : 'lazy'} decoding="async" role="button" tabIndex={0}
     width={diagram?.width} height={diagram?.height} draggable={diagram ? false : undefined}
     className={diagram ? 'message-mermaid-image previewable-image' : 'attachment previewable-image'}
     data-conversation-image-reference={reference} onError={onError}

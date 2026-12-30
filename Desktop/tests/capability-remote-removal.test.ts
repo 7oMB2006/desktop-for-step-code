@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
@@ -186,8 +186,14 @@ test(`checked Git community upgrade keeps only verified decisions (${mode})`, as
     hosted ? ['model.audio', 'model.music', 'model.text'] : ['model.text']);
   if (hosted) assert.ok(checked.changes.some(change => change.code === 'host-retained'));
   const result = await f.service.mutate({ action: 'plugin-update', ...input }, async (_, recheck) => { await recheck?.(); }, checked);
+  const { commit } = JSON.parse(await readFile(join(resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime'), 'manifest.json'), 'utf8'));
+  const warningByCommit: Record<string, string> = {
+    '5309624e5deff3d8fee031f0853fe7e07bc68801': 'MCP declarations saved for voice; the server starts after Step restarts.',
+    'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239': 'MCP declarations saved for voice; running sessions start the server before their next request.',
+  };
+  assert.ok(warningByCommit[commit], `Unknown test runtime commit: ${commit}`);
   assert.deepEqual(result.warnings, hosted
-    ? ['MCP declarations saved for voice; running sessions start the server before their next request.'] : []);
+    ? [warningByCommit[commit]] : []);
   const next = { ...scope, fingerprint: (await receipt()).fingerprint };
   assert.notEqual(next.fingerprint, fingerprint);
   await policies.load();

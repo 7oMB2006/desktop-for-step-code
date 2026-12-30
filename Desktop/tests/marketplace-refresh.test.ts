@@ -174,6 +174,9 @@ test('remote branch publication isolates local commits, dirty files and competin
   };
   git(source, 'init', '--quiet', '--initial-branch=main');
   git(source, 'config', 'core.autocrlf', 'false');
+  const deep = join('plugins', 'runtime', 'references', 'fixture-'.repeat(10) + '.md');
+  await mkdir(join(source, 'plugins', 'runtime', 'references'), { recursive: true });
+  await writeFile(join(source, deep), 'nested\n');
   await writeFile(join(source, 'fixture.txt'), 'first\n'); commit();
   execFileSync('git', ['-c', 'core.autocrlf=false', 'clone', '--quiet', '--', pathToFileURL(source).href, cache], { windowsHide: true });
   git(cache, 'config', 'core.autocrlf', 'false');
@@ -187,13 +190,15 @@ test('remote branch publication isolates local commits, dirty files and competin
   const execute: MarketplaceExecutor = (command, args, options, callback) =>
     execFile(command, args.map(arg => arg === origin ? pathToFileURL(source).href : arg), options, callback);
   const read = (path: string) => readFile(join(path, 'fixture.txt'), 'utf8');
-  const options = { cache: join(root, 'private'), origin, execute, checkPath: async (path: string) => path,
+  const options = { cache: join(root, 'private', 'generation-'.repeat(11)), origin, execute, checkPath: async (path: string) => path,
     async validate(path: string, official: boolean) {
       assert.ok(official);
       if (await read(path) === 'bad\n') throw Object.assign(new Error(), { code: 'marketplace-invalid-snapshot' });
     } };
   const active = () => publish(cache, undefined, { ...options, offline: true });
   const first = await active();
+  assert.ok(join(first, deep).length > 260);
+  assert.equal(await readFile(join(first, deep), 'utf8'), 'nested\n');
   assert.equal(await read(first), 'first\n');
   await writeFile(join(source, 'fixture.txt'), 'second\n'); commit();
   let pause!: () => void, resume!: () => void;

@@ -182,7 +182,8 @@ export async function refreshGitMarketplace(path, signal, {
       throw fail('invalid-path');
     const stage = join(temp, 'files');
     await mkdir(stage);
-    await git(['-c', 'core.autocrlf=false', `--work-tree=${stage}`, 'restore', `--source=${commit}`, '--worktree', '--', ':/'],
+    await git(['-c', 'core.autocrlf=false', '-c', 'core.longpaths=true',
+      `--work-tree=${stage}`, 'restore', `--source=${commit}`, '--worktree', '--', ':/'],
       { GIT_INDEX_FILE: join(temp, 'index') });
     await verifyTree(stage, tree, signal);
     await validate(stage, official);

@@ -287,10 +287,12 @@ const launch = async () => {
     app.commandLine.getSwitchValue('disable-features').split(',').includes('AudioServiceSandbox')), true);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
+  await app.evaluate(({ BrowserWindow }, background) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1360, 900);
-  });
+    if (background) window.webContents.setBackgroundThrottling(false);
+    else { window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); }
+    window.setSize(1360, 900);
+  }, !process.env.DESKTOP_ACCEPTANCE_MODE || process.env.DESKTOP_ACCEPTANCE_MODE === 'background');
   await page.waitForFunction(() => Boolean(window.desktop));
   await page.evaluate(() => window.desktop.snapshot());
   assert.equal(await app.evaluate(({ app, BrowserWindow }) => {
@@ -721,7 +723,9 @@ try {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 900));
   await page.evaluate(() => window.desktop.preferences({ theme: 'original-dark' }));
   await input().fill('正文保持原位。');
-  await emit([{ type: 'desktop_history', messages: layoutMessages }, { type: 'agent_start' }]);
+  await emit([{ type: 'desktop_history', messages: layoutMessages.slice(0, 2) }, { type: 'agent_start' },
+    { type: 'message_start', message: layoutMessages[2] }, { type: 'message_end', message: layoutMessages[2] },
+    { type: 'message_end', message: layoutMessages[3] }]);
   await page.locator('.live-turn-chip').waitFor();
   await until(() => page.evaluate(async () => {
     const snapshot = await window.desktop.snapshot();

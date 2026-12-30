@@ -118,9 +118,23 @@ test('market refuses unprepared dependencies, scripts, native addons and redirec
     symlinkSync(f.second, join(f.first, 'redirect'));
     assert.throws(() => market.install(f.first), /without links/);
     rmSync(join(f.first, 'redirect'));
-    writeFileSync(join(f.first, 'INDEX.TS'), '// collision');
+  }
+  const caseVariant = join(f.first, 'INDEX.TS');
+  const originalSource = readFileSync(join(f.first, 'index.ts'));
+  let createdCaseVariant = false;
+  try {
+    writeFileSync(caseVariant, '// collision', { flag: 'wx' });
+    createdCaseVariant = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  if (createdCaseVariant) {
     assert.throws(() => market.install(f.first), /colliding paths/);
-    rmSync(join(f.first, 'INDEX.TS'));
+    rmSync(caseVariant);
+  } else {
+    assert.deepEqual(readFileSync(caseVariant), originalSource);
+    assert.deepEqual(readdirSync(f.first).filter(name => name.toLowerCase() === 'index.ts'), ['index.ts']);
+    t.diagnostic('The volume refused to create a second case variant');
   }
   assert.deepEqual(market.list(), []);
   market.install(f.first);

@@ -59,6 +59,7 @@ if (phase === 'smoke') {
   assert.equal(market.arch, identity.arch);
   assert.equal(market.marketRevision, GITHUB_MARKETPLACE_SHA);
   assert.equal(market.downloadedRevision, GITHUB_MARKETPLACE_SHA);
+  assert.equal(market.packageIconDecoded, true);
   assert.equal(market.origin, GITHUB_MARKETPLACE_ORIGIN);
   assert.equal(market.gitTransport, 'https-canonical');
   assert.equal(market.realGitHubAccount, false);

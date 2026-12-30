@@ -1,0 +1,245 @@
+name: Native Step package acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-step-package-acceptance.yml'
+      - 'Desktop/electron/native-step-*.ts'
+      - 'Desktop/electron/main.ts'
+      - 'Desktop/electron/preload.ts'
+      - 'Desktop/electron/runtime*.ts'
+      - 'Desktop/electron/session-runtimes.ts'
+      - 'Desktop/src/NativeStepMarket.tsx'
+      - 'Desktop/src/native-step-market.ts'
+      - 'Desktop/src/PluginCenter.tsx'
+      - 'Desktop/src/SessionStatus.tsx'
+      - 'Desktop/src/contracts.ts'
+      - 'Desktop/src/plugin-center.css'
+      - 'Desktop/scripts/*native-step*'
+      - 'Desktop/scripts/fixtures/native-step-*/**'
+      - 'Desktop/scripts/fixtures/native-step-*.mjs'
+      - 'Desktop/scripts/runtime-baseline.mjs'
+      - 'Desktop/scripts/stage-runtime.mjs'
+      - 'Desktop/scripts/package-verification.mjs'
+      - 'Desktop/scripts/verify-residue.mjs'
+      - 'Desktop/scripts/*macos*.mjs'
+      - 'Desktop/tests/native-step-*.test.ts'
+      - 'Desktop/tests/fixtures/native-step-*.mjs'
+      - 'Desktop/package.json'
+      - 'Desktop/pnpm-lock.yaml'
+      - 'scripts/prepare-native-step-fixture.mjs'
+      - 'scripts/ci-step-code.mjs'
+      - 'scripts/apply-step-code-desktop-patch.mjs'
+      - 'scripts/ci-canvas-prebuild.mjs'
+      - 'scripts/ci-electron-prebuild.mjs'
+      - 'patches/v018/**'
+      - 'patches/v030/**'
+      - 'patches/public-ed1d6c0/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-step-package-acceptance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: ${{ matrix.platform }} packaged acceptance
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win32
+            arch: x64
+            runner: windows-2025
+            pin: ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239
+          - platform: darwin
+            arch: arm64
+            runner: macos-15
+            pin: 5309624e5deff3d8fee031f0853fe7e07bc68801
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: bash
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      FIXTURE_SOURCE: ${{ github.workspace }}/Step-Code/packages/coding-agent/examples/extensions/with-deps
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.16.0
+          architecture: ${{ matrix.arch }}
+
+      - name: Verify source and prepare the native toolchain
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_PIN: ${{ matrix.pin }}
+          EXPECTED_PLATFORM: ${{ matrix.platform }}/${{ matrix.arch }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(node -p 'process.platform + "/" + process.arch')" = "$EXPECTED_PLATFORM"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$PR_BASE"
+          test "$(git rev-parse HEAD^2)" = "$EXPECTED_HEAD"
+          # Use the contributor's exact SHA when the PR head already has the
+          # combined tree. For a diverged base, exercise GitHub's merge tree.
+          if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$EXPECTED_HEAD^{tree}")" ]; then
+            git checkout --detach "$EXPECTED_HEAD"
+          fi
+          test -z "$(git status --porcelain)"
+          corepack enable pnpm
+          mkdir "$RUNNER_TEMP/dfsc-native-step-evidence"
+          printf 'sourceCommit=%s\nheadCommit=%s\nbaseCommit=%s\nplatform=%s\n' "$(git rev-parse HEAD)" "$EXPECTED_HEAD" "$PR_BASE" "$EXPECTED_PLATFORM" > "$RUNNER_TEMP/dfsc-native-step-evidence/source.txt"
+          node scripts/ci-step-code.mjs
+          test "$(git -C Step-Code rev-parse HEAD)" = "$EXPECTED_PIN"
+          printf 'runtimePin=%s\n' "$EXPECTED_PIN" >> "$RUNNER_TEMP/dfsc-native-step-evidence/source.txt"
+          node scripts/ci-canvas-prebuild.mjs "$RUNNER_TEMP/dfsc-native-step-canvas"
+
+      - name: Build the platform default Step Code pin
+        working-directory: Step-Code
+        env:
+          npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-native-step-canvas
+        run: |
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm build:offline
+
+      - name: Prepare the official fixture and its locked dependency
+        run: |
+          prepared="$RUNNER_TEMP/扩展 with deps"
+          node scripts/prepare-native-step-fixture.mjs "$GITHUB_WORKSPACE/Step-Code" "$prepared"
+          cache="$RUNNER_TEMP/dfsc-native-step-npm"
+          npm cache add --cache "$cache" --ignore-scripts https://registry.npmjs.org/ms/-/ms-2.1.3.tgz
+          cd "$prepared"
+          npm ci --cache "$cache" --offline --ignore-scripts --omit=dev --no-audit --no-fund --no-bin-links
+          printf 'FIXTURE_PREPARED=%s\n' "$prepared" >> "$GITHUB_ENV"
+
+      - name: Build Desktop and stage the default native runtime
+        working-directory: Desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/dfsc-native-step-electron
+        run: |
+          corepack pnpm install --frozen-lockfile
+          node ../scripts/ci-electron-prebuild.mjs "$electron_config_cache"
+          node node_modules/electron/install.js
+          corepack pnpm typecheck
+          node --import tsx --test tests/native-step-market.test.ts
+          corepack pnpm build
+          corepack pnpm stage:runtime --ci-default
+
+      - name: Build and verify the unsigned Windows NSIS installer
+        id: windows_package
+        if: matrix.platform == 'win32'
+        working-directory: Desktop
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) { throw 'Expected Windows x64 hardware' }
+          $output = Join-Path $env:RUNNER_TEMP 'dfsc-native-step-nsis'
+          $defaultProfile = Join-Path $env:APPDATA 'Desktop for Step Code'
+          if (Test-Path -LiteralPath $defaultProfile) { throw 'Default Desktop userData existed before NSIS verification' }
+          node scripts/package-verification.mjs $output
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS package or embedded payload verification failed' }
+          if (Test-Path -LiteralPath $defaultProfile) { throw 'NSIS verification created default Desktop userData' }
+          Write-Host 'Default Desktop userData was absent before and after NSIS verification.'
+          Copy-Item -LiteralPath (Join-Path $output 'package/installer-runtime.json') -Destination (Join-Path $env:RUNNER_TEMP 'dfsc-native-step-evidence/installer-runtime.json')
+
+      - name: Install the verified NSIS payload on the disposable runner
+        id: windows_install
+        if: matrix.platform == 'win32'
+        working-directory: Desktop
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          DESKTOP_ACCEPTANCE_MODE: isolated-ci
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'dfsc-native-step-nsis'
+          $integrity = Get-Content -LiteralPath (Join-Path $output 'package-integrity.json') -Raw | ConvertFrom-Json
+          $installer = Join-Path (Join-Path $output 'package') $integrity.installer
+          $receipt = Join-Path $output 'package/installer-runtime.json'
+          node scripts/verify-residue.mjs install-ci-fixture --disposable-account $installer $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated NSIS installation or installed payload verification failed' }
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Desktop for Step Code'
+          "DFSC_INSTALLED_EXE=$(Join-Path $installed 'Desktop for Step Code.exe')" >> $env:GITHUB_ENV
+          "DFSC_INSTALLED_RUNTIME=$(Join-Path $installed 'resources/runtime')" >> $env:GITHUB_ENV
+
+      - name: Test the verified Windows unpacked payload
+        if: ${{ !cancelled() && steps.windows_package.outcome == 'success' }}
+        working-directory: Desktop
+        timeout-minutes: 18
+        run: |
+          unpacked="$RUNNER_TEMP/dfsc-native-step-nsis/package/win-unpacked"
+          export DESKTOP_VERIFY_EXE="$unpacked/Desktop for Step Code.exe"
+          export DFSC_PACKAGED_RUNTIME="$unpacked/resources/runtime"
+          bash scripts/verify-native-step-market-package.sh unpacked
+
+      - name: Build the unsigned macOS distribution ZIP and verify its extracted app
+        id: macos_package
+        if: matrix.platform == 'darwin'
+        working-directory: Desktop
+        timeout-minutes: 15
+        run: |
+          test "$(uname -m)" = arm64
+          node scripts/package-macos.mjs
+          node scripts/verify-macos-package.mjs
+          node scripts/prepare-macos-release.mjs
+          version="$(node -p 'require("./package.json").version')"
+          archive_dir="$PWD/release/v$version"
+          archive="$archive_dir/Desktop.for.Step.Code.$version.arm64.zip"
+          (cd "$archive_dir" && shasum -a 256 -c SHA256SUMS-macos-arm64.txt)
+          cp "$archive_dir/SHA256SUMS-macos-arm64.txt" "$RUNNER_TEMP/dfsc-native-step-evidence/archive-sha256.txt"
+          extraction="$RUNNER_TEMP/验证 macOS app"
+          mkdir "$extraction"
+          ditto -x -k "$archive" "$extraction"
+          bundle="$extraction/Desktop for Step Code.app"
+          node scripts/verify-macos-package.mjs "$bundle"
+          printf 'DESKTOP_VERIFY_EXE=%s\nDFSC_PACKAGED_RUNTIME=%s\n' "$bundle/Contents/MacOS/Desktop for Step Code" "$bundle/Contents/Resources/runtime" >> "$GITHUB_ENV"
+
+      - name: Test the installed Windows or ZIP-extracted macOS payload
+        if: ${{ !cancelled() && (steps.windows_install.outcome == 'success' || steps.macos_package.outcome == 'success') }}
+        working-directory: Desktop
+        timeout-minutes: 22
+        env:
+          PACKAGE_ROUTE: ${{ matrix.platform == 'win32' && 'installed' || 'zip-extracted' }}
+        run: |
+          if [ "$PACKAGE_ROUTE" = installed ]; then
+            export DESKTOP_VERIFY_EXE="${DFSC_INSTALLED_EXE:?Missing installed executable}"
+            export DFSC_PACKAGED_RUNTIME="${DFSC_INSTALLED_RUNTIME:?Missing installed runtime}"
+          fi
+          bash scripts/verify-native-step-market-package.sh "$PACKAGE_ROUTE"
+          export DFSC_NATIVE_STEP_TEST_ENTRY="$DFSC_PACKAGED_RUNTIME/step/dist/bundle/step.js"
+          node --import tsx --test --test-concurrency=1 scripts/native-step-runtime-observer.test.mjs tests/native-step-extension.test.ts tests/clm-runtime.test.ts
+
+      - name: Check ordinary marketplace Git install and refresh
+        working-directory: Desktop
+        run: |
+          node --import tsx --test --test-name-pattern='a Git marketplace clones and updates through upstream' tests/capabilities.test.ts
+
+      - name: Retain only checksums and redacted evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-step-market-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dfsc-native-step-evidence/source.txt
+            ${{ runner.temp }}/dfsc-native-step-evidence/installer-runtime.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/unpacked-dev.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/unpacked-market.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/unpacked-verification.txt
+            ${{ runner.temp }}/dfsc-native-step-evidence/archive-sha256.txt
+            ${{ runner.temp }}/dfsc-native-step-evidence/installed-dev.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/installed-market.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/installed-verification.txt
+            ${{ runner.temp }}/dfsc-native-step-evidence/zip-extracted-dev.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/zip-extracted-market.json
+            ${{ runner.temp }}/dfsc-native-step-evidence/zip-extracted-verification.txt
+          retention-days: 7
+          if-no-files-found: warn

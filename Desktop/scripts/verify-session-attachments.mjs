@@ -95,7 +95,8 @@ let app;
 try {
   const root = join(profile, 'step-runtime');
   const sessions = join(root, 'sessions');
-  const runtimeDir = process.env.DESKTOP_VERIFY_EXE ? join(dirname(process.env.DESKTOP_VERIFY_EXE), 'resources/runtime')
+  const packagedRuntime = executable => join(dirname(executable), process.platform === 'darwin' ? '../Resources/runtime' : 'resources/runtime');
+  const runtimeDir = process.env.DESKTOP_VERIFY_EXE ? packagedRuntime(process.env.DESKTOP_VERIFY_EXE)
     : resolve(process.env.DESKTOP_VERIFY_RUNTIME || 'runtime');
   const boundedImages = !!JSON.parse(await readFile(join(runtimeDir, 'manifest.json'), 'utf8')).patchSha256?.['desktop-session-images.patch'];
   await mkdir(sessions, { recursive: true });
@@ -331,7 +332,7 @@ try {
   assert.deepEqual(await readdir(cache), []);
   if (rollbackExecutable) {
     const candidate = await realpath(executablePath);
-    const runtime = join(dirname(candidate), 'resources/runtime');
+    const runtime = packagedRuntime(candidate);
     const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
     assert.equal(manifest.evaluationOnly, true);
     const bundle = await import(pathToFileURL(join(runtime, 'step/dist/bundle/index.js')).href);

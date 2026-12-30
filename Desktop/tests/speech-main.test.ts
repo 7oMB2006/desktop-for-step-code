@@ -47,12 +47,48 @@ function fixture(request: typeof fetch = async () => new Response('data: {"type"
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const create = new Function('initialAuth', 'initialApplied', 'speech', 'state', 'vault',
-    'SPEECH_FIELD', 'speechSettings', 'saveSpeech', 'acknowledgeSpeech', javascript);
+    'SPEECH_FIELD', 'speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'mobileSpeech', javascript);
   const handle = create(auth, initial, speech, state, { save: async () => { state.saves++; await state.save?.(); } },
-    SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech);
+    SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech, new SpeechService(request));
   return { ...handle, state, speech };
 }
 const wav = () => pcmWav(new Float32Array(16000).fill(0.2));
+
+test('Android audio never grants the Desktop microphone', () => {
+  const speech = new SpeechService();
+  const auth = acknowledgeSpeech(account(), 'unconfigured');
+  const { id } = speech.begin(auth, auth, () => true, false);
+  assert.equal(speech.allowMicrophone(), false);
+  speech.cancel(id);
+});
+
+test('mobile host transcribes once and rejects a late response after disconnect', async () => {
+  let handler: ts.Expression | undefined;
+  function inspect(node: ts.Node) {
+    if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'mobileSpeech') handler = node.initializer;
+    else ts.forEachChild(node, inspect);
+  }
+  inspect(source);
+  assert.ok(handler);
+  const auth = acknowledgeSpeech(account(), 'unconfigured');
+  let complete!: (response: Response) => void;
+  let calls = 0;
+  const service = new SpeechService(() => new Promise<Response>(resolve => { calls++; complete = resolve; }));
+  const transcribe = new Function('authData', 'appliedAuthData', 'mobileSpeech', 'SPEECH_FIELD', `
+    const capabilityGate = {active:false}, speechSaving=false, settingsMutation=false, transition=false,
+      providerSettingsPending=false, providerApplyFailed=false, quitting=false, quitPending=false, updateInstalling=false;
+    return ${handler.getText(source)};
+  `)(auth, auth, service, SPEECH_FIELD);
+  for (const disconnect of [false, true]) {
+    const controller = new AbortController();
+    const pending = transcribe(wav(), controller.signal, () => true);
+    if (disconnect) controller.abort();
+    complete(new Response('data: {"type":"transcript.text.done","text":"phone draft"}\n\n'));
+    if (disconnect) await assert.rejects(pending);
+    else assert.equal(await pending, 'phone draft');
+  }
+  assert.equal(calls, 2);
+});
 const follow = { source: 'follow', endpoint: '', model: 'stepaudio-2.5-asr', language: 'zh' };
 
 test('worker dictation cannot borrow a daily draft or deliver after native ownership changes', async () => {

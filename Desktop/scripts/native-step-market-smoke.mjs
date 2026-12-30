@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import { cp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { durationInput, nextInput, rollbackDurationInput } from './fixtures/native-step-provider.mjs';
+import { durationInput, nextInput, rollbackDurationInput, upgradeDurationInput } from './fixtures/native-step-provider.mjs';
 
-export async function verifyNativeStepMarket({ id, prepared, confirmPackage, root, desktop, fixture, getPage, getApp, launch, close, openSession,
-  send, settled, duration, starts, alive, assertRejectedReopen, checked, report, timeout }) {
+export async function verifyNativeStepMarket({ id, file, prepared, confirmPackage, root, desktop, fixture, getPage, getApp, launch, close, openSession,
+  send, settled, duration, starts, alive, startWindowsJobChild, assertRejectedReopen, checked, report, timeout }) {
   const missing = join(root, 'missing dependencies');
   const binary = join(root, 'unsupported addon');
   const upgrade = join(root, 'upgraded package');
+  const lifecycle = join(root, 'unsupported lifecycle script');
   await cp(prepared, missing, { recursive: true, filter: path => !/[/\\]node_modules(?:[/\\]|$)/u.test(path) });
   await cp(prepared, binary, { recursive: true });
   await cp(prepared, upgrade, { recursive: true });
+  await cp(prepared, lifecycle, { recursive: true });
+  const lifecycleManifest = JSON.parse(await readFile(join(lifecycle, 'package.json'), 'utf8'));
+  lifecycleManifest.scripts = { install: 'echo fixture-install-script-must-never-run' };
+  await writeFile(join(lifecycle, 'package.json'), JSON.stringify(lifecycleManifest));
   await writeFile(join(binary, 'fixture.node'), 'synthetic bytes');
   const manifest = JSON.parse(await readFile(join(upgrade, 'package.json'), 'utf8'));
   manifest.version = '9.9.9';
@@ -62,7 +67,12 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
     await page().waitForFunction(() => document.querySelector('.pc-native-step')?.getAttribute('aria-busy') === 'false', null, { timeout });
     const dialogs = await recordedDialogs();
     assert.equal(dialogs.length, 1);
-    assert.match(dialogs[0].detail, new RegExp((await record()).current, 'u'));
+    const current = await record();
+    const version = current.revisions.find(revision => revision.sha256 === current.current).version;
+    assert.ok(dialogs[0].detail.includes(`${packageName}@${version}`));
+    assert.ok(dialogs[0].detail.includes(`SHA-256 ${current.current}`));
+    assert.ok(dialogs[0].detail.includes(id), 'Consent must name the exact saved conversation');
+    assert.equal(current.binding?.id, response === 1 ? id : undefined);
     assert.match(dialogs[0].detail, /not a security sandbox/u);
     assert.equal(dialogs[0].defaultId, 0);
     assert.equal(dialogs[0].cancelId, 0);
@@ -77,6 +87,8 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
   await alert().filter({ hasText: /lock|node_modules/u }).waitFor({ timeout });
   await install(binary);
   await alert().filter({ hasText: /JavaScript-only/u }).waitFor({ timeout });
+  await install(lifecycle);
+  await alert().filter({ hasText: /lifecycle scripts/u }).waitFor({ timeout });
   await install(prepared);
   await disabled();
   assert.equal((await record()).current, report.package);
@@ -84,7 +96,7 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
   if (snapshot) await page().screenshot({ path: snapshot });
   await enable(0);
   assert.equal((await starts()).some(start => start.native), false);
-  checked('market-picker-cancel', 'market-missing-dependencies', 'market-addon-refused', 'market-install-disabled', 'market-trust-cancel');
+  checked('market-picker-cancel', 'market-missing-dependencies', 'market-addon-refused', 'market-lifecycle-refused', 'market-install-disabled', 'market-trust-cancel');
 
   const pkgId = (await record()).id;
   await fixture.setup(join(desktop, 'native-step-market', 'runtime', pkgId));
@@ -96,6 +108,12 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
   await button('Open assigned conversation').click({ timeout });
   await page().getByRole('textbox', { name: 'Message', exact: true }).waitFor({ timeout });
   await duration(durationInput);
+  const nativeMcp = await page().evaluate(async () => {
+    const state = await window.desktop.snapshot();
+    return (await window.desktop.summary(state.runtimeId)).mcp;
+  });
+  assert.ok(!nativeMcp.some(server => server.name === 'fixture'), 'Ordinary MCP configuration must stay out of the native CLI');
+  checked('market-isolated-runtime-configuration');
   const [native] = (await starts()).filter(start => start.native);
   assert.ok(native?.cliPid && alive(native.cliPid));
   await market();
@@ -133,6 +151,15 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
   await install(upgrade);
   await card().getByText('v9.9.9', { exact: true }).waitFor({ timeout });
   assert.equal((await record()).enabled, false);
+  await enable(1);
+  await back();
+  assert.equal((await openSession(id)).nativeStepExtension?.version, '9.9.9');
+  await duration(upgradeDurationInput);
+  await close();
+  checked('market-upgrade-reauthorized-1500ms');
+
+  await launch();
+  await market();
   await card().getByLabel('Revision history').selectOption(report.package, { timeout });
   await button('Select this revision (disabled)').click({ timeout });
   await card().getByText('v9.9.9', { exact: true }).waitFor({ state: 'hidden', timeout });
@@ -149,13 +176,19 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
   await writeFile(join(stored, report.package, 'node_modules', 'ms', 'index.js'), '\n// tampered fixture\n', { flag: 'a' });
   await launch();
   await assertRejectedReopen(id, /SHA-256/i, []);
+  const original = await readFile(join(prepared, 'index.ts'));
+  const history = await readFile(file);
+  const settingsPath = join(desktop, 'native-step-market', 'runtime', pkgId, 'models.json');
+  const settings = await readFile(settingsPath);
   await market();
   await dialog({ response: 1 });
   await button('Uninstall').click({ timeout });
   await panel().getByText('No local native extensions installed.').waitFor({ timeout });
   assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')).packages, []);
   assert.ok(!(await readdir(join(desktop, 'native-step-market'))).includes(pkgId));
-  assert.ok((await readFile(join(prepared, 'index.ts'))).byteLength);
+  assert.deepEqual(await readFile(join(prepared, 'index.ts')), original);
+  assert.deepEqual(await readFile(file), history);
+  assert.deepEqual(await readFile(settingsPath), settings);
   checked('market-tamper-no-fallback', 'market-uninstall-owned-snapshot-only');
 
   packageName = 'dfsc-native-step-package-fixture';
@@ -183,6 +216,8 @@ export async function verifyNativeStepMarket({ id, prepared, confirmPackage, roo
     ['NATIVE_STEP_CONFIRM_ACCEPTED', 'NATIVE_STEP_CONFIRM_DECLINED']);
   await send(nextInput);
   await settled(nextInput);
+  if (process.platform === 'win32') await startWindowsJobChild();
   await close();
   checked('market-RPC-confirm', 'market-RPC-cancel', 'market-next-prompt');
+  if (process.platform === 'win32') checked('market-windows-job-and-child-retired');
 }

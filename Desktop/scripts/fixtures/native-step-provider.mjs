@@ -8,6 +8,7 @@ const text = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter(part => part.type === 'text').map(part => part.text).join('\n') : '';
 
 export const durationInput = 'DFSC fixture duration';
+export const upgradeDurationInput = 'DFSC fixture duration after upgrade';
 export const rollbackDurationInput = 'DFSC fixture duration after rollback';
 export const nextInput = 'DFSC fixture next turn';
 export const ordinaryInput = 'DFSC fixture ordinary conversation';
@@ -42,7 +43,7 @@ export async function startNativeStepProvider() {
       const result = messages.slice(from + 1).find(message => message.role === 'tool');
       const available = (tools ?? []).map(tool => tool.function.name);
       observations.set(input, { available, result: result && text(result.content) });
-      const call = input === durationInput || input === rollbackDurationInput ? { name: 'parse_duration', arguments: '{"duration":"1.5s"}' }
+      const call = [durationInput, upgradeDurationInput, rollbackDurationInput].includes(input) ? { name: 'parse_duration', arguments: '{"duration":"1.5s"}' }
         : input === writeInput || input === approvedWriteInput ? { name: 'write_file', arguments: '{"path":"approval.txt","content":"fixture only"}' } : undefined;
       const tool = call && !result && available.includes(call.name);
       const id = `fixture-${++sequence}`;

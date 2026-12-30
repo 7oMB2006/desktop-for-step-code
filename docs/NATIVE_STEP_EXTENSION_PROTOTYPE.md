@@ -220,3 +220,10 @@ node --import tsx scripts/verify-native-step-extension-electron.ts '/absolute/of
 ```
 
 Set `DESKTOP_VERIFY_EXE` for the built artifact, `DFSC_NATIVE_STEP_EVIDENCE` for a JSON report and optionally `DFSC_NATIVE_STEP_MARKET_SCREENSHOT` for a screenshot of the synthetic profile. The automation supplies the native directory picker and message-box answers to exercise the renderer, preload and main-process management path in the background. Native picker presentation and window focus require platform UI verification. Run the same command with the native Windows NSIS-installed and unpacked executables and the native macOS ZIP-extracted app after review. The previous developer-profile CI checks cover their own commit and flow.
+
+The temporary `ci/native-step-market-acceptance` branch runs both the developer
+and marketplace smoke on Windows x64 (verified NSIS unpacked and installed
+payloads) and macOS ARM64 (verified distribution ZIP extraction). The checks
+record the source SHA, target architecture, runtime pin, results for each route
+and the absence of default Desktop userData. Builds and their evidence stay in
+the hosted acceptance job. The branch workflow does not publish packages.

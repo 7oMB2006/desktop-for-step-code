@@ -123,12 +123,13 @@ async function launch() {
     throw error;
   }
   const identity = await app.evaluate(({ app }) => ({
-    packaged: app.isPackaged, executable: process.execPath, electron: process.versions.electron,
+    packaged: app.isPackaged, executable: process.execPath, electron: process.versions.electron, userData: app.getPath('userData'),
     pid: process.pid, parentPid: process.ppid,
   }));
   assert.equal(identity.pid, appProcess.pid, 'Playwright must own the Electron process itself');
   assert.equal(identity.parentPid, process.pid, 'Electron must be a direct child of the fixture profile lock owner');
   assert.equal(identity.packaged, Boolean(executable));
+  assert.equal(await realpath(identity.userData), await realpath(profile.desktop), 'Desktop must use the disposable fixture profile');
   if (executable) assert.equal(await realpath(identity.executable), executable);
   report.electron = identity.electron;
   report.launches++;
@@ -280,6 +281,21 @@ function checked(...checks: string[]) {
   console.log(checks.join(', '));
 }
 
+async function startWindowsJobChild() {
+  const [owner] = (await starts())!.filter(start => start.native);
+  assert.ok(owner?.job && owner.cliPid && owner.cliPid !== owner.launcherPid, 'Expected an identified Windows runtime Job and CLI');
+  await send('/native-step-fixture-child');
+  const child = await waitForFixture('synthetic CLI child to write its PID', async () => {
+    try { return JSON.parse(await readFile(join(workspace, 'fixture Windows child.json'), 'utf8')); }
+    catch (error) { if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  });
+  assert.equal(child.parent, owner.cliPid);
+  assert.ok(alive(child.pid), 'The owned child must be alive before Desktop quits');
+  fixtureChild = child.pid;
+  await verifyJob(owner.job, true);
+  assert.ok(alive(child.pid));
+}
+
 async function verifyDeveloperProfile(id: string, file: string) {
   stage = 'official-package';
   await select(file, prepared);
@@ -336,18 +352,7 @@ async function verifyDeveloperProfile(id: string, file: string) {
 
   if (process.platform === 'win32') {
     stage = 'windows-job-retirement';
-    const [owner] = (await starts())!.filter(start => start.native);
-    assert.ok(owner?.job && owner.cliPid && owner.cliPid !== owner.launcherPid, 'Expected an identified Windows runtime Job and CLI');
-    await send('/native-step-fixture-child');
-    const child = await waitForFixture('synthetic CLI child to write its PID', async () => {
-      try { return JSON.parse(await readFile(join(workspace, 'fixture Windows child.json'), 'utf8')); }
-      catch (error) { if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
-    });
-    assert.equal(child.parent, owner.cliPid);
-    assert.ok(alive(child.pid), 'The owned child must be alive before Desktop quits');
-    fixtureChild = child.pid;
-    await verifyJob(owner.job, true);
-    assert.ok(alive(child.pid));
+    await startWindowsJobChild();
   }
   await close();
   if (process.platform === 'win32') checked('windows-job-and-child-retired');
@@ -403,8 +408,8 @@ try {
 
   if (mode === '--market') {
     stage = 'marketplace';
-    await verifyNativeStepMarket({ id, prepared, confirmPackage, root: fixturePath, desktop: profile.desktop, fixture, getPage: () => page,
-      getApp: () => app!, launch, close, openSession, send, settled, duration, starts, alive, assertRejectedReopen, checked, report, timeout });
+    await verifyNativeStepMarket({ id, file, prepared, confirmPackage, root: fixturePath, desktop: profile.desktop, fixture, getPage: () => page,
+      getApp: () => app!, launch, close, openSession, send, settled, duration, starts, alive, startWindowsJobChild, assertRejectedReopen, checked, report, timeout });
   } else {
     await verifyDeveloperProfile(id, file);
   }

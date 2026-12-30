@@ -10,6 +10,7 @@ import { isDedicatedRuntimeCandidate, isWindowsRuntimeRelease } from '../electro
 import releasePin from '../../patches/v030/manifest.json';
 import { commit, tree, patchIds } from '../../patches/v030-candidate/manifest.json';
 import { MessageRevision } from '../src/message-revision';
+import { NativeStepProfile, nativeStepProfileVariable } from '../electron/native-step-extension';
 
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -42,6 +43,7 @@ function startupLaunches() {
     'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
     'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync', 'isDedicatedRuntimeCandidate',
     'isWindowsRuntimeRelease', 'DFSC_WINDOWS_RELEASE_BASELINE', 'DFSC_WINDOWS_SOURCE_PROOF',
+    'nativeStepProfileVariable', 'NativeStepProfile',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
   return ({ preview = false, taskPreview = false, sshPreview = false, evaluation, dedicated, release, buildPin = 'v018', candidate, staged, requested, resident, invalidAsset, platform = 'win32',
     packaged = true, sourceProof, acceptance = {} }: {
@@ -99,7 +101,8 @@ function startupLaunches() {
       buildFromTemplate: (template: unknown) => template,
       setApplicationMenu: () => setup.push('set menu'),
     }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract, backgroundScheme,
-    () => false, (path: string) => events.push(`mkdir:${path}`), isDedicatedRuntimeCandidate, isWindowsRuntimeRelease, buildPin, sourceProof);
+    () => false, (path: string) => events.push(`mkdir:${path}`), isDedicatedRuntimeCandidate, isWindowsRuntimeRelease, buildPin, sourceProof,
+      nativeStepProfileVariable, NativeStepProfile);
     return { events, result, setup };
   };
 }
@@ -333,12 +336,13 @@ test('only stock and hosted source acceptance can probe native toasts outside ba
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
     'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance', 'dedicatedCandidate', 'releaseRehearsal', 'sourceRelease',
-    'releaseBound', 'requestedProfile', 'acceptanceMode', 'sshPreview',
+    'releaseBound', 'requestedProfile', 'acceptanceMode', 'sshPreview', 'nativeStepProfile',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, background, source, release, mode, sshPreview, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, source, release, mode, sshPreview, native, expected } of [
     { platform: 'win32', preview: false, request: false, sshPreview: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, native: true, testProfile: 'native', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, testProfile: 'test', mode: 'isolated-ci', expected: [] },
     { platform: 'win32', preview: false, request: false, release: true, expected: ['probe', options] },
@@ -361,7 +365,7 @@ test('only stock and hosted source acceptance can probe native toasts outside ba
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
       { isPackaged: !source }, (...parts: string[]) => parts.join('/'), (path: string) => path, background, false, false, source,
-      release || source, testProfile, mode ?? 'gui', sshPreview)(options);
+      release || source, testProfile, mode ?? 'gui', sshPreview, native ? { desktop: 'native' } : undefined)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }

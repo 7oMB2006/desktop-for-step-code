@@ -1487,7 +1487,10 @@ export function createCapabilitySettings(upstream, options) {
           await mkdir(dirname(cache), { recursive: true });
           await mkdir(cache);
           pendingCache = cache;
-          await gitSnapshot(candidate, signal, true);
+          // Importing from the checkout is a Git file transport. During explicit
+          // registration only, fetch from the origin if local transport is forbidden.
+          const protocols = process.env.GIT_ALLOW_PROTOCOL?.split(':');
+          await gitSnapshot(candidate, signal, !protocols || protocols.includes('file'));
           await ensureFree();
           signal?.throwIfAborted();
           await rename(added.path, target);

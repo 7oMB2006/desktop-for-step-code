@@ -100,9 +100,18 @@ export class CapabilityService {
     try {
       // A dedicated, short-lived management worker keeps upstream HOME discovery
       // inside Desktop without changing the environment of any live agent.
-      worker.start(node, join(runtime, 'capability-admin.mjs'), root, {
-        ...this.options.environment(), HOME: root, USERPROFILE: root,
-      });
+      const env: NodeJS.ProcessEnv = { ...this.options.environment(), HOME: root, USERPROFILE: root };
+      // The upstream clone runs before snapshot extraction, in a deep staging directory.
+      if (process.platform === 'win32' && type === 'mutate'
+        && (args.input as CapabilityMutation | undefined)?.action === 'marketplace-add') {
+        const index = Number(env.GIT_CONFIG_COUNT ?? 0);
+        if (Number.isSafeInteger(index) && index >= 0) {
+          env.GIT_CONFIG_COUNT = String(index + 1);
+          env[`GIT_CONFIG_KEY_${index}`] = 'core.longpaths';
+          env[`GIT_CONFIG_VALUE_${index}`] = 'true';
+        }
+      }
+      worker.start(node, join(runtime, 'capability-admin.mjs'), root, env);
       const result = await worker.request(type, args, passiveRequests.has(type) ? 30000 : 150000);
       succeeded = true;
       return result;

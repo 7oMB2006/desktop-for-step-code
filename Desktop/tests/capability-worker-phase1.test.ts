@@ -297,14 +297,20 @@ async function discovery() {
   await assert.rejects(fs.lstat(market), code('ENOENT'));
   await assert.rejects(fs.lstat(join(root, 'desktop-plugins/sources.json')), code('ENOENT'));
   invalid = false;
-  await manager.mutate(add);
+  context.process.env.GIT_ALLOW_PROTOCOL = 'https';
+  try {
+    await manager.mutate(add);
+    assert.equal(calls.refresh, 1, 'HTTPS-only registration cannot import the clone over file transport');
+  } finally {
+    delete context.process.env.GIT_ALLOW_PROTOCOL;
+  }
   const existing = await fs.lstat(market);
   await assert.rejects(manager.mutate(add), /marketplace-conflict/);
   assert.equal((await fs.lstat(market)).ino, existing.ino);
   await manager.mutate({ action: 'plugin-check-updates', preserveRuntime: true });
   await manager.mutate({ action: 'marketplace-update', name: 'community', preserveRuntime: true });
   await manager.mutate({ action: 'marketplace-remove', name: 'community', preserveRuntime: true });
-  assert.equal(calls.add, 3); assert.equal(calls.refresh, 2); assert.equal(calls.remove, 1);
+  assert.equal(calls.add, 3); assert.equal(calls.refresh, 3); assert.equal(calls.remove, 1);
   assert.equal(calls.initialize, 0); assert.equal(calls.builtin, 0);
   await assert.rejects(fs.lstat(join(root, 'config.toml')), code('ENOENT'));
 }

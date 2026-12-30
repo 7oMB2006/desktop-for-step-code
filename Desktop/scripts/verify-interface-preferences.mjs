@@ -21,6 +21,7 @@ async function launch() {
     args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'] });
   const page = await app.firstWindow();
+  page.setDefaultTimeout(30000);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
@@ -32,6 +33,18 @@ async function launch() {
   return page;
 }
 const settings = page => page.getByRole('region', { name: '界面复杂度', exact: true });
+async function capture(page, file, target) {
+  const bounds = target ? await target.boundingBox() : undefined;
+  if (target) assert.ok(bounds?.width && bounds.height, `Missing screenshot target: ${file}`);
+  const win = await app.browserWindow(page);
+  const png = await win.evaluate(async (window, rect) => {
+    const area = rect && Object.fromEntries(Object.entries(rect).map(([k, v]) => [k, Math.round(v)]));
+    const image = await window.webContents.capturePage(area, { stayHidden: true });
+    if (image.isEmpty()) throw new Error('Empty interface screenshot');
+    return image.toPNG().toString('base64');
+  }, bounds);
+  await writeFile(`test-results/${file}.png`, Buffer.from(png, 'base64'));
+}
 async function openSettings(page) {
   await page.locator('.sidebar-settings').click();
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '界面复杂度', exact: true }).click();
@@ -157,8 +170,10 @@ async function verify() {
   assert.equal(await messages.locator('.compact-process').count(), 1, 'Standard combines thinking and tools');
   assert.equal(await messages.locator('.process-tool[open]').count(), 0);
   assert.equal(await messages.locator('.thinking[open]').count(), 0);
-  await page.screenshot({ path: 'test-results/interface-mapped-standard-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-standard-detail.png' });
+  console.log('Interface preferences: standard layout and process expansion');
+  const response = messages.locator('.response-content');
+  await capture(page, 'interface-mapped-standard-light');
+  await capture(page, 'interface-mapped-standard-detail', response);
   await openSettings(page);
   await preset(page, '详细');
   await closeSettings(page);
@@ -199,7 +214,8 @@ async function verify() {
   assert.equal(await messages.locator('.process-tool.missing > summary').isVisible(), true);
   assert.equal(await page.evaluate(() =>
     globalThis.interfaceNodes.prose === document.querySelector('.messages .response-text')), true, 'Simple retains the original prose node');
-  await page.screenshot({ path: 'test-results/interface-mapped-simple-light.png' });
+  console.log('Interface preferences: simple layout and live progress');
+  await capture(page, 'interface-mapped-simple-light');
   await openSettings(page);
   await preset(page, '标准');
   await closeSettings(page);
@@ -250,7 +266,7 @@ async function verify() {
   assert.equal(await simpleTrigger.getAttribute('aria-expanded'), 'false');
   assert.equal(await simpleGroup.locator('.process-tool').count(), 3, 'Simple groups both reads and the failure between prose blocks');
   assert.match(await simpleTrigger.innerText(), /1 项工具操作失败/, 'a collapsed running group reports completed failures');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-simple-running.png' });
+  await capture(page, 'interface-simple-running', response);
   await simpleTrigger.press('Enter');
   await simpleGroup.locator('.process-tool.failed > summary').waitFor();
   await load(simpleHistory, true, [awaiting]);
@@ -290,7 +306,7 @@ async function verify() {
     return slots.length > 0 && slots.every(slot => slot.offsetHeight === 0 && slot.inert);
   };
   await page.waitForFunction(foldedHeights);
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-simple-settled.png' });
+  await capture(page, 'interface-simple-settled', response);
   await elapsed.press('Enter');
   await commentary.waitFor();
   assert.equal(await elapsed.getAttribute('aria-expanded'), 'true');
@@ -305,7 +321,7 @@ async function verify() {
   await elapsed.press('Enter');
   await page.waitForFunction(foldedHeights);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-simple-detail.png' });
+  await capture(page, 'interface-mapped-simple-detail', response);
   await load(history);
   await openSettings(page);
   await preset(page, '标准');
@@ -322,8 +338,8 @@ async function verify() {
   assert.equal(await messages.locator('.process-tool-group').count(), 1);
   assert.equal(await messages.locator('.process-tool[open]').count(), 0);
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/interface-mapped-detailed-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-detailed-detail.png' });
+  await capture(page, 'interface-mapped-detailed-light');
+  await capture(page, 'interface-mapped-detailed-detail', response);
   await messages.locator('.tool-group-trigger').click();
   await messages.locator('.process-tool > summary').first().click();
   assert.equal(await messages.locator('.process-tool[open]').count(), 1);
@@ -344,8 +360,8 @@ async function verify() {
   await messages.getByText('后续输出不会覆盖手动折叠。', { exact: true }).waitFor({ state: 'detached' });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 1900));
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/interface-mapped-custom-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-custom-detail.png' });
+  await capture(page, 'interface-mapped-custom-light');
+  await capture(page, 'interface-mapped-custom-detail', response);
   const before = (await page.evaluate(() => window.desktop.snapshot())).preferences;
   const error = await page.evaluate(async () => {
     try { await window.desktop.preferences({ interfaceSettings: { preset: 'custom', toolsExpanded: 'yes' } }); }
@@ -382,7 +398,7 @@ async function verify() {
     return Math.abs(row.left - prose.left) <= 1 && Math.abs(row.right - prose.right) <= 1
       && preview.scrollWidth > preview.clientWidth && preview.getBoundingClientRect().right <= row.right + 1;
   }), true, 'Detailed thinking and its long preview stay aligned with prose at narrow width');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-thinking-aligned-narrow.png' });
+  await capture(page, 'interface-thinking-aligned-narrow', response);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 900));
   await load(thinkingHistory.map((message, index) => index === 1 ? {
     ...message, content: [...message.content.slice(0, 1), { type: 'thinking', thinking: '第一段思考。\n\n继续思考，手动折叠保持。' }],
@@ -401,7 +417,7 @@ async function verify() {
   await messages.locator('.process-tool[data-tool-state="running"]').waitFor();
   await liveThinking.locator('xpath=self::*[@data-expanded="false" and not(@data-running)]').waitFor();
   assert.equal(await liveThinking.locator('.tool-summary-shimmer').evaluate(element => getComputedStyle(element, '::before').animationPlayState), 'paused', 'completed thinking stops its label animation when tools start');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-thinking-unified.png' });
+  await capture(page, 'interface-thinking-unified', response);
   await liveThinking.locator('summary').click();
   await load([...withTool, { role: 'toolResult', toolCallId: 'live-tool', toolName: 'read_file', content: 'ok' }], true);
   await messages.locator('.process-tool[data-tool-state="done"]').waitFor();
@@ -415,7 +431,7 @@ async function verify() {
   assert.equal(await compact.locator('.thinking-preview').evaluate(element =>
     getComputedStyle(element).whiteSpace === 'nowrap' && element.scrollWidth > element.clientWidth
     && element.getBoundingClientRect().right <= element.parentElement.getBoundingClientRect().right), true, 'long live detail stays inside a single clipped row');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-compact-process-live.png' });
+  await capture(page, 'interface-compact-process-live', response);
   assert.equal(await compact.locator('.thinking').getAttribute('data-expanded'), 'false');
   assert.equal(await compact.locator('.tool-group-trigger').isVisible(), false, 'a singleton has only its own disclosure');
   assert.equal(await compact.locator('.tool-group-disclosure > div').evaluate(element => getComputedStyle(element).paddingLeft), '0px');
@@ -435,7 +451,7 @@ async function verify() {
   await compact.getByRole('button', { name: /已完成：读取文件 1 项/ }).waitFor();
   await compact.locator('.tool-group-trigger').click();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'test-results/interface-compact-process-light.png' });
+  await capture(page, 'interface-compact-process-light');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await compact.locator('.tool-group-disclosure').evaluate(element => getComputedStyle(element).transitionDuration), '0s');
   assert.equal(await compact.locator('.thinking .tool-summary-shimmer').evaluate(element => getComputedStyle(element, '::before').animationName), 'none');
@@ -446,7 +462,7 @@ async function verify() {
   assert.equal(await compact.locator('.thinking > summary').evaluate(element => getComputedStyle(element).listStyleType), 'none', 'nested thought uses the designed chevron, not the native marker');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.evaluate(() => document.documentElement.dataset.theme = 'dark');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-compact-process-dark.png' });
+  await capture(page, 'interface-compact-process-dark', response);
   await page.evaluate(() => document.documentElement.dataset.theme = 'light');
   const olderHistory = Array.from({ length: 8 }, (_, index) => [
     { role: 'user', content: `历史问题 ${index}`, timestamp: index + 1 },
@@ -497,13 +513,13 @@ async function verify() {
     viewport.scrollTop += button.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 210;
   });
   const beforeCollapse = (await followingText.boundingBox()).y;
-  await page.screenshot({ path: 'test-results/interface-process-collapse-expanded.png' });
+  await capture(page, 'interface-process-collapse-expanded');
   await collapse.click();
   await page.waitForFunction(() => !document.querySelector('[data-process-collapse-scroll]'));
   assert.equal(await groupHeading.getAttribute('aria-expanded'), 'false');
   assert.ok(Math.abs((await followingText.boundingBox()).y - beforeCollapse) <= 2, 'main window keeps visible prose in place');
   assert.equal(await page.locator('.jump-to-bottom').isVisible(), true, 'footer collapse does not rearm tail following');
-  await page.screenshot({ path: 'test-results/interface-process-collapse-closed.png' });
+  await capture(page, 'interface-process-collapse-closed');
   await load(olderHistory);
   await followingText.waitFor({ state: 'detached' });
   await openSettings(page);

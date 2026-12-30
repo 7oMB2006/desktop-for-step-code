@@ -45,8 +45,10 @@ test('Web stop rechecks live background work, local editors and the current turn
   assert.equal(worker.operations, 0);
 });
 
-test('actual Web catalog uses only directory metadata and excludes archived, child, external-owned and isolated worktree sessions', () => {
+test('actual Web catalog uses only directory metadata and excludes archived, child, external-owned, native and isolated worktree sessions', () => {
   const sessionsFunction = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'webSessions');
+  const remoteFunction = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'remoteSessions');
+  const nativeAssignments = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'nativeExtensionSessions');
   const projectsFunction = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'webProjects');
   const root = resolve('allowed'), child = resolve('allowed', 'child');
   const historical = resolve('unregistered-history');
@@ -58,24 +60,42 @@ test('actual Web catalog uses only directory metadata and excludes archived, chi
     { id: 'external-live', cwd: child }, { id: 'external-preparing', cwd: child },
     { id: 'old', cwd: historical, name: 'Old session' },
     { id: 'worktree', cwd: taskWorktree },
+    { id: 'native-market', cwd: root }, { id: 'native-developer', cwd: root }, { id: 'native-disabled', cwd: root },
   ];
   const preferences = { archivedSessionIds: ['archived'], workspaces: [root], workspaceNames: {} };
   const runtimes = { workers: new Map(['external-live', 'external-preparing'].map(id =>
     [id, { state: { sessionId: id }, owned: true }])) };
   const externalTasks = { sessionIndexAvailable: true, ownsSession: (id: string) => id === 'external-cold' };
-  const f = new Function('cachedSessions', 'preferences', 'runtimes', 'externalTasks', 'externallyOwned', 'isChildSession', 'pathKey', 'basename', 'isTaskWorktreePath',
-    javascript(`${sessionsFunction.getText(source)}\n${projectsFunction.getText(source)}\nreturn { webSessions, webProjects };`))(
+  let nativeIndexAvailable = true;
+  const nativeMarket = { list: () => {
+    if (!nativeIndexAvailable) throw new Error('Native assignment state is unavailable');
+    return [{ enabled: true, sessionId: 'native-market' }, { enabled: false, sessionId: 'native-disabled' }];
+  } };
+  const functions = [nativeAssignments, sessionsFunction, projectsFunction, remoteFunction].map(node => node.getText(source));
+  const f = new Function('cachedSessions', 'preferences', 'runtimes', 'externalTasks', 'externallyOwned', 'isChildSession',
+    'pathKey', 'basename', 'isTaskWorktreePath', 'nativeStepMarket', 'nativeStepSession',
+    javascript(`${functions.join('\n')}\nreturn { webSessions, webProjects, remoteSessions };`))(
       () => rows, preferences, runtimes, externalTasks, (worker: any) => worker.owned,
-      (id: string) => id === 'child', (value: string) => value, () => 'Allowed project', (value: string) => value === taskWorktree);
+      (id: string) => id === 'child', (value: string) => value, () => 'Allowed project', (value: string) => value === taskWorktree,
+      nativeMarket, 'native-developer');
   assert.deepEqual(f.webSessions(), [
     { id: 'normal', cwd: root, name: 'Named', modified: 'today' },
     { id: 'unnamed', cwd: root, name: undefined, modified: undefined },
     { id: 'old', cwd: historical, name: 'Old session', modified: undefined },
+    { id: 'native-disabled', cwd: root, name: undefined, modified: undefined },
   ]);
   assert.equal(JSON.stringify(f.webSessions()).includes('DO NOT'), false);
   assert.deepEqual(f.webProjects(), [{ workspace: root, name: 'Allowed project', canCreate: true },
     { workspace: historical, name: 'Allowed project' }]);
   assert.doesNotMatch(sessionsFunction.getText(source), /snapshot|messages|firstMessage|prepareRemote|remoteAttached/);
+  const visibleInRemote = new Set(f.remoteSessions().map((session: { sessionId: string }) => session.sessionId));
+  assert.equal(visibleInRemote.has('native-market'), false);
+  assert.equal(visibleInRemote.has('native-developer'), false);
+  assert.equal(visibleInRemote.has('native-disabled'), true);
+  nativeIndexAvailable = false;
+  assert.deepEqual(f.webSessions(), [], 'an unreadable native assignment index must not expose bound sessions');
+  assert.deepEqual(f.remoteSessions(), [], 'Remote must also fail closed on an unreadable native assignment index');
+  nativeIndexAvailable = true;
   externalTasks.sessionIndexAvailable = false;
   assert.deepEqual(f.webSessions(), [], 'an unreadable ownership index must not expose external sessions');
 });

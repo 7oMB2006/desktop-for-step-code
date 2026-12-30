@@ -16,7 +16,7 @@ import { readSessionImage, selectedImage } from './session-image-read';
 import { feedbackHistory, type FeedbackHistory } from './feedback-history';
 import { guardStopReason, lastGuardTool, sessionTranscript, sessionTranscriptState } from './session-transcript';
 import { canResumeGuard, guardPrompt } from './guard-recovery';
-import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
+import type { BackgroundLaneActivity, Message, Model, ModelSelection, NativeStepExtensionStatus, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
 import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
@@ -30,6 +30,7 @@ import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
 import { completionReview, reviewActive } from '../src/completion-review';
 import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runtime-startup';
+import type { NativeStepLaunch, SessionTarget } from './native-step-extension';
 import type { HookOrigin } from '../src/hook-runtime-contract';
 import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { TaskWorkspace } from './task-workspaces';
@@ -161,6 +162,7 @@ export interface RuntimeStartupDiagnostic {
   phaseMs: number;
 }
 export interface SessionRuntime {
+  nativeStepExtension?: NativeStepExtensionStatus;
   instructionNames?: string[];
   id: string;
   cwd: string;
@@ -242,6 +244,19 @@ export class BackgroundCommandsRunningError extends BackgroundCommandStateError 
 }
 const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
   'Cannot verify background commands for this session; try again once the session is connected');
+const marketNativeEvents = new Set([
+  'agent_start', 'agent_end', 'agent_settled', 'turn_start', 'turn_end',
+  'message_start', 'message_update', 'message_end', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end',
+  'compaction_start', 'compaction_end', 'auto_compaction_start', 'auto_compaction_end', 'auto_clm_start', 'auto_clm_end',
+  'desktop_exit', 'desktop_permission', 'desktop_startup_changed', 'task_stop', 'extension_ui_cancel',
+]);
+function marketNativeEvent(event: RuntimeEvent) {
+  if (marketNativeEvents.has(event.type)) return true;
+  if (event.type !== 'extension_ui_request') return false;
+  if (event.method === 'setStatus') return !String(event.statusKey).startsWith('desktop-');
+  return ['confirm', 'input', 'select', 'notify'].includes(event.method);
+}
+
 const sessionFileKey = (path?: string) => path ? normalizedWorkspaceKey(resolve(path), process.platform) : undefined;
 type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string;
   startup?: { file: string; sessionId?: string }; pending?: Promise<void> };
@@ -299,8 +314,7 @@ export class SessionRuntimes {
     private emit: (event: RuntimeEvent) => void,
     // Reviewed imports can contain 128 MiB of source history plus embedded
     // images. Keep history RPC bounded without disconnecting at 32 MiB.
-    private create: (receive: (event: RuntimeEvent) => void) => WorkerTransport = receive =>
-      new RpcProcess(receive, 256 * 1024 * 1024, true, this.hooks.windowsJobVerifier),
+    private create: (receive: (event: RuntimeEvent) => void) => WorkerTransport = receive => this.dedicated(receive),
     private hooks: { launch?: (worker: SessionRuntime) => { env: Record<string, string>; args: string[] }; dispose?: (worker: SessionRuntime) => void;
       instructions?: (sessionId?: string) => Promise<{ names: string[]; prompt: string }>;
       canReuseEmpty?: (worker: SessionRuntime) => boolean;
@@ -332,9 +346,14 @@ export class SessionRuntimes {
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
       retain?: (worker: SessionRuntime) => boolean;
       windowsJobVerifier?: () => string | undefined;
+      nativeStepMarket?: (target: SessionTarget) => NativeStepLaunch | undefined;
+      nativeStepExtension?: (target: SessionTarget) => Promise<NativeStepLaunch | undefined>;
       beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void>;
       stopResident?: () => Promise<void> } = {},
   ) {}
+  private dedicated(receive: (event: RuntimeEvent) => void) {
+    return new RpcProcess(receive, 256 * 1024 * 1024, true, this.hooks.windowsJobVerifier);
+  }
   get active() { return this.activeId ? this.workers.get(this.activeId) : undefined; }
   get hasUnreleasedTransports() { return this.drainingTransports.size > 0; }
   private sessionRetirement(sessionId?: string, sessionFile?: string) {
@@ -344,6 +363,14 @@ export class SessionRuntimes {
       if (sessionId && (retiring.sessionId === sessionId || retiring.startup?.sessionId === sessionId)
         || file && (retiring.file === file || retiring.startup?.file === file)) return entry;
     }
+  }
+  workerForSavedSession(id: string, path: string) {
+    const file = sessionFileKey(path);
+    return [...this.workers.values()].find(worker => {
+      const startup = this.startupTargets.get(worker.rpc);
+      return worker.state?.sessionId === id || startup?.sessionId === id ||
+        file && (sessionFileKey(worker.state?.sessionFile) === file || startup?.file === file);
+    });
   }
   hasSessionRetirement(sessionId?: string, sessionFile?: string) {
     return Boolean(this.sessionRetirement(sessionId, sessionFile));
@@ -796,7 +823,7 @@ export class SessionRuntimes {
       const candidates = [...this.workers.values()].filter(worker =>
         workspaceKey(worker.cwd) === key && worker.status === 'connected' && worker.state?.sessionId &&
         !worker.messages.length && !worker.state.isStreaming && !this.isBusy(worker) && !hasBackgroundWork(worker) && !worker.mutating &&
-        !worker.mobileProposal && !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
+        !worker.mobileProposal && !worker.nativeStepExtension && !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
         (this.hooks.canReuseEmpty?.(worker) ?? true) && canReuse(worker));
       const empty = candidates.find(worker => !worker.operations);
       if (empty) {
@@ -836,16 +863,26 @@ export class SessionRuntimes {
     activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true,
     savedSessionId?: string, beforeConnect?: (sessionId: string) => void) {
     const copy = branch?.kind === 'open-copy' ? branch : undefined;
-    const expectedSavedId = savedSessionId ?? copy?.sessionId;
-    const targetSessionId = expectedSavedId ?? task?.sessionId ?? existing?.state?.sessionId;
+    const savedId = savedSessionId ?? copy?.sessionId;
+    const targetSessionId = savedId ?? task?.sessionId ?? existing?.state?.sessionId;
     const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
     assertTargetReleased();
+    const nativeTarget = { cwd, sessionPath, sessionId: targetSessionId,
+      local: !branch && !task && !mobileProposal && !existing?.remoteAttached
+        && env.DESKTOP_CRON_RECOVERY !== '1' && !env.STEP_PERMISSION_PRESET && !env.DESKTOP_DEFER_MODEL_READY };
+    const developerExtension = this.hooks.nativeStepExtension && await this.hooks.nativeStepExtension(nativeTarget);
+    if (this.hooks.nativeStepExtension) assertTargetReleased();
+    // Resolve marketplace admission synchronously with worker registration so a
+    // package cannot change between admission and claiming the saved session.
+    const nativeStep = developerExtension ?? this.hooks.nativeStepMarket?.(nativeTarget);
+    const expectedSavedId = savedId ?? nativeStep?.sessionId;
     const worker: SessionRuntime = existing ?? {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
       mobileProposal,
     };
     if (existing) this.clearHookState(worker);
+    worker.nativeStepExtension = nativeStep?.extension;
     worker.cronScopeDirectory = env.DESKTOP_CRON_SCOPE_DIR ?? existing?.cronScopeDirectory;
     worker.cronGated = env.DESKTOP_CRON_RECOVERY === '1';
     worker.status = 'connecting';
@@ -865,8 +902,9 @@ export class SessionRuntimes {
     let runGeneration = 0;
     let notifiedGeneration = 0;
     let recoveryPending = false;
-    const transport = this.create(event => {
+    const receive = (event: RuntimeEvent) => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected') return;
+      if (nativeStep?.extension.market && !marketNativeEvent(event)) return;
       if (event.type === 'desktop_hook_queue_rejected') {
         if (worker.status === 'connected' && event.version === 1 && worker.state?.sessionId
           && event.sessionId === worker.state.sessionId && typeof event.receipt === 'string' && event.receipt.length === 36
@@ -1124,9 +1162,17 @@ export class SessionRuntimes {
           || event.method === 'notify' && /^(?:Goal|Plan mode|Ultraloop)/.test(event.message ?? ''))))
         void this.readLaunch(worker).catch(() => {});
       if (['desktop_completion_review', 'agent_start', 'agent_end', 'agent_settled', 'desktop_exit', 'extension_ui_request', 'compaction_start', 'compaction_end', 'auto_compaction_start', 'auto_compaction_end', 'auto_clm_start', 'auto_clm_end'].includes(event.type) || event.type === 'message_start' && event.message?.role === 'user') this.publish();
-    });
+    };
+    const transport: WorkerTransport = nativeStep ? this.dedicated(receive) : this.create(receive);
     const send = transport.request.bind(transport);
     transport.request = async (type, args, timeout) => {
+      if (nativeStep) {
+        const slash = type === 'prompt' && typeof args?.message === 'string' && args.message.trimStart().split(/\s+/, 1)[0]?.toLowerCase();
+        if (['new_session', 'fork', 'clone', 'desktop_plugin_reload'].includes(type)
+          || type === 'switch_session' && (args?.sessionPath !== sessionPath || args?.cwdOverride !== cwd)
+          || slash && ['/clear', '/new', '/resume', '/fork', '/clone', '/reload', '/plugin'].includes(slash))
+          throw new Error('Use Desktop navigation or close the native extension profile before changing its runtime');
+      }
       // Legacy workers do not have the native model-ready gate.
       if (type === 'prompt' || type === 'compact' || type === 'desktop_btw' && args?.action === 'ask')
         this.assertModelAvailable(worker);
@@ -1158,7 +1204,7 @@ export class SessionRuntimes {
       if (task && !isDeepStrictEqual(verifiedTask, task.candidate ?? task.workspace))
         throw new Error('Task workspace association changed during startup');
       task?.signal?.throwIfAborted();
-      const launch = this.hooks.launch?.(worker);
+      const launch = nativeStep ?? this.hooks.launch?.(worker);
       const request = async (type: string, args?: Record<string, unknown>, timeout?: number) => {
         this.assertStartupOwner(worker, transport);
         const result = await transport.request(type, args, timeout);
@@ -1166,7 +1212,7 @@ export class SessionRuntimes {
         return result;
       };
       this.assertStartupOwner(worker, transport);
-      const startupEnv = { ...env, ...launch?.env, DESKTOP_CRON_SCOPE_DIR: worker.cronScopeDirectory,
+      const startupEnv = { ...(nativeStep ? nativeStep.env : { ...env, ...launch?.env }), DESKTOP_CRON_SCOPE_DIR: nativeStep?.extension.market ? undefined : worker.cronScopeDirectory,
         DFSC_RUNTIME_ID: worker.id, DFSC_CONFIGURATION_REVISION: worker.startupConfigurationRevision,
         STEPCODE_DESKTOP_BRANCH_SOURCE: branch && branch.kind !== 'open-copy' && sessionPath ? resolve(sessionPath) : undefined,
       };
@@ -1177,7 +1223,7 @@ export class SessionRuntimes {
       assertTargetReleased();
       // A prepared copy has its own saved identity. A branch operation on the
       // source must not open a second resident writer for that source.
-      const bound = (!branch || copy) && transport.openBound && await transport.openBound({
+      const bound = !nativeStep && (!branch || copy) && transport.openBound && await transport.openBound({
         node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
         sessionId: expectedSavedId ?? existing?.state?.sessionId, systemPolicy,
         remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
@@ -1190,11 +1236,13 @@ export class SessionRuntimes {
       }
       progress('process');
       const core = await request('get_state', {}, 60000);
+      if (nativeStep && sessionFileKey(core.sessionFile) !== startupFile)
+        throw new Error('Native extension runtime opened a different session file');
       const asynchronous = runtimeStartup(core.desktopStartup, worker.id);
       const processReadyAt = performance.now();
       progress('session');
       if (!bound) assertTargetReleased();
-      const result = bound || existing && !sessionPath ? { cancelled: false }
+      const result = bound || nativeStep || existing && !sessionPath ? { cancelled: false }
         : await request(sessionPath ? 'switch_session' : 'new_session', sessionPath ? { sessionPath, cwdOverride: cwd } : {}, 60000);
       if (result.cancelled) throw new Error('Session operation cancelled');
       // A path is not proof of the history's identity. Do not bind tools or run
@@ -1203,7 +1251,7 @@ export class SessionRuntimes {
         if (expectedSavedId !== undefined && state?.sessionId !== expectedSavedId)
           throw new Error(copy ? 'Copied session identity changed' : 'Session history identity changed');
       };
-      if (expectedSavedId !== undefined) assertSavedSession(bound ? core : await request('get_state'));
+      if (expectedSavedId !== undefined) assertSavedSession(bound || nativeStep ? core : await request('get_state'));
       if (branch) {
         if (branch.kind !== 'open-copy') {
           const sourceState = await request('get_state');

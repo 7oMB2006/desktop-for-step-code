@@ -532,6 +532,7 @@ let remotePreparationSequence = 0;
 let settingsMutation = false;
 let speechSaving = false;
 const speech = new SpeechService((input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
+const mobileSpeech = new SpeechService((input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
 const realtimeVoice = new RealtimeVoice();
 const capabilityGate = new CapabilityGate();
 let deletingArchived = false;
@@ -1171,6 +1172,7 @@ const restoreEnvironment = (worker: SessionRuntime) =>
   savedSessionEnvironment(worker.cwd, workerProject(worker), worker.state?.sessionId);
 async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
+  mobileSpeech.cancel();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
     const previous = pluginHostAccount(authData), incoming = pluginHostAccount(next);
     if (incoming?.binding.id !== previous?.binding.id || incoming?.account.channel !== previous?.account.channel)
@@ -2620,6 +2622,17 @@ const webRemote = new WebRemoteServer({
       });
       return worker ? await setMobilePermission(worker, id, cwd, expected, preset, recheck, valid, consent) : 'not-ready';
     } catch { return consent.signal.aborted ? 'cancelled' : 'not-ready'; }
+  },
+  mobileSpeech: async (wav, signal, current) => {
+    const configuration = authData[SPEECH_FIELD], credential = appliedAuthData.step;
+    const { id } = mobileSpeech.begin(authData, appliedAuthData, () => current() && !signal.aborted
+      && configuration === authData[SPEECH_FIELD] && credential === appliedAuthData.step
+      && !speechSaving && !settingsMutation && !capabilityGate.active && !transition && !providerSettingsPending
+      && !providerApplyFailed && !quitting && !quitPending && !updateInstalling, false);
+    const cancel = () => mobileSpeech.cancel(id);
+    signal.addEventListener('abort', cancel, { once: true });
+    try { return await mobileSpeech.transcribe(id, wav); }
+    finally { signal.removeEventListener('abort', cancel); cancel(); }
   },
   mobileModels: async (id, cwd) => {
     const auth = appliedAuthData;
@@ -7445,6 +7458,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       speechSaving = true;
       try {
         speech.cancel();
+        mobileSpeech.cancel();
         const next = method === 'saveSpeech' ? saveSpeech(authData, args[0], args[1], args[2]) : acknowledgeSpeech(authData, args[0]);
         await vault.save(next);
         authData = next;

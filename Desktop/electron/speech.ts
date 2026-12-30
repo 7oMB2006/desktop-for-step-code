@@ -86,14 +86,14 @@ export class SpeechService {
     controller: AbortController; timer: ReturnType<typeof setTimeout>; uploading: boolean; sequence: number; samples: number; textLength: number };
   private permissionUntil = 0;
   constructor(private request: typeof fetch = fetch) {}
-  begin(auth: Auth, applied: Auth = auth, current: () => boolean = () => true) {
+  begin(auth: Auth, applied: Auth = auth, current: () => boolean = () => true, microphone = true) {
     if (this.active) throw new Error('Speech recording is already active');
     if (!current()) throw new Error('Speech context changed');
     const destination = target(auth, applied), id = randomUUID();
     const timer = setTimeout(() => this.cancel(id), 180000);
     timer.unref?.();
     this.active = { id, destination, current, controller: new AbortController(), timer, uploading: false, sequence: 0, samples: 0, textLength: 0 };
-    this.permissionUntil = Date.now() + 15000;
+    this.permissionUntil = microphone ? Date.now() + 15000 : 0;
     return { id };
   }
   allowMicrophone() { return Boolean(this.active && !this.active.uploading && this.active.current() && Date.now() < this.permissionUntil); }

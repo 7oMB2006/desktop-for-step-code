@@ -1746,6 +1746,40 @@ test('Android Full Access first-send consent is bound to an idempotent receipt a
   assert.equal(sends, 1); assert.equal(prepares, 2);
 });
 
+test('only writable Android workspaces can transcribe audio, without dispatching a prompt', async t => {
+  const f = await fixture(t);
+  const { pcmWav } = await import('../src/speech-audio');
+  const audio = Buffer.from(pcmWav(new Float32Array(60 * 16000))).toString('base64');
+  let calls = 0;
+  f.host.sendMobile = async () => assert.fail('unexpected dispatch');
+  f.host.mobileSpeech = async (bytes, signal, current) => {
+    assert.ok(current() && !signal.aborted);
+    assert.equal(Buffer.from(bytes).toString('base64'), audio);
+    calls++;
+    return 'insert at caret';
+  };
+  const endpoint = '/api/speech/transcribe';
+  const probe = { audio: 'AA==' };
+  assert.equal((await f.request(endpoint, { body: probe })).status, 401);
+  for (const device of [await f.authorize([f.workspace], false, false, 'android'),
+    await f.authorize([f.workspace], true, false, 'android'), await f.authorize([f.workspace], true)]) {
+    assert.equal(device.claim.dictation, undefined);
+    assert.equal((await f.request(endpoint, { ...device, body: probe })).status, 403);
+  }
+  const { candidate, browser } = await f.pair('android', true);
+  await f.manager.approveAndroidWorkspace(candidate.id);
+  const claim = await f.request('/api/claim', { ...browser, body: {} });
+  assert.equal(claim.value.dictation, 1);
+  const auth = { cookie: claim.headers['set-cookie'][0].split(';')[0], csrf: claim.value.csrf };
+  assert.equal((await f.request('/api/bootstrap', auth)).value.dictation, 1);
+  assert.equal((await f.request(endpoint, { ...auth, csrf: 'bad', body: probe })).status, 403);
+  assert.equal((await f.request(endpoint, { ...auth, body: { audio: '%' } })).status, 400);
+  assert.equal((await f.request(endpoint, { ...auth, body: { audio: audio + 'AAAA' } })).status, 400);
+  assert.deepEqual((await f.request(endpoint, { ...auth, body: { audio } })).value, { text: 'insert at caret' });
+  assert.equal(calls, 1);
+  assert.deepEqual(f.state.sendRecords, []);
+});
+
 test('Android model reads and per-turn choices require workspace authority and keep catalog data private', async t => {
   const f = await fixture(t);
   f.state.projects[0].canCreate = true;

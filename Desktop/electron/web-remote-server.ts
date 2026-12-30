@@ -61,6 +61,7 @@ export interface WebRemoteHost {
   mobileState?(id: string, cwd: string): WebRemoteMobileState;
   mobilePermission?(id: string, cwd: string, expected: PermissionPreset, preset: PermissionPreset, recheck: () => Promise<void>,
     valid: () => void, consent: MobilePermissionInteraction): Promise<Exclude<WebRemotePermissionResult['status'], 'pending'>>;
+  mobileSpeech?(wav: Uint8Array, signal: AbortSignal, current: () => boolean): Promise<string>;
   mobileModels?(id: string | undefined, cwd: string | undefined): Promise<WebRemoteModelOptions>;
   tasks?(id: string, cwd: string, signal: AbortSignal, includeAgentActivity: boolean): Promise<WebRemoteInspector['tasks']>;
   projectUsage?(cwd: string): Promise<UsageOverview>;
@@ -425,7 +426,7 @@ export class WebRemoteServer {
   }
   private async body(request: IncomingMessage, limit = 2048) {
     if (request.headers['content-type'] !== 'application/json'
-      || request.headers['transfer-encoding'] || !/^\d{1,5}$/.test(request.headers['content-length'] ?? '')
+      || request.headers['transfer-encoding'] || !/^\d{1,7}$/.test(request.headers['content-length'] ?? '')
       || Number(request.headers['content-length']) > limit) throw new Error('body');
     const chunks: Buffer[] = []; let size = 0;
     for await (const chunk of request) {
@@ -465,7 +466,10 @@ export class WebRemoteServer {
       && target.grants.canSend && this.host.mobileModels && this.host.sendMobile;
     const permissionPicker = (target: Device) => target.client === 'android' && target.workbench && target.access.kind === 'workspace'
       && target.grants.canSend && target.grants.canAutoApprove && this.host.mobilePermission && this.host.sendMobile;
+    const dictation = (target: Device) => target.client === 'android' && target.workbench && target.access.kind === 'workspace'
+      && target.grants.canSend && this.host.sendMobile && this.host.mobileSpeech;
     const mobileCapabilities = (target: Device) => ({
+      ...(dictation(target) ? { dictation: 1 } : {}),
       ...projectTools(target), ...(modelPicker(target) ? { modelPicker: 1 } : {}),
       ...(permissionPicker(target) ? { permissionPicker: 1 } : {}),
     });
@@ -601,6 +605,40 @@ export class WebRemoteServer {
         return report(edit);
       } catch {
         return this.reply(response, active() ? 503 : 401, { error: active() ? 'unavailable' : 'authorization-changed' });
+      }
+    }
+    if (request.method === 'POST' && path === '/api/speech/transcribe') {
+      if (!device) return this.reply(response, 401, { error: 'unauthorized' });
+      const transcribe = dictation(device);
+      if (!transcribe || request.headers.origin !== origin || typeof request.headers['x-dfsc-csrf'] !== 'string'
+        || !equal(request.headers['x-dfsc-csrf'], device.csrf)) return this.reply(response, 403, { error: 'forbidden' });
+      this.socketOwners.set(request.socket, key);
+      const abort = new AbortController();
+      const current = () => !abort.signal.aborted && !response.destroyed && this.epoch === epoch
+        && this.devices.get(key) === device && device.expiresAt > this.now() && this.host.available();
+      response.once('close', () => abort.abort());
+      let wav: Buffer;
+      try {
+        // Android JSON may escape every slash in the base64-encoded WAV.
+        const maxEncoded = Math.ceil((44 + 60 * 32000) / 3) * 4;
+        const body = await this.body(request, 2 * maxEncoded + 32);
+        if (Object.keys(body).length !== 1 || typeof body.audio !== 'string' || !body.audio.length
+          || body.audio.length > maxEncoded) throw new Error('invalid');
+        wav = Buffer.from(body.audio, 'base64');
+        if (wav.toString('base64') !== body.audio) throw new Error('invalid');
+      } catch { return this.reply(response, 400, { error: 'invalid-input' }); }
+      try {
+        await this.checkNetwork(epoch);
+        if (!current()) throw new Error('expired');
+        request.socket.setTimeout(70000);
+        const text = await transcribe(wav, abort.signal, current);
+        await this.checkNetwork(epoch);
+        if (!current()) throw new Error('expired');
+        return this.reply(response, 200, { text });
+      } catch {
+        return this.reply(response, current() ? 503 : 401, { error: 'unavailable' });
+      } finally {
+        if (!request.socket.destroyed) request.socket.setTimeout(15000);
       }
     }
     const modelProject = /^\/api\/project\/([\da-f-]{36})\/models$/u.exec(path);

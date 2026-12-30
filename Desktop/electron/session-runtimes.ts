@@ -1509,9 +1509,10 @@ export class SessionRuntimes {
     });
     if (!data || worker.status !== 'connected' || !ownsRead()) return;
     const [state, { models }, stats, history] = data;
-    const { messages: savedMessages, stop } = sessionTranscriptState(history.entries ?? [], history.leafId ?? null);
+    const { messages: savedMessages, stop: marker, stopOffset } = sessionTranscriptState(history.entries ?? [], history.leafId ?? null);
     if (revision === worker.revision && state.sessionId)
       worker.launch = projectLaunch(history.entries ?? [], history.leafId ?? null, state.sessionId, worker.launch);
+    const receiptSession = worker.state?.sessionId;
     const decorated = this.hooks.messages ? await this.hooks.messages(worker, savedMessages) : savedMessages;
     if (worker.status !== 'connected' || !ownsRead()) return;
     // Never replace newly received deltas with an older asynchronous snapshot.
@@ -1523,6 +1524,14 @@ export class SessionRuntimes {
     // Saved entries do not contain the in-flight assistant.
     if (transcriptRevision === this.transcriptRevision(worker) && !state.isStreaming && !worker.runActive) {
       worker.messages = decorated;
+      // Older runtimes can persist the retry without a step-task-resume marker.
+      // Only the Desktop receipt decorator can confirm a local retry on this branch.
+      const confirmedRetry = marker && this.hooks.messages && receiptSession && receiptSession === state.sessionId
+        && worker.state?.sessionId === receiptSession
+        && decorated.some((message, index) => index >= stopOffset && message.role === 'user' && !message.desktopImported
+          && message.desktopGuardRequest?.source === 'local-guard-action'
+          && message.entryId && message.entryId === savedMessages[index]?.entryId);
+      const stop = confirmedRetry ? undefined : marker;
       // The native event has no entry ID. Carry a click across its first saved snapshot only.
       if (worker.liveGuardId && worker.guardStop?.id === worker.liveGuardId && stop?.reason === worker.guardStop.reason && state.sessionId) {
         const action = this.guardActions.get(state.sessionId);

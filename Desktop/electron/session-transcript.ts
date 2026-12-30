@@ -34,6 +34,7 @@ export function sessionTranscriptState(entries: Entry[], leafId: string | null) 
   const path = activeHistory(entries, leafId);
   const imported = path.some(isImportedHistoryEntry);
   let stop: { id: string; reason: GuardStopReason; toolIndex?: number } | undefined;
+  let stopOffset = 0;
   const messages: Message[] = [];
   for (const entry of path) {
     if (entry.type === 'custom' && !entry.imported && entry.data && typeof entry.data === 'object'
@@ -43,6 +44,7 @@ export function sessionTranscriptState(entries: Entry[], leafId: string | null) 
         const reason = guardStopReason(entry.data.reason);
         if (reason) {
           stop = { id: entry.id, reason };
+          stopOffset = messages.length;
           const tool = reason === 'repeated_tool_calls' ? lastGuardTool(messages) : undefined;
           if (tool !== undefined) stop.toolIndex = tool;
         }
@@ -73,5 +75,5 @@ export function sessionTranscriptState(entries: Entry[], leafId: string | null) 
       desktopImported: true, entryId: entry.id, timestamp: Date.parse(entry.timestamp ?? ''),
     });
   }
-  return { messages, stop };
+  return { messages, stop, stopOffset };
 }

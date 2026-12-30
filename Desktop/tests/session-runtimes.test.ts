@@ -932,6 +932,33 @@ test('restore guard stops only from versioned markers on the active branch until
   } finally { await pool.stopAll(); }
 });
 
+test('only a verified local retry after the active stop clears a missing native resume marker', async () => {
+  let verified = false;
+  const { pool, open, transports } = fixture({ messages: async (_, messages) => messages.map(message =>
+    verified && message.role === 'user' ? { ...message, desktopGuardRequest: { version: 1, source: 'local-guard-action' } } : message) });
+  try {
+    const host = await open(), rpc = transports[0];
+    const original = rpc.request.bind(rpc);
+    const stop = { type: 'custom', customType: 'step-task-stop', data: { version: 1, reason: 'repeated_tool_calls' } };
+    const entries = [
+      { ...stop, id: 'first', parentId: null },
+      { type: 'message', id: 'retry', parentId: 'first', message: { role: 'user', content: 'retry' } },
+      { ...stop, id: 'second', parentId: 'retry' },
+    ];
+    let leafId = 'retry';
+    rpc.request = async (type, args) => type === 'get_entries' ? { entries, leafId } : original(type, args);
+    await pool.read(host);
+    assert.equal(pool.summaries()[0].guardStop?.id, 'first');
+    verified = true;
+    await pool.read(host);
+    assert.equal(pool.summaries()[0].guardStop, undefined);
+    for (leafId of ['second', 'first']) {
+      await pool.read(host);
+      assert.equal(pool.summaries()[0].guardStop?.id, leafId);
+    }
+  } finally { await pool.stopAll(); }
+});
+
 test('dismissing a live guard follows its persisted marker, not a later stop with the same reason', async () => {
   const { pool, open, transports } = fixture();
   try {

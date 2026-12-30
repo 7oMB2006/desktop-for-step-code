@@ -63,12 +63,20 @@ try {
   assert.equal(await page.locator('.response-text pre a').count(), 0, 'fenced URLs stay source');
   await app.evaluate(({ BrowserWindow }) => {
     globalThis.linkFixture.state = { ...globalThis.linkFixture.state, isStreaming: true };
-    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'agent_start', runtimeId: globalThis.linkFixture.runtimeId });
+    const { runtimeId, messages } = globalThis.linkFixture;
+    const send = event => BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { runtimeId, ...event });
+    // Starting a new turn does not reactivate a completed history entry.
+    send({ type: 'desktop_history', messages: [] });
+    send({ type: 'agent_start' });
+    send({ type: 'message_end', message: messages[0] });
+    send({ type: 'message_start', message: messages[1] });
   });
-  await page.locator('.response-active').waitFor();
-  await mobile.waitFor();
+  await page.locator('.response-active').getByRole('link', { name: 'https://m.bilibili.com', exact: true }).waitFor();
   await app.evaluate(({ BrowserWindow }) => {
     globalThis.linkFixture.state.isStreaming = false;
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', {
+      type: 'message_end', runtimeId: globalThis.linkFixture.runtimeId, message: globalThis.linkFixture.messages[1],
+    });
     BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'agent_end', runtimeId: globalThis.linkFixture.runtimeId });
   });
   await page.locator('.response-active').waitFor({ state: 'detached' });

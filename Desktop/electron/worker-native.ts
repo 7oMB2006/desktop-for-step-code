@@ -5,6 +5,7 @@ import { sessionSummary } from './session-summary';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
 import { readPreview } from './file-previews';
 import type { PanelRequest, PanelValues } from '../src/worker-management';
+import { readSessionImage, selectedImage } from './session-image-read';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertDirectory, directoryIdentity, type DirectoryIdentity } from './external-connector-gateway';
@@ -336,6 +337,14 @@ export class WorkerNativeRuntime {
     check();
     const valid = (text: string, limit: number) => typeof text === 'string' && text.length <= limit && !text.includes('\0');
     switch (request?.action) {
+      case 'image': {
+        if (request.sessionId !== sessionId || !request.selection) return stale();
+        const find = () => selectedImage(worker.messages.find(m => m.entryId === request.selection.id)?.content, request.selection);
+        const block = find();
+        if (!block) return stale();
+        const image = await checked(readSessionImage(rpc, block));
+        return find() && image.data ? `data:${image.mimeType};base64,${image.data}` : undefined;
+      }
       case 'summary': return sessionSummary(await checked(rpc.request('get_desktop_summary')), sessionId);
       case 'context': {
         const { messages } = await checked(rpc.request('get_messages'));

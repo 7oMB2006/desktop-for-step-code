@@ -288,6 +288,18 @@ test('reading cache stores only detached transcript data and evicts least recent
   assert.equal(cache.get(session('b')), undefined);
   assert.ok(cache.get(session('a')));
 });
+test('projected images force a fresh history read instead of reusing an unresolvable selector', () => {
+  const cache = new SessionReadingCache();
+  cache.set(session('a'), [{ role: 'user', content: 'old' }]);
+  cache.set(session('a'), [{ role: 'toolResult', content: [{ type: 'image', desktopImage: { id: 'a', index: 0 } }] }]);
+  assert.equal(cache.get(session('a')), undefined);
+});
+test('an oversized history can still paint its latest complete turn from the reading cache', () => {
+  const cache = new SessionReadingCache(6, 400);
+  const recent = [{ role: 'user', content: 'new', entryId: 'recent' }, { role: 'assistant', content: 'answer' }];
+  cache.set(session('a'), [{ role: 'user', content: 'x'.repeat(300) }, { role: 'toolResult', content: 'old' }, ...recent]);
+  assert.deepEqual(cache.get(session('a'))?.messages, recent);
+});
 test('reading cache invalidates changed or deleted histories and respects serialized byte budget', () => {
   const cache = new SessionReadingCache(6, 200);
   cache.set(session('a'), [{ role: 'user', content: 'short' }]);

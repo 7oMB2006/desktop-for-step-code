@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { FolderInput, FolderOpen, Search, ShieldCheck, X } from 'lucide-react';
 import { TracklessScroll } from './ConversationScrollThumb';
 import { normalizedWorkspaceKey } from './workspace-key';
-import { projectSourceFolders } from './project-source-folders';
+import { canMoveToProject, projectSourceFolders } from './project-source-folders';
 import type { Preferences, Session } from './contracts';
 import { sessionMoveError } from './session-move-error';
 import './quit-confirmation.css';
@@ -25,7 +25,7 @@ export function SessionMoveDialog({ session, preferences, platform, initialDesti
   const [query, setQuery] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const projects = preferences.workspaces.filter(path => session.independent || identity(path) !== identity(session.workspacePath ?? session.cwd));
+  const projects = preferences.workspaces.filter(path => canMoveToProject(session, preferences, path, platform ?? 'win32'));
   const directory = (path: string) => projectSourceFolders(preferences, path, platform ?? 'win32').primary;
   const projectName = (path: string) => preferences.workspaceNames?.[identity(path)]
     ?? path.replaceAll('\\', '/').split('/').filter(Boolean).at(-1) ?? path;
@@ -62,7 +62,8 @@ export function SessionMoveDialog({ session, preferences, platform, initialDesti
       {filtered.map(path => <label key={path} className={destination === path ? 'is-selected' : ''}>
         <input type="radio" name={group} checked={destination === path} value={path} disabled={pending}
           onChange={() => { setDestination(path); setError(''); }}/><FolderOpen size={16}/>
-        <span><strong>{projectName(path)}</strong><code>{directory(path)}</code></span>
+        <span><strong>{projectName(path)}{!session.independent && identity(path) === identity(session.workspacePath ?? session.cwd)
+          && t('（当前项目主目录）', ' (current project primary folder)')}</strong><code>{directory(path)}</code></span>
       </label>)}
       {!filtered.length && <p className="muted">{projects.length
         ? t('没有匹配的项目', 'No matching projects')

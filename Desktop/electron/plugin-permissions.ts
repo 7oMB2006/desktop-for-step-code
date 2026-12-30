@@ -2,6 +2,7 @@ import { digest, object, optionalFile, writePrivateData } from './plugin-files.m
 import type { PluginCaller, PluginDecision, PluginLimits, PluginUsage } from '../src/plugin-permissions';
 import type { Invocation } from '../../examples/plugins/host-client/protocol.mjs';
 import type { PermissionUpdate } from './plugin-permission-update';
+import { localFrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
 export type PermissionScope = {
   pluginId: string; instance: string; fingerprint: string; entry: string; caller: PluginCaller;
@@ -20,11 +21,18 @@ const grantNamespace = (id: string, fingerprint?: string) =>
 const routeKey = (s: PermissionUpdate['routes'][number]) => `${hash(s.capability)}:${hash(s.entry, s.caller)}`;
 const prefix = (s: Pick<PermissionScope, 'pluginId' | 'instance' | 'capability'>) =>
   `${hash(s.pluginId)}:${owner(s)}:${hash(s.capability)}:`;
+export function localScope({ pluginId, instance, fingerprint }: Pick<PermissionScope, 'pluginId' | 'instance' | 'fingerprint'>,
+  entry: string, capability: string): PermissionScope {
+  return { pluginId, instance, fingerprint, entry, capability, caller: 'frontend',
+    workspace: '', accountId: 'local', channel: 'local', region: 'local', model: '' };
+}
 function validScope(s: PermissionScope) {
   return [s.pluginId, s.instance, s.entry, s.fingerprint, s.accountId, s.channel, s.region]
     .every(v => typeof v === 'string' && !!v) && typeof s.workspace === 'string'
     && ['frontend', 'agent', 'background'].includes(s.caller)
-    && (/^account\.(voices|models|usage)$/.test(s.capability) && s.model === ''
+    && (localFrontendPermission(s.capability) && s.caller === 'frontend' && s.entry.startsWith('static:')
+      && !s.model && !s.workspace && s.accountId === 'local' && s.channel === 'local' && s.region === 'local'
+      || /^account\.(voices|models|usage)$/.test(s.capability) && s.model === ''
       || /^model\.(text|image|video|asr|tts|audio|music|transcription|realtime|audiochat)$/.test(s.capability) && typeof s.model === 'string' && !!s.model);
 }
 export function permissionId(s: PermissionScope) {

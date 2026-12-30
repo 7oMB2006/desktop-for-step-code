@@ -376,8 +376,10 @@ export function createCapabilitySettings(upstream, options) {
     const records = await sourceRecords();
     return Promise.all(entries.map(async source => {
       const stamp = await sourceStamp(source);
-      const record = records.sources.find(item => item.name === source.name && item.stamp === stamp);
+      const saved = records.sources.find(item => item.name === source.name);
+      const record = saved?.stamp === stamp ? saved : undefined;
       return { ...source, desktopIdentity: record?.generation ?? stamp,
+        registrationChanged: Boolean(saved && !saved.local && !record),
         local: source.kind === 'local' ? record?.local : undefined };
     }));
   }
@@ -574,13 +576,47 @@ export function createCapabilitySettings(upstream, options) {
     }
     return names;
   }
+  async function gitSnapshot(source, signal, offline) {
+    if (source.registrationChanged || !options.refreshMarketplace) throw new CapabilityError('marketplace-source-unavailable');
+    const cache = join(marketplacesDir, '.dfsc', source.name, sourceIdentity(source));
+    return options.refreshMarketplace(source.path, signal, {
+      origin: source.origin, cache, offline, checkPath: path => plainPath(path, marketplacesDir),
+      async validate(path, official) {
+        await plainPath(path, marketplacesDir);
+        await rejectLinks(path, { files: 0, bytes: 0, noHardlinks: true });
+        const bytes = await optionalFile(path, '.step-plugin/marketplace.json', 512 * 1024)
+          ?? await optionalFile(path, '.claude-plugin/marketplace.json', 512 * 1024);
+        let manifest;
+        try { manifest = JSON.parse(bytes?.toString('utf8')); } catch {}
+        if (!Array.isArray(manifest?.plugins) || manifest.plugins.length > 1000
+          || official && manifest.name !== 'dfsc-community') throw new CapabilityError('marketplace-invalid-snapshot');
+        const { entries, warnings } = await upstream.listMarketplacePlugins([path]);
+        if (warnings.length || entries.length !== manifest.plugins.length
+          || entries.some(entry => !inside(path, entry.sourcePath))) throw new CapabilityError('marketplace-invalid-snapshot');
+        for (const entry of entries) {
+          const { manifest, errors } = await upstream.readStepPluginManifest(entry.sourcePath);
+          if ((!manifest || errors.length) && (official || await optionalFile(entry.sourcePath, 'step.plugin.json', 512 * 1024)))
+            throw new CapabilityError('marketplace-invalid-snapshot');
+        }
+      },
+    });
+  }
   async function marketEntries(markets) {
     if (markets.length > 128) throw new CapabilityError('too-large');
     const results = await Promise.all(markets.map(async source => {
       await plainPath(source.path, marketplacesDir);
-      const value = await upstream.listMarketplacePlugins([source.path]);
+      let path = source.path;
+      if (source.registrationChanged)
+        return { source, entries: [], rawNames: [], warnings: ['marketplace-source-unavailable'] };
+      if (source.kind === 'git') {
+        try { path = await gitSnapshot(source, undefined, true); }
+        catch (error) {
+          return { source, entries: [], rawNames: [], warnings: [capabilityFailureCode(error)] };
+        }
+      }
+      const value = await upstream.listMarketplacePlugins([path]);
       let rawNames = [], invalid = false;
-      try { rawNames = await rawMarketNames(source); } catch { invalid = true; }
+      try { rawNames = await rawMarketNames({ path }); } catch { invalid = true; }
       return { source, ...value, rawNames, invalid };
     }));
     const entries = results.flatMap(value => value.entries.map(entry => ({ ...entry, desktopSource: value.source })));
@@ -745,7 +781,8 @@ export function createCapabilitySettings(upstream, options) {
     return { binding: hash(JSON.stringify([receipt.instance, receipt.fingerprint, receipt.source])) };
   }
   async function selectedSource(directory) {
-    const sourceName = relative(marketplacesDir, directory).split(sep)[0];
+    const parts = relative(marketplacesDir, directory).split(sep);
+    const sourceName = parts[0] === '.dfsc' ? parts[1] : parts[0];
     if (!NAME.test(sourceName)) throw new CapabilityError('stale');
     const checkout = await plainPath(join(marketplacesDir, sourceName), marketplacesDir);
     if (!(await lstat(checkout)).isDirectory()) throw new CapabilityError('stale');
@@ -762,7 +799,8 @@ export function createCapabilitySettings(upstream, options) {
     }) : null;
     const source = { name: sourceName, path: checkout, kind, origin };
     const stamp = await sourceStamp(source);
-    const saved = (await sourceRecords()).sources.find(item => item.name === sourceName && item.stamp === stamp);
+    const saved = (await sourceRecords()).sources.find(item => item.name === sourceName);
+    if (saved && saved.stamp !== stamp) throw new CapabilityError('stale');
     return { ...source, desktopIdentity: saved?.generation ?? stamp };
   }
   async function targetCatalog(input) {
@@ -1105,8 +1143,8 @@ export function createCapabilitySettings(upstream, options) {
         throw error;
       }
     }
-    if (source.kind === 'git' && options.refreshMarketplace) {
-      await options.refreshMarketplace(source.path, signal);
+    if (source.kind === 'git') {
+      await gitSnapshot(source, signal, false);
       return { source, warnings: [] };
     }
     const result = await upstream.updateMarketplaceSource({ name: source.name, marketplacesDir, signal });
@@ -1203,14 +1241,15 @@ export function createCapabilitySettings(upstream, options) {
           const firstConfiguration = !schema && !!nextSchema && binding === null;
           let comparison = { status: 'compatible', changes: [] };
           let parsedNext;
-          if (schemaChanged) {
+          const oldHost = await optionalFile(target, 'dfsc.host.json', 65536);
+          const nextHost = await optionalFile(snapshot, 'dfsc.host.json', 65536);
+          const hostBinding = await optionalFile(root, `desktop-plugins/host/bindings/${previous.instance}.json`, 65536);
+          const hostChanged = oldHost && nextHost && !oldHost.equals(nextHost);
+          if (schemaChanged || hostChanged && schema && nextSchema) {
             try {
               if (firstConfiguration) {
                 comparison = { status: 'compatible', changes: [{ code: 'configuration-added' }] };
               } else {
-                const oldHost = await optionalFile(target, 'dfsc.host.json', 65536);
-                const nextHost = await optionalFile(snapshot, 'dfsc.host.json', 65536);
-                const hostBinding = await optionalFile(root, `desktop-plugins/host/bindings/${previous.instance}.json`, 65536);
                 comparison = oldHost || nextHost || hostBinding
                   ? schema && nextSchema && oldHost && nextHost
                     ? compareHostedConfigurationSchemas(parseConfigurationJson(schema), parseConfigurationJson(nextSchema),
@@ -1263,7 +1302,7 @@ export function createCapabilitySettings(upstream, options) {
             kind: 'installed', provenance: 'recorded', instance: previous.instance, id, name: requested,
             root: target, fingerprint: previous.fingerprint,
           }) : undefined;
-          const stamp = hash(JSON.stringify([binding,
+          const stamp = hash(JSON.stringify([binding, hostBinding ? hash(hostBinding) : null,
             schema ? hash(schema) : null, nextSchema ? hash(nextSchema) : null,
             (await optionalFile(root, 'config.toml', 1024 * 1024))?.toString('base64') ?? null,
             (await optionalFile(root, '.stepcode/config.toml', 1024 * 1024))?.toString('base64') ?? null]));
@@ -1418,16 +1457,53 @@ export function createCapabilitySettings(upstream, options) {
           // classified before anything under it is read.
           await plainPath(path, dirname(path));
           await rejectLinks(path);
-          if (!await lstat(join(path, '.git')).catch(error => { if (error.code !== 'ENOENT') throw error; }))
+          if (!source.startsWith('file:') || !await lstat(join(path, '.git')).catch(error => { if (error.code !== 'ENOENT') throw error; }))
             return sourceOutcome(await localSnapshot(undefined, { type: 'market', path, watch: false }, signal));
         }
-        const result = await upstream.addMarketplaceSource({ source, marketplacesDir, signal });
-        if (result.source) {
-          const added = (await upstream.listMarketplaceSources(marketplacesDir)).find(item => item.name === result.source.name);
-          if (!added) throw new CapabilityError('marketplace-failed');
-          await rememberSource(added);
+        // Upstream registers a market by creating a directory. Keep it invisible until verified.
+        const stagingRoot = await plainPath(join(marketplacesDir, '.dfsc'));
+        await mkdir(stagingRoot, { recursive: true });
+        const stage = await mkdtemp(join(stagingRoot, 'add-'));
+        let pendingCache;
+        const cleanup = path => rm(path, { recursive: true, force: true, maxRetries: 3 })
+          .catch(() => console.warn('Could not remove temporary marketplace data'));
+        try {
+          const result = await upstream.addMarketplaceSource({ source, marketplacesDir: stage, signal });
+          if (!result.source) return sourceOutcome(result);
+          const key = name(text(result.source.name, 80));
+          const added = (await upstream.listMarketplaceSources(stage)).find(item => item.name === key);
+          if (!added || added.path !== join(stage, key) || added.kind !== 'git') throw new CapabilityError('marketplace-failed');
+          const target = await plainPath(join(marketplacesDir, key), marketplacesDir);
+          const ensureFree = async () => {
+            if (await lstat(target).catch(error => { if (error.code !== 'ENOENT') throw error; }))
+              throw new CapabilityError('marketplace-conflict');
+          };
+          await ensureFree();
+          const generation = randomUUID();
+          const published = { ...added, path: target };
+          const stamp = await sourceStamp(published, added.path);
+          const candidate = { ...added, desktopIdentity: generation };
+          const cache = await plainPath(join(stagingRoot, key, sourceIdentity(candidate)), marketplacesDir);
+          await mkdir(dirname(cache), { recursive: true });
+          await mkdir(cache);
+          pendingCache = cache;
+          await gitSnapshot(candidate, signal, true);
+          await ensureFree();
+          signal?.throwIfAborted();
+          await rename(added.path, target);
+          try {
+            if (await sourceStamp(published) !== stamp) throw new CapabilityError('marketplace-conflict');
+            await rememberSource(published, undefined, generation);
+            pendingCache = undefined;
+          } catch (error) {
+            if (await sourceStamp(published) === stamp) await rename(target, added.path);
+            throw error;
+          }
+          return sourceOutcome(result);
+        } finally {
+          if (pendingCache) await cleanup(pendingCache);
+          await cleanup(stage);
         }
-        return sourceOutcome(result);
       }
       case 'marketplace-update':
       case 'marketplace-remove': {

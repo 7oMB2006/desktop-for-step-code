@@ -1,5 +1,6 @@
 import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CommandCatalog, CommandReference } from './CommandReference';
+import { recordedSkills } from './template-input';
 import { WorkerSignature } from './WorkerIdentity';
 import { remarkCommandReferences } from './command-references';
 import type { ComposerCommand } from './composer-commands';
@@ -84,6 +85,7 @@ type Props = {
   openImage: OpenConversationImage;
   onQuoteDiagram?: (anchor: HTMLElement) => void;
   edit: (message: Message, text: string) => Promise<void>; onError: (message: string) => void;
+  undoPrompt?: (message: Message) => void;
   branch: (message: Message) => void;
   onLayoutChange?: () => void;
   onProcessCollapse?: () => void;
@@ -176,6 +178,10 @@ function CopyButton({ text, getText, language, onError, label }: { text: string;
 }
 
 function Image({ block, openImage, language }: { block: Content } & Omit<BodyProps, 'onError'>) {
+  if (block.desktopImage && !block.data)
+    return <ConversationMarkdownImage selection={block.desktopImage} openImage={openImage} language={language}/>;
+  if (block.mimeType === 'desktop/deferred-image' && !block.data)
+    return <span className="session-reading-image" role="img" aria-label={language === 'zh' ? '图片待加载' : 'Image pending'}/>;
   if (!block.data || !block.mimeType) return null;
   return <PreviewImage src={`data:${block.mimeType};base64,${block.data}`} alt={language === 'zh' ? '图片' : 'Image'}
     openImage={openImage} language={language}/>;
@@ -443,7 +449,9 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
     if (expanded) setVisited(true);
   }, [expanded]);
   const zh = props.language === 'zh';
-  const name = item.call?.name ?? item.result?.toolName ?? (zh ? '工具' : 'Tool');
+  const name = (item.call?.name === 'DeferredToolCall' && item.result?.toolName) || item.call?.name || item.result?.toolName || (zh ? '工具' : 'Tool');
+  const matches = name === 'LocalToolSearch' && !item.result?.isError && item.result?.details?.matches;
+  const loaded = Array.isArray(matches) ? matches.filter(x => typeof x === 'string' && x).join(', ') : '';
   const subject = toolSubject(item.call);
   const presentation = toolPresentation(name, item.result, active, props.language, item.call?.arguments);
   const waiting = !item.result && Boolean(item.call?.id && props.awaitingToolCalls?.includes(item.call.id));
@@ -474,6 +482,7 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
       {item.result ? <ToolDetails className="tool-output" stateKey={stateKey && `${stateKey}:output`} label={zh ? '结果' : 'Result'} defaultExpanded>
         {name === 'search_web' && <WebSearchAttempts value={item.result.details?.desktopWebSearch} zh={zh}/>}
         {messageText(item.result) ? <ToolText text={messageText(item.result)} {...props}/>
+          : loaded ? <ToolText text={`${zh ? '已加载' : 'Loaded'}: ${loaded}`} {...props}/>
           : !messageBlocks(item.result).some(block => block.type === 'image') && <p className="process-pending">{zh ? '无输出' : 'No output'}</p>}
         {messageBlocks(item.result).filter(block => block.type === 'image').map((block, index) => <Image key={index} block={block} {...props}/>)}
       </ToolDetails> : null}
@@ -822,7 +831,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
 const UserMessage = memo(function UserMessage({ message, editState, setEditState, searchTarget, ...props }: {
   message: Message;
   editState: EditState | null; setEditState: Dispatch<SetStateAction<EditState | null>>;
-} & BodyProps & Pick<Props, 'canEdit' | 'edit'>) {
+} & BodyProps & Pick<Props, 'canEdit' | 'edit' | 'undoPrompt'>) {
   const input = useRef<HTMLTextAreaElement>(null);
   const inputId = useId();
   const pencil = useRef<HTMLButtonElement>(null);
@@ -871,8 +880,15 @@ const UserMessage = memo(function UserMessage({ message, editState, setEditState
       </div>
     </div> : <>
     <Body blocks={messageBlocks(message)} sender={message.desktopSender} {...props} searchTarget={searchTarget?.entryId === message.entryId ? searchTarget : undefined}/>
+    {recordedSkills(message).map(({ name, body }, index) => <ToolDetails key={index} className="tool-input"
+      stateKey={message.entryId && `skill:${message.entryId}:${index}`} label={`${zh ? '已加载技能' : 'Loaded skill'} · ${name}`}>
+      <ToolText text={body} {...props}/>
+    </ToolDetails>)}
     <UserMessageActions text={messageText(message)} language={props.language} onError={props.onError}
       timestamp={message.timestamp} steered={message.desktopSteered}>
+      {props.canEdit && props.undoPrompt && message.entryId && !message.desktopImported && !message.desktopSender &&
+        <button type="button" className="icon-button" aria-label={zh ? '撤回这一轮' : 'Undo this turn'}
+          data-tooltip={zh ? '撤回这一轮' : 'Undo this turn'} onClick={() => props.undoPrompt?.(message)}><Undo2 size={15}/></button>}
       <button ref={pencil} type="button" className="icon-button" aria-label={props.language === 'zh' ? '编辑并重做' : 'Edit and retry'}
         data-tooltip={props.language === 'zh' ? '编辑并重做' : 'Edit and retry'}
         disabled={!props.canEdit || !message.entryId || (!messageText(message) && !messageBlocks(message).some(block => block.type === 'image'))}
@@ -933,7 +949,7 @@ export function ConversationMessages(props: Props) {
       return <TranscriptArticle key={entry.item.index} {...shell} index={entry.item.index} entryId={entry.item.message.entryId}
         user sender={entry.item.message.desktopSender} arriving={arriving} visible={show}>
         {show && <UserMessage message={entry.item.message} editState={editEntry} setEditState={setEditState}
-          {...body} edit={callbacks.edit} searchTarget={searchTarget}
+          {...body} edit={callbacks.edit} undoPrompt={props.undoPrompt} searchTarget={searchTarget}
           canEdit={props.canEdit && entry.item.message.role === 'user' && entry.item.message === latestUser}/>}
       </TranscriptArticle>;
     }

@@ -503,8 +503,8 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   const filters = await app.evaluate(() => globalThis.filePreviewFilters);
   assert.equal(filters[0].name, '可预览文件');
   assert.ok(['svg', 'png', 'pdf', 'csv', 'tsv'].every(ext => filters[0].extensions.includes(ext)));
-  await app.evaluate((_electron, movie) => { globalThis.fileDialogChoice = movie; }, join(profile, 'unsupported.mp4'));
-  await writeFile(join(profile, 'unsupported.mp4'), 'Not launched from the preview picker');
+  await app.evaluate((_electron, file) => { globalThis.fileDialogChoice = file; }, join(profile, 'unsupported.bin'));
+  await writeFile(join(profile, 'unsupported.bin'), 'Not launched from the preview picker');
   await assert.rejects(page.evaluate(() => window.desktop.fileOpen()), /不支持应用内预览/);
   await app.evaluate(({ dialog }) => { dialog.showOpenDialog = globalThis.originalFileDialog; });
   stage = 'local-html-open';

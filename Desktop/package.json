@@ -1,6 +1,6 @@
 {
   "name": "desktop-for-step-code",
-  "version": "2.0.0-preview.6",
+  "version": "2.0.0-preview.7",
   "private": true,
   "description": "Community desktop client for Step Code",
   "author": "Desktop for Step Code contributors",
@@ -33,6 +33,7 @@
     "linkedom": "0.18.12",
     "lucide-react": "1.48.0",
     "micromark-util-decode-string": "2.0.1",
+    "music-metadata": "13.10.0",
     "prosemirror-commands": "1.7.2",
     "prosemirror-history": "1.5.1",
     "prosemirror-keymap": "1.2.3",

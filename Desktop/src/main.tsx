@@ -1,6 +1,6 @@
 import { FeedbackExport } from './FeedbackExport';
 import { normalizedWorkspaceKey } from './workspace-key';
-import { projectSourceFolders } from './project-source-folders';
+import { canMoveToProject, projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
 import { DeviceStoragePanel } from './DeviceStoragePanel';
@@ -49,7 +49,7 @@ import './style.css';
 import './layout.css';
 import './text-tabs.css';
 import './model-picker-list.css';
-import { applyMessageEvent, applyToolResult } from './message-events';
+import { applyMessageEvent, applyToolResult, awaitingTurnMessage } from './message-events';
 import { MessageRevision } from './message-revision';
 import { SessionReadingCache, captureReadingPosition, captureVisibleReadingPosition, restoreReadingPosition,
   type ReadingPosition, type SessionReading, type VisibleReadingPosition } from './session-reading';
@@ -59,6 +59,7 @@ import { appShortcut, shortcutLabel } from './app-shortcuts';
 import { MINI_INDEPENDENT_PROJECT, miniChatCatalog } from './mini-chat-sessions';
 import { ConversationDisclosureMemory, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { useWindowComposer } from './use-window-composer';
+import { captureGlide, MessageGlide } from './message-glide';
 import { usePastedText } from './use-pasted-text';
 import { pasteExceedsPromptLimit, savePasteOriginal } from './composer-paste';
 import { PastedTextAttachment, pastedTextName } from './PastedTextAttachment';
@@ -474,7 +475,9 @@ function App() {
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
   const [busy, setBusy] = useState(false);
+  const [waitingForTurn, setWaitingForTurn] = useState(false);
   const [arrivingUser, setArrivingUser] = useState<Message | null>(null);
+  const [messageGlide] = useState(() => new MessageGlide());
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef(false);
   const [runMetrics, setRunMetrics] = useState<RunMetrics | null>(null);
@@ -669,7 +672,7 @@ function App() {
   const [capabilityTarget, setCapabilityTarget] = useState<CapabilityTarget>();
   const [capabilityRevision, setCapabilityRevision] = useState(0);
   const { status: githubStatus, refresh: refreshGitHubStatus, revision: githubCatalogRevision } = useGitHubStatus(bridge, !isMini, capabilityRevision);
-  const githubWorkbenchKey = `${githubCatalogRevision}:${githubWorkbenchVersion}`;
+  const githubWorkbenchKey = `${githubCatalogRevision}:${githubWorkbenchVersion}:${data.runtimeId}`;
   const [details, setDetails] = useState('');
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
   const [feedbackTarget, setFeedbackTarget] = useState<{ runtimeId: string; sessionId: string } | null>(null);
@@ -1058,9 +1061,10 @@ function App() {
   const [selectedWorkflow, setSelectedWorkflow] = useState<string | null>(null);
   const [selectedWorkflowAgent, setSelectedWorkflowAgent] = useState<string | null>(null);
   useEffect(() => { setSelectedBackgroundAgent(undefined); }, [data.runtimeId, data.state?.sessionId]);
-  const workflows = useMemo(() => workflowsFromMessages(data.messages, busy), [data.messages, busy]);
-  const turnWorkflows = useMemo(() => currentTurnWorkflows(data.messages, busy), [data.messages, busy]);
-  const runningWorkflow = busy ? [...turnWorkflows].reverse().find(flow => workflowIsActive(flow.status)) : undefined;
+  const liveTurn = busy && !waitingForTurn;
+  const workflows = useMemo(() => workflowsFromMessages(data.messages, liveTurn), [data.messages, liveTurn]);
+  const turnWorkflows = useMemo(() => currentTurnWorkflows(data.messages, liveTurn), [data.messages, liveTurn]);
+  const runningWorkflow = liveTurn ? [...turnWorkflows].reverse().find(flow => workflowIsActive(flow.status)) : undefined;
   const latestWorkflow = runningWorkflow ?? workflows.at(-1);
   const currentTurnWorkflow = runningWorkflow ?? turnWorkflows.at(-1);
   const currentGoal = data.launch?.goal?.status === 'complete' ? undefined : data.launch?.goal;
@@ -1068,7 +1072,7 @@ function App() {
   const hasTaskStatus = Boolean(currentGoal || data.launch?.plan && !data.launch.planArmed || data.launch?.ultracode || currentTurnWorkflow);
   const [taskStatusOpen, setTaskStatusOpen] = useState(false);
   useEffect(() => { setTaskStatusOpen(false); }, [data.runtimeId]);
-  const turnUltracode = Boolean(busy && (data.launch?.ultracodeTurn || currentGoal?.status === 'active' && currentGoal.ultracode));
+  const turnUltracode = Boolean(liveTurn && (data.launch?.ultracodeTurn || currentGoal?.status === 'active' && currentGoal.ultracode));
   const openWorkflow = useCallback((id: string, toggle = true) => {
     if (isMini) { void handoff('workflows', id); return; }
     const same = rightPanel === 'subagent' && !details && subagentView === 'overview' && selectedWorkflow === id;
@@ -1735,6 +1739,9 @@ function App() {
       restoreWindowPresentation(value, handoff ?? (pending?.session.id === sessionId && pending?.reading ? saved : undefined),
         handoff?.anchor ? viewport?.getBoundingClientRect().top : undefined);
     }
+    if (!value.state?.isStreaming || changedOwner || viewId.current !== value.runtimeId
+      || value.messages.length !== latestData.current.messages.length
+      || value.messages.at(-1)?.timestamp !== latestData.current.messages.at(-1)?.timestamp) setWaitingForTurn(false);
     viewId.current = value.runtimeId;
     setPreparedMarkdown(previous => previous?.sessionId === value.state?.sessionId ? previous : undefined);
     presentationRevision.current = revision;
@@ -2072,6 +2079,8 @@ function App() {
         questionDrafts.current.delete(event.id);
         setRequests(previous => previous.filter(request => request.id !== event.id));
       }
+      const waiting = awaitingTurnMessage(event);
+      if (waiting !== undefined) setWaitingForTurn(waiting);
       if (event.type === 'agent_start') {
         setData(value => ({ ...value, suggestionRound: undefined }));
         setBusy(true);
@@ -2155,10 +2164,20 @@ function App() {
     const id = data.runtimeId;
     void run(async () => {
       const [effort, available] = await Promise.all([bridge!.command('get_available_thinking_levels', undefined, id), bridge!.command('get_commands', undefined, id)]);
-      if (viewId.current === id) { setLevels((data.modelSelection?.model ?? data.state?.model)?.thinkingServiceDefault ? [] : effort.levels); setCommands(desktopCommands(available.commands)); }
+      if (viewId.current === id) {
+        setLevels((data.modelSelection?.model ?? data.state?.model)?.thinkingServiceDefault ? [] : effort.levels);
+        const catalog = desktopCommands(available.commands).filter(command => command.name !== 'undo');
+        if (!isMini && data.state?.desktopPromptUndo === 1)
+          catalog.push({ name: 'undo', source: 'desktop', description: t('撤回最后一轮并恢复草稿', 'Undo the last turn and restore the draft') });
+        setCommands(catalog);
+      }
     });
   }, [connected, data.runtimeId, data.draftId, data.state?.model?.id, data.state?.model?.provider, data.state?.model?.thinkingLevels, data.state?.model?.thinkingServiceDefault, data.modelSelection?.model]);
   useLayoutEffect(followLayout, [data.messages, data.pendingMessages, data.windowPresentationRevision, busy, followLayout]);
+  useLayoutEffect(() => () => messageGlide.cancel(), [messageGlide, data.runtimeId, data.state?.sessionId, navigationTarget?.session.id]);
+  useLayoutEffect(() => {
+    if (arrivingUser && follow.current) messageGlide.arrive(transcript.current, data.messages, arrivingUser);
+  }, [arrivingUser, messageGlide]);
   useLayoutEffect(() => {
     const viewport = scroll.current;
     const content = transcript.current;
@@ -2468,7 +2487,7 @@ function App() {
   const searchingSettings = Boolean(settingsQuery.trim());
   const settingsResults = searchingSettings ? searchSettings(settingsQuery,
     settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language,
-    { runtimeExecution: Boolean(runtimeExecution), workerLedger: Boolean(workerIndex.storageBinding) }) : [];
+    { runtimeExecution: Boolean(runtimeExecution), runtimeV030: settings?.runtimeV030, workerLedger: Boolean(workerIndex.storageBinding) }) : [];
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
@@ -2704,6 +2723,13 @@ function App() {
       else { setCapabilityTarget(capability); setTab(capability.page); void openSettings(); }
       return;
     }
+    if (/^\/undo(?:\s|$)/.test(draft.trim())) {
+      const latest = [...data.messages].reverse().find(m => m.role === 'user' && m.display !== false);
+      if (!latest || draft.trim() !== '/undo' || attachments.length || quotes.length || isMini || data.state?.desktopPromptUndo !== 1)
+        setError(t('请在支持撤回的主会话中单独使用 /undo。', 'Use /undo alone in a supported main session.'));
+      else await run(() => undoPrompt(latest, true));
+      return;
+    }
     const local = desktopCommand(draft, attachments.length, quotes.length);
     if (!navigationPending.current && !loading && local) {
       if (local.name === 'btw') {
@@ -2828,6 +2854,7 @@ function App() {
       setPreparingFirstSend(true);
     }
     await run(async () => {
+      let origin: ReturnType<typeof captureGlide>;
       try {
         if (data.draftId) {
           firstSend.current = true; switching.current = true;
@@ -2874,6 +2901,8 @@ function App() {
         }
         firstSend.current = true;
         try {
+          if (!composerBusy && !attached.length && !sentQuotes.length && follow.current)
+            origin = captureGlide(scroll.current, sessionId, message);
           receipt = await composer.client.take(input);
           inputTaken = true;
         } finally {
@@ -2895,11 +2924,13 @@ function App() {
         }
         try {
           submittedReceipt = Boolean(receipt);
+          messageGlide.arm(origin);
           const submission = bridge!.command('prompt', { message: prompt, composerReceipt: receipt?.token, preparedStartupEpoch,
             images: attached.filter(item => item.kind === 'image').map(item => item.content), files: attached.filter(item => item.kind === 'file').map(item => item.id) }, id);
           if (composerBusy) queueSend.current = submission;
           try {
             const result = await submission;
+            if (result?.queued) messageGlide.discard(origin);
             const freshSession: Snapshot | undefined = clears ? result?.freshSession : undefined;
             if (freshSession && id === viewId.current && !installSnapshot(freshSession)) {
               const current = await bridge!.snapshot();
@@ -2914,6 +2945,7 @@ function App() {
           }
         }
       } catch (e) {
+        messageGlide.discard(origin);
         const showError = !attempt || inputTaken || pendingFirstSend.current === attempt;
         if (await restoreInput(e) && showError) throw e;
       } finally {
@@ -2953,6 +2985,14 @@ function App() {
       }
       return result;
     });
+  };
+  const undoPrompt = async (message: Message, slash = false) => {
+    const id = data.runtimeId, sessionId = data.state?.sessionId;
+    if (!bridge || !message.entryId || !id || !sessionId || busy || loading || !connected || isMini || navigationPending.current) return;
+    await composer.client.flush();
+    if (composer.client.active?.conflict || id !== viewId.current || navigationPending.current) throw new Error(t('请先处理草稿冲突。', 'Resolve draft conflicts first.'));
+    await bridge.undoPrompt(id, sessionId, message.entryId, slash);
+    if (viewId.current === id) await refresh();
   };
   const editMessage = async (message: Message, text: string) => {
     if (!bridge || !message.entryId || !viewId.current || !connected || busy || stoppingRef.current || loading || navigationPending.current) throw new Error(t('会话暂时无法编辑', 'This conversation cannot be edited right now'));
@@ -3490,7 +3530,7 @@ function App() {
   };
   const planFeedback = !renaming && requests[0]?.method === 'input' && requests[0].title === 'Desktop Plan refinements';
   const taskStatusControls = <>
-    <LaunchStatus key={`task-${data.runtimeId}`} placement="pulse" align={busy ? 'start' : 'end'}
+    <LaunchStatus key={`task-${data.runtimeId}`} placement="pulse" align={liveTurn ? 'start' : 'end'}
       expanded={taskStatusOpen} onExpandedChange={setTaskStatusOpen}
       state={{ plan: Boolean(data.launch?.plan && !data.launch.planArmed), ultracode: Boolean(data.launch?.ultracode), goalArmed: false, goal: currentGoal,
         review: data.launch?.review }}
@@ -3498,15 +3538,15 @@ function App() {
       onMode={(mode, enabled) => rawCommand('set_launch_mode', { mode, enabled })}
       onAction={(action, value) => rawCommand('goal_action', { action, value })}
       onDisableStanding={() => rawCommand('disable_standing_ultracode')}/>
-    {currentTurnWorkflow && <WorkflowTrigger flow={currentTurnWorkflow} language={data.preferences.language} onOpen={openWorkflow} settled={!busy}/>}
+    {currentTurnWorkflow && <WorkflowTrigger flow={currentTurnWorkflow} language={data.preferences.language} onOpen={openWorkflow} settled={!liveTurn}/>}
     {reviewQuestion && <AttentionHighlight variant="content"><TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger"
       icon={<CircleHelp size={14}/>} label={t('回答问题', 'Answer questions')} detail={<small className="question-beta">Beta</small>}
       aria-label={t('回答问题', 'Answer questions')} aria-haspopup="dialog" aria-expanded={approvalOpen}
       onClick={() => setApprovalOpen(v => !v)}/></AttentionHighlight>}
   </>;
   const lastConversationEntry = conversationEntries(data.messages).at(-1);
-  const activePlanExecution = busy && lastConversationEntry?.type === 'response'
-    ? planExecutionResponses(data.messages, busy).get(lastConversationEntry.index) : undefined;
+  const activePlanExecution = liveTurn && lastConversationEntry?.type === 'response'
+    ? planExecutionResponses(data.messages, liveTurn).get(lastConversationEntry.index) : undefined;
   const completedStatus = completedGoalResponse === undefined ? undefined : { responseIndex: completedGoalResponse,
     content: <LaunchStatus key={`completed-${data.launch?.goal?.id}`} placement="pulse" align="end"
       state={{ plan: false, ultracode: false, goalArmed: false, goal: data.launch?.goal }}
@@ -3727,8 +3767,8 @@ function App() {
           openGitHubWorkspace({ workspace: githubContextProject, sessionId: githubContextSession.id }, undefined, githubContextSession);
         }}><GitPullRequest size={15}/>{t('代码协作', 'Code collaboration')}</button>}
         <button role="menuitem" disabled={!bridge || loading || !data.sessions.some(session => session.id === contextMenu.id && session.path
-          && !archived.has(session.id) && data.preferences.workspaces.some(path => session.independent
-            || workspaceKey(path) !== workspaceKey(session.workspacePath ?? session.cwd))) ||
+          && !archived.has(session.id) && data.preferences.workspaces.some(path =>
+            canMoveToProject(session, data.preferences, path, bridge.platform ?? 'win32'))) ||
           data.runtimes?.some(runtime => runtime.sessionId === contextMenu.id && ['running', 'waiting'].includes(runtime.status))}
           onClick={() => {
             const session = data.sessions.find(session => session.id === contextMenu.id);
@@ -4038,7 +4078,7 @@ function App() {
         disabled={loading || !data.runtimeId}
         onOpenFolder={() => void run(() => bridge.openTaskWorkspaceFolder(taskWorkspaceSessionId))}
         onOpenChanges={openRepositoryChanges}/>}
-      {navigationTarget && <div className="session-reading-status" role="status">
+      {navigationTarget && <div className="session-reading-status" role="status" data-connecting={!navigationTarget.failed}>
         {navigationTarget.failed ? t('运行时未连接 · 模型未就绪', 'Runtime disconnected · Model unavailable')
           : t('运行时连接中', 'Connecting runtime')}
         {navigationTarget.readingUnavailable && !navigationTarget.reading
@@ -4124,8 +4164,9 @@ function App() {
               <ConversationMessages runtimeId={savedReading ? undefined : data.runtimeId} messages={savedReading?.messages ?? data.messages}
                 backgroundActivity={savedReading ? undefined : backgroundActivity} modelChanges={savedReading ? savedReading.modelChanges : data.modelChanges}
                 awaitingToolCalls={savedReading ? undefined : requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })}
-                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !stopping && !loading}
+                language={data.preferences.language} busy={!savedReading && liveTurn} canEdit={!savedReading && connected && !busy && !stopping && !loading}
                 openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout}
+                undoPrompt={!isMini && data.state?.desktopPromptUndo === 1 ? message => void run(() => undoPrompt(message)) : undefined}
                 arrivingUser={savedReading ? null : arrivingUser}
                 onOpenSubagent={savedReading ? () => setError(t('请等待会话打开', 'Wait for the conversation to open')) : openSubagent}
                 onOpenWorkflow={savedReading ? undefined : openWorkflow}
@@ -4140,7 +4181,7 @@ function App() {
                 } : undefined}
                 searchTarget={!savedReading && searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
                 interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
-                settledStatus={!savedReading && !busy && hasTaskStatus ? taskStatusControls : undefined}
+                settledStatus={!savedReading && !liveTurn && hasTaskStatus ? taskStatusControls : undefined}
                 completedStatus={savedReading ? undefined : completedStatus}/>
             </QuestionContext.Provider>
             {!savedReading && (busy || data.state?.isCompacting) && <div className="working">
@@ -4148,7 +4189,7 @@ function App() {
                 elapsedMs={runMetrics && runMetrics.finishedAt === undefined ? clock - runMetrics.startedAt : undefined}>
                 {reviewPlan || planFeedback ? <button className="plan-review-trigger" onClick={() => setApprovalOpen(v => !v)}>{t('等待批阅', 'Awaiting plan review')}</button> : <span className="working-label">{reviewQuestion ? t('等待回答', 'Awaiting answers') : requests.length ? t('等待你的确认', 'Awaiting your decision') : data.state?.isCompacting ? t('正在整理上下文', 'Organizing context') : runMetrics?.phase === 'responding' ? t('等待响应', 'Awaiting response') : runMetrics?.phase === 'thinking' ? t('正在思考', 'Thinking') : t('正在阶跃', 'Working')}</span>}
               </WorkingIndicator>
-              {taskStatusControls}
+              {(liveTurn || reviewQuestion && !hasTaskStatus) && taskStatusControls}
               {activePlanExecution && <PlanExecution key={lastConversationEntry?.type === 'response' ? lastConversationEntry.index : undefined}
                 plan={activePlanExecution.plan} state="running" language={data.preferences.language}/>}
             </div>}
@@ -4224,7 +4265,7 @@ function App() {
           connected={connected} disabled={loading || stopping || settingsOpen || Boolean(preview) || requests.length > 0} onAction={queueAction}/>
         <div ref={setSpeechStatusTarget} className="composer-context-center">
           <ComposerPreparationStatus active={preparingFirstSend} label={preparationLabel}/>
-          <LiveTurnChanges key={`changes-${data.runtimeId}`} messages={data.messages} busy={busy} language={data.preferences.language}
+          <LiveTurnChanges key={`changes-${data.runtimeId}`} messages={data.messages} busy={liveTurn} language={data.preferences.language}
             docked={queuedMessages.length > 0} onOpenChange={setLiveChangesOpen}/>
         </div>
         {awayFromBottom && <ScrollToBottomButton language={data.preferences.language} onClick={returnToBottom}/>}
@@ -4236,6 +4277,7 @@ function App() {
               : data.launch?.goalArmed || data.launch?.planArmed || data.launch?.ultracodeArmed || data.launch?.reviewArmed || data.launch?.goal?.status === 'active'
                 ? t('请先退出当前任务模式。', 'Leave the current task mode first.')
               : data.state?.modelAvailabilityIssue ? t('请先选择可用模型。', 'Select an available model first.')
+              : data.modelSelection ? t('请等待模型设置生效。', 'Wait for the model settings to take effect.')
               : !bridge || composerToolsBlocked || stopping || preparingFirstSend || data.state?.isCompacting
                 ? t('等待会话就绪。', 'Waiting for this session to be ready.') : undefined}
             action={type => bridge!.command(type, { sessionId: activeRuntime.sessionId, stopId: guardStop.id }, activeRuntime.runtimeId)}
@@ -4942,7 +4984,7 @@ function App() {
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
       : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
-        applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
+        runtimeV030={settings.runtimeV030} applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
         onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
         onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}

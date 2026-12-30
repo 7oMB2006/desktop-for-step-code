@@ -2,15 +2,23 @@ import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixture } from './close-desktop-fixture.mjs';
+import { waitForNewSessionButton, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const profile = await mkdtemp(join(tmpdir(), 'step-message-feedback-'));
 const workspace = join(profile, 'workspace');
 await mkdir(workspace);
-await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'dark', workspaces: [] }));
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'dark', workspaces: [workspace], autoCheckUpdates: false }));
 const sessions = join(profile, 'step-runtime', 'sessions');
 await mkdir(sessions, { recursive: true });
+await writeFile(join(profile, 'step-runtime', 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+await writeFile(join(profile, 'step-runtime', 'models.json'), JSON.stringify({ providers: { fixture: {
+  baseUrl: 'http://127.0.0.1:9/v1', api: 'openai-completions', apiKey: 'local-feedback-only',
+  models: [{ id: 'fixture', name: 'Feedback fixture', contextWindow: 32768, maxTokens: 2048 }],
+} } }));
 await writeFile(join(sessions, 'feedback-history.jsonl'), [
   { type: 'session', version: 3, id: 'feedback-history', cwd: workspace, timestamp: new Date().toISOString() },
   { type: 'message', id: 'user-1', parentId: null, timestamp: new Date().toISOString(),
@@ -20,14 +28,15 @@ await mkdir('test-results', { recursive: true });
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+const app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
 try {
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow, clipboard }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 850);
+    window.webContents.setBackgroundThrottling(false);
+    window.setSize(1200, 850);
     // Substitute only the final OS write; retain production IPC and validation.
     globalThis.feedbackClipboard = { original: clipboard.writeText, values: [], fail: false };
     clipboard.writeText = async text => {
@@ -35,12 +44,15 @@ try {
       globalThis.feedbackClipboard.values.push(text);
     };
   });
-  await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
+  await waitForNewSessionButton(page, 'dark');
   const history = await page.evaluate(async () => (await window.desktop.snapshot()).sessions.find(session => session.id === 'feedback-history'));
   assert.ok(history, 'isolated history fixture must be discoverable');
   // Use the normal history action so both the runtime and React receive the snapshot.
-  await page.getByText('历史用户消息不播放发送动画。', { exact: true }).click();
+  await page.locator('.session-row[data-reorder-id="feedback-history"]').click();
   await page.locator('.message.user').first().waitFor();
+  const bound = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.runtimeId
+    && snapshot.state?.sessionId === history.id, 'history runtime binding');
+  await waitForSessionFixtureTools(page, bound.runtimeId);
   assert.equal(await page.locator('.message.user').first().evaluate(element => element.getAnimations().length), 0);
   await page.evaluate(() => {
     navigator.clipboard.writeText = async () => { throw new Error('Browser clipboard must not be used'); };
@@ -80,31 +92,42 @@ try {
   const snapshot = await page.evaluate(() => window.desktop.snapshot());
   await app.evaluate(({ ipcMain }, snapshot) => {
     globalThis.feedbackFixture = { snapshot, calls: [], queue: [], fail: false };
+    const original = ipcMain._invokeHandlers.get('desktop');
     ipcMain.removeHandler('desktop');
-    ipcMain.handle('desktop', (_event, method, ...args) => {
+    ipcMain.handle('desktop', async (event, method, ...args) => {
       const fixture = globalThis.feedbackFixture;
       if (method === 'snapshot') return fixture.snapshot;
       if (method === 'command') {
         fixture.calls.push(args);
         if (args[0] === 'prompt') {
-          if (fixture.fail) throw new Error('Fixture prompt failure');
+          if (fixture.fail) {
+            await original(event, 'composerRestore', { owner: { sessionId: snapshot.state.sessionId }, token: args[1].composerReceipt });
+            throw new Error('Fixture prompt failure');
+          }
           fixture.queue.push({ role: 'user', content: args[1].message, timestamp: Date.now() });
         }
         return {};
       }
-      throw new Error(`Unexpected fixture method: ${method}`);
+      return original(event, method, ...args);
     });
   }, snapshot);
-  // Freeze only new user animations so intermediate opacity/position can be inspected.
+  // Pause the paint layer without delaying admission or moving the working indicator.
   await page.evaluate(() => {
     const animate = Element.prototype.animate;
     Element.prototype.animate = function (...args) {
       const result = animate.apply(this, args);
-      if (this.matches('.message.user')) { result.pause(); result.currentTime = 70; }
+      if (this.matches('.message-glide') || result.id === 'user-arrival') { result.pause(); result.currentTime = 70; }
       return result;
     };
   });
   const input = page.getByRole('textbox', { name: '消息', exact: true });
+  const queued = () => app.evaluate(() => globalThis.feedbackFixture.queue.length);
+  const waitForPrompt = async () => {
+    for (let i = 0; i < 100 && !(await queued()); i++) await page.waitForTimeout(25);
+    assert.equal(await queued(), 1, 'one prompt before admission');
+    await page.waitForFunction(() => document.querySelector('.main-conversation-composer > .composer-input')?.value === '',
+      undefined, { timeout: 2000 });
+  };
   const admit = () => app.evaluate(({ BrowserWindow }) => {
     const fixture = globalThis.feedbackFixture;
     const message = fixture.queue.shift();
@@ -114,23 +137,33 @@ try {
     window.webContents.send('runtime-event', { type: 'agent_start' });
   });
   await input.fill('发送后的轻量落定动画。');
+  const source = await input.locator('.composer-text').boundingBox();
   await input.press('Enter');
+  await waitForPrompt();
   assert.equal(await input.evaluate(element => element.value), '', 'sending must clear immediately, without waiting for motion');
   assert.equal(await app.evaluate(() => globalThis.feedbackFixture.queue.length), 1);
   await admit();
   const arriving = page.locator('.message.user').last();
   await arriving.getByText('发送后的轻量落定动画。', { exact: true }).waitFor();
-  const intermediate = await arriving.evaluate(element => ({
-    opacity: Number(getComputedStyle(element).opacity), transform: getComputedStyle(element).transform,
-    duration: element.getAnimations()[0]?.effect.getTiming().duration, height: element.offsetHeight,
-  }));
-  assert.ok(intermediate.opacity > .45 && intermediate.opacity < 1);
-  assert.notEqual(intermediate.transform, 'none');
-  assert.equal(intermediate.duration, 160);
+  const flight = page.locator('.message-glide');
+  await flight.waitFor({ timeout: 5000 });
+  const intermediate = await arriving.evaluate(element => ({ opacity: Number(getComputedStyle(element).opacity), height: element.offsetHeight }));
+  assert.equal(intermediate.opacity, 0, 'the layout row is reserved without painting a duplicate');
+  const destination = await arriving.locator('.message-body > p').boundingBox();
+  const mid = await flight.locator('p').boundingBox();
+  assert.equal(await flight.evaluate(el => el.getAnimations()[0].effect.getTiming().duration), 285);
+  assert.ok(mid.x > source.x && mid.x < destination.x && mid.y < source.y && mid.y > destination.y);
+  assert.ok((mid.x - source.x) / (destination.x - source.x) > .6 && (source.y - mid.y) / (source.y - destination.y) < .2);
   const pulse = page.locator('.working');
   const pulseBefore = await pulse.boundingBox();
   await page.screenshot({ path: 'test-results/user-send-mid-animation.png', animations: 'allow' });
-  await arriving.evaluate(element => element.getAnimations().forEach(animation => animation.finish()));
+  await flight.evaluate(element => { element.getAnimations()[0].currentTime = 284.9; });
+  const landing = await flight.locator('p').boundingBox();
+  assert.ok(Math.abs(landing.x - destination.x) < .5 && Math.abs(landing.y - destination.y) < .5,
+    `glide must land on the text: ${JSON.stringify({ landing, destination })}`);
+  await flight.evaluate(element => element.getAnimations()[0].finish());
+  await flight.waitFor({ state: 'detached' });
+  assert.equal(await arriving.evaluate(element => getComputedStyle(element).opacity), '1');
   assert.equal(await arriving.evaluate(element => element.offsetHeight), intermediate.height, 'motion must not animate transcript height');
   assert.ok(Math.abs((await pulse.boundingBox()).y - pulseBefore.y) < 1, 'user arrival must not move the pulse');
   await emit([{ type: 'message_start', message: { role: 'assistant', content: [{ type: 'text', text: '正在处理新消息。' }] } }]);
@@ -138,10 +171,12 @@ try {
   const userCount = await page.locator('.message.user').count();
   await input.fill('执行中加入队列的消息。');
   await page.locator('.composer-action-button').click();
+  await waitForPrompt();
   assert.equal(await input.evaluate(element => element.value), '');
   assert.equal(await page.locator('.message.user').count(), userCount, 'queued messages must not imply they have entered the transcript');
   await admit();
   await page.locator('.message.user').last().getByText('执行中加入队列的消息。', { exact: true }).waitFor();
+  assert.equal(await flight.count(), 0);
   assert.equal(await page.locator('.message.user').last().evaluate(element => element.getAnimations().length), 1);
   await page.locator('.message.user').last().evaluate(element => element.getAnimations().forEach(animation => animation.finish()));
   await app.evaluate(() => { globalThis.feedbackFixture.fail = true; });
@@ -155,9 +190,11 @@ try {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await input.fill('减少动态效果时立即显示。');
   await input.press('Enter');
+  await waitForPrompt();
   await admit();
   await page.locator('.message.user').last().getByText('减少动态效果时立即显示。', { exact: true }).waitFor();
   assert.equal(await page.locator('.message.user').last().evaluate(element => element.getAnimations().length), 0);
+  assert.equal(await flight.count(), 0);
 
   const longDraft = '第1行：输入框使用原生细滚动条。\n'.repeat(40);
   await input.fill(longDraft);
@@ -190,5 +227,5 @@ try {
   assert.deepEqual(errors, []);
   console.log('Message feedback passed: real text-copy IPC/validation/failure, user/assistant/code, history without motion, Enter/click/queue/failure, reduced motion, unchanged pulse and native input scrolling.');
 } finally {
-  await app.close();
+  await closeDesktopFixture(app);
 }

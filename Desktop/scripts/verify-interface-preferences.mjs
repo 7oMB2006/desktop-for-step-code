@@ -4,6 +4,9 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
+import { createPatch } from 'diff';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'desktop-interface-'));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ theme: 'light', language: 'zh', workspaces: [], autoCheckUpdates: false }));
@@ -13,13 +16,17 @@ delete env.ELECTRON_RUN_AS_NODE;
 let app;
 const errors = [];
 async function launch() {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000,
+    args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'] });
   const page = await app.firstWindow();
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
-    win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive(); win.setSize(1280, 900);
+    win.webContents.setBackgroundThrottling(false);
+    win.setSize(1280, 900);
   });
   await page.waitForFunction(() => document.querySelector('.new-chat') && !document.querySelector('.new-chat').disabled);
   return page;
@@ -78,7 +85,44 @@ const history = [
     { type: 'toolCall', id: 'interface-wait', name: 'run_command', arguments: { command: 'fixture-awaiting' } },
   ] },
 ];
-try {
+async function verifySendBoundary(page, load) {
+  const run = { startedAt: 1000, endedAt: 17000 };
+  const timing = { run, thinking: {} };
+  const previous = [history[0],
+    { role: 'assistant', desktopTiming: timing, stopReason: 'toolUse', content: [
+      { type: 'text', text: 'Checking' }, { type: 'toolCall', name: 'edit_file', id: 'edit', arguments: { path: 'a.ts' } }] },
+    { role: 'toolResult', toolName: 'edit_file', toolCallId: 'edit', content: 'Done', details: { patch: createPatch('a.ts', 'a', 'b') } },
+    { role: 'toolResult', toolName: 'exit_plan_mode', content: 'Approved', details: {
+      outcome: 'approved', planFilePath: 'plan.md', planContents: '# Test' } },
+    { role: 'assistant', stopReason: 'stop', desktopTiming: { ...timing, completed: true }, content: 'Final answer' }];
+  const emit = event => app.evaluate(({ BrowserWindow }, payload) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', payload);
+  }, event);
+  const check = async () => {
+    const slots = await page.locator('.messages .turn-process-slot[data-folded]').evaluateAll(nodes =>
+      nodes.map(node => node.offsetHeight === 0 && node.inert));
+    assert.ok(slots.length && slots.every(Boolean), 'the previous process remains folded');
+    assert.equal(await page.locator('.live-turn-context').count(), 0);
+    assert.equal(await page.locator('.plan-execution-status').getAttribute('data-state'), 'completed');
+  };
+  await load(previous);
+  await page.locator('.messages .turn-process-trigger').waitFor();
+  await check();
+  // Start separately so React cannot batch it with the next prompt.
+  await emit({ type: 'agent_start' });
+  await page.locator('.working:not(.working-idle)').waitFor();
+  await check();
+  await emit({ type: 'message_start', message: { role: 'user', content: 'Next prompt' } });
+  await page.locator('.messages').getByText('Next prompt', { exact: true }).waitFor();
+  await check();
+  await emit({ type: 'extension_ui_request', method: 'confirm', id: 'trust', projectTrust: { cwd: 'D:/fixture' } });
+  await page.locator('.permission-approval').waitFor();
+  await check();
+  await load(history);
+  await page.locator('.permission-approval').waitFor({ state: 'detached' });
+  console.log('Send boundary: folded heights, file changes, completed plan and unrelated approval passed.');
+}
+async function verify() {
   let page = await launch();
   const saved = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(saved.preferences.interfaceSettings.preset, 'simple', 'missing profile preference defaults to Simple');
@@ -103,7 +147,8 @@ try {
       state: { ...fixture.snapshot.state, sessionId: 'interface-session', isStreaming: data.active } };
     BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_sessions_changed' });
   }, { messages, active, requests });
-  await load(history);
+  await verifySendBoundary(page, load);
+  if (process.argv.includes('--send-boundary')) return;
   const messages = page.locator('.messages');
   await messages.getByText('正文一：先确认项目结构。', { exact: true }).waitFor();
   await openSettings(page);
@@ -466,7 +511,7 @@ try {
   await enableToolDetails(page);
   await closeSettings(page);
   assert.equal(await messages.locator('.process-tool[open]').count(), 12, 'custom expansion also applies to every historical round');
-  await app.close(); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   const persisted = JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8'));
   assert.equal(persisted.interfaceSettings.toolsExpanded, true);
   assert.equal(persisted.interfaceSettings.preset, 'custom');
@@ -480,6 +525,10 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.preset, 'simple');
   assert.deepEqual(errors, []);
   console.log('Interface preferences: real renderer mapping, history reapplication without remount, stream-safe overrides, anchored collapse without tail following, safe grouping, approval/error visibility, custom expansion, IPC validation, persistence and reset passed.');
+}
+try {
+  await verify();
+  assert.deepEqual(errors, []);
 } finally {
-  if (app) await app.close();
+  if (app) await closeDesktopFixtureAndWait(app);
 }

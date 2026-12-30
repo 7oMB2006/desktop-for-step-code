@@ -252,7 +252,9 @@ try {
     const tile = presets.locator(`[data-preset-brand="${brand}"]`);
     await assertFocusVisible(page, tile, `${name} tile`);
     await page.keyboard.press('Enter');
-    if (brand === 'bailian' || brand === 'minimax') {
+    if (brand === 'gemini' && await tile.getAttribute('aria-expanded') === 'true') {
+      await presets.locator('.provider-preset-variants[aria-hidden="false"]').getByRole('button', { name: /^Gemini .*官方 API Key/ }).click();
+    } else if (brand === 'bailian' || brand === 'minimax') {
       assert.equal(await tile.getAttribute('aria-expanded'), 'true');
       const choices = presets.locator('.provider-preset-variants[aria-hidden="false"]');
       await choices.getByRole('button', { name: /按量$/ }).click();

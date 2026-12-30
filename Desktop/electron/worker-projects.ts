@@ -10,6 +10,7 @@ import type { WorkerCheckoutReport, WorkerScope } from '../src/worker-management
 export interface WorkerProject {
   created?: true;
   scope?: WorkerScope;
+  approvedRepair?: 'direct' | 'isolated';
   id: string;
   alias?: string;
   directory: DirectoryIdentity;
@@ -21,7 +22,7 @@ export interface WorkerProject {
 }
 
 export function allowsRepair(p: WorkerProject, mode: WorkerWorkspace['mode']) {
-  if (p.scope) return false;
+  if (p.scope && p.approvedRepair !== mode) return false;
   return mode === 'direct' ? !p.created && p.direct !== false && p.directRepairs === true
     : mode === 'isolated' && p.isolated && !!p.repairs;
 }

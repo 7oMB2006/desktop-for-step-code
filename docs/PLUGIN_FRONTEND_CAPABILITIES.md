@@ -14,6 +14,9 @@ MCP grants and independent API settings do not carry over to frontend grants.
 | `agent.files`, `agent.context` | Explicit host-mediated selection | Arbitrary filesystem paths or prior messages |
 | `agent.frontend` | Authorize opening and updating the bound frontend | Dispatch to a different conversation |
 | `agent.activity` | Observe new activity in one local conversation after confirmation | History, text, paths or tool arguments |
+| `agent.follow` | Follow the selected local conversation across workspaces | Identifiers or inactive conversations |
+| `agent.sessions` | Anonymous states of connected local conversations, including selection | History, titles or runtime identifiers |
+| `frontend.channel` | Text and peer lifecycle between consenting static pages of the same installation | Other installations or OS messaging |
 | `frontend.open` | Request another declared window of the same installation | URLs, sidebar, cross-plugin targets or automatic launch |
 
 The security principal is the installed package and exact fingerprint, the
@@ -21,7 +24,7 @@ host-created page instance and top-level origin, the current account revision,
 the conversation transport and its workspace. Declarations only give a page
 permission to ask. The trusted host owns approval and revocation. Closing or
 navigating the page, replacing the package or transport, and switching
-conversations destroys the old page authority. A live page is not proof of a
+conversations destroys session-bound page authority. A live page is not proof of a
 user gesture. Agent writes always require separate confirmation.
 
 ## Window and activity candidate (2.0.0-preview.6)
@@ -35,10 +38,72 @@ The titlebar can also launch installed package windows directly without granting
 Register `dfscHost.subscribe(listener)` before `dfscHost.invoke(id, 'agent.activity', {})`.
 After approval the result is `{ok:true,value:{subscribed:true}}`. Filter for the same
 `id` and `status:'activity'`; `state` is `idle`, `thinking`, `working`, `waiting`,
-`success` or `error`. No initial history is sent. Use `dfscHost.cancel(id)` to stop;
+`success` or `error`. The initial event contains only the current state, not history. Use `dfscHost.cancel(id)` to stop;
 removing a listener alone does not cancel the subscription. Only one subscription
 per page is allowed. Switching conversations, revocation or page teardown ends access.
 No model account or microphone permission is required.
+
+## Local window extensions (unreleased)
+
+Minimum test host: a build containing these extensions (tested on the Windows
+`2.0.0-preview.6` development tree, not every build with this version).
+No public minimum release has been assigned. Both client and declaring plugin
+must be updated. Older hosts may reject the manifest. No automatic launch.
+
+All recorded third-party **static** entries may opt in. Managed WebUI cannot.
+For example, add this entry to `frontends`:
+
+```json
+{
+  "id": "monitor", "title": "Activity", "entry": "frontend/monitor.html",
+  "surfaces": ["floating"], "floating": { "width": 160, "height": 112, "shaped": true },
+  "host": { "version": 1, "permissions": ["agent.follow", "frontend.channel"] }
+}
+```
+
+Floating entries allow only the three new capabilities, `frontend.open` and
+single-session `agent.activity`. An entry declaring follow or sessions cannot
+combine them with `agent.activity`. No storage, bindings, model, account, file
+or conversation operations on floating or cross-session entries. A window
+or floating entry declaring only local extensions and optionally `frontend.open`
+is independent of the selected session and of the window that opened it.
+Sidebars and mixed-scope workbenches remain bound. Hiding DFSC does not quit it.
+
+Subscribe before invoking with a fresh UUID per call. All three extensions
+take `{}`. Consent is via `invoke` or the plugin permissions panel, not
+`requestPermission`. Once lasts for the connection; until quit and remembered
+grants permit reconnection by that entry. Decisions are installation-, fingerprint-
+and entry-specific, independent of model sharing. Package changes do not carry
+these grants forward. Use the permissions panel to revoke one or all; closing
+the page or cancelling the request disconnects it without erasing saved decisions.
+
+```js
+const host = await connectFrontendHost();
+const stop = host.subscribe(event => {
+  if (event.status === 'snapshot') render(event.snapshot);
+});
+const stream = host.begin('agent.follow');
+render((await stream.result).snapshot);
+// On teardown: await stream.cancel(); stop();
+```
+
+`agent.activity` now emits the initial six-state value after consent. Follow
+and sessions return `{subscribed:true,snapshot}` and emit deduplicated
+`{id,status:'snapshot',snapshot}` changes. One state stream per page.
+Snapshots contain `{connected,state}`; drafts or unavailable selections
+give `false` and `idle`. Sessions adds `sessions:[{key,active,state}]` with
+opaque page-local keys. These are not handles for commands. Remote-owned,
+scheduled and externally owned sessions are excluded.
+
+Both peers call `host.begin('frontend.channel')` and await `.result` for
+`{self,peers}`. Peers contain `{id,entry,surface}`; IDs expire on disconnect.
+Use `await host.post(peer.id, text)` (raw bridge: `dfscHost.post`) for up to
+4096 UTF-8 bytes, at most once per 50 ms per sender. The subscription emits
+`joined`, `left` and `message` with a host-supplied `peer`; only `message`
+includes `text`. Treat it as untrusted data, never as a command or HTML.
+There is no offline queue, delivery acknowledgement or access to another window's DOM.
+Cancellation, navigation, closure, revocation, replacement, uninstall and app
+exit end the connection. Shutdown does not guarantee delivery of a final event.
 
 ## Model Services candidate (not released)
 

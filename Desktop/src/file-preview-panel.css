@@ -15,6 +15,49 @@
 .file-preview-identity span[title] { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-preview-identity .file-open-control { flex-shrink: 0; max-width: 47%; }
 .file-preview-close-single { flex: none; }
+.file-preview-toolbar.media-tools .media-rate { width: 48px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.file-preview-media { display: flex; flex: 1; min-height: 0; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; color: var(--muted); font-size: 12px; text-align: center; container: player / size; }
+.file-preview-media > strong { color: var(--ink); width: min(100%, 460px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; font-weight: 550; }
+.file-preview-media > audio { width: min(100%, 460px); flex: none; }
+.file-preview-media > audio::-webkit-media-controls-enclosure { background: transparent; }
+.file-preview-media > audio::-webkit-media-controls-panel { background: var(--bg); }
+.file-preview-media > video { flex: 1; width: 100%; min-height: 0; object-fit: contain; background: black; }
+.file-preview-media.is-video { padding: 0; }
+.media-deck { display: flex; align-items: center; justify-content: space-between; width: min(100%, 460px); }
+.media-record { position: relative; width: min(55cqw, 100cqh - 126px, 300px); aspect-ratio: 1; flex: none; margin: 4px 0 12px; }
+.media-record .media-vinyl, .media-record .media-vinyl:hover:not(:disabled) {
+  position: relative; width: 100%; height: 100%; min-height: 0; border-radius: 50%; padding: 0;
+  border: 2px solid #19191b; box-shadow: 0 10px 20px #0003, 0 2px 3px #0006, inset 0 0 0 1px #ffffff30;
+  background: repeating-radial-gradient(circle, transparent 0 1px, #0005 1.5px 2px, #fff1 2.5px 3px),
+    radial-gradient(circle, #151518 29%, transparent 30% 44%, #0007 45% 46%, transparent 47% 60%, #0006 61% 62%, transparent 63% 68%, #131315 69%),
+    repeating-conic-gradient(from 15deg, #131316, #35353a 22deg, #58585e 40deg, #222226 64deg, #111113 104deg, #25252a 154deg, #131316 180deg);
+}
+.media-vinyl > span { position: absolute; inset: 31.5%; border-radius: 50%; overflow: hidden;
+  background: radial-gradient(circle, transparent 0 31%, #fff5 32% 33%, transparent 34% 60%, #fff7 61% 62%, transparent 63%),
+    linear-gradient(155deg, #ffffff20 0 36%, transparent 36% 70%, #0002 70% 74%, transparent 74% 77%, #0002 77%), var(--primary);
+  box-shadow: inset 0 0 0 3px #0002, 0 0 0 3px #111;
+  animation: media-spin 9s linear infinite paused; }
+.media-vinyl > span::after { content: ""; position: absolute; inset: 46%; border-radius: 50%; background: #19191b; box-shadow: 0 0 0 1px #fff6; }
+.media-vinyl img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.file-preview-media[data-playing] .media-vinyl > span { animation-play-state: running; }
+.media-record > i { pointer-events: none; position: absolute; right: -5%; top: 3%; width: 5%; height: 55%; transform-origin: 50% 0; transform: rotate(-5deg);
+  background: linear-gradient(90deg, #616165, #eee 40%, #888 78%, #48484b) center / 44% 100% no-repeat; filter: drop-shadow(2px 3px 2px #0006); transition: transform .26s cubic-bezier(.22,.8,.3,1); }
+.file-preview-media[data-playing] .media-record > i { transform: rotate(21deg); }
+.media-record > i::before, .media-record > i::after { content: ""; position: absolute; left: 50%; transform: translateX(-50%); }
+.media-record > i::before { width: 180%; aspect-ratio: 1; top: -3%; border-radius: 50%; background: radial-gradient(circle, #777 12%, #ddd 15% 24%, #49494b 29% 50%, #999 55%, #222 68%); }
+.media-record > i::after { bottom: -10%; width: 100%; height: 20%; border-radius: 2px; background: linear-gradient(#777, #39393a 75%, var(--primary) 76%); transform: translateX(-76%) rotate(22deg); }
+.icon-button.media-skip { position: relative; color: var(--muted); }
+.media-skip span { position: absolute; font-size: 8px; line-height: 1; font-weight: 600; top: calc(50% - 3px); }
+.media-skip:hover:not(:disabled) { color: var(--primary); }
+@keyframes media-spin { to { transform: rotate(360deg); } }
+@container player (height < 210px) {
+  .media-record { display: none; }
+  .media-deck { justify-content: center; gap: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .media-vinyl > span { animation: none; }
+  .media-record > i { transition: none; }
+}
 .file-preview-tabs {
   display: flex; flex: none; gap: 4px; padding: 4px 8px 5px; overflow-x: auto; overflow-y: hidden;
   scroll-padding-inline: 8px; border-bottom: 1px solid var(--border);

@@ -10,6 +10,11 @@
   font-size: 12px; line-height: 1.5; color: var(--muted);
 }
 .session-reading-status { width: 100%; margin: 0; padding-block: 8px; border-bottom: 1px solid var(--border); flex: none; }
+.session-reading-status[data-connecting="true"] {
+  position: absolute; width: 1px; height: 1px; padding: 0; border: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.session-reading-image { display: block; width: 96px; height: 72px; background: var(--border); border-radius: 6px; }
 .runtime-startup-status {
   flex: none; min-width: 0; margin: 0 0 16px; padding: 0 0 12px;
   border-bottom: 1px solid var(--border); font-size: 12px; color: var(--ink);

@@ -275,16 +275,36 @@ async function recoveryRace() {
 }
 async function discovery() {
   const market = join(root, 'marketplaces/community');
-  await fs.mkdir(market, { recursive: true });
-  const api = upstream({ async listMarketplaceSources() {
-    return [{ name: 'community', kind: 'git', path: market, origin: 'https://example.invalid/community.git' }];
+  let invalid = true;
+  const api = upstream({ async addMarketplaceSource({ marketplacesDir }) {
+    calls.add++;
+    await fs.mkdir(join(marketplacesDir, 'community'));
+    return { source: { name: 'community' }, warnings: [] };
+  }, async listMarketplaceSources(dir) {
+    const path = join(dir, 'community');
+    if (!await fs.lstat(path).catch(() => undefined)) return [];
+    return [{ name: 'community', kind: 'git', path, origin: 'https://example.invalid/community.git' }];
   } });
-  const manager = createCapabilitySettings(api, { root });
-  await manager.mutate({ action: 'marketplace-add', source: 'https://example.invalid/community.git', preserveRuntime: true });
+  const manager = createCapabilitySettings(api, { root, async refreshMarketplace(path, signal, { offline }) {
+    if (invalid) throw new Error('invalid snapshot');
+    if (!offline) calls.refresh++;
+    return path;
+  } });
+  const add = { action: 'marketplace-add', source: 'https://example.invalid/community.git', preserveRuntime: true };
+  await assert.rejects(manager.mutate(add), /invalid snapshot/);
+  assert.deepEqual(await api.listMarketplaceSources(join(root, 'marketplaces')), []);
+  assert.deepEqual(await fs.readdir(join(root, 'marketplaces/.dfsc/community')), []);
+  await assert.rejects(fs.lstat(market), code('ENOENT'));
+  await assert.rejects(fs.lstat(join(root, 'desktop-plugins/sources.json')), code('ENOENT'));
+  invalid = false;
+  await manager.mutate(add);
+  const existing = await fs.lstat(market);
+  await assert.rejects(manager.mutate(add), /marketplace-conflict/);
+  assert.equal((await fs.lstat(market)).ino, existing.ino);
   await manager.mutate({ action: 'plugin-check-updates', preserveRuntime: true });
   await manager.mutate({ action: 'marketplace-update', name: 'community', preserveRuntime: true });
   await manager.mutate({ action: 'marketplace-remove', name: 'community', preserveRuntime: true });
-  assert.equal(calls.add, 1); assert.equal(calls.refresh, 2); assert.equal(calls.remove, 1);
+  assert.equal(calls.add, 3); assert.equal(calls.refresh, 2); assert.equal(calls.remove, 1);
   assert.equal(calls.initialize, 0); assert.equal(calls.builtin, 0);
   await assert.rejects(fs.lstat(join(root, 'config.toml')), code('ENOENT'));
 }
@@ -371,7 +391,7 @@ async function workerUpdate() {
       }
       return { warnings: [] };
     },
-  }), { root });
+  }), { root, refreshMarketplace: async path => path });
   hooks.rename = async (_source, destination) => {
     if (basename(destination) === 'candidate') finalizedCandidate = destination;
   };

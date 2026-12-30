@@ -15,6 +15,6 @@
 
 ## 数据与停用
 
-市场资源只有清单、说明和许可证。DFSC 主进程负责 GitHub.com API 请求、连接和确认。主机向 GitHub 发送查询对象以及你确认的内容，包括所选 Release 附件。GitHub Actions 用量按仓库与账户计费规则计算。
+市场资源只有清单、说明、图标和许可证。图标使用 [GitHub Octicons 的 mark-github-16](https://github.com/primer/octicons/blob/main/icons/mark-github-16.svg)（MIT）。DFSC 主进程负责 GitHub.com API 请求、连接和确认。主机向 GitHub 发送查询对象以及你确认的内容，包括所选 Release 附件。GitHub Actions 用量按仓库与账户计费规则计算。
 
 在 GitHub 账户设置中断开连接会移除本机保存的连接凭据。在 GitHub 撤销令牌可取消上游授权。可以从插件中心卸载 GitHub。

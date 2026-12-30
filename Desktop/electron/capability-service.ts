@@ -1,4 +1,4 @@
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { RpcManagementStopError, RpcProcess } from './runtime';
@@ -9,7 +9,7 @@ import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, validateHostGroups, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
-import { verifiedPermissionUpdate, type PermissionUpdate } from './plugin-permission-update';
+import { addedPluginCapabilities, verifiedPermissionUpdate, type PermissionUpdate } from './plugin-permission-update';
 import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, packageFingerprint, PluginFileError,
   readReceipts, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
@@ -855,14 +855,28 @@ export class CapabilityService {
     const installed = (await this.library.reference(input.ref)).descriptor;
     const candidate = (await this.library.reference(input.candidate)).descriptor;
     if (!installed.source || !installed.marketplace || !installed.instance) throw new Error('capability:stale');
+    const revision = basename(resolve(candidate.root, '../..'));
     const community = catalog.marketplaces.some(item => item.kind === 'git'
-      && resolve(this.options.root, 'marketplaces', item.name, 'plugins', installed.id) === resolve(candidate.root)
+      && /^[a-f0-9]{40}$/.test(revision) && installed.source === candidate.source
+      && resolve(this.options.root, 'marketplaces', '.dfsc', item.name, installed.source!, revision, 'plugins', installed.id) === resolve(candidate.root)
       && /^https:\/\/github\.com\/7oMB2006\/dfsc-community-plugins(?:\.git)?\/?$/iu.test(item.origin ?? ''));
     return { installed, candidate, community, version: plugin.update.version!,
       expected: { name: installed.name, marketplace: installed.marketplace,
         expectedSource: installed.source, expectedInstance: installed.instance,
         expectedOldFingerprint: installed.fingerprint, expectedFingerprint: candidate.fingerprint,
         expectedVersion: plugin.update.version!, expectedOldVersion: plugin.version! } };
+  }
+  private async updateSelection(update: Awaited<ReturnType<CapabilityService['updateExpected']>>) {
+    const { installed, candidate, community, version, expected } = update;
+    if (!community || !semver.gt(version, expected.expectedOldVersion)) return {};
+    const permissions = await verifiedPermissionUpdate(installed, candidate).catch(() => undefined);
+    if (permissions?.retainSelection) {
+      const descriptor = { ...installed, ref: '' };
+      const prior = await this.hostBindings.current(descriptor).catch(() => undefined);
+      if (prior && 'mode' in prior && prior.configurationCurrent && (prior.mode === 'follow' || prior.mode === 'routed'))
+        return { permissions, prior, descriptor: { ...descriptor, fingerprint: candidate.fingerprint } };
+    }
+    return { permissions };
   }
   preflightUpdate(input: PluginUpdateRequest): Promise<PluginUpdateCompatibility & {
     stamp: string; version: string; identity: string; scope: 'theme' | 'runtime'; frontendRunning?: true;
@@ -872,12 +886,22 @@ export class CapabilityService {
       throw new Error('capability:invalid-input');
     input = { ...input };
     return this.enqueue(async () => {
-      const { expected, version, installed, candidate } = await this.updateExpected(input);
+      const update = await this.updateExpected(input);
+      const { expected, version, installed, candidate } = update;
       const task = this.webuiServices.maintenanceTask(installed);
       const report = await this.request('plugin-update-preflight', { input: { action: 'plugin-update', ...input, ...expected } });
+      const selection = report.status === 'compatible' ? await this.updateSelection(update) : undefined;
+      if (selection) {
+        const changes: PluginUpdateCompatibility['changes'] = report.changes;
+        const added = selection.permissions?.added ?? await addedPluginCapabilities(installed, candidate).catch(() => []);
+        for (const field of added) if (!changes.some(item => item.code === 'capability-added' && item.field === field))
+          changes.push({ code: 'capability-added', field });
+        const setup = changes.find(item => item.code === 'host-reconfigure');
+        if (setup && selection.prior) setup.code = 'host-retained';
+      }
       const theme = await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
         && await dataOnlyThemeFingerprint(candidate.root, input.id) === candidate.fingerprint;
-      return { ...report, version, identity: digest(JSON.stringify([expected, task])), scope: theme ? 'theme' : 'runtime',
+      return { ...report, version, identity: digest(JSON.stringify([expected, task, Boolean(selection?.permissions), selection?.prior?.revision])), scope: theme ? 'theme' : 'runtime',
         ...(task && { frontendRunning: true as const }) };
     });
   }
@@ -952,6 +976,7 @@ export class CapabilityService {
       let removal: Awaited<ReturnType<CapabilityService['removalExpected']>> | undefined;
       let updatingService: Awaited<ReturnType<CapabilityService['updateExpected']>>['installed'] | undefined;
       let permissions: PermissionUpdate | undefined;
+      let restoreSelection: (() => Promise<void>) | undefined;
       const fingerprint = await this.themeRemovalFingerprint(input);
       const installation = await this.installExpected(input);
       if (fingerprint && input.action === 'plugin-remove') {
@@ -967,12 +992,23 @@ export class CapabilityService {
         const { installed, candidate } = update;
         // A restarted service is a different process, even for the same installed version.
         const task = this.webuiServices.maintenanceTask(installed);
-        if (checked && (Boolean(task) !== Boolean(checked.frontendRunning)
-          || digest(JSON.stringify([update.expected, task])) !== checked.identity)) throw new Error('capability:stale');
+        if (checked && Boolean(task) !== Boolean(checked.frontendRunning)) throw new Error('capability:stale');
         if (task && checked?.frontendRunning) updatingService = installed;
         expected = { ...update.expected, ...(checked ? { expectedConfiguration: checked.stamp } : {}) };
-        if (checked && update.community && semver.gt(update.version, update.expected.expectedOldVersion))
-          permissions = await verifiedPermissionUpdate(installed, candidate).catch(() => undefined);
+        if (checked) {
+          const selection = await this.updateSelection(update);
+          permissions = selection.permissions;
+          const { prior, descriptor } = selection;
+          if (digest(JSON.stringify([update.expected, task, Boolean(permissions), prior?.revision])) !== checked.identity)
+            throw new Error('capability:stale');
+          if (prior && descriptor) restoreSelection = async () => {
+            const routed = prior.mode === 'routed';
+            const configuration = routed ? await this.configurations.read(descriptor) : undefined;
+            await this.hostBindings.select(descriptor, { revision: 'unconfigured', mode: prior.mode,
+              models: prior.models, account: prior.account, ...(routed && {
+                independentCapabilities: prior.independentCapabilities, configurationRevision: configuration!.revision }) });
+          };
+        }
         if (await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
           && await dataOnlyThemeFingerprint(candidate.root, input.id) === candidate.fingerprint)
           themeId = input.id;
@@ -1042,6 +1078,8 @@ export class CapabilityService {
             finishUpdate = undefined;
             try { await finish(true); }
             catch { return { ...result, warnings: ['capability:plugin-permissions-unavailable', ...result.warnings] }; }
+            try { await restoreSelection?.(); }
+            catch { return { ...result, warnings: ['capability:plugin-selection-unavailable', ...result.warnings] }; }
           }
           if (removal && checked?.clearStorage) {
             // Package removal has committed. A cleanup error must not turn it into an uncertain uninstall.

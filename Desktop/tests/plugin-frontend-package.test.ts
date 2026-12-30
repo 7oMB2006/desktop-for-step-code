@@ -24,6 +24,17 @@ test('frontend declarations normalize only named surfaces and explicit window pe
   assert.equal(parseFrontends(Array.from({ length: 8 }, (_, index) => ({ ...basic, id: `plot-${index}` }))).length, 8);
 });
 
+test('floating and cross-session entries cannot carry account, write, storage or binding authority', () => {
+  const host = { version: 1, permissions: ['agent.follow', 'agent.sessions', 'frontend.channel', 'frontend.open'] };
+  assert.deepEqual(parseFrontends([{ ...floating, host }])[0].host, host);
+  for (const entry of [basic, floating]) {
+    for (const extra of [{ storage: ['plugin'] }, { bindings: true },
+      ...['agent.activity', 'agent.message', 'account.models', 'model.text'].map(p => ({ permissions: [...host.permissions, p] }))])
+      assert.throws(() => parseFrontends([{ ...entry, host: { ...host, ...extra } }]));
+  }
+  assert.throws(() => parseFrontends([{ ...floating, host: { version: 1, permissions: ['agent.files'] } }]));
+});
+
 test('frontend declarations reject unrecognized fields, paths, duplicate IDs, and invalid floating options', () => {
   const invalid: unknown[] = [
     null, {}, [], [null], Array.from({ length: 9 }, (_, index) => ({ ...basic, id: `plot-${index}` })),

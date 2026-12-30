@@ -51,7 +51,7 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'UNAVAILABLE': return t('GitHub 或当前目标暂不可用。', 'GitHub or the current target is unavailable.');
     case 'PLUGIN_DISABLED': return t('请在集成设置中启用 GitHub。', 'Enable GitHub in Integrations.');
     case 'WORKSPACE_REQUIRED': return t('请先打开项目中已注册的目录。', 'Open a registered project directory first.');
-    case 'SESSION_CHANGED': return t('请返回目标会话，再打开 GitHub 工作区。', 'Return to the target conversation, then reopen the GitHub workspace.');
+    case 'SESSION_CHANGED': return t('无法确认会话与仓库的关联。请核对当前项目和工作目录后刷新。', 'Could not verify the repository for this conversation. Check the project and working directory, then refresh.');
     case 'ACCOUNT_REQUIRED': return t('请为此项目或会话选择一个连接。', 'Select a connection for this project or conversation.');
     case 'ACCOUNT_CHANGED': return t('账户连接已变化，请重新读取后再继续。', 'The account connection changed. Refresh before continuing.');
     case 'FINE_GRAINED_TOKEN_REQUIRED': return t('请输入 GitHub 细粒度个人访问令牌。', 'Enter a GitHub fine-grained personal access token.');

@@ -506,6 +506,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       }
       this.operation.phase = this.operation.error || this.operation.warnings.includes('capability:plugin-storage-incomplete')
         || this.operation.warnings.includes('capability:plugin-permissions-unavailable')
+        || this.operation.warnings.includes('capability:plugin-selection-unavailable')
         || this.operation.sessions.some(item => item.restoration !== 'restored' || item.remote === 'not-restored')
         ? 'attention' : 'done';
       // Consent can keep waiting after a race only if no runtime or package was touched.

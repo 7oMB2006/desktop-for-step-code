@@ -6,6 +6,11 @@ const options = [
   'Cancel \u2014 go back without enabling full access',
 ] as const;
 
+export function movedAccessRequest(id: string, runtimeId: string): UIRequest {
+  return { type: 'extension_ui_request', method: 'select', title: 'Enable full access?\n\nMoved conversation',
+    id, runtimeId, options: [...options], timeout: 120000, desktopLocalOnly: true };
+}
+
 export function isSessionFullAccessRisk(request: UIRequest) {
   return request.method === 'select' && request.title?.startsWith('Enable full access?\n\n')
     && request.options?.length === 2 && request.options[0] === options[0] && request.options[1] === options[2];

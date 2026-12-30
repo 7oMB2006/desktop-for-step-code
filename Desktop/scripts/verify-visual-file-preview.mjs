@@ -2,6 +2,7 @@ import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, realpath, truncate, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -55,11 +56,20 @@ try {
   ]);
   await truncate(large, 16 * 1024 * 1024 + 1);
   const chatSvg = '<svg viewBox="0 0 1 1"/>';
+  const media = process.env.DESKTOP_PREVIEW_FFMPEG;
+  if (media) {
+    for (const [name, source] of [['tone.mp3', 'sine=frequency=440'], ['clip.mp4', 'testsrc2=size=320x180:rate=24']]) {
+      execFileSync(media, ['-v', 'error', '-f', 'lavfi', '-i', source, '-t', '4', '-n', join(cwd, name)], { windowsHide: true });
+    }
+    await writeFile(join(cwd, 'broken.mp3'), 'invalid audio');
+  }
   const messages = [
     { role: 'user', timestamp: Date.now() - 10000, content: '请交付报告。' },
     { role: 'assistant', timestamp: Date.now(), content: [
       `可检查下面的交付文件。\n\n\`\`\`svg\n${chatSvg}\n\`\`\``,
-      '[DOCX 交付](./report.docx)', '[损坏 DOCX](./broken.docx)', '[大文件 DOCX](./large.docx)', '[旧版 DOC](./legacy.doc)',
+      '[DOCX 交付](./report.docx)',
+      ...(media ? ['[测试音频](./tone.mp3)', '[测试视频](./clip.mp4)', '[损坏音频](./broken.mp3)'] : []),
+      '[损坏 DOCX](./broken.docx)', '[大文件 DOCX](./large.docx)', '[旧版 DOC](./legacy.doc)',
     ].join('\n\n') },
   ];
   // Keep production file IPC and isolate the host-dependent native services.
@@ -215,6 +225,38 @@ try {
     assert.deepEqual(lookups, [{ action: 'list', extension: '.docx' }, { action: 'list', extension: '.doc' }]);
   }
   assert.deepEqual(requests, [], 'DOCX must not request external relationships or SVG subresources');
+  if (media) {
+    const opens = await app.evaluate(() => [...globalThis.visualPreviewFixture.opens]);
+    for (const kind of ['audio', 'video']) {
+      stage = `media-${kind}`;
+      if (kind === 'audio') await page.locator('.artifact-main').filter({ hasText: '测试音频' }).click();
+      else await link('测试视频').click();
+      const player = panel.locator(kind);
+      await player.waitFor();
+      if (kind === 'audio') {
+        const label = panel.locator('.media-vinyl > span');
+        assert.equal(await label.locator('img').count(), 0, 'unbranded label for audio without cover art');
+        assert.ok(await label.evaluate(el => el.offsetWidth > 0 && el.offsetWidth === el.offsetHeight));
+      }
+      await page.waitForFunction(kind => document.querySelector(`#file-panel ${kind}`)?.duration > 3, kind);
+      const previous = await player.elementHandle();
+      assert.ok(await player.evaluate(el => el.paused && el.controls && el.src.startsWith('dfsc-media://preview/')));
+      await player.evaluate(async el => { el.muted = true; el.loop = true; el.currentTime = 1; await el.play(); });
+      await page.waitForFunction(kind => document.querySelector(`#file-panel ${kind}`)?.currentTime > 1.2, kind);
+      if (kind === 'video') assert.equal(await player.evaluate(el => el.videoWidth), 320);
+      await player.evaluate(el => el.pause());
+      assert.ok(await player.evaluate(el => el.paused));
+      await player.evaluate(el => el.play());
+      assert.ok(await player.evaluate(el => !el.paused));
+      await button('关闭文件预览').click();
+      await player.waitFor({ state: 'detached' });
+      assert.ok(await previous.evaluate(el => el.paused && !el.hasAttribute('src')));
+    }
+    stage = 'media-invalid';
+    await link('损坏音频').click();
+    await panel.getByText(/无法播放/).waitFor();
+    assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), opens);
+  }
   stage = 'chat-svg-source';
   const diagram = page.locator('.messages [data-svg-source]');
   await diagram.scrollIntoViewIfNeeded();
@@ -224,7 +266,7 @@ try {
   assert.deepEqual(errors, []);
   result = { platform: process.platform, electron: await app.evaluate(() => process.versions.electron),
     target: executablePath ? 'packaged' : 'source', requests, rendererErrors: errors,
-    checks: ['delivery card', 'chat file link', 'refresh', 'narrow dark with keyboard focus',
+    checks: [...(media ? ['MP3 and MP4 playback, seek, close and decode error'] : []), 'delivery card', 'chat file link', 'refresh', 'narrow dark with keyboard focus',
       'malformed and oversize', 'chooser filter and grant', 'explicit external open', 'legacy DOC', 'unchanged file bytes and chat body'] };
 } catch (error) {
   await page?.screenshot({ path: join(evidenceDir, 'failure.png'), timeout: 2000 }).catch(() => {});

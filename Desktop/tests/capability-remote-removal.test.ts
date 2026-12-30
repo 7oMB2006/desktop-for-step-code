@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
 import { PluginPermissions } from '../electron/plugin-permissions';
+import { PluginHostBindingStore } from '../electron/plugin-host-contract.mjs';
+import { PluginConfigurationStore } from '../electron/plugin-configuration.mjs';
+import { mockHost } from '../../examples/plugins/host-client/testing.mjs';
 import { digest, packageFingerprint, readReceipts } from '../electron/plugin-files.mjs';
 import { gitBytes } from '../electron/git-workbench-repo';
 import { webuiStorage } from '../electron/plugin-webui-storage';
@@ -14,6 +17,7 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { assertPluginUnused } from '../electron/plugin-ownership';
 import { ownershipStartup } from './plugin-ownership-fixture';
+import { marketplaceRuntime } from './marketplace-runtime-fixture';
 import { isolatedEnvironment } from '../electron/runtime';
 import { SessionRuntimes, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { CapabilityMutation } from '../src/capabilities';
@@ -41,14 +45,14 @@ async function fixture(t: test.TestContext, nativeMarket = false, storage = fals
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-remote-removal-')));
   const root = join(profile, 'step-runtime');
   await mkdir(root);
-  const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
+  const runtime = await marketplaceRuntime(profile);
   const service = new CapabilityService({ root, runtime, beforeFrontendReplacement,
     ...(storage && { clearPluginStorage: async (_id: string, instance: string) => {
       await webuiStorage(root, instance, 'cache', () => true);
       await webuiStorage(root, instance, 'data', () => true);
     } }),
     node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
-    environment: () => isolatedEnvironment(root) });
+    environment: () => ({ ...isolatedEnvironment(root), GIT_ALLOW_PROTOCOL: 'file' }) });
   const transport = new Transport();
   const pool = new SessionRuntimes(() => {}, () => transport);
   const worker = await pool.open('node', 'step', root, {});
@@ -105,7 +109,9 @@ async function installFixture(t: test.TestContext, storage = false) {
   return { ...f, candidate, candidateManifest: manifest, input };
 }
 
-test('checked Git community upgrade keeps only verified frontend decisions through the management worker', async t => {
+for (const mode of ['frontend', 'follow', 'routed'] as const)
+test(`checked Git community upgrade keeps only verified decisions (${mode})`, async t => {
+  const hosted = mode !== 'frontend';
   let policies: PluginPermissions;
   const f = await fixture(t, false, false, (id, update) => policies.beginUpdate(id, update?.permissions));
   policies = new PluginPermissions(f.root);
@@ -124,7 +130,18 @@ test('checked Git community upgrade keeps only verified frontend decisions throu
   await writeFile(join(folder, 'README.md'), 'Reviewed');
   await writeFile(join(folder, 'dist/web.mjs'), 'export {};');
   const stage = async (version: string, permissions: string[]) => {
-    await writeFile(join(folder, 'step.plugin.json'), JSON.stringify({ id: 'speech', name: 'Speech', version, skills: [], commands: [], agents: [] }));
+    const mcpServers = { voice: { command: 'node', args: ['dist/web.mjs'], env: { STEPFUN_API_KEY: 'DFSC_INDEPENDENT_PLUGIN' } } };
+    await writeFile(join(folder, 'step.plugin.json'), JSON.stringify({ id: 'speech', name: 'Speech', version, skills: [], commands: [], agents: [],
+      ...(hosted && { mcpServers }) }));
+    if (hosted) {
+      const capabilities = permissions.filter(item => item !== 'model.text' && item.startsWith('model.'));
+      await writeFile(join(folder, 'dfsc.host.json'), JSON.stringify({ schemaVersion: 1, hostApiVersion: 1,
+        consumer: { kind: 'mcp-stdio', server: 'voice' }, capabilities, independentTools: true,
+        ...(version !== '1.0.0' || mode === 'routed' ? { independentCapabilities: capabilities } : {}) }));
+      await writeFile(join(folder, 'dfsc.settings.json'), JSON.stringify({ schemaVersion: 1,
+        consumer: { kind: 'json-file-v1', server: 'voice' }, groups: [{ id: 'settings', title: 'Settings',
+          fields: [{ id: 'model', type: 'text', label: version === '1.0.0' ? 'Model' : 'TTS model' }] }] }));
+    }
     await writeFile(join(folder, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1, webui: {
       port: 3300, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/web.mjs', host: { version: 1, permissions },
     } }));
@@ -140,21 +157,56 @@ test('checked Git community upgrade keeps only verified frontend decisions throu
   const item = (await f.service.catalog()).available.find(entry => entry.name === 'speech')!;
   await f.service.mutate({ action: 'plugin-install', name: item.name, marketplace: item.marketplace, ref: item.package!.ref });
   const receipt = async () => (await readReceipts(f.root)).installations.find(row => row.id === 'speech')!;
-  const { instance, fingerprint } = await receipt();
+  const { instance, fingerprint, source } = await receipt();
   const scope = { pluginId: 'speech', instance, fingerprint, caller: 'frontend' as const, entry: 'managed:webui',
     accountId: 'fixture', workspace: 'test', region: 'cn', channel: 'plan', capability: 'model.tts', model: 'tts' };
   await policies.change(scope, 'allow');
-  await stage('1.1.0', ['model.tts', 'model.text']);
+  const bindings = new PluginHostBindingStore(f.root);
+  const descriptor = { kind: 'installed', provenance: 'recorded', root: join(f.root, 'plugins', 'speech'),
+    name: 'speech', id: 'speech', instance, fingerprint, ref: item.package!.ref };
+  if (mode === 'follow') await bindings.select(descriptor, { revision: 'unconfigured', mode,
+    account: { id: digest('fixture'), region: 'cn', channel: 'plan' }, models: { 'model.tts': 'tts' } });
+  if (mode === 'routed') {
+    const saved = await new PluginConfigurationStore(f.root).save(descriptor, { ref: descriptor.ref,
+      revision: 'unconfigured', values: { model: 'tts' }, secrets: {} });
+    await bindings.select(descriptor, { revision: 'unconfigured', mode, configurationRevision: saved.revision,
+      independentCapabilities: ['model.tts'] });
+  }
+  await stage('1.1.0', hosted ? ['model.tts', 'model.audio', 'model.music', 'model.text'] : ['model.tts', 'model.text']);
+  await git('update-ref', 'refs/heads/main', 'refs/remotes/origin/main');
+  const store = join(f.root, 'marketplaces', '.dfsc', 'dfsc-community-plugins', source, 'objects.git');
+  await gitBytes(store, ['config', '--local', `url.${pathToFileURL(market).href}.insteadOf`,
+    'https://github.com/7oMB2006/dfsc-community-plugins.git']);
+  await writeFile(join(folder, 'README.md'), 'Uncommitted edit');
+  await f.service.mutate({ action: 'marketplace-update', name: 'dfsc-community-plugins' });
   const installed = (await f.service.catalog()).plugins.find(plugin => plugin.id === 'speech')!;
   const input = { id: installed.id, ref: installed.package!.ref, candidate: installed.update!.ref! };
   const checked = await f.service.preflightUpdate(input);
+  assert.deepEqual(checked.changes.filter(change => change.code === 'capability-added').map(change => change.field),
+    hosted ? ['model.audio', 'model.music', 'model.text'] : ['model.text']);
+  if (hosted) assert.ok(checked.changes.some(change => change.code === 'host-retained'));
   const result = await f.service.mutate({ action: 'plugin-update', ...input }, async (_, recheck) => { await recheck?.(); }, checked);
-  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.warnings, hosted
+    ? ['MCP declarations saved for voice; running sessions start the server before their next request.'] : []);
   const next = { ...scope, fingerprint: (await receipt()).fingerprint };
   assert.notEqual(next.fingerprint, fingerprint);
   await policies.load();
   assert.equal(policies.decision(next), 'allow');
   assert.equal(policies.decision({ ...next, capability: 'model.text' }), undefined);
+  if (hosted) {
+    const current = await bindings.current({ ...descriptor, fingerprint: next.fingerprint });
+    assert.ok('mode' in current && current.configurationCurrent && current.mode === mode);
+    assert.deepEqual(current.models, mode === 'follow' ? { 'model.tts': 'tts' } : {});
+    if (mode === 'routed') assert.deepEqual(current.independentCapabilities, ['model.tts']);
+    await policies.change({ ...next, capability: 'model.music' }, 'deny');
+    assert.equal(policies.decision(next), 'allow');
+    const broker = await mockHost();
+    t.after(() => broker.close());
+    const launch = await bindings.launch({ ...descriptor, fingerprint: next.fingerprint }, broker.launch());
+    assert.deepEqual(launch.capabilities, ['model.tts']);
+    assert.equal(policies.decision({ ...next, capability: 'model.audio' }), undefined);
+    assert.equal(policies.decision({ ...next, capability: 'model.music' }), 'deny');
+  }
 });
 
 async function managedFixture(t: test.TestContext) {
@@ -446,7 +498,13 @@ test('idle Remote can add and refresh Git markets and check updates without chan
     const input: CapabilityMutation = action === 'marketplace-update'
       ? { action, name: market.name } : { action: 'plugin-check-updates' };
     await f.service.mutate(input, options => f.guard(input, options));
-    assert.equal(JSON.parse(await readFile(join(f.root, 'marketplaces', market.name, '.step-plugin/marketplace.json'), 'utf8')).revision, revision);
+    const { sources } = JSON.parse(await readFile(join(f.root, 'desktop-plugins/sources.json'), 'utf8'));
+    const identity = sources.find((item: { name: string }) => item.name === market.name).generation;
+    const cache = join(f.root, 'marketplaces', '.dfsc', market.name, identity);
+    const branch = await readFile(join(cache, 'objects.git/branch'), 'utf8');
+    const active = git('-C', join(cache, 'objects.git'), 'rev-parse', `refs/remotes/origin/${branch}`).trim();
+    assert.equal(active, git('rev-parse', 'HEAD').trim());
+    assert.equal(JSON.parse(await readFile(join(cache, active, '.step-plugin/marketplace.json'), 'utf8')).revision, revision);
     assert.equal(await readFile(join(f.plugin, 'step.plugin.json'), 'utf8'), installed);
     assert.equal(f.worker.remoteAttached, true);
     assert.equal(f.pool.workers.get(f.worker.id), f.worker);

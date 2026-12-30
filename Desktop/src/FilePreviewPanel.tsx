@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { Code2, Copy, FileText, FolderOpen, Image as ImageIcon, ImageOff, Minus, Plus, RefreshCw, Scan, Table2, WrapText, X } from 'lucide-react';
+import { Code2, Copy, FileText, Film, FolderOpen, Image as ImageIcon, ImageOff, Minus, Music, Plus, RefreshCw, Repeat1, RotateCcw, RotateCw, Scan, Table2, WrapText, X } from 'lucide-react';
+import { AppMenu } from './AppMenu';
 import Markdown from 'react-markdown';
 import hljs from 'highlight.js/lib/common';
 import { messageRemarkPlugins, messageRehypePlugins } from './markdown-math';
@@ -68,7 +69,8 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
   const hasStrip = tabs.length > 1;
   let reading = active ? readings.current.get(active) : undefined;
   if (active && !reading) { reading = newPreviewReading(); readings.current.set(active, reading); }
-  const canZoom = open && Boolean(file && file.mode !== 'pdf' && (file.mode !== 'image' || svgSource && file.text !== undefined));
+  const media = file?.mode === 'audio' || file?.mode === 'video';
+  const canZoom = open && !media && Boolean(file && file.mode !== 'pdf' && (file.mode !== 'image' || svgSource && file.text !== undefined));
   const wheelZoom = open && window.desktop?.platform === 'win32'
     && (file?.mode === 'text' || file?.mode === 'markdown' || file?.mode === 'docx' && Boolean(file.document));
   const run = async (operation: () => Promise<unknown>) => {
@@ -180,7 +182,7 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     </div> : null}
     {remote?.picker ? null : tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
       aria-labelledby={hasStrip && activeIndex >= 0 ? `${tabPanelId}-${activeIndex}` : undefined} tabIndex={-1}>
-      {file && reading && present && !replaced ? <FilePreviewBody key={active} file={file} reading={reading} language={language} t={t}
+      {file && reading && present && !replaced && (!media || open) ? <FilePreviewBody key={active} file={file} reading={reading} language={language} t={t}
         zoom={zoom} wheelZoom={wheelZoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle} remote={remote}/>
         : loading || loadError ? <><div className="file-preview-identity"><div><strong>{activeIndex >= 0 && displayName(tabs[activeIndex])}</strong></div>{closeSingle}</div><div className="file-preview-document-state" role="status">
           {loading ? t('正在读取文件…', 'Loading file\u2026') : loadError}
@@ -229,13 +231,15 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
   const changeSource = (value: boolean) => { reading.source = value; setSource(value); };
   const refresh = file && !file.pastedText && <button className="icon-button" {...label('刷新文件', 'Refresh file')} disabled={busy}
     onClick={() => void run(() => remote ? remote.refresh(file) : openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
-  const ModeIcon = file?.mode === 'image' ? ImageIcon : file?.mode === 'table' ? Table2 : FileText;
+  const ModeIcon = file.mode === 'audio' ? Music : file.mode === 'video' ? Film
+    : file.mode === 'image' ? ImageIcon : file.mode === 'table' ? Table2 : FileText;
   return <>
         <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.pastedText ? undefined : file.name}>
           {file.pastedText ? pastedTextName(language) : file.name}</strong>{!file.pastedText && <span title={file.path}>{file.path}</span>}</div>
           {!file.pastedText && !remote && !privateOwner && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}
           {closeSingle}</div>
-        {file.mode === 'pdf' ? <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
+        {file.mode === 'audio' || file.mode === 'video' ? <PreviewMedia key={file.revision} file={file} t={t} refresh={refresh}/>
+        : file.mode === 'pdf' ? <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
           <FilePreviewPdf bytes={file.bytes} language={language} refresh={refresh} reading={reading.pdf}/>
         </Suspense> : <>
         <div className="file-preview-toolbar">
@@ -284,7 +288,74 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
                 {...(highlighted ? { dangerouslySetInnerHTML: { __html: highlighted } } : { children: sourceText })}/></pre>}
         </div>
         </>}
-        <footer className="file-preview-footer"><span>{(file.size / 1024).toFixed(1)} KB{lineCount !== undefined && !showImage && !showTable ? ` · ${lineCount} ${t('行', 'lines')}` : ''}</span><span>{t('只读', 'Read only')}</span></footer>
+        <footer className="file-preview-footer"><span>{file.size >= 1048576 ? `${(file.size / 1048576).toFixed(1)} MB` : `${(file.size / 1024).toFixed(1)} KB`}{lineCount !== undefined && !showImage && !showTable ? ` · ${lineCount} ${t('行', 'lines')}` : ''}</span><span>{t('只读', 'Read only')}</span></footer>
+  </>;
+}
+
+function PreviewMedia({ file, t, refresh }: { file: Extract<FilePreviewData, { mode: 'audio' | 'video' }>; t: Translate; refresh: ReactNode }) {
+  const [failed, setFailed] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const [loop, setLoop] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [menu, setMenu] = useState(false);
+  const speedButton = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(false), []);
+  const Player = file.mode;
+  const ref = useRef<HTMLMediaElement>(null);
+  const label = (text: string) => ({ 'aria-label': text, 'data-tooltip': text });
+  const seek = (seconds: number) => {
+    const player = ref.current;
+    if (player && Number.isFinite(player.duration))
+      player.currentTime = Math.min(player.duration, Math.max(0, player.currentTime + seconds));
+  };
+  const back = <button className="icon-button media-skip" {...label(t('后退 10 秒', 'Back 10 seconds'))} onClick={() => seek(-10)}><RotateCcw size={20}/><span>10</span></button>;
+  const forward = <button className="icon-button media-skip" {...label(t('前进 10 秒', 'Forward 10 seconds'))} onClick={() => seek(10)}><RotateCw size={20}/><span>10</span></button>;
+  useLayoutEffect(() => {
+    const player = ref.current;
+    if (!player) return;
+    player.src = `dfsc-media://preview/${file.id}`;
+    return () => {
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+    };
+  }, [file.id, failed]);
+  return <>
+    <div className="file-preview-toolbar media-tools">
+      <span className="file-preview-type">{file.format}</span>
+      {!failed && Player === 'video' && <>{back}{forward}</>}
+      <div className="file-preview-actions">
+        {!failed && <>
+          <button className="icon-button media-rate" ref={speedButton} aria-haspopup="menu" aria-expanded={menu}
+            {...label(t(`播放速度 ${speed} 倍`, `Playback speed ${speed}x`))} onClick={() => setMenu(!menu)}>{speed}&times;</button>
+          <AppMenu anchor={speedButton} open={menu} label={t('播放速度', 'Playback speed')} selected={String(speed)}
+            items={[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(value => ({ id: String(value), label: `${value}\u00d7` }))}
+            onSelect={value => { if (ref.current) ref.current.playbackRate = Number(value); }} onClose={closeMenu}/>
+          <button className="icon-button" aria-pressed={loop} {...label(t('单曲循环', 'Loop playback'))}
+            onClick={() => setLoop(!loop)}><Repeat1 size={16}/></button>
+        </>}
+        {refresh}
+      </div>
+    </div>
+    <div className={`file-preview-media is-${Player}`} data-playing={playing || undefined}>
+      {failed ? <span role="status">{t('无法播放，文件可能已损坏或编码不受支持。', 'Cannot play this file. It may be damaged or use an unsupported codec.')}</span>
+        : <>
+          {Player === 'audio' && <div className="media-deck">{back}<div className="media-record">
+            <button className="media-vinyl" aria-label={playing ? t('暂停', 'Pause') : t('播放', 'Play')} onClick={() => {
+              const player = ref.current;
+              if (player?.paused) void player.play().catch(() => { if (player.error) setFailed(true); });
+              else player?.pause();
+            }}><span>{file.cover && !coverFailed && <img src={file.cover} alt="" onError={() => setCoverFailed(true)}/>}</span></button>
+            <i aria-hidden/>
+          </div>{forward}</div>}
+          {Player === 'audio' && <strong title={file.name}>{file.name.replace(/\.[^.]+$/, '')}</strong>}
+          <Player ref={node => { ref.current = node; }} aria-label={file.name} controls loop={loop} preload="metadata" playsInline
+            onPlaying={() => setPlaying(true)} onWaiting={() => setPlaying(false)} onPause={() => setPlaying(false)}
+            onRateChange={event => setSpeed(event.currentTarget.playbackRate)}
+            controlsList="nodownload noremoteplayback" disablePictureInPicture onError={() => setFailed(true)}/>
+        </>}
+    </div>
   </>;
 }
 

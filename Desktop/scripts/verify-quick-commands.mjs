@@ -73,6 +73,24 @@ try {
   await picker.getByRole('option').filter({ hasText: 'fixture-review' }).waitFor({ timeout: 30000 });
   assert.equal(await picker.getByRole('option').count(), 1);
   const favorite = page.getByRole('button', { name: '收藏 /skill:fixture-review', exact: true });
+  const starLayout = await favorite.evaluate(button => {
+    const root = document.documentElement, material = root.dataset.themeMaterial;
+    const option = button.previousElementSibling;
+    const detail = option.querySelector('.composer-discovery-detail'), original = detail.textContent;
+    try {
+      root.dataset.themeMaterial = 'stellar';
+      detail.textContent = 'Long skill description '.repeat(30);
+      const icon = button.querySelector('svg').getBoundingClientRect(), box = button.getBoundingClientRect();
+      return { display: getComputedStyle(option).display, gap: icon.left - option.getBoundingClientRect().right,
+        dx: (icon.left + icon.right - box.left - box.right) / 2, dy: (icon.top + icon.bottom - box.top - box.bottom) / 2 };
+    } finally {
+      detail.textContent = original;
+      if (material === undefined) delete root.dataset.themeMaterial;
+      else root.dataset.themeMaterial = material;
+    }
+  });
+  assert.ok(starLayout.display === 'grid' && starLayout.gap >= 0 && Math.abs(starLayout.dx) < 1
+    && Math.abs(starLayout.dy) < 1, JSON.stringify(starLayout));
   await favorite.click();
   await favorite.and(page.locator('[aria-pressed=true]')).waitFor();
   // The star updates optimistically; quick actions remain busy until the save settles.

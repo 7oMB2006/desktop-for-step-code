@@ -572,7 +572,7 @@ export class WorkerTasks {
     const attempt: Attempt = { taskId: previous?.taskId ?? randomUUID(), attemptId: randomUUID(),
       ...(route && { selection: { route: route.id, model: route.model, provider: route.provider, effort: op.effort } }),
       ...(worker === 'repair' && { policy: previous?.policy ?? {
-        ...(previous ? undefined : grant.policy) ?? { preset: 'ask', reviewer: 'local' }, version: randomUUID() } }),
+        ...(previous || scope ? undefined : grant.policy) ?? { preset: 'ask', reviewer: 'local' }, version: randomUUID() } }),
       ownerTag: grant.ownerTag, profileRevision,
       ...(directBaseline && { directSource: project.directory, baseline: directBaseline }),
       title: op.method === 'dispatch' ? op.title : previous?.title,
@@ -983,6 +983,7 @@ export class WorkerTasks {
     const grant = this.authorize(a.caller);
     const stale = !!grant && !this.authorizationMatches(a, grant);
     return { ...receipt(a), caller, connectionId, model: a.selection?.model ?? (stale ? '' : model), project, cwd, preset, avatarKey,
+      ...(grant?.projects.some(p => p.id === a.projectId && p.approvedRepair) && { localReviewOnly: true }),
       ...(this.healthy && canDismissNotice(a) && { dailyNotice: a.dailyDismissed ? 'dismissed' : 'shown' }),
       ...(stale && { authorizationStale: true }), ...(a.directSource && { directRepair: true }), createdAt: a.createdAt, worker: a.worker,
       ...(a.selection && a.selection.route !== 'default' && { provider: a.selection.provider, effort: a.selection.effort,
@@ -1175,6 +1176,7 @@ export class WorkerTasks {
     return this.serialize(async () => {
       const a = this.localTarget(taskId, attemptId);
       const grant = this.check(a.caller, a.revision);
+      if (grant.projects.some(p => p.id === a.projectId && p.scope)) return fail('scope');
       const current = () => ready() && grant.current() && a.control === 'local' && a.generation === generation
         && (resumeReview ? a.native?.phase === 'review' : !a.native)
         && !this.nativeRuns.has(taskId) && !this.privateRuns.has(attemptId) && grant.hasWriter?.(taskId) === false;
@@ -1545,7 +1547,7 @@ export class WorkerTasks {
       if (!ready() || !a || a.attemptId !== action.attemptId || a.policy?.version !== action.version
         || !validWorkerPolicy(action.policy) || a.control || a.accepted || a.disposition || a.phase === 'unconfirmed'
         || a.edit?.state === 'applying' || a.edit?.state === 'unknown') return fail('stale');
-      this.checkAttempt(a, true);
+      if (this.checkAttempt(a, true).projects.some(p => p.id === a.projectId && p.scope)) return fail('scope');
       a.policy = { ...action.policy, version: randomUUID() };
       // Changing modes never silently authorizes an already staged patch.
       delete a.reviewVersion;
@@ -1556,7 +1558,8 @@ export class WorkerTasks {
   }
 
   private canDelegateReview(a: Attempt, grant: WorkerGrant) {
-    return !a.control && a.edit?.state === 'pending' && a.policy?.reviewer === 'caller'
+    return !grant.projects.some(p => p.id === a.projectId && p.scope)
+      && !a.control && a.edit?.state === 'pending' && a.policy?.reviewer === 'caller'
       && a.reviewVersion === a.policy.version && a.policy.preset !== 'full-access'
       && !!grant.ownerTag && grant.ownerTag === a.ownerTag;
   }
@@ -1582,8 +1585,9 @@ export class WorkerTasks {
       if (!ready() || !a || a.attemptId !== action.attemptId || a.edit?.state !== 'pending'
         || a.edit.digest !== action.digest || a.control || a.accepted || a.disposition || a.phase !== 'end_turn'
         || !(a.isolation || a.directSource) || a.worker !== 'repair') return fail('stale');
-      this.checkAttempt(a, true);
+      const currentGrant = this.checkAttempt(a, true);
       if (route) {
+        if (currentGrant.projects.some(p => p.id === a.projectId && p.scope)) return fail('scope');
         if (a.caller !== route.caller || !a.policy || route.version !== a.policy.version || route.version !== a.reviewVersion)
           return fail('stale');
         if (route.source === 'caller' ? !this.publicPolicy(a).review : !automaticRepair(a.policy, this.readEdit(a), a.evidence)) return fail('scope');
@@ -1886,14 +1890,15 @@ export class WorkerTasks {
     return this.serialize(async () => {
       const grant = this.check(caller);
       if (op.method === 'create_project' || op.method === 'propose' || op.method === 'request_access' || op.method === 'retention_challenge'
-        || op.method === 'retention_response') return fail('unsupported');
+        || op.method === 'retention_response' || op.method === 'probe') return fail('unsupported');
       if (op.method === 'discover') {
         const projects = await Promise.all(grant.projects.filter(p => !p.scope || p.scope === 'persistent' || !this.attempts.some(a =>
           a.caller === caller && a.revision === grant.revision && a.projectId === p.id)).map(async p => {
           const isolation = p.isolated && grant.isolationReadiness ? await grant.isolationReadiness(p.directory) : undefined;
           return { id: p.id, alias: p.alias, cwd: p.directory.path, access: p.access, isolated: p.isolated,
             ...(p.direct === false && { direct: false }), ...(allowsRepair(p, 'direct') && { directRepairs: true }),
-            ...(isolation && { isolation }), ...(p.repairs && { repairs: true }), ...(p.scope && { scope: p.scope }) };
+            ...(isolation && { isolation }), ...(p.repairs && { repairs: true }), ...(p.scope && { scope: p.scope }),
+            ...(p.approvedRepair && { repairReviewer: 'local', nativeHandoff: false }) };
         }));
         if (!grant.current() || signal.aborted) return fail('revoked');
         return { workers: [...grant.workers.keys()], scratch: grant.scratch,

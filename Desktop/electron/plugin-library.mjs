@@ -9,7 +9,7 @@ import { digest, object, optionalFile, packageFingerprint, packagePath, plainFil
 import { verifyPackage } from './plugin-read-scope.mjs';
 import { readPluginHooks } from './plugin-hooks.mjs';
 import { FRONTEND_HTML_LIMIT, parseFrontends } from './plugin-frontend-package.mjs';
-import { parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
+import { localFrontendPermission, parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 
 const backgroundPluginId = 'custom-background';
 const backgroundProvider = 'custom-background-v1';
@@ -161,7 +161,7 @@ export function parseWebui(value) {
     || !/^dist\/[a-zA-Z0-9_-]{1,100}\.mjs(?![\s\S])/u.test(managedEntry))
     throw new PluginFileError('invalid-presentation');
   const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
-  if (host !== undefined && !declared) throw new PluginFileError('invalid-presentation');
+  if (host !== undefined && (!declared || declared.permissions.some(localFrontendPermission))) throw new PluginFileError('invalid-presentation');
   return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry,
     ...(storage && { storage }), ...(declared && { host: declared }) };
 }

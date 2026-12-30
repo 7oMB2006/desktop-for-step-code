@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { awaitingTurnMessage } from '../src/message-events';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -92,8 +93,10 @@ function startupLaunches() {
       events.push('install crash log');
       return { setPhase: (phase: string) => events.push(phase) };
     }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash,
-    (extra: unknown) => {
-      assert.deepEqual(extra, { scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
+    (...extra: unknown[]) => {
+      assert.deepEqual(extra, [backgroundScheme, 'dfsc-media'].map(scheme => ({
+        scheme, privileges: { standard: true, secure: true, stream: true },
+      })));
       setup.push('register plugin scheme');
     }, {
       buildFromTemplate: (template: unknown) => template,
@@ -631,7 +634,7 @@ function rendererFixture() {
   const composer = { client: { update(identity: object, change: (value: object) => { text: string }) {
     state.ownerUpdates.push({ identity, text: change({}).text });
   } } };
-  const create = new Function('navigationPending', 'switching', 'viewId', 'view', 'state', 'composer', 'messageRevision', javascript(`
+  const create = new Function('navigationPending', 'switching', 'viewId', 'view', 'state', 'composer', 'messageRevision', 'awaitingTurnMessage', javascript(`
     const isMini = false, metricsBySession = { current: new Map() };
     const updateRunMetrics = (_previous, event) => event;
     const setRunMetrics = value => state.metrics.push(value);
@@ -641,7 +644,7 @@ function rendererFixture() {
     const setRequests = update => { state.requests = update(state.requests); };
     return ${registration.arguments[0].getText(renderer)};
   `));
-  const receive = create(navigationPending, switching, viewId, view, state, composer, messageRevision) as (
+  const receive = create(navigationPending, switching, viewId, view, state, composer, messageRevision, awaitingTurnMessage) as (
     event: Record<string, unknown>,
   ) => void;
   return { receive, state, navigationPending, switching, view, messageRevision };

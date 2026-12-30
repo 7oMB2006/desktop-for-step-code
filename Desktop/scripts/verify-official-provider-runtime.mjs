@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -59,6 +60,23 @@ test('Anthropic Messages runtime appends v1 once and uses x-api-key', async () =
   }).result();
   assert.deepEqual(sent, [['https://api.anthropic.com/v1/messages', 'fixture-key', null, '2023-06-01']]);
   assert.equal(message.stopReason, 'stop', message.errorMessage);
+  assert.equal(message.content[0].text, 'OK');
+});
+
+test('native Google adapter uses a versioned endpoint and API key header', {
+  skip: !existsSync(resolve(upstream, 'packages/providers/src/api/google-generative-ai.ts')),
+}, async () => {
+  const { streamSimple } = await load('google-generative-ai');
+  const sent = [];
+  const message = await streamSimple(model('google-generative-ai', 'http://127.0.0.1:1/v1beta', 'gemini-test'),
+    { messages: [user] }, { ...options, fetch: async (url, init) => {
+      const request = new Request(url, init);
+      sent.push([request.url, request.headers.get('x-goog-api-key'), (await request.json()).contents[0].role]);
+      const data = { candidates: [{ content: { role: 'model', parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] };
+      return new Response(`data: ${JSON.stringify(data)}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    } }).result();
+  assert.equal(message.stopReason, 'stop', message.errorMessage);
+  assert.deepEqual(sent, [['http://127.0.0.1:1/v1beta/models/gemini-test:streamGenerateContent?alt=sse', 'fixture-key', 'user']]);
   assert.equal(message.content[0].text, 'OK');
 });
 

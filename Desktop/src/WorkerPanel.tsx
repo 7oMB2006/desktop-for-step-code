@@ -260,8 +260,19 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
   const [showAliases, setShowAliases] = useState(false);
   const aliases = useAnimatedDisclosure(showAliases);
   const [scopes, setScopes] = useState<Record<string, WorkerScope>>({});
+  const modeNames = { read: t('只读', 'Read only'), isolated: t('隔离开发', 'Isolated development'), direct: t('原目录开发', 'In-place development') };
+  const modeDetails = {
+    read: t('此申请仅允许读取，长期有效也不能修改文件或创建工作树。开发需另行申请。', 'Read only, even with persistent access. Edits and worktree creation require a separate request.'),
+    isolated: t('从主仓库创建独立工作树和分支，写入 Git 注册信息。只在新工作树内修复，每批补丁由你确认。', 'Creates a branch and worktree in the main Git repository. Only the new checkout can be patched, with your approval for each batch.'),
+    direct: t('补丁会直接修改此目录中的原文件，不创建副本。每批补丁都由你在本机确认。', 'Patches modify original files in this folder without a copy. You must approve each batch locally.'),
+  };
+  const durationDetails = {
+    task: t('首轮派工即消耗，不可续派。', 'Consumed by the first admitted turn. No follow-ups.'),
+    session: t('只可续派首个任务，不可另开任务。', 'Follow-ups to the first task only.'),
+    persistent: t('此连接可多次派工，直至撤销或授权失效。', 'Repeated dispatch until revoked or invalidated.'),
+  };
   const scopeNames = { task: t('仅一轮', 'One turn'), session: t('仅一个会话', 'One session'),
-    persistent: t('长期授权', 'Persistent'), pending: t('目录待审批', 'Directory pending'),
+    persistent: t('长期有效', 'Persistent'), pending: t('目录待审批', 'Directory pending'),
     rejected: t('已拒绝', 'Rejected'), revoked: t('已撤销', 'Revoked') };
   const [protocols, setProtocols] = useState<Record<string, WorkerProtocol>>({});
   const [singleServer, setSingleServer] = useState<Record<string, boolean>>({});
@@ -354,6 +365,10 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
       setError(failed === 0 ? t('无法读取连接文件，请检查文件是否仍在原位置。', 'Cannot read the connection file. Check its location.')
         : failed === 1 ? t('无法解密连接凭据，请核对本机登录账户。', 'Cannot unlock the credentials. Check the local login.')
         : failed === 2 ? t('本机授权查询失败，请检查百工服务后重试。', 'The local access query failed. Check the worker service and retry.')
+        : code.includes('worker:isolation-unavailable') ? t('隔离开发需要主仓库根目录，不能从关联工作树再次创建。请让派工方重新申请主仓库。',
+          'Isolation requires the main repository root. Ask the caller to request that root instead of a linked worktree.')
+        : code.includes('worker:directory-baseline') ? t('无法核验目录基线。若是关联工作树，请检查主仓库授权、工作树注册和本地分支。',
+          'Cannot verify the folder baseline. For linked worktrees, check main repository access, registration and the local branch.')
         : project && issue?.[1] === 'removed' ? t(`项目已不在工作区：${project}。请先在「项目权限」中移除该项目。`,
           `Project no longer in the workspace: ${project}. Remove it under Project access first.`)
         : project ? t(`目录不可用或已被替换：${project}。请取消勾选后重试，或在「项目权限」中移除后重新添加。`,
@@ -413,7 +428,7 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
     dailyLimit && t(`24 小时 ${dailyLimit} 次`, `${dailyLimit} per 24h`),
     requestLimit ? t(`上限 ${requestLimit} 次请求`, `${requestLimit} requests`) : t('常规配额', 'Standard quotas'),
     background ? t('可后台启动', 'Background launch') : t('仅运行时', 'While open'),
-    scratch && t('临时空间', 'Scratch'), onDemand && t('可申请目录', 'Directory requests'),
+    scratch && t('临时空间', 'Scratch'), onDemand && t('可申请目录访问', 'Directory requests'),
     recordConversation ? t('保留协作会话', 'Keep collaboration history') : t('不记录协作时间线', 'Timeline off'),
     cleanup && t(`验收 ${days} 天后移入回收站`, `Trash ${days} days after acceptance`),
     retention === 'keep' && t('长期保留', 'Keep indefinitely'),
@@ -424,7 +439,7 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
   const modes = [
     { id: 'read', Icon: FileSearch, title: t('只读探索', 'Read only'), detail: t('查代码、做审查。不能修改项目文件。', 'Explore and review code without editing project files.') },
     { id: 'collaborate', Icon: GitBranch, title: t('协作开发', 'Collaborate'), detail: t(`常规修复自动执行，其余交给 ${name} 审批。`, `Routine repairs run automatically. ${name} reviews the rest.`) },
-    { id: 'delegate', Icon: ShieldCheck, title: t('全权委派', 'Delegate fully'), detail: t(`默认信任 ${name} 访问当前和未来的 DFSC 项目、创建项目和后台启动。隔离修复免逐项确认。`, `Trust ${name} with current and future DFSC projects, project creation and background launch. Isolated repairs need no individual approvals.`) },
+    { id: 'delegate', Icon: ShieldCheck, title: t('全权委派', 'Delegate fully'), detail: t(`信任 ${name} 访问当前和未来的 DFSC 项目、创建项目和后台启动。隔离修复免逐项确认。未加入 DFSC 的关联工作树不继承项目权限。`, `Trust ${name} with current and future DFSC projects, project creation and background launch. Isolated repairs need no individual approvals. Unregistered Git worktrees do not inherit project access.`) },
     { id: 'custom', Icon: SlidersHorizontal, title: t('自定义权限', 'Custom access'), detail: t('分别为各项目设置只读、隔离接手或修复权限。', 'Set read, takeover or repair access per project.') },
   ] as const;
   const agentPicker = <div className="worker-agents">{workerPresets.map(p =>
@@ -532,7 +547,7 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
             c.cleanup && t(`验收 ${c.cleanup.days} 天后移入回收站`, `Trash after ${c.cleanup.days} days`),
             c.cleanup?.caller && t('派工方可提前回收', 'Caller may trash early'),
             c.recordConversation && t('保存协作时间线', 'Conversation history enabled'),
-            c.onDemand && t('可申请目录', 'Directory requests allowed'),
+            c.onDemand && `${t('可申请目录', 'Directory requests')}: ${(c.directoryModes ?? ['read']).map(m => modeNames[m]).join(' / ')}`,
             c.dispatched && (state.channel === 'fixture' ? t('模拟派工完成', 'Simulated task completed') : t('真实派工完成', 'Live task completed')),
           ].filter(Boolean).join(' · ')}</p>
           {(c.createProjects || !!c.projects.length) && <section className="worker-grants">
@@ -548,20 +563,23 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
           </section>}
           </LaunchDetails>
           </>}
-          {c.requests.filter(r => !reviewKind || reviewKind === 'access' && r.state === 'pending').map(r => <LaunchDetails key={`${reviewKind}:${r.id}`} initiallyOpen={!!reviewKind} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
+          {c.requests.filter(r => !reviewKind || reviewKind === 'access' && r.state === 'pending').map(r => <LaunchDetails key={`${reviewKind}:${r.id}`} initiallyOpen={!!reviewKind} label={`${scopeNames[r.state]} · ${modeNames[r.mode ?? 'read']} · ${r.id.slice(0, 8)}`}>
             <p className="worker-answer"><bdi dir="ltr">{r.cwd}</bdi></p>
             <p className="worker-status">{t('调用方说明', 'Caller note')} · <bdi>{r.reason}</bdi></p>
             {r.state === 'pending' ? <>
-              {r.check && <label>{t('只读范围', 'Read-only duration')}
+              <p className="worker-status">{modeDetails[r.mode ?? 'read']}</p>
+              {r.check && <label>{t('授权期限', 'Access duration')}
                 <DisclosureSelect value={scopes[r.id] ?? 'task'} disabled={locked} onChange={e =>
                   setScopes({ ...scopes, [r.id]: e.target.value as WorkerScope })}>
                   {(['task', 'session', 'persistent'] as const).map(s => <option key={s} value={s}>{scopeNames[s]}</option>)}
                 </DisclosureSelect></label>}
+              {r.check && <p className="worker-status">{durationDetails[scopes[r.id] ?? 'task']}</p>}
               <div className="remote-form-actions">
                 <button disabled={locked} onClick={() => void act({ type: 'access', id: c.id, request: r.id, decision: 'reject' })}>{t('拒绝申请', 'Decline')}</button>
                 <button disabled={locked} onClick={() => void act({ type: 'access', id: c.id, request: r.id, decision: 'inspect' })}>{t('核对目录', 'Check directory')}</button>
                 {r.check && <button disabled={locked} onClick={e => ask({ type: 'grant', id: c.id, request: r.id,
-                  scope: scopes[r.id] ?? 'task', check: r.check! }, e.currentTarget)}>{t('授权只读', 'Grant read access')}</button>}
+                  ...(r.mode && { mode: r.mode }), scope: scopes[r.id] ?? 'task', check: r.check! }, e.currentTarget)}>
+                  {r.mode ? t(`授权${modeNames[r.mode]}`, `Allow ${modeNames[r.mode]}`) : t('授权只读', 'Grant read access')}</button>}
               </div>
             </> : r.state !== 'rejected' && r.state !== 'revoked' && <div className="remote-form-actions">
               <button disabled={locked} onClick={e => ask({ type: 'access', id: c.id, request: r.id, decision: 'revoke' }, e.currentTarget)}>
@@ -800,7 +818,7 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
         <WorkerTip label={t('临时空间用途', 'About scratch spaces')} text={t('无需指定已有项目，在独立的空目录中执行任务。不会因此获得其他项目的访问权。', 'Run in an empty directory without selecting a project. This grants no access to other projects.')}/>
         <Switch label={t('允许独立临时空间', 'Allow separate scratch spaces')} active={scratch} disabled={!allowPair} change={() => setScratch(!scratch)}/></div>
       <div className="worker-access-line">{t('允许申请其他目录', 'Allow requests for other directories')}
-        <WorkerTip label={t('目录申请流程', 'Directory requests')} text={t('派工方只能提出申请。你批准后，它才能访问新目录。', 'The caller can request another directory. Access requires your approval.')}/>
+        <WorkerTip label={t('目录申请流程', 'Directory requests')} text={t('默认只读。开发申请和每批补丁都需你另行批准。', 'Defaults to read only. Development requests and each patch batch require your approval.')}/>
         <Switch label={t('允许申请其他目录', 'Allow requests for other directories')} active={onDemand} disabled={!allowPair} change={() => setOnDemand(!onDemand)}/></div>
       {!!selected.length && <>
       <div className="worker-access-line">
@@ -913,8 +931,10 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
         {confirmation?.type !== 'pair' && <strong>{confirmation?.type === 'revoke-other-bindings' ? t('撤销其他登录和渠道的全部连接？', 'Revoke all connections for other logins and channels?')
           : target ? `${target.name} · ${target.id.slice(0, 8)}` : t('关闭百工接入？', 'Disable worker access?')}</strong>}
         {confirmation?.type === 'grant' ? <>
-          <p>{scopeNames[confirmation.scope]} · {channel}</p>
+          <p>{modeNames[confirmation.mode ?? 'read']} · {scopeNames[confirmation.scope]} · {channel}</p>
+          {confirmation.mode && <p>{modeDetails[confirmation.mode]}</p>}
           <p><bdi dir="ltr">{directory?.cwd}</bdi></p>
+          <p>{durationDetails[confirmation.scope]}</p>
           <p>{t('允许读取此目录下的文件并向模型服务发送内容，可能产生费用。不加入日常项目。',
             'Files under this directory may be sent to the model service and incur charges. Not added to daily projects.')}</p>
         </> : confirmation?.type === 'access' ? <>
@@ -958,7 +978,12 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
                 <p>{t('仅限专属目录，可派发隔离修复。断开连接后保留文件。', 'Dedicated directory only. Isolated repairs allowed. Files remain after disconnecting.')}</p>
               </> : t('不允许', 'Not allowed')}</dd>
               {confirmation.scratch && <><dt>{t('临时空间', 'Scratch')}</dt><dd>{t('每个任务可创建空白临时目录', 'An empty directory per task')}</dd></>}
-              {confirmation.onDemand && <><dt>{t('其他目录', 'Other folders')}</dt><dd>{t('可申请，每次需本机批准', 'Local approval required for each request')}</dd></>}
+              {confirmation.onDemand && <><dt>{t('其他目录', 'Other folders')}</dt><dd>
+                {confirmation.trustedAccess === 'repair' ? t('可申请只读、隔离开发或原目录开发', 'May request read-only, isolated or in-place development')
+                  : confirmation.projects.some(p => p.repairs) ? t('可申请只读或隔离开发', 'May request read-only or isolated development')
+                  : t('仅可申请只读访问', 'Read-only requests only')}
+                <p>{t('每个申请和每批开发补丁均需本机批准。', 'Each request and patch batch requires local approval.')}</p>
+              </dd></>}
             </dl>
           </section>
           <section>
@@ -1014,7 +1039,8 @@ export function WorkerPanel({ bridge, language, index, onStorage, onModels, sett
           'Disconnect workers for all local accounts and channels and stop their runs. History and project files are kept.')}</p>
           : <p>{t('旧凭据失效，相关运行会停止。历史保留。', 'Old credentials will stop working. Affected runs will stop. History is retained.')}</p>}
         <div className="remote-form-actions"><button disabled={busy} ref={cancel} onClick={close}>{t('取消', 'Cancel')}</button>
-          <button disabled={busy || !confirmation} className={confirmation?.type === 'pair' || confirmation?.type === 'grant' ? 'primary' : 'remote-danger'}
+          <button disabled={busy || !confirmation || confirmation.type === 'grant' && (!directory || directory.state !== 'pending'
+            || directory.check !== confirmation.check || directory.mode !== confirmation.mode)} className={confirmation?.type === 'pair' || confirmation?.type === 'grant' ? 'primary' : 'remote-danger'}
             onClick={() => void act(confirmation)}><Check size={14}/>{confirmation?.type === 'pair' || confirmation?.type === 'grant' ? t('确认授权', 'Authorize')
               : confirmation?.type === 'rotate' ? t('确认轮换', 'Rotate') : confirmation?.type === 'revoke' || confirmation?.type === 'access' || confirmation?.type === 'revoke-other-bindings'
                 ? t('确认撤销', 'Revoke') : t('确认关闭', 'Disable')}</button></div>

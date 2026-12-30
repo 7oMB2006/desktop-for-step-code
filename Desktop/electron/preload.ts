@@ -402,6 +402,7 @@ const bridge: DesktopBridge = {
   branchSession: (kind, entryId, runtimeId) => invoke('branchSession', kind, entryId, runtimeId),
   cloneSession: id => invoke('cloneSession', id),
   retryMessage: (entryId, message, runtimeId) => invoke('retryMessage', entryId, message, runtimeId),
+  undoPrompt: (runtimeId, sessionId, entryId, slash) => invoke('undoPrompt', runtimeId, sessionId, entryId, slash),
   deleteSession: id => invoke('deleteSession', id), restart: runtimeId => invoke('restart', runtimeId), settings: () => invoke('settings'),
   compactionSettings: () => invoke('compactionSettings'),
   subagentRoleSettings: () => invoke('subagentRoleSettings'),

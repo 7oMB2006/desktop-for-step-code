@@ -122,8 +122,9 @@ for (const crash of ['idle', 'streaming', 'refresh', ''] as const) test(crash ==
   let privateId = '';
   await tasks.startNative(seed.taskId, seed.attemptId, seed.generation!, () => true, (ticket, authorized) => {
     privateId = ticket.id;
-    return runtime = new WorkerNativeRuntime(ticket, { root, node: resolve('runtime/node/node.exe'),
-      entry: resolve('runtime/step/dist/bundle/step.js'), environment: () => ({ ...isolatedEnvironment(root),
+    const staged = process.env.DESKTOP_TEST_RUNTIME ?? 'runtime';
+    return runtime = new WorkerNativeRuntime(ticket, { root, node: resolve(staged, 'node/node.exe'),
+      entry: resolve(staged, 'step/dist/bundle/step.js'), environment: () => ({ ...isolatedEnvironment(root),
         ...(crash && { NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` }) }) },
     authorized, event => events.push(event.type), () => { viewsClosed++; });
   }, false, () => { invalidated++; });
@@ -146,6 +147,23 @@ for (const crash of ['idle', 'streaming', 'refresh', ''] as const) test(crash ==
   if (!crash) {
     assert.equal(snapshot.runtimeId, worker.id);
     assert.equal(snapshot.sessionId, worker.state?.sessionId);
+    const selection = { id: 'example', index: 0 };
+    const request = { action: 'image' as const, sessionId: snapshot.sessionId!, selection };
+    const messages = worker.messages, original = worker.rpc.request;
+    try {
+      const image = { type: 'image' as const, mimeType: 'image/png' };
+      worker.messages = [{ role: 'user', entryId: selection.id, content: [{ ...image, desktopImage: selection }] }];
+      worker.rpc.request = (async (type: string, args: unknown) => {
+        assert.equal(type, 'get_entries');
+        assert.deepEqual(args, { desktopImage: selection });
+        return { entries: [{ id: selection.id, type: 'message', message: { content: [{ ...image, data: 'AA==' }] } }] };
+      }) as typeof original;
+      assert.equal(await active.panel(generation, request, ready), 'data:image/png;base64,AA==');
+      await assert.rejects(active.panel(generation, { ...request, sessionId: 'other' }, ready), /stale/);
+      await assert.rejects(active.panel(generation, { ...request, selection: { ...selection, index: 1 } }, ready), /stale/);
+      let valid = true;
+      await assert.rejects(active.panel(generation, request, () => { const result = valid; valid = false; return result; }), /stale/);
+    } finally { worker.messages = messages; worker.rpc.request = original; }
     await assert.rejects(active.panel(randomUUID(), { action: 'context' }, ready), /stale/);
     let checks = 0;
     await assert.rejects(active.panel(generation, { action: 'context' }, () => ++checks === 1), /stale/);
@@ -226,9 +244,10 @@ for (const crash of ['idle', 'streaming', 'refresh', ''] as const) test(crash ==
   const checkpointBytes = journal.privateBytes(`native:${privateId}`);
   assert.ok(checkpointBytes && checkpointBytes > 0);
   assert.equal(tasks.inventory(() => ({ connected: true })).privateBytes, checkpointBytes);
+  const staged = process.env.DESKTOP_TEST_RUNTIME ?? 'runtime';
   await tasks.startNative(seed.taskId, seed.attemptId, generation, ready, (ticket, authorized) =>
-    runtime = new WorkerNativeRuntime(ticket, { root, node: resolve('runtime/node/node.exe'),
-      entry: resolve('runtime/step/dist/bundle/step.js'), environment: () => isolatedEnvironment(root) },
+    runtime = new WorkerNativeRuntime(ticket, { root, node: resolve(staged, 'node/node.exe'),
+      entry: resolve(staged, 'step/dist/bundle/step.js'), environment: () => isolatedEnvironment(root) },
     authorized, event => events.push(event.type)), true);
   const fresh = row().generation!;
   assert.notEqual(fresh, generation);

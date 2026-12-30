@@ -1,3 +1,4 @@
+#collaboration-workspace { background: var(--bg); }
 .hosting-bar {
   display: flex; align-items: center; gap: 8px; padding: 9px 20px; flex: none;
   min-width: 0; border-bottom: 1px solid var(--border); color: var(--muted);

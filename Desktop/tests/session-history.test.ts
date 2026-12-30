@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Message } from '../src/contracts';
 import { sessionTranscript } from '../electron/session-transcript';
+import { assertReadingBudget, readingTail } from '../electron/session-reading-budget';
 // @ts-expect-error Node ESM adapter is staged verbatim beside admin.mjs.
 import { readSessionHistory, readHistorySource, assertHistoryUnchanged, prepareSelectedSessionCopy, MAX_HISTORY_PREVIEW_BYTES } from '../electron/session-history.mjs';
 
@@ -72,6 +73,25 @@ test('reference-backed preview needs the candidate projector and preserves attac
   } };
   assert.deepEqual(await readSessionHistory(verified, sessions, file, 'history', undefined, 'approved-project'),
     { sessionId: 'history', unavailable: 'attachment-missing' });
+});
+test('large image previews keep prose and indices but never return storage references or change native reads', async t => {
+  const entry = message('a', null, '');
+  const content = [{ type: 'text', text: 'body' }, { type: 'dfsc_image_ref', scope: 'private' }];
+  const { sessions, file } = await fixture(t, [header, { ...entry, message: { ...entry.message, content } }]);
+  const limited = { ...upstream, hydrateSessionImageEntries() {
+    throw Object.assign(new Error('limit'), { reason: 'attachment-limit' });
+  } };
+  const before = await readFile(file);
+  const preview = await readSessionHistory(limited, sessions, file, 'history', undefined, 'fixture');
+  assert.deepEqual(preview.messages[0].content, [content[0], { type: 'image', mimeType: 'desktop/deferred-image' }]);
+  assert.ok(!JSON.stringify(preview).includes('private'));
+  await assert.rejects(readHistorySource(limited, sessions, file, 'history'), /limit/);
+  assert.deepEqual(await readFile(file), before);
+  const messages = Array.from({ length: 2843 }, (_, i) => ({ ...preview.messages[0], entryId: String(i) }));
+  const tail = readingTail(messages);
+  assertReadingBudget({ ...preview, messages: tail });
+  assert.equal(tail.at(-1)?.entryId, '2842');
+  assert.equal(messages.length, 2843);
 });
 test('preview cannot follow an out-of-profile file or junction', async t => {
   const { root, sessions, file } = await fixture(t);

@@ -7,7 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { capabilityFailureCode, capabilityFailureDetails, marketplaceFailureCode } from '../electron/capability-failure.mjs';
-import { refreshGitMarketplace, type MarketplaceExecutor } from '../electron/marketplace-refresh.mjs';
+import { marketplaceGit, refreshGitMarketplace as publish, type MarketplaceExecutor } from '../electron/marketplace-refresh.mjs';
+
+const refreshGitMarketplace = async (path: string, signal?: AbortSignal, execute?: MarketplaceExecutor, timeout?: number) => {
+  await marketplaceGit(path, ['fetch', '--quiet'], signal, execute, timeout);
+};
 
 const privateText = 'https://user:private-password@example.invalid/?token=private-token C:\\private\\cache';
 const gitError = (code: number | string = 128) => Object.assign(new Error(privateText), { code }) as ExecFileException;
@@ -37,7 +41,7 @@ for (const [index, [reason, stderr, exitCode]] of failureCases.entries()) {
     const execute: MarketplaceExecutor = (command, args, options, callback) => {
       calls++;
       assert.equal(command, 'git');
-      assert.deepEqual(args, ['-C', 'fixture path', 'pull', '--ff-only', '--quiet']);
+      assert.deepEqual(args, ['-C', 'fixture path', '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet']);
       assert.equal(options.timeout, 120000);
       assert.equal(options.windowsHide, true);
       callback(gitError(exitCode), privateText, `${stderr}\n${privateText}`);
@@ -68,7 +72,7 @@ test('unknown Git output remains generic and does not infer an exit code from te
   });
 });
 
-test('successful Git output is not returned or logged', async () => {
+test('successful Git output does not enter diagnostics', async () => {
   const execute: MarketplaceExecutor = (_command, _args, _options, callback) =>
     callback(null, privateText, privateText);
   assert.equal(await refreshGitMarketplace('fixture', undefined, execute), undefined);
@@ -158,7 +162,7 @@ test('an early abort callback cannot release the refresh before child close', as
   await result;
 });
 
-test('real local Git refresh succeeds, preserves dirty changes and reports a held index lock', { timeout: 30000 }, async t => {
+test('remote branch publication isolates local commits, dirty files and competing writers', { timeout: 60000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'dfsc-refresh-git-')), source = join(root, 'source'), cache = join(root, 'cache');
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   await mkdir(source);
@@ -173,24 +177,58 @@ test('real local Git refresh succeeds, preserves dirty changes and reports a hel
   await writeFile(join(source, 'fixture.txt'), 'first\n'); commit();
   execFileSync('git', ['-c', 'core.autocrlf=false', 'clone', '--quiet', '--', pathToFileURL(source).href, cache], { windowsHide: true });
   git(cache, 'config', 'core.autocrlf', 'false');
-  await writeFile(join(source, 'fixture.txt'), 'second\n'); commit();
-  await refreshGitMarketplace(cache);
-  assert.equal(await readFile(join(cache, 'fixture.txt'), 'utf8'), 'second\n');
+  git(cache, 'switch', '-q', '-c', 'update/catalyst-preview6', '--no-track');
+  await writeFile(join(cache, 'fixture.txt'), 'private commit\n');
+  git(cache, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qam', 'private');
+  const head = git(cache, 'rev-parse', 'HEAD');
   await writeFile(join(cache, 'fixture.txt'), 'local edits\n');
-  await writeFile(join(source, 'fixture.txt'), 'third\n'); commit();
-  await assert.rejects(refreshGitMarketplace(cache), error => {
-    assert.equal(capabilityFailureCode(error), 'marketplace-conflict');
-    assert.equal(capabilityFailureDetails(error)?.gitExitCode, 1);
-    return true;
-  });
-  assert.equal(await readFile(join(cache, 'fixture.txt'), 'utf8'), 'local edits\n');
-  await writeFile(join(cache, 'fixture.txt'), 'second\n');
   await writeFile(join(cache, '.git/index.lock'), 'owned fixture lock');
-  await assert.rejects(refreshGitMarketplace(cache), error => {
-    assert.equal(capabilityFailureCode(error), 'marketplace-locked');
-    assert.ok(capabilityFailureDetails(error)?.gitExitCode);
-    return true;
-  });
+  const origin = 'https://github.com/7oMB2006/dfsc-community-plugins.git';
+  const execute: MarketplaceExecutor = (command, args, options, callback) =>
+    execFile(command, args.map(arg => arg === origin ? pathToFileURL(source).href : arg), options, callback);
+  const read = (path: string) => readFile(join(path, 'fixture.txt'), 'utf8');
+  const options = { cache: join(root, 'private'), origin, execute, checkPath: async (path: string) => path,
+    async validate(path: string, official: boolean) {
+      assert.ok(official);
+      if (await read(path) === 'bad\n') throw Object.assign(new Error(), { code: 'marketplace-invalid-snapshot' });
+    } };
+  const active = () => publish(cache, undefined, { ...options, offline: true });
+  const first = await active();
+  assert.equal(await read(first), 'first\n');
+  await writeFile(join(source, 'fixture.txt'), 'second\n'); commit();
+  let pause!: () => void, resume!: () => void;
+  const paused = new Promise<void>(resolve => { pause = resolve; });
+  const resumed = new Promise<void>(resolve => { resume = resolve; });
+  const slow = publish(cache, undefined, { ...options, async validate() { pause(); await resumed; } });
+  await Promise.race([paused, slow]);
+  await writeFile(join(source, 'fixture.txt'), 'third\n'); commit();
+  const third = await publish(cache, undefined, options);
+  resume();
+  await assert.rejects(slow, { code: 'marketplace-locked' });
+  assert.equal(await read(await active()), 'third\n');
+  assert.equal(await read(first), 'first\n');
+  await writeFile(join(source, 'fixture.txt'), 'bad\n'); commit();
+  await assert.rejects(publish(cache, undefined, options), { code: 'marketplace-invalid-snapshot' });
+  await assert.rejects(publish(cache, undefined, { ...options, execute(command, args, opts, callback) {
+    if (args.includes('fetch')) return callback(gitError(), '', 'Failed to connect');
+    return execute(command, args, opts, callback);
+  } }), { code: 'marketplace-network' });
+  assert.equal(await active(), third);
+  git(source, 'branch', '-m', 'release');
+  await assert.rejects(publish(cache, undefined, options), { code: 'marketplace-branch-unavailable' });
+  assert.equal(await active(), third);
+  await writeFile(join(third, 'fixture.txt'), 'not the published blob\n');
+  await assert.rejects(active(), { code: 'marketplace-invalid-snapshot' });
+  const other = { ...options, origin: pathToFileURL(source).href, cache: join(root, 'third-party'),
+    async validate(_path: string, official: boolean) { assert.equal(official, false); } };
+  git(cache, 'config', 'remote.origin.fetch', '+refs/heads/release:refs/remotes/origin/release');
+  assert.equal(await read(await publish(cache, undefined, other)), 'bad\n');
+  git(source, 'switch', '-qc', 'different');
+  await writeFile(join(source, 'fixture.txt'), 'wrong branch\n'); commit();
+  git(cache, 'config', 'remote.origin.fetch', '+refs/heads/different:refs/remotes/origin/different');
+  assert.equal(await read(await publish(cache, undefined, other)), 'bad\n');
+  assert.equal(git(cache, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(cache, 'branch', '--show-current').trim(), 'update/catalyst-preview6');
   assert.equal(await readFile(join(cache, '.git/index.lock'), 'utf8'), 'owned fixture lock');
-  assert.equal(await readFile(join(cache, 'fixture.txt'), 'utf8'), 'second\n');
+  assert.equal(await read(cache), 'local edits\n');
 });

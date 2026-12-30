@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -39,6 +39,15 @@ await writeFile(join(marketSource, 'plugins/stellar-cruise/README.md'),
 // Preserve fixture bytes independently of the machine's Git line-ending policy.
 await writeFile(join(marketSource, '.gitattributes'), '* -text\n');
 const git = (...args) => execFileSync('git', args, { cwd: marketSource, encoding: 'utf8', stdio: 'pipe' });
+async function publishedManifest(name) {
+  const records = JSON.parse(await readFile(join(root, 'desktop-plugins/sources.json'), 'utf8'));
+  const identity = records.sources.find(item => item.name === name).generation;
+  const cache = join(root, 'marketplaces', '.dfsc', name, identity);
+  const store = join(cache, 'objects.git');
+  const branch = await readFile(join(store, 'branch'), 'utf8');
+  const active = git('-C', store, 'rev-parse', `refs/remotes/origin/${branch}`).trim();
+  return readJsonDuringRefresh(join(cache, active, '.step-plugin/marketplace.json'));
+}
 git('init', '--quiet');
 git('add', '--', '.');
 const commitMarket = () => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
@@ -705,7 +714,7 @@ try {
     commitMarket();
     if (action === 'marketplace-update') await mutate({ action, name: market.name });
     else await mutate({ action });
-    assert.equal(JSON.parse(await readFile(join(root, 'marketplaces', market.name, '.step-plugin/marketplace.json'), 'utf8')).description,
+    assert.equal((await publishedManifest(market.name)).description,
       `Offline revision ${revision}`);
     assert.equal(await readFile(join(root, 'plugins/stellar-cruise/step.plugin.json'), 'utf8'), installedManifest);
     await assertRemoteRetained(peer.runtimeId);
@@ -724,13 +733,11 @@ try {
   await mutate({ action: 'marketplace-add', source: pathToFileURL(healthySource).href });
   const healthyMarket = (await catalog()).marketplaces.find(item => item.kind === 'git' && item.name !== market.name);
   assert.ok(healthyMarket);
-  const marketCache = join(root, 'marketplaces', market.name);
-  const originalOrigin = git('-C', marketCache, 'remote', 'get-url', 'origin').trim();
-  git('-C', marketCache, 'remote', 'set-url', 'origin',
-    pathToFileURL(join(profile, 'private-missing-git-source')).href);
+  const offlineGit = join(profile, 'offline-source.git');
+  await rename(join(marketSource, '.git'), offlineGit);
   try {
     let expectedGitExitCode;
-    try { git('-C', marketCache, 'pull', '--ff-only', '--quiet'); }
+    try { git('ls-remote', pathToFileURL(marketSource).href); }
     catch (error) { expectedGitExitCode = error.status; }
     assert.ok(Number.isInteger(expectedGitExitCode) && expectedGitExitCode > 0 && expectedGitExitCode <= 255,
       'The fixture must observe an actual Git failure exit code');
@@ -749,17 +756,14 @@ try {
     const checkUpdates = page.getByRole('button', { name: '检查插件更新', exact: true });
     await waitForUiReady(checkUpdates, 'bulk update check enabled');
     await checkUpdates.click();
-    await poll(() => readJsonDuringRefresh(
-      join(root, 'marketplaces', healthyMarket.name, '.step-plugin/marketplace.json')),
+    await poll(() => publishedManifest(healthyMarket.name),
     value => value?.description === healthyManifest.description, 'healthy source refreshed after another source failed');
     await waitForUiReady(checkUpdates, 'partial update check completed');
     const messages = await openPluginMessages();
     const warning = messages.locator('.cap-notes li').filter({ hasText: '诊断编号' });
     await warning.waitFor();
     await readDiagnostic('marketplace-source-unavailable', 'mutation', await warning.innerText(), expectedGitExitCode);
-    // Git checkout can temporarily remove the manifest; read only after the UI operation settles.
-    assert.equal(JSON.parse(await readFile(
-      join(root, 'marketplaces', healthyMarket.name, '.step-plugin/marketplace.json'), 'utf8')).description,
+    assert.equal((await publishedManifest(healthyMarket.name)).description,
     healthyManifest.description, 'The healthy source must refresh despite another source failing');
     assert.equal(await readFile(join(root, 'plugins/stellar-cruise/step.plugin.json'), 'utf8'), installedManifest);
     await assertRemoteRetained(peer.runtimeId);
@@ -767,7 +771,7 @@ try {
     await page.getByRole('button', { name: '关闭插件消息' }).click();
     checks.push('partial-update-check-advances-healthy-market-and-keeps-a-localized-correlated-failure');
   } finally {
-    git('-C', marketCache, 'remote', 'set-url', 'origin', originalOrigin);
+    await rename(offlineGit, join(marketSource, '.git'));
   }
   await mutate({ action: 'marketplace-update', name: market.name });
   await mutate({ action: 'marketplace-remove', name: healthyMarket.name });
@@ -899,12 +903,11 @@ try {
     'market maintenance enabled after the plugin catalog loads');
   assert.equal(await page.getByRole('button', { name: `更新市场 ${market.name}`, exact: true }).isDisabled(), false);
   await page.getByRole('button', { name: `更新市场 ${market.name}`, exact: true }).click();
-  await poll(() => readJsonDuringRefresh(join(root, 'marketplaces', market.name, '.step-plugin/marketplace.json')),
+  await poll(() => publishedManifest(market.name),
     value => value?.description === busyManifest.description, 'market refreshed while peer streams');
   await waitForUiReady(page.getByRole('button', { name: `更新市场 ${market.name}`, exact: true }),
     'market refresh UI settled while peer streams');
-  assert.equal(JSON.parse(await readFile(
-    join(root, 'marketplaces', market.name, '.step-plugin/marketplace.json'), 'utf8')).description,
+  assert.equal((await publishedManifest(market.name)).description,
   busyManifest.description, 'The market must refresh while its Remote peer keeps streaming');
   await assertBusyRemoteRetained(peer.runtimeId);
   await page.getByRole('tab', { name: /^已安装/u }).click();

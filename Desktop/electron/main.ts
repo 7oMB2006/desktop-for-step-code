@@ -43,6 +43,7 @@ import { reviewActive } from '../src/completion-review';
 import { isChildSession } from './session-visibility';
 import { SessionNavigation } from './session-navigation';
 import { ComposerStore, parseComposerOwner } from './composer-store';
+import { UndoDrafts } from './undo-draft';
 import { ColdSubmissions } from './cold-submission';
 import { readSessionSelection } from './session-selection-preview';
 import { quotePrompt, MAX_PROMPT_LENGTH } from '../src/chat-quotes';
@@ -190,12 +191,12 @@ import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
 import { sshBrowserKey } from '../src/ssh-workspace';
 import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
 import { FrontendFailure, PluginFrontendBroker, type FrontendBinding } from './plugin-frontend-broker';
-import { pluginActivity } from './plugin-activity';
+import { activityState, pluginActivity } from './plugin-activity';
 import { PluginFrontendIpc, type FrontendAttachment } from './plugin-frontend-ipc';
 import { frontendAccountOperation } from './plugin-frontend-account';
 import { frontendFields, frontendRecord, frontendResult, PluginFrontendAgent } from './plugin-frontend-agent';
 import { PluginFrontendArtifacts } from './plugin-frontend-artifacts';
-import type { FrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
+import { localFrontendPermission, type FrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 import { PluginSidebarDock } from './plugin-sidebar-dock';
 import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
@@ -209,6 +210,7 @@ import { artifactFile } from './artifact-files';
 import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPreview } from './file-previews';
 import { MAX_FILE_PREVIEW_TABS, previewZoomAction } from '../src/file-preview-interaction';
 import { readConversationImage } from './conversation-images';
+import { readSessionImage, selectedImage } from './session-image-read';
 import { exportableDiagramSvg } from '../src/passive-svg';
 import { LocalPagePreview } from './local-page-preview';
 import { associationRequest, fileApplications, macApplicationPath } from './file-applications';
@@ -235,10 +237,10 @@ import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
 import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, RuntimeSummary, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
-import { assertReadingBudget } from './session-reading-budget';
+import { assertReadingBudget, readingTail } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
 import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, migrateWorkspaceIdentity, relocatedWorkspace, relocateWorkspace,
-  removeWorkspace, moveSessionToWorkspace, registeredWorkspace, sessionProject } from './workspace-management';
+  removeWorkspace, moveSessionToWorkspace, registeredWorkspace, sessionProject, acknowledgeMove, needsMoveApproval } from './workspace-management';
 import { MAX_PROJECT_SOURCE_FOLDERS, projectSourceFolders } from '../src/project-source-folders';
 import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, sourceFolderOnDisk, sourceFoldersInput } from './project-source-folders';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
@@ -281,7 +283,9 @@ if (backgroundAcceptance) {
 }
 
 app.setName('Desktop for Step Code');
-registerPluginFrontendScheme({ scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
+registerPluginFrontendScheme(...[backgroundScheme, 'dfsc-media'].map(scheme => ({
+  scheme, privileges: { standard: true, secure: true, stream: true },
+})));
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
   { role: 'appMenu' }, { role: 'editMenu' },
   { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
@@ -298,6 +302,7 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+const runtimeV030 = runtimeSetup.manifest?.commit === 'ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239';
 const evaluationHash = packageMetadata.dfscRuntimeEvaluation;
 declare const DFSC_WINDOWS_RELEASE_BASELINE: string;
 declare const DFSC_WINDOWS_SOURCE_PROOF: { baseline: string; manifestSha256: string; entrySha256: string; devUrl?: string };
@@ -598,6 +603,7 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   browser?.sync();
   pluginSidebar?.sync();
   pluginFrontendIpc?.closeInvalid();
+  frontendBroker.refreshActivity();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
 const repositoryStatusReads = new Map<string, ReturnType<typeof repositoryStatusForWorkbench>>();
@@ -1132,6 +1138,17 @@ const movedSessionEnvironment = () => ({
   STEP_PERMISSION_PRESET: 'ask',
   DESKTOP_CRON_SCOPE_DIR: join(app.getPath('userData'), 'cron-bindings'),
 });
+function savedSessionEnvironment(cwd: string, project: string | null | undefined, id?: string) {
+  const base = sessionEnvironment(cwd, project);
+  if (!id || !preferences.workspaceSessionRedirects?.[id]) return base;
+  if (needsMoveApproval(preferences, id, cwd)) return { ...base, ...movedSessionEnvironment() };
+  // Native session ownership binds schedules to the project, file and session.
+  // Older runtimes still need the dedicated cron binding directory.
+  return runtimeManifest.patches?.includes('desktop-cron-session-ownership-v1') ? base
+    : { ...base, DESKTOP_CRON_SCOPE_DIR: movedSessionEnvironment().DESKTOP_CRON_SCOPE_DIR };
+}
+const restoreEnvironment = (worker: SessionRuntime) =>
+  savedSessionEnvironment(worker.cwd, workerProject(worker), worker.state?.sessionId);
 async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
@@ -1184,8 +1201,11 @@ const localPluginWatch = new LocalPluginWatch(dataRoot, async (name, failed, cur
   if (current() && window && !window.isDestroyed()) window.webContents.send('runtime-event', { type: 'desktop_local_source_changed', name, failed });
 });
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
+const undoDrafts = new UndoDrafts(join(app.getPath('userData'), 'undo-drafts'), safeStorage);
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
-  (owner, attachment) => pastedText.accepts(owner, attachment));
+  (owner, attachment) => pastedText.accepts(owner, attachment), owner => {
+    try { undoDrafts.discard(owner); } catch { console.warn('Could not discard undo recovery'); }
+  });
 const coldSubmissions = new ColdSubmissions(composers, update => emit({ type: 'desktop_cold_submission', update }));
 type ColdNavigation = { sessionId: string; revision: number; issuer: string; result: Promise<Snapshot | null>;
   intent: ReturnType<typeof savedSelection>; previewAbort: AbortController };
@@ -1475,9 +1495,15 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   }
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
   if (queueWorker) frontendAgent.event(queueWorker, event);
-  if (queueWorker && queueWorker === runtimes.active && !sessionDraft && !queueWorker.remoteAttached) {
+  if (queueWorker && !queueWorker.remoteAttached) {
     const state = pluginActivity(queueWorker, event);
-    if (state) frontendBroker.activity(state);
+    if (state && queueWorker === runtimes.active && !sessionDraft) frontendBroker.activity(state);
+    if (state) frontendBroker.refreshActivity();
+  }
+  if (event.type === 'desktop_runtimes') {
+    const selected = runtimes.active;
+    if (selected && !sessionDraft && !selected.remoteAttached) frontendBroker.activity(activityState(selected));
+    frontendBroker.refreshActivity();
   }
   notifications.handle(event);
   if (event.desktopHookRunId) {
@@ -1604,6 +1630,10 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // This is a retention budget, never permission to speculatively start agents.
   idleLimit: () => process.platform === 'win32' && freemem() >= 3 * 1024 ** 3 ? 4 : 2,
   snapshotSettled: recycleSessionRuntimes,
+  recoverUndo: async (worker, check) => {
+    try { return await undoDrafts.recover(worker, composers, check); }
+    catch { void crashLog.record('undo-recovery', new Error('Could not recover undo draft')); }
+  },
   stepPlan,
   initializeModel: async (worker, restoring) => {
     const history = restoring ? await worker.rpc.request('get_entries') : undefined;
@@ -1838,7 +1868,7 @@ const pluginUpdates = new PluginUpdateCoordinator({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), restoreEnvironment(lease.worker)),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -1859,7 +1889,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), restoreEnvironment(lease.worker)),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -1875,7 +1905,8 @@ const frontendAllowance = new AccountAllowanceService(() => appliedAuthData,
 const frontendAgent = new PluginFrontendAgent(runtimes);
 const frontendArtifacts = new PluginFrontendArtifacts(join(app.getPath('userData'), 'plugin-frontend-artifacts'));
 let frontendConsentPending = false;
-const pluginPolicies = new PluginPermissions(dataRoot, undefined, scope => sharedStepAccount(appliedAuthData, scope)
+const pluginPolicies = new PluginPermissions(dataRoot, undefined, scope => localFrontendPermission(scope.capability)
+  || sharedStepAccount(appliedAuthData, scope)
   || scope.capability === 'model.text' && textChoices(appliedAuthData).some(({ target }) => target.accountId === scope.accountId
     && target.channel === scope.channel && target.region === scope.region && target.model === scope.model));
 let backgroundOfferPending = false;
@@ -1888,14 +1919,16 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
   if (permission === backgroundPermission && !backgroundPresentation(binding.viewId)) throw new FrontendFailure('STALE_CONTEXT');
   if (frontendConsentPending) throw new FrontendFailure('BUSY');
   const zh = preferences.language === 'zh';
-  const usage = permission.startsWith('model.')
+  const local = localFrontendPermission(permission);
+  const usage = local ? (zh ? '本机插件权限，不调用模型。' : 'Local plugin access. No model calls.') : permission.startsWith('model.')
     ? zh ? '这次调用可能计费；不会自动切换账号或渠道。' : 'This request may incur charges. The account and billing route will not change.'
     : permission.startsWith('account.')
       ? zh ? '只读授权，不允许调用模型。' : 'Read only; no model calls.'
       : zh ? '仅允许执行下方这一次操作。' : 'Allow only the operation shown below.';
   frontendConsentPending = true;
   try {
-    const remember = scope && (zh
+    const remember = local ? (zh ? '仅本次指本次连接，直到取消或关闭页面。持续允许后，此入口可以自动重新连接。'
+      : 'Once lasts until cancellation or page close. Remembered access allows this entry to reconnect automatically.') : scope && (zh
       ? `来源：${scope.caller === 'agent' ? 'Agent 交接' : '插件前端'}。持续允许覆盖此安装、工作区和账户下相同能力及模型的后续请求，包括页面自动发起的请求。`
       : `Source: ${scope.caller === 'agent' ? 'Agent handoff' : 'plugin frontend'}. Continuing access includes automatic page requests for this installation, workspace, account, capability and model.`);
     const result = await dialog.showMessageBox(window, {
@@ -1973,6 +2006,17 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       },
     };
   }
+  if (localFrontendPermission(request.permission)) {
+    const zh = preferences.language === 'zh';
+    const description = request.permission === 'frontend.channel'
+      ? zh ? '与此安装中其他已授权页面互发文本，获知其连接和断开。' : 'Exchange text and connection events with consenting pages of this installation.'
+      : request.permission === 'agent.sessions'
+        ? zh ? '跨工作区共享所有已连接本地会话的匿名状态和当前选择，不含正文、路径或会话 ID。'
+          : 'Share anonymous states and selection across connected local sessions in all workspaces. No text, paths or session IDs.'
+        : zh ? '跨工作区跟随当前本地会话，仅共享运行状态。关闭插件工作台后，独立页面仍可接收状态。'
+          : 'Follow the selected local session across workspaces. A separate window can keep receiving states after the plugin workbench closes.';
+    return { description, invoke: async () => true };
+  }
   if (request.permission === 'agent.activity') {
     if (!frontendRecord(request.input) || Object.keys(request.input).length) throw new FrontendFailure('INVALID_REQUEST');
     return {
@@ -2003,7 +2047,7 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
           || target.pluginId !== binding.pluginId) throw new FrontendFailure('STALE_CONTEXT');
         if (!target.entry.surfaces.includes(surface)) throw new FrontendFailure('UNDECLARED');
         await fronts.open(target, surface, parent, current, undefined,
-          frontendAttachment(ref, target, `static:${entry}`, `${target.plugin} · ${target.entry.title}`, target.entry.host));
+          frontendAttachment(ref, target, `static:${entry}`, `${target.plugin} · ${target.entry.title}`, target.entry.host, surface));
         return { opened: true };
       },
     };
@@ -2091,7 +2135,7 @@ async function frontendBindings(binding: FrontendBinding, input: unknown, curren
 }
 
 function frontendAttachment(ref: string, target: { pluginId: string; instance: string; fingerprint: string; backgroundSource?: BackgroundSource },
-  entry: string, label: string, declaration: FrontendCapabilities | undefined): FrontendAttachment | undefined {
+  entry: string, label: string, declaration: FrontendCapabilities | undefined, surface = 'sidebar'): FrontendAttachment | undefined {
   const bridge = pluginFrontendIpc;
   if (!bridge || !declaration) return;
   const worker = runtimes.active, rpc = worker?.rpc, sessionId = worker?.state?.sessionId;
@@ -2099,15 +2143,31 @@ function frontendAttachment(ref: string, target: { pluginId: string; instance: s
   const cwd = sessionDraft?.workspace ?? worker?.cwd ?? preferences.workspace;
   const account = pluginHostAccount(appliedAuthData);
   const credential = appliedAuthData.step;
+  const independent = surface !== 'sidebar' && entry.startsWith('static:')
+    && declaration.permissions.some(localFrontendPermission)
+    && !declaration.bindings && !declaration.storage
+    && declaration.permissions.every(p => localFrontendPermission(p) || p === 'frontend.open');
   const current = () => !quitting && !quitPending && !officialAccountChanging
-    && owner === browserOwner(sessionDraft, runtimes.active)
+    && (independent || owner === browserOwner(sessionDraft, runtimes.active)
     && cwd === (sessionDraft?.workspace ?? runtimes.active?.cwd ?? preferences.workspace)
     && worker === runtimes.active && rpc === worker?.rpc && sessionId === worker?.state?.sessionId
-    && (!worker || worker.status === 'connected' && !worker.stopping)
+    && (!worker || worker.status === 'connected' && !worker.stopping))
     && credential === appliedAuthData.step && (!account || !!pluginHostAccount(appliedAuthData));
   return (id, contents, address) => {
     if (!current()) throw new Error('capability:stale');
+    const keys = new WeakMap<SessionRuntime, { session: string; key: string }>();
+    const eligible = (w: SessionRuntime) => !!w.state?.sessionId && w.status === 'connected' && !w.stopping
+      && !w.remoteAttached && !w.mobileProposal && !w.mutating && !w.cronGated && !hasScheduledCron(w.cron) && !externallyOwned(w);
     const binding: FrontendBinding = { pluginId: target.pluginId, instance: target.instance, fingerprint: target.fingerprint,
+      surface, snapshot: multi => {
+        const selected = !sessionDraft && runtimes.active && eligible(runtimes.active) ? runtimes.active : undefined;
+        return { connected: !!selected, state: selected ? activityState(selected) : 'idle',
+          ...(multi && { sessions: [...runtimes.workers.values()].filter(eligible).map(w => {
+            const session = w.state!.sessionId!;
+            if (keys.get(w)?.session !== session) keys.set(w, { session, key: randomUUID() });
+            return { key: keys.get(w)!.key, active: w === selected, state: activityState(w) };
+          }) }) };
+      },
       activityCurrent: () => current() && !!worker && !!rpc && !!sessionId && !!cwd && !sessionDraft
         && !worker.remoteAttached && !worker.mutating && worker.cwd === cwd,
       backgroundSource: target.backgroundSource, ref, viewId: id, entry, label, declaration, current, emit: () => {},
@@ -2291,7 +2351,10 @@ const remote: RemoteManager = new RemoteManager({
   sendImage: (channel, bindingId, sessionId, worker, path, valid, signal) =>
     sendRemoteImage(channel, bindingId, sessionId, worker.cwd, path, valid, signal),
   stop: async worker => { await handle('command', ['abort', {}, worker.id]); },
-  ownershipChanged: worker => desktopHookBridge.remoteOwnershipChanged(worker),
+  ownershipChanged: worker => {
+    frontendBroker.refreshActivity();
+    return desktopHookBridge.remoteOwnershipChanged(worker);
+  },
   respond: (worker, answer) => {
     if (externalTasks.retains(worker)) throw new Error('Review external task approvals locally');
     if (quitting || quitPending || updateInstalling || settingsMutation) throw new Error('Desktop is unavailable');
@@ -3467,12 +3530,18 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker), async (worker, data, authorized, signal) => {
     const sessionId = worker.state?.sessionId, workspace = workerProject(worker), cwd = worker.cwd;
     const turn = localPreviewRuns.get(worker);
+    // The UI may inspect a project's new primary, but an agent's authority
+    // stays with its executing shell or its verified worktree.
+    const primary = workspace && primaryWorkspace(workspace);
+    const linked = sessionId ? preferences.workspaceSessionWorktrees?.[sessionId] : undefined;
     const current = () => Boolean(turn?.githubAllowed && localPreviewRuns.get(worker) === turn && authorized() && !sessionDraft
       && !worker.stopping && !worker.mutating && worker.runActive && worker.status === 'connected'
       && !worker.remoteAttached && !externallyOwned(worker) && !worker.cronGated && !hasScheduledCron(worker.cron)
       && !desktopHookBridge.localGoalPreviewRun(worker) && !frontendAgent.fromFrontend(worker)
-      && workerProject(worker) === workspace && worker.cwd === cwd);
+      && workerProject(worker) === workspace && worker.cwd === cwd && worker.state?.sessionId === sessionId
+      && workspace && primaryWorkspace(workspace) === primary && sessionId && preferences.workspaceSessionWorktrees?.[sessionId] === linked);
     if (!sessionId || !workspace || !resolveGitIdentity || !current()) return { error: 'LOCAL_CONVERSATION_REQUIRED' };
+    if (!linked && !isTaskWorktreePath(cwd) && (!primary || !await samePath(cwd, primary))) return { error: 'SESSION_CHANGED' };
     return resolveGitIdentity.agent({ workspace, sessionId }, data, current, () => worker.permissionPreset === 'full-access', signal);
   }, (worker, data, current) => projectMemory.request(worker, data, current),
   new SessionAudio(new StepAudio((url, init) => net.fetch(String(url), init)), runtimes,
@@ -4015,7 +4084,7 @@ async function performProviderSettings(commitSensitive?: () => Promise<void>, re
   try {
   if (!continuing) {
     if (additive) additiveRecoveryVersion = savedProviderVersion;
-    await projectProviders(dataRoot, authData);
+    await projectProviders(dataRoot, authData, runtimeV030);
     predictedTurns.reset(predictionScope(authData));
     appliedAuthData = authData;
     providerProjectionUnsafe = false;
@@ -4028,7 +4097,7 @@ async function performProviderSettings(commitSensitive?: () => Promise<void>, re
   }
   for (const worker of workers) {
     const oldTransport = worker.rpc;
-    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(worker.cwd, workerProject(worker)),
+    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), restoreEnvironment(worker),
       { allowUnavailableModel: true });
     previousCatalogVersions.delete(oldTransport);
     if (worker.pendingModel && !worker.models.some(m => m.provider === worker.pendingModel?.model.provider && m.id === worker.pendingModel?.model.id))
@@ -4125,7 +4194,7 @@ async function sessionReading(id: string, owner: string, revision?: number): Pro
   if (historyReadingOwners.get(owner) !== token) return null;
   if (!history || history.sessionId !== id) return null;
   if (history.unavailable) return { sessionId: id, unavailable: history.unavailable };
-  const messages = sessionTranscript(history.entries, history.leafId);
+  const messages = readingTail(sessionTranscript(history.entries, history.leafId));
   const [decorated, record] = await Promise.all([
     decorateSessionMessages(id, target.cwd, messages), modelSelections.load(id),
   ]);
@@ -4225,7 +4294,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
         : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...sessionEnvironment(canonical, sessionProject(preferences, id, target.workspacePath ?? canonical)), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          savedSessionEnvironment(canonical, sessionProject(preferences, id, target.workspacePath ?? canonical), id),
           { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
@@ -4273,7 +4342,8 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     status = 'connecting';
     if (!task) await capabilityService.recover();
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
-    const environment = { ...sessionEnvironment(canonical, project), ...(resetPermission ? movedSessionEnvironment() : {}) };
+    const environment = resetPermission && !savedId ? { ...sessionEnvironment(canonical, project), ...movedSessionEnvironment() }
+      : savedSessionEnvironment(canonical, project, savedId);
     if (linked) {
       if (!project || sessionPath || surface !== 'main' || isPrivateSourceFolder(canonical) || pathKey(canonical) !== pathKey(linked.path))
         throw new Error('Invalid worktree selection');
@@ -4516,7 +4586,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     const id = originWindow().webContents.id;
     return `${id}:${rendererGenerations.get(id)}:${surface}`;
   };
-  if (['command', 'branchSession', 'retryMessage'].includes(method) && readingSelections.size && readingSelections.has(readingOwner()))
+  if (['command', 'branchSession', 'retryMessage', 'undoPrompt'].includes(method) && readingSelections.size && readingSelections.has(readingOwner()))
     throw new Error('Conversation is read-only until its runtime connects');
   const viewSnapshot = (worker?: SessionRuntime, refresh = true, ignoreDraft = false) => snapshot(worker, refresh, ignoreDraft, surface);
   if (surface === 'mini' && method === 'preferences'
@@ -5058,6 +5128,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
         && worker.rpc === rpc && worker.state?.sessionId === sessionId;
       if (!current()) return null;
+      if (args[2] && typeof args[2] === 'object') {
+        const selection = args[2] as import('../src/contracts').SessionImageSelection;
+        const find = () => selectedImage(worker.messages.find(m => m.entryId === selection.id)?.content, selection);
+        const block = find();
+        if (!block) return null;
+        const image = await readSessionImage(rpc, block);
+        return current() && find() && image.data ? `data:${image.mimeType};base64,${image.data}` : null;
+      }
       const image = await readConversationImage(worker.cwd, args[2]);
       return current() ? image : null;
     }
@@ -6102,7 +6180,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const primary = primaryWorkspace(destination);
         const canonical = await workspaceDirectory(primary);
         if (pathKey(primary) !== pathKey(canonical)) throw new WorkspaceDirectoryError(primary, preferences.language);
-        if (target.workspacePath && pathKey(target.workspacePath) === pathKey(destination)) throw new Error('Conversation is already in this project');
+        if (target.workspacePath && pathKey(target.workspacePath) === pathKey(destination)
+          && (preferences.workspaceSessionWorktrees?.[id] || pathKey(target.cwd) === pathKey(canonical)))
+          throw new Error('Conversation is already in this project');
         const associated: string[] = [];
         try {
           for (const cwd of new Set([target.cwd, canonical])) {
@@ -6369,6 +6449,113 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw error;
       } finally { source.mutating = false; transition = false; }
     }
+    case 'undoPrompt': {
+      const zh = preferences.language === 'zh';
+      const unavailable = () => new Error(zh ? '会话状态已变化或任务未结束，暂时无法撤回。' : 'Session changed or still busy. Cannot undo.');
+      if (surface !== 'main' || !runtimeV030 || transition || undoBusy || settingsMutation || sessionNavigation.busy
+        || quitting || quitPending || updateInstalling || capabilityGate.active || !window || window.isDestroyed()) throw unavailable();
+      const worker = runtimes.require(text(args[0], 80));
+      const sessionId = text(args[1], 300), entryId = text(args[2], 80), owner = { sessionId };
+      const rpc = worker.rpc, generation = readingOwner(), stopRevision = worker.stopRevision;
+      const check = () => {
+        if (worker.id !== selectedRuntime(surface) || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
+          || worker.state?.desktopPromptUndo !== 1 || worker.stopRevision !== stopRevision || worker.status !== 'connected'
+          || worker.operations || externallyOwned(worker) || pendingMessages.list(worker).length || worker.remoteAttached
+          || window.isDestroyed() || generation !== readingOwner() || readingSelections.has(generation)
+          || worker.stopping || runtimes.isBusy(worker) || quitting || quitPending || sessionNavigation.busy) throw unavailable();
+      };
+      check();
+      if (worker.mutating) throw unavailable();
+      const draft = composers.read(owner);
+      composers.assertNoPasteRecovery(owner);
+      if (draft.value.attachments.length || draft.value.quotes.length ||
+        (draft.value.text && !(args[3] === true && draft.value.text.trim() === '/undo')))
+        throw new Error(zh ? '请先保留或清空当前草稿。' : 'Save or clear your current draft first.');
+      const locked = [worker];
+      worker.mutating = true;
+      undoBusy = true;
+      let filesRestored = false;
+      try {
+        await runtimes.assertExecutionReady(worker);
+        await runtimes.assertIdle(worker, { verifyState: true });
+        await runtimes.read(worker);
+        check();
+        const entries = conversationEntries(worker.messages);
+        const last = entries.at(-1);
+        const user = last?.type === 'response' ? entries.at(-2) : last;
+        const latest = user?.type === 'user' ? user.item.message : undefined;
+        if (!latest || latest.role !== 'user' || latest.desktopImported || latest.desktopSender || latest.entryId !== entryId
+          || !worker.leafId || !worker.state?.sessionFile) throw unavailable();
+        const target = { sessionId, entryId, expectedLeaf: worker.leafId };
+        const preview = await rpc.request('desktop_prompt_undo', { ...target, action: 'preview' });
+        if (preview.entryId !== entryId) throw unavailable();
+        const items = last?.type === 'response' ? last.items : [];
+        const changes = turnChanges(items, process.platform);
+        await undoCaptures.get(worker.id);
+        const ticket = !preview.blocked && !changes.incomplete && changes.files.length && Array.isArray(preview.files)
+          && changes.files.length === preview.files.length && changes.files.every(f => preview.files.includes(f.path))
+          ? (await undoStore.prepare(sessionId, worker.cwd, items)).token : undefined;
+        check();
+        const answer = await dialog.showMessageBox(window, {
+          type: 'warning', defaultId: 0, cancelId: 0,
+          message: zh ? '撤回最后一轮对话？' : 'Undo the last turn?',
+          detail: (zh ? '原消息和图片将回到输入框，不会自动发送。仅撤回对话不会更改文件。'
+            : 'Restore the message and images as a draft without sending. Conversation-only undo keeps files unchanged.')
+            + (ticket ? `\n\n${changes.files.map(f => f.path).join('\n')}` : ''),
+          buttons: [zh ? '取消' : 'Cancel', zh ? '仅撤回对话' : 'Conversation only',
+            ...(ticket ? [zh ? '同时还原文件' : 'Also restore files'] : [])],
+        });
+        if (answer.response !== 1 && !(ticket && answer.response === 2)) return;
+        if (answer.response === 2) for (const peer of runtimes.workers.values()) {
+          if (peer === worker || !(await samePath(peer.cwd, worker.cwd))) continue;
+          if (peer.mutating || peer.operations || externallyOwned(peer)) throw unavailable();
+          peer.mutating = true; locked.push(peer);
+          await runtimes.assertIdle(peer);
+        }
+        const attachments: import('../src/contracts').ComposerAttachment[] = [];
+        if (Array.isArray(latest.content)) for (const [index, block] of latest.content.entries()) {
+          if (block.type !== 'image') continue;
+          if (block.desktopImage && !selectedImage(latest.content, { id: entryId, index })) throw unavailable();
+          const content = await readSessionImage(rpc, block);
+          attachments.push({ kind: 'image', name: `image-${attachments.length + 1}.${content.mimeType?.split('/')[1]}`, content });
+        }
+        const original = visibleInputBlocks(latest).filter(b => b.type === 'text').map(b => b.text).join('\n\n');
+        if (!original && !attachments.length) throw unavailable();
+        await runtimes.assertIdle(worker, { verifyState: true });
+        await rpc.request('desktop_prompt_undo', { ...target, action: 'preview' });
+        check();
+        composers.assertNoPasteRecovery(owner);
+        const value = { text: original, attachments, quotes: [] };
+        const reserved = composers.reserveUndo({ owner, revision: draft.revision, value });
+        try {
+          const recovery = await undoDrafts.prepare({ ...target, sessionFile: worker.state.sessionFile }, value);
+          try {
+            check();
+            if (answer.response === 2 && ticket) {
+              const result = await undoStore.undo(sessionId, worker.cwd, items, ticket);
+              if (result.state !== 'undone') throw new Error(zh ? '文件已变化，未撤回对话。' : 'Files changed. Conversation kept.');
+              filesRestored = true;
+              emit({ type: 'desktop_undo_ready', runtimeId: worker.id });
+            }
+            check();
+          } catch (error) { await recovery.cancel(); throw error; }
+          // Once submitted, an RPC timeout is ambiguous. Keep recovery until history confirms the result.
+          await rpc.request('desktop_prompt_undo', { ...target, action: 'commit' }, 60000);
+          reserved.publish();
+          recovery.published();
+        } finally { reserved.cancel(); }
+        await runtimes.read(worker);
+        check();
+        emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
+      } catch (error) {
+        if (filesRestored) throw new Error(zh ? '文件已还原，对话撤回结果待核对。请重新打开会话。' : 'Files restored. Reopen the conversation to verify undo.');
+        throw error;
+      } finally {
+        for (const peer of locked) peer.mutating = false;
+        undoBusy = false;
+      }
+      return;
+    }
     case 'retryMessage': {
       if (transition) throw new Error('Workspace operation in progress');
       const worker = runtimes.require(text(args[2], 80));
@@ -6450,6 +6637,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             if (worker) await runtimes.remove(worker);
             runtimes.assertSessionReleased(target.id, target.path);
             await deleteManagedSessionFile(join(dataRoot, 'sessions'), target.path);
+            undoDrafts.remove(target.id);
             browser?.discard(composerKey({ sessionId: target.id }));
             pluginSidebar?.discard(composerKey({ sessionId: target.id }));
             await conversationTiming.remove(target.id);
@@ -6505,6 +6693,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         runtimes.assertSessionReleased(target.id, target.path);
         if (target.path) await shell.trashItem(target.path);
+        undoDrafts.remove(target.id);
         browser?.discard(composerKey({ sessionId: target.id }));
         pluginSidebar?.discard(composerKey({ sessionId: target.id }));
         await workflowBindings.remove(target.id);
@@ -6549,6 +6738,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'command': {
       const type = text(args[0], 80); const data = args[1] ?? {};
+      if (type === 'prompt' && typeof data.message === 'string' && /^\/undo(?:\s|$)/.test(data.message.trim()))
+        throw new Error('Use the Desktop undo action');
       const modelCommand = type === 'set_model' || type === 'set_thinking_level';
       const sessionDraft = selectedDraft(surface);
       // Obsolete navigation preparation still locks shared account/settings
@@ -6744,7 +6935,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             answer.value = question ? serializeAnswers(question, JSON.parse(value)) : value;
             if (request.method === 'select' && !request.options?.includes(data.value)) throw new Error('Invalid selection');
           }
-          runtimes.respondToRequest(worker, answer);
+          runtimes.respondToRequest(worker, answer, true);
           remote.runtimeEvent(worker, { type: 'desktop_ui_expired' });
           externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
           return null;
@@ -6785,6 +6976,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (type === 'set_permission_preset') {
           const preset = text(data.preset, 30);
           if (!isPermissionPreset(preset)) throw new Error('Unknown permission preset');
+          const id = worker.state?.sessionId, cwd = worker.cwd;
+          if (id && preferences.workspaceSessionRedirects?.[id]) {
+            const check = () => {
+              if (!registered() || worker.rpc !== rpc || worker.state?.sessionId !== id || worker.cwd !== cwd
+                || worker.stopping || worker.status !== 'connected' || worker.remoteAttached
+                || pathKey(preferences.workspaceSessionRedirects?.[id] ?? '') !== pathKey(cwd))
+                throw new Error('Session destination changed');
+            };
+            if (preset === 'full-access' && needsMoveApproval(preferences, id, cwd)) {
+              check();
+              const choice = await runtimes.setMovedFullAccess(worker, async () => { check(); });
+              if (choice === 'cancel') return { cancelled: true };
+              if (choice === 'remember') await saveWorkspacePreferences(current => {
+                check();
+                if (worker.permissionPreset !== 'full-access') throw new Error('Permission changed');
+                return acknowledgeMove(current, id, cwd, true);
+              });
+              return;
+            }
+            if (preset !== 'full-access' && preferences.workspaceSessionAcknowledgements?.[id])
+              await saveWorkspacePreferences(current => acknowledgeMove(current, id, cwd, false));
+          }
           return await runtimes.setPermissionPreset(worker, preset);
         }
         let payload: Record<string, unknown> = {};
@@ -6985,7 +7198,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await guardIdle({ stopHost: false, allowWaitingCron: true });
       return stepPage.prepare((bundlePath, homePath) => admin.request('prepare_steppage', { bundlePath, homePath }));
     }
-    case 'compactionSettings': return admin.request('compaction_settings');
+    case 'compactionSettings': {
+      const result = await admin.request('compaction_settings');
+      if (!runtimeV030) delete result.runtimeOptions;
+      return result;
+    }
     case 'subagentRoleSettings': {
       const available = runtimeManifest.patches?.includes('desktop-subagent-role-models') === true;
       const modelOnly = runtimeManifest.patches?.includes('desktop-subagent-model-only') === true;
@@ -7036,7 +7253,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const current = await viewSnapshot(undefined, false);
       return subagentRoleStore.save(args[0], args[1], current.models, runtimeManifest.patches?.includes('desktop-subagent-model-only'));
     }
-    case 'saveCompactionSettings': return admin.request('save_compaction_settings', { update: args[0] });
+    case 'saveCompactionSettings': {
+      if (!runtimeV030 && args[0]?.option) throw new Error('Unsupported runtime setting');
+      const result = await admin.request('save_compaction_settings', { update: args[0] });
+      if (!runtimeV030) delete result.runtimeOptions;
+      return result;
+    }
     case 'webSearchSettings': return webSearchSettings(authData);
     case 'modelServicesSettings': return readRoutingSettings();
     case 'saveModelServices': {
@@ -7171,7 +7393,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const cwd = sessionDraft ? sessionDraft.workspace && primaryWorkspace(sessionDraft.workspace)
         : runtimes.active?.cwd ?? (preferences.workspace && primaryWorkspace(preferences.workspace));
       const settings = await admin.request('settings', { cwd: cwd ?? app.getPath('documents') });
-      return { ...settings, account: { ...settings.account, sessionStatus: vault.status(), savedChannel: vault.savedChannel() }, providers: providerInfos(authData) };
+      return { ...settings, runtimeV030, account: { ...settings.account, sessionStatus: vault.status(), savedChannel: vault.savedChannel() }, providers: providerInfos(authData) };
     }
     case 'networkSettings': return network.settings();
     case 'testNetwork': return network.probe(args[0]);
@@ -7192,12 +7414,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return network.settings();
     }
     case 'discoverProviderModels': {
+      if (!runtimeV030 && args[0]?.api === 'google-generative-ai') throw new Error('Unsupported runtime API');
       discoveringProviders++;
       try { return await discoverProviderModels(authData, args[0], args[1], providerFetch, modelCatalog); }
       finally { discoveringProviders--; }
     }
     case 'cancelProviderTest': providerTestController?.abort(); return;
     case 'testProvider': {
+      if (!runtimeV030 && args[0]?.api === 'google-generative-ai') throw new Error('Unsupported runtime API');
       if (providerTestController) throw new Error('Provider test already in progress');
       const controller = new AbortController();
       providerTestController = controller;
@@ -7207,6 +7431,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'saveProvider':
     case 'deleteProvider': {
       const previous = authData;
+      if (!runtimeV030 && method === 'saveProvider' && args[0]?.api === 'google-generative-ai') throw new Error('Unsupported runtime API');
       const next = method === 'saveProvider' ? saveProviderAuth(previous, args[0], args[1]) : deleteProviderAuth(previous, args[0]);
       if (providerApplyFailed) throw new Error('provider:failed');
       const changes = analyzeProviderImpact(appliedAuthData, next);
@@ -7507,7 +7732,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (!current()) throw new Error('capability:stale');
         const sidebar = context === undefined ? undefined : dock!.sidebar(context);
         return await frontends.open(target, input.surface, parent, current, sidebar,
-          frontendAttachment(input.ref, target, `static:${target.entry.id}`, `${target.plugin} · ${target.entry.title}`, target.entry.host));
+          frontendAttachment(input.ref, target, `static:${target.entry.id}`, `${target.plugin} · ${target.entry.title}`, target.entry.host, input.surface));
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
     }
     case 'pluginDocument': {
@@ -8214,7 +8439,7 @@ else app.whenReady().then(async () => {
   appliedAuthData = authData;
   await usageEstimates.initialize();
   startupCheckpoint('providers');
-  await projectProviders(dataRoot, authData);
+  await projectProviders(dataRoot, authData, runtimeV030);
   startupCheckpoint('preferences');
   crashLog.setPhase('vault loaded');
   try {
@@ -8282,7 +8507,7 @@ else app.whenReady().then(async () => {
     // Registration failure must not prevent launching the rest of Desktop.
   }
   if (shippingResident && runtimeExecution?.snapshot().active === 'resident'
-    && !existsSync(join(dataRoot, 'plugins/.stepcode-preinstalled'))) {
+    && (runtimeV030 || !existsSync(join(dataRoot, 'plugins/.stepcode-preinstalled')))) {
     // Provision embedded plugins outside the Resident host before it owns a lane.
     await admin.request('prepare_resident_plugins', {}, 15000).catch(error => crashLog.record('resident-plugin-preparation', error));
   }
@@ -8322,9 +8547,10 @@ else app.whenReady().then(async () => {
     if (!runtimeExecution || !current()) throw new Error('Runtime execution setting unavailable');
     return runtimeExecution.save(mode, current);
   });
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' ${backgroundScheme}:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'`] } }));
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' ${backgroundScheme}: dfsc-media:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'`] } }));
   session.defaultSession.protocol.handle(backgroundScheme, request => pluginBackground.response(request));
-  session.defaultSession.webRequest.onBeforeRequest({ urls: [`${backgroundScheme}://*/*`] }, (details, reply) => {
+  session.defaultSession.protocol.handle('dfsc-media', request => filePreviews.media(request, currentFileDropOwner()));
+  session.defaultSession.webRequest.onBeforeRequest({ urls: [`${backgroundScheme}://*/*`, 'dfsc-media://*/*'] }, (details, reply) => {
     const trusted = [window, miniChat?.window].some(view => view && !view.isDestroyed()
       && view.webContents.id === details.webContentsId);
     reply({ cancel: !trusted || details.resourceType !== 'media' });
@@ -8350,6 +8576,7 @@ else app.whenReady().then(async () => {
       },
       sessionOwner: (worker, id) => workerProject(worker)
         ?? (preferences.workspaceSessionProjects?.[id] !== undefined || isIndependentPath(worker.cwd) ? null : undefined),
+      savedDirectory: id => preferences.workspaceSessionRedirects?.[id],
       linked: id => preferences.workspaceSessionWorktrees?.[id],
       verifyTaskSession,
       samePath,

@@ -199,11 +199,11 @@
   content: ""; position: absolute; left: 5px; top: 12px; width: 2px; height: 9px;
   background: var(--stellar-metal); pointer-events: none;
 }
-:root[data-theme-material=stellar] .composer-discovery button {
+:root[data-theme-material=stellar] .composer-discovery button[role=option] {
   display: grid; grid-template-columns: 16px minmax(90px, .85fr) minmax(90px, .8fr) minmax(0, 1.4fr);
   border-radius: 2px; gap: 9px;
 }
-:root[data-theme-material=stellar] .composer-discovery button > :is(svg, .context-command-icon) {
+:root[data-theme-material=stellar] .composer-discovery button[role=option] > :is(svg, .context-command-icon) {
   color: var(--stellar-metal); grid-column: 1;
 }
 :root[data-theme-material=stellar] .composer-discovery-title { grid-column: 2; max-width: 100%; min-width: 0; }
@@ -218,7 +218,7 @@
 }
 :root[data-theme-material=stellar] .composer-discovery button[aria-selected=true] > :is(svg, .context-command-icon) { color: var(--primary); }
 :root[data-theme-material=stellar] .composer-discovery button[data-kind=action] .composer-discovery-detail { grid-column: 3 / 5; }
-:root[data-theme-material=stellar] .composer-discovery[data-mode=references] button {
+:root[data-theme-material=stellar] .composer-discovery[data-mode=references] button[role=option] {
   grid-template-columns: 16px minmax(0, 1fr) 72px;
 }
 :root[data-theme-material=stellar] .composer-discovery[data-mode=references] .composer-discovery-detail {
@@ -232,7 +232,7 @@
   to { opacity: 1; transform: translateY(0); }
 }
 @media (max-width: 600px) {
-  :root[data-theme-material=stellar] .composer-discovery button {
+  :root[data-theme-material=stellar] .composer-discovery button[role=option] {
     grid-template-columns: 16px minmax(0, 1fr) minmax(72px, .9fr); gap: 7px;
   }
   :root[data-theme-material=stellar] .composer-discovery button[data-kind=command] .composer-discovery-detail { display: none; }

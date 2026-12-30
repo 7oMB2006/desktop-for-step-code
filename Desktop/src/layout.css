@@ -589,6 +589,19 @@ main { position: relative; }
 @keyframes pending-user-arrival { from { opacity: .45; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: reduce) { .pending-user, .pending-user-status .working-dot { animation: none; } }
 .user .message-body { max-width: 100%; width: fit-content; padding: 10px 15px; text-align: left; }
+.message-glide {
+  position: fixed; z-index: 14; pointer-events: none; user-select: none;
+  margin: 0; text-align: left;
+}
+.message-glide > span:first-child {
+  position: absolute; z-index: -1; transform-origin: left center; border-radius: inherit;
+}
+.message-glide > span:first-child > span {
+  position: absolute; inset: 0; border-radius: inherit;
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 46%, transparent);
+  opacity: 0;
+}
 .user-message-editor { width: 100%; min-width: 0; padding: 8px 10px; scroll-margin: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--side); }
 .user-edit-input { display: grid; grid-template-columns: minmax(0, 1fr) 24px; min-width: 0; }
 .user-message-editor textarea { display: block; width: 100%; min-height: 48px; max-height: 280px; resize: none; padding: 4px; border: 0; outline: none; background: transparent; overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain; }

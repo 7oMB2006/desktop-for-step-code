@@ -1,6 +1,19 @@
 import type { Content, Message, RuntimeEvent } from './contracts';
 import { applyElapsedTimings } from './elapsed-time';
 import { preserveWorkflow } from './workflow-state';
+import { isUserMessage } from './user-message';
+import { cronMessage } from './cron-message';
+
+// A new run is already stoppable before its prompt reaches the transcript.
+// Review and recovery continuations still own the existing response.
+export function awaitingTurnMessage(event: RuntimeEvent): boolean | undefined {
+  if (event.type === 'agent_start') return !event.desktopReviewContinuation && !event.desktopRecoveryContinuation;
+  if (event.type === 'agent_end' || event.type === 'desktop_exit' || event.type === 'tool_execution_start') return false;
+  if (event.type !== 'message_start' && event.type !== 'message_update' && event.type !== 'message_end') return;
+  const message = event.message;
+  if (!message) return event.assistantMessageEvent ? false : undefined;
+  if (message.display !== false && (isUserMessage(message) || message.role === 'assistant' || cronMessage(message))) return false;
+}
 
 export function applyMessageEvent(messages: Message[], event: RuntimeEvent): Message[] {
   messages = applyElapsedTimings(messages, event);

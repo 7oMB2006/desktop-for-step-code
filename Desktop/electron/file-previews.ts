@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { openAsBlob } from 'node:fs';
 import { realpath, stat, open } from 'node:fs/promises';
 import { basename, extname, isAbsolute } from 'node:path';
 import { artifactFile } from './artifact-files';
 import { imageMime } from './attachment-utils';
 import { rasterPreviewWithinBudget } from './raster-preview-budget';
 import { readDocx } from './docx-preview';
+import { mediaResponse } from './media-response';
 import { sensitiveDiffPath } from '../src/review-source';
 import { MAX_FILE_PREVIEW_TABS } from '../src/file-preview-interaction';
 import type { DroppedFilePreview, FilePreviewContent, FilePreviewDropIssue, FileTarget } from '../src/contracts';
@@ -27,7 +29,11 @@ const imageTypes = new Map(Object.entries({
 }));
 const browserTypes = new Set(['.html', '.htm']);
 const tableTypes = new Map<string, 'CSV' | 'TSV'>([['.csv', 'CSV'], ['.tsv', 'TSV']]);
-export const inlineFileExtensions = [...browserTypes, '.pdf', '.docx', ...tableTypes.keys(), ...imageTypes.keys(), ...textTypes.keys(), ...additionalTextTypes.keys()]
+const mediaTypes = new Map(Object.entries({
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.ogg': 'audio/ogg',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+}));
+export const inlineFileExtensions = [...browserTypes, '.pdf', '.docx', ...mediaTypes.keys(), ...tableTypes.keys(), ...imageTypes.keys(), ...textTypes.keys(), ...additionalTextTypes.keys()]
   .map(ext => ext.slice(1));
 const externalTypes = new Set(['.html', '.htm', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
   '.pdf', ...tableTypes.keys(), '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.wav', '.mp3', '.ogg', '.flac',
@@ -40,9 +46,20 @@ export function fileMode(path: string): FilePreviewContent['mode'] | 'browser' |
   if (ext === '.pdf') return 'pdf';
   if (ext === '.docx') return 'docx';
   if (imageTypes.has(ext)) return 'image';
+  const media = mediaTypes.get(ext);
+  if (media) return media.startsWith('audio/') ? 'audio' : 'video';
   return textTypes.has(ext) || additionalTextTypes.has(ext) ? 'text' : 'external';
 }
 export function canOpenExternally(path: string) { return externalTypes.has(extname(path).toLowerCase()); }
+async function audioCover(path: string) {
+  const { readAudioCover } = await import('../src/audio-cover');
+  const picture = await readAudioCover(await openAsBlob(path, { type: mediaTypes.get(extname(path).toLowerCase()) }));
+  if (!picture) return;
+  const bytes = Buffer.from(picture.data);
+  const mime = imageMime(bytes);
+  if (mime && rasterPreviewWithinBudget(bytes, mime)) return `data:${mime};base64,${bytes.toString('base64')}`;
+}
+
 function decodePreviewText(bytes: Buffer) {
   const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
     : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
@@ -57,6 +74,13 @@ export async function readPreview(path: string, expected?: Pick<import('node:fs'
   if (sensitiveDiffPath(path)) throw new Error('Sensitive files are not available for inline preview');
   const mode = fileMode(path);
   if (mode === 'browser' || mode === 'external') throw new Error('This file type has no inline preview');
+  if (mode === 'audio' || mode === 'video') {
+    if (expected) throw new Error('Media playback requires a local preview grant');
+    const info = await stat(path);
+    if (!info.isFile()) throw new Error('Not a regular file');
+    const cover = mode === 'audio' ? await audioCover(path).catch(() => undefined) : undefined;
+    return { path, name: basename(path), size: info.size, mode, format: extname(path).slice(1).toUpperCase(), revision: randomUUID(), cover };
+  }
   const ext = extname(path).toLowerCase();
   const raster = mode === 'image' && ext !== '.svg';
   const limitMiB = mode === 'pdf' ? 25 : mode === 'docx' ? 16 : raster ? 10 : 1;
@@ -113,6 +137,27 @@ export class FilePreviews {
   private drops = new Map<string, DroppedFilePreview>();
   private dropOwner?: string;
   constructor(private workspace: (runtimeId: string) => string) {}
+  async media(request: Request, owner?: string) {
+    const match = /^dfsc-media:\/\/preview\/([a-f0-9-]{36})$/.exec(request.url);
+    if (!match) return new Response(null, { status: 404 });
+    const target = { grantId: match[1] };
+    try {
+      const { path } = await this.resolve(target, owner);
+      const mime = mediaTypes.get(extname(path).toLowerCase());
+      if (!mime || sensitiveDiffPath(path)) throw new Error('Invalid media target');
+      const handle = await open(path, 'r');
+      let streaming = false;
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || (await this.resolve(target, owner)).path !== path) throw new Error('File changed');
+        return await mediaResponse(request, mime, info.size, async (start, end) => {
+          const stream = handle.createReadStream({ start, end, signal: request.signal });
+          streaming = true;
+          return stream;
+        });
+      } finally { if (!streaming) await handle.close(); }
+    } catch { return new Response(null, { status: 404 }); }
+  }
   selectDropOwner(owner?: string) {
     if (owner === this.dropOwner) return;
     this.dropOwner = owner;

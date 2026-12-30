@@ -76,6 +76,13 @@ async function dispatch(message) {
     case 'prepare_resident_plugins': {
       if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || !upstream.ensureBuiltinPluginsInstalled)
         throw new Error('Resident plugin preparation requires the bound Windows runtime');
+      // A corrupt marker is not permission to reinstall previously removed plugins.
+      const marker = await readFile(join(process.env.STEPCODE_STORAGE_ROOT_DIR, 'plugins/.stepcode-preinstalled'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (marker !== undefined) {
+        const ids = JSON.parse(marker);
+        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('Invalid builtin plugin marker');
+      }
       await upstream.ensureBuiltinPluginsInstalled();
       return null;
     }

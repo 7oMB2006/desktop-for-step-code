@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { marketplaceRuntime } from './marketplace-runtime-fixture';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,7 +64,7 @@ async function fixture(t: test.TestContext) {
     async listMarketplaceSources() { assert.fail('A target read must not enumerate marketplace sources'); },
     async discoverStepPluginResourcePaths() { assert.fail('A target read must not discover skills'); },
   };
-  const manager = createCapabilitySettings(upstream, { root });
+  const manager = createCapabilitySettings(upstream, { root, refreshMarketplace: async (path: string) => path });
   async function plugin(folder: string, id = folder, mcpServers: unknown = {}) {
     const directory = join(root, 'plugins', folder);
     await mkdir(directory);
@@ -289,23 +290,18 @@ test('target reads reject pending recovery without changing its journal or readi
   assert.equal(await readFile(journal, 'utf8'), bytes);
 });
 
-test('native available documents preserve builtin and local source identities and repository metadata', { timeout: 30000 }, async t => {
-  const f = await fixture(t), runtime = join(f.root, 'test-runtime');
-  const local = await f.market();
+async function nativeService(f: Awaited<ReturnType<typeof fixture>>) {
+  const runtime = await marketplaceRuntime(f.root);
   await mkdir(join(f.root, 'agent'));
-  await mkdir(runtime);
-  const cached = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
-  for (const folder of ['step', 'node'])
-    await symlink(join(cached, folder), join(runtime, folder), process.platform === 'win32' ? 'junction' : 'dir');
-  for (const file of ['capability-admin.mjs', 'capability-failure.mjs', 'marketplace-refresh.mjs',
-    'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
-    'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
-    'theme-composition.mjs', 'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs',
-    'windows-runtime-job.ps1'])
-    await copyFile(resolve('electron', file), join(runtime, file));
-  const service = new CapabilityService({ root: f.root, runtime,
+  return new CapabilityService({ root: f.root, runtime,
     node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
     environment: () => isolatedEnvironment(f.root) });
+}
+
+test('native available documents preserve builtin and local source identities and repository metadata', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const local = await f.market();
+  const service = await nativeService(f);
   try {
     await service.initialize();
     const initial = await service.catalog();
@@ -322,5 +318,79 @@ test('native available documents preserve builtin and local source identities an
     assert.equal((await service.document({ ref: localRef, path: 'README.md' })).text, '# Available fixture\n');
     const localDescriptor = (service as unknown as { library: PluginLibrary }).library.referenceSnapshot(localRef).descriptor;
     assert.equal(localDescriptor.source, local.source.generation);
+  } finally { await service.stop(); }
+});
+
+test('native Git discovery, document, installation and update use published files only', { timeout: 60000 }, async t => {
+  const f = await fixture(t), service = await nativeService(f);
+  const remote = join(f.root, 'remote'), cache = join(f.root, 'marketplaces', 'remote');
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Fixture',
+    '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { windowsHide: true });
+  await mkdir(join(remote, '.step-plugin'), { recursive: true });
+  await mkdir(join(remote, 'plugins/example'), { recursive: true });
+  git(remote, 'init', '-q', '--initial-branch=release');
+  const manifest = join(remote, '.step-plugin/marketplace.json');
+  await writeFile(manifest, JSON.stringify({ name: 'fixture-market', plugins: [{ name: 'example', source: './plugins/example' }] }));
+  const publish = async (version: string) => {
+    await writeFile(join(remote, 'plugins/example/step.plugin.json'), JSON.stringify({
+      id: 'example', name: 'Example', version, skills: [], commands: [], agents: [],
+    }));
+    await writeFile(join(remote, 'plugins/example/README.md'), version);
+    git(remote, 'add', '.');
+    git(remote, 'commit', '-qm', version);
+  };
+  await publish('1.0.0');
+  try {
+    await service.initialize();
+    await service.mutate({ action: 'marketplace-add', source: pathToFileURL(remote).href });
+    git(cache, 'switch', '-qc', 'update/no-upstream', '--no-track');
+    const dirty = join(cache, 'plugins/example/README.md');
+    await writeFile(dirty, 'local only');
+    await writeFile(join(cache, '.step-plugin/marketplace.json'), '{}');
+    const find = async () => (await service.catalog()).available.find(entry => entry.name === 'example')!;
+    const item = await find();
+    assert.ok(item?.package);
+    const ref = item.package.ref;
+    assert.equal((await service.document({ ref, path: 'README.md' })).text, '1.0.0');
+    await service.mutate({ action: 'plugin-install', name: item.name, marketplace: item.marketplace, ref });
+    const installed = join(f.root, 'plugins/example/README.md');
+    assert.equal(await readFile(installed, 'utf8'), '1.0.0');
+    await publish('1.1.0');
+    assert.deepEqual((await service.mutate({ action: 'plugin-check-updates' })).warnings, []);
+    const plugin = (await service.catalog()).plugins.find(entry => entry.id === 'example')!;
+    const input = { id: plugin.id, ref: plugin.package!.ref, candidate: plugin.update!.ref! };
+    const checked = await service.preflightUpdate(input);
+    await service.mutate({ action: 'plugin-update', ...input }, async (_, recheck) => { await recheck?.(); }, checked);
+    assert.equal(await readFile(installed, 'utf8'), '1.1.0');
+    await writeFile(manifest, '{');
+    git(remote, 'commit', '-qam', 'broken');
+    await assert.rejects(service.mutate({ action: 'marketplace-update', name: 'remote' }), /marketplace-invalid-snapshot/);
+    assert.equal((await find()).version, '1.1.0');
+    assert.equal(await readFile(dirty, 'utf8'), 'local only');
+    git(cache, 'remote', 'set-url', 'origin', 'https://example.invalid/replaced.git');
+    await assert.rejects(service.mutate({ action: 'marketplace-update', name: 'remote' }), /marketplace-source-unavailable/);
+    assert.equal(await find(), undefined);
+  } finally { await service.stop(); }
+});
+
+test('a local development directory with Git metadata keeps uncommitted files', async t => {
+  const f = await fixture(t), service = await nativeService(f);
+  const source = await mkdtemp(join(tmpdir(), 'local-market-'));
+  t.after(() => rm(source, { recursive: true, force: true, maxRetries: 5 }));
+  await mkdir(join(source, '.step-plugin'));
+  await mkdir(join(source, 'draft'));
+  execFileSync('git', ['-C', source, 'init', '-q'], { windowsHide: true });
+  await writeFile(join(source, '.step-plugin/marketplace.json'), JSON.stringify({
+    name: 'development', plugins: [{ name: 'draft', source: './draft' }],
+  }));
+  await writeFile(join(source, 'draft/step.plugin.json'), JSON.stringify({
+    id: 'draft', name: 'Draft', version: '1.0.0', skills: [], commands: [], agents: [],
+  }));
+  try {
+    await service.initialize();
+    await service.mutate({ action: 'marketplace-add', source: await realpath(source) });
+    const catalog = await service.catalog();
+    assert.ok(catalog.marketplaces.some(item => item.kind === 'local' && item.localType === 'market'));
+    assert.ok(catalog.available.some(item => item.name === 'draft'));
   } finally { await service.stop(); }
 });

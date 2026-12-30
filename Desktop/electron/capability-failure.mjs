@@ -19,6 +19,7 @@ const codes = new Set([
   'management-unavailable', 'management-committed', 'management-uncertain', 'scheduled-work',
   'marketplace-network', 'marketplace-dns', 'marketplace-proxy', 'marketplace-tls',
   'marketplace-auth', 'marketplace-source-unavailable', 'marketplace-git-missing',
+  'marketplace-branch-unavailable', 'marketplace-invalid-snapshot',
   'marketplace-permission', 'marketplace-locked', 'marketplace-conflict',
   'marketplace-timeout', 'marketplace-cancelled', 'marketplace-output-limit',
 ]);
@@ -78,6 +79,7 @@ export function marketplaceFailureCode(error, signal) {
     return 'marketplace-tls';
   if (/authentication failed|could not read (?:Username|Password)|terminal prompts disabled|permission denied \(publickey\)|HTTP (?:code |error )?(?:401|403)\b|requested URL returned error: (?:401|403)\b/iu.test(text))
     return 'marketplace-auth';
+  if (/couldn't find remote ref|no such ref was fetched/iu.test(text)) return 'marketplace-branch-unavailable';
   if (/repository .+ not found|does not appear to be a git repository|could not read from remote repository/iu.test(text))
     return 'marketplace-source-unavailable';
   if (/another git process|cannot lock ref|unable to create .+\.lock|\.lock['": ]+.*file exists/iu.test(text))

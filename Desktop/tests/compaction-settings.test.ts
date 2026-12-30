@@ -27,6 +27,28 @@ async function fixture(triggerRatio = .85) {
     dispose: () => rm(root, { recursive: true, force: true }) };
 }
 
+test('runtime options update one field across legacy aliases, preserving permissions, MCP and summary settings', async () => {
+  const f = await fixture();
+  try {
+    Object.assign(f.get(), { toolSearchMode: 'auto', repeatReasoningGuard: true, tools: { other: 1, toolSearchMode: 'native' } });
+    f.get().compaction.triggerPolicy = 'legacy';
+    const initial = f.api.read();
+    assert.equal(initial.runtimeOptions?.toolSearchMode, 'auto');
+    const change = (option: string, value: unknown) => f.api.save({ revision: f.api.read().revision, option, value });
+    change('toolSearchMode', 'local');
+    assert.deepEqual(f.get().tools, { other: 1, tool_search_mode: 'local' });
+    assert.throws(() => f.api.save({ revision: initial.revision, option: 'toolSearchMode', value: 'off' }), /conflict/);
+    change('repeatReasoningGuard', false); change('repeatToolCallGuard', false); change('repeatSingleTurnGuard', false);
+    change('summaryTargetTokens', 4096); change('thinkingLevel', 'inherit');
+    assert.deepEqual(f.open().read().runtimeOptions, { toolSearchMode: 'local', repeatReasoningGuard: false,
+      repeatToolCallGuard: false, repeatSingleTurnGuard: false, summaryTargetTokens: 4096, thinkingLevel: 'inherit' });
+    assert.equal(f.get().compaction.triggerPolicy, 'legacy');
+    assert.equal(f.get().mcp_servers.private.env.API_KEY, 'fixture-secret-not-for-renderer');
+    for (const [key, value] of Object.entries({ toolSearchMode: 'foo', repeatToolCallGuard: 1, summaryTargetTokens: 0,
+      thinkingLevel: 'maximal', permissionPreset: 'allow', constructor: true })) assert.throws(() => change(key, value), /invalid/);
+  } finally { await f.dispose(); }
+});
+
 test('compaction editor validates only bounded ratio/token/model data', () => {
   const base = { revision: 'a'.repeat(64), configuration: defaultCompactionConfiguration() };
   assert.deepEqual(validateCompactionUpdate(base), base);

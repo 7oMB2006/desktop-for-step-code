@@ -27,6 +27,8 @@ let readCount = 0;
 let saveCount = 0;
 const defaultTriggerRatio = params.has('oldRuntime') ? .9 : .85;
 let stored: SettingsValue = { ...defaultCompactionConfiguration(defaultTriggerRatio), defaultTriggerRatio, revision: String(sequence).padStart(64, '0'),
+  runtimeOptions: params.has('oldRuntime') ? undefined : { toolSearchMode: 'off', repeatToolCallGuard: true,
+    repeatReasoningGuard: false, repeatSingleTurnGuard: true, thinkingLevel: 'low', summaryTargetTokens: 16000 },
   policy: params.has('legacy') ? 'legacy' : 'v2', enabled: !params.has('disabled'), invalidConfiguration: params.has('invalid') };
 const pause = () => new Promise(resolve => setTimeout(resolve, Number(params.get('delay') ?? 120)));
 const bridge: Pick<DesktopBridge, 'compactionSettings' | 'saveCompactionSettings'> = {
@@ -37,6 +39,11 @@ const bridge: Pick<DesktopBridge, 'compactionSettings' | 'saveCompactionSettings
   },
   saveCompactionSettings: async input => {
     await pause(); saveCount++;
+    if ('option' in input && stored.runtimeOptions) {
+      if (input.revision !== stored.revision) throw new Error('compaction:conflict');
+      stored = { ...stored, runtimeOptions: { ...stored.runtimeOptions, [input.option]: input.value }, revision: String(++sequence).padStart(64, '0') };
+      return structuredClone(stored);
+    }
     const update = validateCompactionUpdate(input);
     if (params.has('saveError') && saveCount === 1) throw new Error('fixture save error');
     if (params.has('conflict') && saveCount === 1) {

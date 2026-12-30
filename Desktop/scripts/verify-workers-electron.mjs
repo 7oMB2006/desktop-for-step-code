@@ -434,7 +434,7 @@ async function directAcceptance(initial) {
   await writeFile(file, source);
   await action({ type: 'enable' });
   const paired = await action({ type: 'pair', binding: initial.binding, name: 'Codex', preset: 'Codex',
-    projects: [{ path: repo, alias: 'demo' }], model: 'step-5', background: false, recordConversation: true });
+    projects: [{ path: repo, alias: 'demo' }], model: 'step-5', background: false, recordConversation: true, onDemand: true });
   const original = paired.clients[0];
   const run = (method, params = {}, ok = true) => cli(original.connection, method, params, ok);
   const dispatch = { key: 'direct-repair', workspace: { mode: 'direct', project: 'demo' },
@@ -513,9 +513,57 @@ async function directAcceptance(initial) {
   assert.equal(expanded.projects.length, 3);
   assert.ok(expanded.projects.some(p => p.cwd === added));
   assert.ok(expanded.projects.every(p => p.directRepairs && p.repairs && p.isolated));
+  assert.deepEqual(expanded.directoryRequest.modes, ['read', 'isolated', 'direct']);
   assert.equal((await state()).clients[0].existing, undefined);
   await page.locator('.worker-entry').click();
   await page.locator('.worker-client').click();
+  const linked = join(root, 'linked');
+  const standalone = join(root, 'standalone');
+  await mkdir(standalone);
+  for (const folder of [other, standalone]) {
+    await writeFile(join(folder, 'broken.cjs'), source);
+    git('-C', folder, 'init', '--initial-branch=main');
+    git('-C', folder, 'add', 'broken.cjs');
+    git('-C', folder, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'before');
+  }
+  git('worktree', 'add', '-b', 'linked', linked);
+  for (const [mode, cwd] of [['direct', linked], ['isolated', standalone]]) {
+    const request = { key: `access-${mode}`, cwd, mode, reason: 'Repair fixture' };
+    const pending = await run('request_access', request);
+    assert.equal((await run('discover')).projects.some(p => p.id === pending.id), false);
+    assert.equal(await run('request_access', { ...request, mode: 'read' }, false), 'worker:key-conflict');
+    const review = { type: 'access', id: original.id, request: pending.id, decision: 'inspect' };
+    const inspected = (await action(review)).clients[0].requests.find(r => r.id === pending.id);
+    const grant = { type: 'grant', id: original.id, request: pending.id, scope: 'task', check: inspected.check };
+    await assert.rejects(action(grant), /scope/);
+    await assert.rejects(action({ ...grant, mode: mode === 'direct' ? 'isolated' : 'direct' }), /scope/);
+    await page.getByRole('button', { name: '刷新百工状态' }).click();
+    const label = mode === 'direct' ? '原目录开发' : '隔离开发';
+    await page.getByRole('button', { name: new RegExp(`目录待审批 · ${label}`) }).click();
+    await page.getByRole('button', { name: `授权${label}` }).click();
+    await page.locator('.remote-confirmation-content').getByText(cwd, { exact: true }).waitFor();
+    await page.getByRole('button', { name: '确认授权' }).click();
+    await page.getByRole('button', { name: new RegExp(`仅一轮 · ${label}`) }).waitFor();
+    const target = (await run('discover')).projects.find(p => p.id === pending.id);
+    assert.equal(target.repairReviewer, 'local');
+    const start = { ...dispatch, key: `repair-${mode}`, workspace: { mode, project: pending.id } };
+    const wrong = { mode: mode === 'isolated' ? 'direct' : 'isolated', project: pending.id };
+    assert.equal(await run('dispatch', { ...start, workspace: wrong, key: `wrong-${mode}` }, false), 'worker:scope');
+    const task = await run('dispatch', start);
+    const result = await finish(task);
+    assert.equal(result.edit?.state, 'pending');
+    assert.equal(result.policy.reviewer, 'local');
+    assert.equal(result.review, undefined);
+    assert.equal(await run('dispatch', { ...start, key: `repeat-${mode}` }, false), 'worker:scope');
+    const destination = join(mode === 'direct' ? cwd : join(profile, 'workers-v1', 'task-worktrees', task.taskId), 'broken.cjs');
+    assert.equal(await readFile(destination, 'utf8'), source);
+    await action({ type: 'edit', ...task, digest: result.edit.digest, approve: true });
+    assert.equal(await readFile(destination, 'utf8'), 'const value = 42;\n');
+    assert.equal(await readFile(join(mode === 'direct' ? other : standalone, 'broken.cjs'), 'utf8'), source);
+    await action({ ...review, decision: 'revoke' });
+    assert.equal(await run('result', task, false), 'worker:scope');
+    checks.push(`on-demand ${mode}: explicit mode, one turn, local patch approval, exact target and revocation`);
+  }
   await open();
   await workspace('独立工作树');
   await save();
@@ -1360,11 +1408,13 @@ async function fullAcceptance(initial) {
   assert.equal(await cli(path, 'dispatch', outside, false), 'worker:scope');
   assert.equal((await cli(path, 'discover')).projects.length, 1);
   await panel.getByRole('button', { name: '刷新百工状态' }).click();
-  await panel.getByRole('button', { name: /目录待审批 · /u }).click();
+  await panel.getByRole('button', { name: /目录待审批 · 只读 · /u }).click();
+  await panel.getByText(/长期有效也不能修改文件/u).waitFor();
   await panel.getByRole('button', { name: '核对目录' }).click();
+  await panel.getByRole('combobox', { name: '授权期限' }).waitFor();
   await panel.getByRole('button', { name: '授权只读' }).click();
   await panel.getByRole('button', { name: '确认授权' }).click();
-  await panel.getByRole('button', { name: /仅一轮 · /u }).waitFor();
+  await panel.getByRole('button', { name: /仅一轮 · 只读 · /u }).waitFor();
   assert.equal((await state()).projects.includes(unfamiliar), false);
   assert.equal((await cli(path, 'discover')).projects.find(p => p.id === requested.id)?.scope, 'task');
   assert.equal(calls, 0);
@@ -1451,6 +1501,10 @@ async function fullAcceptance(initial) {
   assert.equal(calls, 2);
   checks.push('connection request limit survives restart and rotation, replay free, fresh dispatch blocked');
   assert.notEqual(rotated.connection, path);
+  const probe = () => JSON.parse(execFileSync(process.execPath,
+    [resolve('dist/dfsc.cjs'), 'probe', '--json', path, rotated.connection],
+    { windowsHide: true, timeout: 35000, encoding: 'utf8' })).result;
+  assert.deepEqual(probe(), { active: [1], selected: 1 });
   await cli(path, 'discover', {}, false);
   await cli(rotated.connection, 'discover');
   assert.deepEqual((await cli(rotated.connection, 'discover')).proposals, []);
@@ -1458,6 +1512,7 @@ async function fullAcceptance(initial) {
   assert.equal(await cli(rotated.connection, 'dispatch', outside, false), 'worker:scope');
   await cli(rotated.connection, 'result', task, false);
   await action({ type: 'revoke', id: client.id });
+  assert.deepEqual(probe(), { active: [], selected: null });
   await cli(rotated.connection, 'discover', {}, false);
   checks.push('rotation rejects prior client and stale results; revocation closes listener');
   const inventory = () => page.evaluate(async () => window.desktop.workerInventory((await window.desktop.workerState()).binding));

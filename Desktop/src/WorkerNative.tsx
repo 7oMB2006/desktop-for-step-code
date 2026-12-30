@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { PrivateImageReader } from './ConversationMedia';
 import { Hand, LockKeyhole, Plus, ShieldAlert, Undo2 } from 'lucide-react';
 import { SpeechInput } from './SpeechInput';
 import { appendSpeechText } from './speech-segments';
@@ -111,12 +112,21 @@ export function PrivateCoding({ value, language, settings, revision, ...props }:
   onOpenWorkflow: (id: string) => void;
   value: NativeReading; settings: InterfacePreferences; revision: number;
 }) {
+  const { taskId, attemptId, generation, binding } = target({ ...props, language });
+  const { sessionId } = value;
+  const readImage = useCallback(async (selection: import('./contracts').SessionImageSelection) => {
+    const result = await props.bridge.workerNative({ taskId, attemptId, generation, binding, type: 'panel',
+      request: { action: 'image', sessionId, selection } });
+    return result.type === 'panel' && typeof result.value === 'string' ? result.value : null;
+  }, [taskId, attemptId, generation, binding, sessionId, props.bridge]);
   return <section className="worker-coding">
+    <PrivateImageReader.Provider value={readImage}>
     <ConversationMessages messages={value.messages.map(m => m.role !== 'user' ? m : { ...m,
       content: typeof m.content === 'string' ? localText(m.content) : m.content.map(c =>
         c.type === 'text' && c.text ? { ...c, text: localText(c.text) } : c) })} language={language} busy={value.busy} canEdit={false}
       interfaceSettings={settings} interfaceRevision={revision} openImage={noop} onError={noop}
       edit={async () => {}} branch={noop} onOpenSubagent={props.onOpenSubagent} onOpenWorkflow={props.onOpenWorkflow}/>
+    </PrivateImageReader.Provider>
     <PendingUserMessages messages={value.queue} connected busy={value.busy} language={language} openImage={noop}
       onError={noop} onRecover={async () => { await props.bridge.workerNative({ ...target({ ...props, language }), type: 'queue_recover' }); }}/>
   </section>;
@@ -131,7 +141,7 @@ export function NativeControls(props: Props & { reading?: ReturnType<typeof useN
   const key = draftKey(props.binding, row);
   const privateInput = row.nativePhase === 'active' && row.control === 'local' && !!row.generation;
   const preflight = !row.nativePhase && (!row.control || row.control === 'local');
-  const restricted = !row.branch;
+  const restricted = !row.branch || !!row.localReviewOnly;
   const [store] = useState(() => draftFor(props.nativeDrafts, props.binding, row) || new NativeDraft());
   useLayoutEffect(() => {
     if (privateInput || preflight) props.nativeDrafts.set(key, store);
@@ -329,7 +339,7 @@ export function NativeControls(props: Props & { reading?: ReturnType<typeof useN
           }}/>
         <div className="composer-tools">
           {external && !value && <PermissionPicker preset={external.preset} language={language} supported
-            disabled={pending || row.edit?.state === 'applying' || row.edit?.state === 'unknown'}
+            disabled={row.localReviewOnly || pending || row.edit?.state === 'applying' || row.edit?.state === 'unknown'}
             descriptions={repairDescriptions(zh, reviewer)} onSelect={async p => {
               if (p === 'full-access') fullAccess.current?.showModal();
               else await changePolicy(p);

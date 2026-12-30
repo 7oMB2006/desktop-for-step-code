@@ -4,7 +4,8 @@ import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import type { HostBinding } from './plugin-host-contract.mjs';
 import type { TextChoice } from './plugin-text-resources';
 import { digest } from './plugin-files.mjs';
-import { permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
+import { localScope, permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
+import { localFrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
 type Owner = Pick<PermissionScope, 'pluginId' | 'instance' | 'fingerprint'>;
 export async function permissionPanel(input: PluginPermissionRequest, owner: Owner, pkg: PluginPackage,
@@ -19,6 +20,8 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
   const entries = [...(pkg.frontends ?? []).map(({ id, host }) => ({ id: `static:${id}`, host })),
     { id: 'managed:webui', host: pkg.webui?.host }];
   const add = (scope: PermissionScope) => targets.set(permissionId(scope), scope);
+  for (const { id, host } of pkg.frontends ?? []) for (const capability of host?.permissions ?? [])
+    if (localFrontendPermission(capability)) add(localScope(owner, `static:${id}`, capability));
   for (const { selector, target } of options.textChoices ?? []) {
     const base = { ...owner, ...target, capability: 'model.text' };
     for (const { id: entry, host } of entries) {
@@ -59,9 +62,10 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
   const snapshot = () => {
     const rows = Array.from(targets, ([id, target]) => {
       const service = options.textChoices?.find(c => c.target.accountId === target.accountId && c.target.model === target.model);
-      return { id, entry: target.entry, caller: target.caller, shared: !!service || shared,
+      const available = localFrontendPermission(target.capability) || !!service || shared;
+      return { id, entry: target.entry, caller: target.caller, shared: available,
         capability: target.capability, model: target.model, destination: service?.label,
-        decision: service || shared ? policies.savedDecision(target) : undefined };
+        decision: available ? policies.savedDecision(target) : undefined };
     });
     const usage = policies.usage(owner);
     const revision = digest(JSON.stringify([owner, workspace, binding?.revision, account, rows, shared, usage.limits]));
@@ -80,7 +84,8 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
       if (!target || !initial.rows.find(row => row.id === input.id)?.shared || !input.decision)
         throw new Error('capability:invalid-input');
       await policies.change(target, input.decision === 'reset' ? undefined : input.decision, valid);
-      if (target.capability.startsWith('account.') && !['allow', 'session'].includes(input.decision)) options.invalidate();
+      if ((target.capability.startsWith('account.') || localFrontendPermission(target.capability))
+        && !['allow', 'session'].includes(input.decision)) options.invalidate();
       break;
     }
     case 'budget': await policies.setLimits(owner, input.limits, valid); break;

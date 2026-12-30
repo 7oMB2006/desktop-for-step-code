@@ -182,6 +182,24 @@ test('native drain, encrypted handoff and explicit resume survive restart withou
   assert.deepEqual(reads, ['reviewed\n', 'index.txt\nshared.txt', 'reviewed\n', 'index.txt\nshared.txt']);
 });
 
+test('direct repairs bind a linked worktree to the authorized main root, registration, branch and commit', async t => {
+  const { service, project, root, git } = await fixture(t);
+  const linked = join(root, 'linked');
+  git(project, 'worktree', 'add', '-b', 'linked', linked);
+  await assert.rejects(service.projectRevision(linked));
+  await assert.rejects(service.projectRevision(linked, [root]));
+  const revision = () => service.projectRevision(linked, [project]);
+  const original = await revision();
+  git(linked, 'switch', '-c', 'changed');
+  const changed = await revision();
+  assert.notEqual(changed, original);
+  git(linked, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'next');
+  assert.notEqual(await revision(), changed);
+  const admin = git(linked, 'rev-parse', '--absolute-git-dir');
+  await writeFile(join(admin, 'gitdir'), join(root, 'other', '.git'));
+  await assert.rejects(revision());
+});
+
 test('direct worker retention distinguishes a branch change at the very same commit', async t => {
   const { service, project, git } = await fixture(t);
   const before = await service.projectRevision(project);

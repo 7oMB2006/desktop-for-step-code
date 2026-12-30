@@ -14,6 +14,8 @@ import type { RuntimeStartup } from '../src/runtime-startup';
 import { restoreSelectedModel } from '../electron/model-preference';
 import { RpcCommandError } from '../electron/runtime';
 import { MobilePermissionConsent } from '../electron/web-remote-permission';
+import { BtwRequests } from '../electron/btw';
+import { guardPrompt } from '../electron/guard-recovery';
 
 class Transport implements WorkerTransport {
   stopped = false;
@@ -961,6 +963,42 @@ test('dismissing a live guard follows its persisted marker, not a later stop wit
     await pool.read(host);
     assert.deepEqual(pool.summaries()[0].guardStop, { id: 'again', reason: 'repeated_tool_calls', toolIndex: 0 });
     assert.throws(() => pool.ignoreGuard(host, id), /Stop changed/);
+  } finally { await pool.stopAll(); }
+});
+
+test('side questions block only guard recovery until completion, cancellation or error, without replay', async () => {
+  const { pool, open, transports } = fixture();
+  try {
+    const host = await open(), rpc = transports[0];
+    const original = rpc.request.bind(rpc);
+    rpc.request = async (type, args) => type === 'get_state'
+      ? { ...await original(type), isCompacting: false, pendingMessageCount: 0 } : original(type, args);
+    const btw = new BtwRequests(pool, () => {});
+    host.messages = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'desktop_session_attachments',
+      arguments: { messageId: 'private-data' } }] }];
+    rpc.receive({ type: 'task_stop', reason: 'repeated_tool_calls' });
+    const stop = host.guardStop!;
+    const resume = () => pool.resumeGuard(host, stop.id, true, () => true, () => {}, false);
+    for (const kind of ['done', 'cancelled', 'error']) {
+      const input = { runtimeId: host.id, sessionId: rpc.sessionId, scopeId: 'side', requestId: kind, question: 'why?' };
+      await btw.ask(input);
+      const summary = pool.summaries()[0];
+      assert.equal(summary.status, 'interrupted');
+      assert.deepEqual(summary.guardStop, { ...stop, sideQuestionActive: true });
+      await assert.rejects(resume(), /guard:side-question/);
+      if (kind === 'cancelled') await btw.cancel(input);
+      else btw.event(host, { ...input, kind, text: 'answer' });
+      assert.equal(host.guardStop, stop);
+      assert.equal(pool.summaries()[0].guardStop?.sideQuestionActive, undefined);
+      assert.ok(!rpc.calls.includes('prompt'));
+    }
+    await resume();
+    assert.equal(rpc.calls.filter(type => type === 'prompt').length, 1);
+    assert.match(host.guardInput!.text, /desktop_session_attachments.*\{\}.*\{"operation":"list"\}.*"export"/);
+    assert.match(guardPrompt('repeated_tool_calls', true, host.messages[0]), /最近一组原图只传 \{\}.*\{"operation":"list"\}/);
+    assert.doesNotMatch(host.guardInput!.text, /private-data/);
+    assert.doesNotMatch(guardPrompt('repeated_tool_calls', false, { ...host.messages[0], desktopImported: true }), /desktop_session_attachments/);
+    assert.doesNotMatch(guardPrompt('single_turn_loop', false, host.messages[0]), /desktop_session_attachments/);
   } finally { await pool.stopAll(); }
 });
 
@@ -2618,7 +2656,7 @@ function branchFixture(outcome: 'success' | 'cancelled' | 'changed' = 'success')
       }
       if (type === 'get_available_models') return { models: [] };
       if (type === 'get_commands') return { commands: [{ name: 'permissions', source: 'extension' }] };
-      if (type === 'prompt') assert.equal(args?.message, '/permissions approve-for-me');
+      if (type === 'prompt') assert.equal(args?.message, '/permissions approve-for-me --session');
       if (type === 'clone' || type === 'fork') {
         branched = outcome !== 'cancelled';
         return { cancelled: outcome === 'cancelled' };
@@ -2662,7 +2700,7 @@ function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'reject
       if (type === 'prompt') {
         if (args?.message === '/_desktop_retry u2') {
           if (outcome !== 'cancelled') leafId = 'a1';
-        } else if (args?.message !== '/permissions approve-for-me') {
+        } else if (args?.message !== '/permissions approve-for-me --session') {
           submitted.push(args!);
           if (outcome === 'rejected') throw new RpcCommandError('Submission rejected');
           if (outcome === 'uncertain') throw new Error('Runtime timed out');
@@ -2844,7 +2882,7 @@ test('rejected retry resets hosted leases and rebinds the restored startup epoch
           discovery: 'waiting' };
         return restored;
       }
-      if (type === 'prompt' && args?.message === '/permissions approve-for-me') steps.push('permissions');
+      if (type === 'prompt' && args?.message === '/permissions approve-for-me --session') steps.push('permissions');
       return request(type, args);
     };
     await assert.rejects(pool.retryLatest(worker, 'u2', 'edited'), /Submission rejected/);
@@ -2955,7 +2993,7 @@ for (const outcome of ['opened', 'declined', 'substituted', 'unknown'] as const)
         const copy = await admission;
         assert.equal(pool.active, copy);
         assert.equal(copy.state?.sessionId, 'copy');
-        assert.deepEqual(writes, ['/permissions approve-for-me', 'Copied name']);
+        assert.deepEqual(writes, ['/permissions approve-for-me --session', 'Copied name']);
         assert.deepEqual(opened, ['source', 'copy']);
       } else {
         await assert.rejects(admission, outcome === 'unknown' ? /release unconfirmed/ : /identity changed/);

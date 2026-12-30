@@ -1,0 +1,110 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index a1138c257b46b5f2cf6c85a0953b0a027b82a9f2..6ebd09e914a39d7806b2bc0ae95c18282cd5408a 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -546,9 +546,12 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		if (options.immutableSessionBinding) throw new Error("Session replacement requires a new runtime generation");
+ 	}
+ 
++	let undoing = false;
+ 	// Handle a single command
+ 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
+ 		const id = command.id;
++		if (undoing && !["get_state", "get_entries", "get_messages", "abort"].includes(command.type))
++			return error(id, command.type, "Desktop undo in progress");
+ 		if (
+ 			desktopSessionImageRoot() &&
+ 			"images" in command &&
+@@ -576,6 +579,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 				"clone",
+ 				"desktop_cron_resume",
+ 				"desktop_restore_retry",
++				"desktop_prompt_undo",
+ 				"desktop_plugin_reload",
+ 			].includes(command.type)
+ 		)
+@@ -795,6 +799,48 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					await desktopTasks.action(command.sessionId, command.hostId, command.taskId, command.action),
+ 				);
+ 			}
++			case "desktop_prompt_undo": {
++				const current = () =>
++					desktopMain && !closing && session.isSettled && !session.pendingMessageCount &&
++					command.sessionId === session.sessionId && command.expectedLeaf === session.sessionManager.getLeafId();
++				if (!current() || !["preview", "commit", "recover"].includes(command.action))
++					return error(id, command.type, "Undo target changed");
++				// beginUndo can replay an unacknowledged file journal. Never grant file authority to history.
++				const entries = session.sessionManager.getEntries();
++				for (const entry of entries) {
++					if (entry.type !== "custom" || entry.customType !== "prompt-undo") continue;
++					const data = entry.data as { scope?: unknown; files?: unknown };
++					if (data?.scope !== "conversation" || !Array.isArray(data.files) || data.files.length)
++						return error(id, command.type, "Cannot replay a foreign undo journal");
++				}
++				undoing = true;
++				try {
++					if (command.action === "recover") {
++						const last = [...entries].reverse().find((entry) => entry.type === "custom" && entry.customType === "prompt-undo");
++						if (last?.type !== "custom" || (last.data as { entryId?: unknown })?.entryId !== command.entryId)
++							return error(id, command.type, "Undo recovery target changed");
++						const pending = await session.resolvePendingUndo();
++						if (pending && pending.entryId === command.entryId) session.ackPromptUndo(pending.operationId);
++						return success(id, command.type, { entryId: command.entryId, blocked: true, files: [] });
++					}
++					const preview = await session.beginUndo();
++					if (!current() || preview.entryId !== command.entryId)
++						return error(id, command.type, "Undo target changed");
++					if (command.action === "commit") {
++						// Desktop has already accepted the draft and owns any separate file recovery.
++						const result = await session.commitUndo("conversation");
++						session.ackPromptUndo(result.operationId);
++					}
++					return success(id, command.type, {
++						entryId: preview.entryId,
++						blocked: preview.blocked.length > 0,
++						files: preview.files.map((file) => file.path),
++					});
++				} finally {
++					session.cancelUndo();
++					undoing = false;
++				}
++			}
+ 			case "desktop_restore_retry": {
+ 				if (
+ 					!options.immutableSessionBinding ||
+@@ -1204,6 +1250,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					model: session.model,
+ 					thinkingLevel: session.thinkingLevel,
+ 					...(mainWorker ? { desktopCompletionReview: 1 as const } : {}),
++					...(desktopMain ? { desktopPromptUndo: 1 as const } : {}),
+ 					isStreaming: session.isStreaming || review.running,
+ 					isCompacting: session.isCompacting,
+ 					steeringMode: session.steeringMode,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index e8e5922d785c5c0262e7e84169f7f2c72aeb62b7..9aac94f316a0c5777a280ba1d3962262b391e081 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -149,6 +149,7 @@ export type RpcCommand =
+ 			cleanupConfirmed?: boolean;
+ 	  }
+ 	| { id?: string; type: "desktop_restore_retry"; sessionId: string; leafId: string; expectedLeaf: string | null }
++	| { id?: string; type: "desktop_prompt_undo"; sessionId: string; expectedLeaf: string; entryId: string; action: "preview" | "commit" | "recover" }
+ 	| { id?: string; type: "get_fork_messages" }
+ 	| { id?: string; type: "get_entries"; since?: string; desktopImage?: { id: string; index: number } }
+ 	| { id?: string; type: "get_tree" }
+@@ -183,6 +184,7 @@ export interface RpcSlashCommand {
+ 
+ export interface RpcSessionState {
+ 	desktopCompletionReview?: 1;
++	desktopPromptUndo?: 1;
+ 	desktopStartup?: DesktopStartupState;
+ 	model?: Model<any>;
+ 	thinkingLevel: ThinkingLevel;
+@@ -301,6 +303,7 @@ export type RpcResponse =
+ 	| { id?: string; type: "response"; command: "fork"; success: true; data: { text: string; cancelled: boolean } }
+ 	| { id?: string; type: "response"; command: "clone"; success: true; data: { cancelled: boolean } }
+ 	| { id?: string; type: "response"; command: "desktop_restore_retry"; success: true }
++	| { id?: string; type: "response"; command: "desktop_prompt_undo"; success: true; data: { entryId: string; blocked: boolean; files: string[] } }
+ 	| {
+ 			id?: string;
+ 			type: "response";

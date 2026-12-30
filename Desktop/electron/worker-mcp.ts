@@ -40,8 +40,9 @@ const definitions = {
   retention_challenge: ['Request a short-lived retention review. If local, wait for desktop approval.', schema(ref)],
   retention_response: ['Relay a signed human retention decision from a trusted independent approver.',
     schema({ ...ref, nonce: id, approve: { type: 'boolean' }, signature: { type: 'string', pattern: '^[a-zA-Z0-9_-]{86}$' } })],
-  request_access: ['Request local review of one read-only directory. This does not grant access.',
-    schema({ key: id, cwd: { type: 'string', maxLength: 512 }, reason: { type: 'string', minLength: 1, maxLength: 300 } })],
+  request_access: ['Request one directory in a discover.directoryRequest.modes mode. Omission means read only. For repair request isolated (main Git root, new checkout) or direct (original files) only with explicit user intent. Never switch modes automatically. Wait for local approval, discover again and use worker repair. Each patch requires local review.',
+    schema({ key: id, cwd: { type: 'string', maxLength: 512 }, reason: { type: 'string', minLength: 1, maxLength: 300 },
+      mode: { type: 'string', enum: ['read', 'isolated', 'direct'] } }, ['key', 'cwd', 'reason'])],
   discover: ['List authorized projects, workers and retained tasks. direct=false forbids original workspace. For repair require directRepairs=true for original files, repairs=true for isolated. Only isolation=candidate can attempt Git isolation when reported. Never silently switch isolated to direct. Pass nextInstance as afterInstance for more. Check status before send.',
     schema({ afterInstance: id, view: { type: 'string', const: 'brief', description: 'Skip profiles, retained instances, requests and proposals.' } }, [])],
   propose: ['Submit a read-only worker profile for local review. Approval does not grant new tools or projects.',
@@ -65,7 +66,7 @@ const definitions = {
       disposition: { enum: ['archive', 'retain', 'recycle'] } }, ['taskId', 'attemptId'])],
   dispose: ['Release a finished runtime or request retention/recycling. Never deletes project files.',
     schema({ ...ref, action: { enum: workerDispositions } })],
-} satisfies Record<Exclude<WorkerOperation['method'], 'resume_check'>, [string, object]>;
+} satisfies Record<Exclude<WorkerOperation['method'], 'resume_check' | 'probe'>, [string, object]>;
 
 export function workerError(reason: unknown) {
   return reason instanceof Error && /^worker:[a-z-]+$/u.test(reason.message) ? reason.message : 'worker:unconfirmed';

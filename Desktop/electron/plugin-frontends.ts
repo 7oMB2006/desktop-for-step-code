@@ -32,6 +32,7 @@ type FrontendRun = PluginFrontendInstance & FrontendOwner & {
   pending?: { x: number; y: number }; moveTimer?: NodeJS.Timeout; lastMove?: FrontendRect;
   shape?: FrontendRect[]; pendingShape?: FrontendRect[]; shapeTimer?: NodeJS.Timeout;
   holdUntil?: number;
+  clickThrough?: boolean; topmost?: boolean; nextControl?: number;
 };
 
 const sameOwner = (a: FrontendOwner, b: FrontendOwner) => a.pluginId === b.pluginId
@@ -52,6 +53,21 @@ export class PluginFrontends {
       const run = this.authorized(event);
       if (!run?.window || run.window.isDestroyed()) return null;
       return { bounds: run.window.getBounds(), workAreas: run.surface === 'floating' ? run.workAreas : [] };
+    });
+    ipcMain.handle('dfsc-frontend-control', (event, control: unknown, enabled: unknown) => {
+      const run = this.authorized(event);
+      if (!run?.window || run.window.isDestroyed() || run.surface !== 'floating'
+        || !run.declaration.host || typeof enabled !== 'boolean' || Date.now() < (run.nextControl ?? 0)) return false;
+      const floating = run.declaration.floating;
+      if (control === 'clickThrough' && floating?.shaped) {
+        run.window.setIgnoreMouseEvents(enabled || !run.shape);
+        run.clickThrough = enabled;
+      } else if (control === 'alwaysOnTop' && floating?.alwaysOnTop) {
+        if (!this.hidden) run.window.setAlwaysOnTop(enabled, 'normal');
+        run.topmost = enabled;
+      } else return false;
+      run.nextControl = Date.now() + 100;
+      return true;
     });
     ipcMain.on('dfsc-frontend-move', (event, x: unknown, y: unknown) => {
       const run = this.authorized(event);
@@ -194,7 +210,7 @@ export class PluginFrontends {
       if (!current() || this.runs.get(id) !== active) throw new Error('capability:stale');
       sidebar?.select(contents);
       active.ready = true;
-      if (nativeWindow) this.show(nativeWindow, floating?.alwaysOnTop);
+      if (nativeWindow) this.show(nativeWindow, active.topmost ?? floating?.alwaysOnTop);
       return this.list(target);
     } catch (error) {
       if (run) this.closeRun(run);
@@ -235,7 +251,11 @@ export class PluginFrontends {
     run.holdUntil = Date.now() + 3000;
     const bounds = this.home(run.workAreas, run.window.getBounds(), parent);
     if (bounds) this.position(run, bounds);
-    this.show(run.window, run.declaration.floating.alwaysOnTop);
+    if (run.clickThrough && run.shape) {
+      run.clickThrough = false;
+      run.window.setIgnoreMouseEvents(false);
+    }
+    this.show(run.window, run.topmost ?? run.declaration.floating.alwaysOnTop);
   }
   private position(run: FrontendRun, target: { x: number; y: number }) {
     if (!this.runs.has(run.id) || !run.window || run.window.isDestroyed() || !run.declaration.floating) return false;
@@ -253,7 +273,7 @@ export class PluginFrontends {
     if (!force && next.length === run.shape?.length && next.every((item, index) => sameRect(run.shape?.[index], item))) return;
     try {
       run.window.setShape(next);
-      run.window.setIgnoreMouseEvents(false);
+      run.window.setIgnoreMouseEvents(!!run.clickThrough);
       run.shape = next;
     } catch {
       this.closeRun(run);

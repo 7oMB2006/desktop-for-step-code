@@ -66,6 +66,8 @@ export function capabilityErrorText(error: unknown, zh: boolean) {
     'marketplace-tls': ['市场连接的证书校验失败，请检查系统时间、证书或代理。', 'Marketplace certificate verification failed. Check the system clock, certificates or proxy.'],
     'marketplace-auth': ['Git 无法完成市场认证或访问被拒绝，请检查访问权限。', 'Git could not authenticate to the marketplace or access was denied. Check access permissions.'],
     'marketplace-source-unavailable': ['市场仓库不可访问，请检查来源地址及访问权限。', 'The marketplace repository is unavailable. Check its address and access permissions.'],
+    'marketplace-branch-unavailable': ['无法确定市场登记的分支，或远端分支不存在。', 'The registered marketplace branch is unknown or missing on the remote.'],
+    'marketplace-invalid-snapshot': ['市场索引校验未通过，未切换版本。', 'Marketplace validation failed. The active version was not changed.'],
     'marketplace-git-missing': ['插件管理进程找不到 Git，请检查 Git 安装及启动环境。', 'The plugin management process could not find Git. Check its installation and launch environment.'],
     'marketplace-permission': ['无法写入市场缓存，访问被系统拒绝。请检查目录权限。', 'The system denied access to the marketplace cache. Check directory permissions.'],
     'marketplace-locked': ['市场缓存存在 Git 锁或文件占用，请等待相关操作结束后重试，勿直接删除锁文件。', 'The marketplace cache is locked or in use. Wait for the owning operation; do not delete lock files blindly.'],
@@ -133,6 +135,9 @@ export function pluginUpdateErrorText(error: unknown, zh: boolean) {
 }
 
 export function capabilityWarningText(value: string, zh: boolean) {
+  if (value === 'capability:plugin-selection-unavailable') return zh
+    ? '插件已更新，但未能恢复模型选择。请在插件设置中重新选择调用来源。'
+    : 'The plugin was updated, but model selections could not be restored. Select sources again in plugin settings.';
   if (value === 'capability:plugin-permissions-unavailable') return zh
     ? '插件已更新，但无法保存授权。请重启后检查插件权限。'
     : 'The plugin was updated, but permissions could not be saved. Restart and check plugin permissions.';

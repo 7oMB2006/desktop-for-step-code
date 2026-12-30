@@ -39,6 +39,7 @@ export const workerInstructions = 'DFSC is a local Step coding worker. Use dfsc_
   + 'Only for an explicitly requested existing session link and discover.existing, use dfsc_session (CLI session; ACP negotiate dfsc.dev/session:1 then _dfsc/session). '
   + existingSessionGuide + 'Only upload explicitly chosen bytes when permitted, never a path. '
   + 'Match the exact authorized project root and worker. Only dispatch with approval for model use. '
+  + 'Git worktrees do not inherit grants. Check directoryRequest.modes before request_access. Default read never permits edits. Only with explicit user intent request isolated from a main Git root or direct for that exact folder. Wait for local approval, discover again, and use worker repair. Every on-demand patch requires local review. '
   + 'Respect direct=false. For repair require directRepairs=true for original files or repairs=true for an isolated worktree. Never fall back from isolated to direct. '
   + 'Keep taskId and attemptId. Poll dfsc_wait with the returned cursor until stopReason, then inspect dfsc_result. For a clipped summary with replay, verify all string chunks against replay.sha256. '
   + 'Only select authorized discover.routes IDs and efforts. A checkpoint is partial: continue with dfsc_send, close with dfsc_dispose, or explicitly acceptPartial after review. '

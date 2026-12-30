@@ -79,13 +79,22 @@ test('dispatch accepts a profile fingerprint, never a replacement profile', () =
     assert.throws(() => parse(invalid), /invalid-input/);
 });
 
+test('connection probes carry no identity or project parameters', () => {
+  const probe = (params: object) => parseWorkerOperation({ protocol, method: 'probe', params });
+  assert.deepEqual(probe({}), { method: 'probe' });
+  assert.throws(() => probe({ cwd: 'D:\\Repo' }), /invalid-input/);
+});
+
 test('directory requests are literal local paths and never carry an authorization decision', () => {
   const parse = (extra: object) => parseWorkerOperation({ protocol, method: 'request_access',
     params: { key: 'project', cwd: 'D:\\My Repo', reason: 'inspect', ...extra } });
   assert.equal(parse({}).method, 'request_access');
+  for (const mode of ['read', 'isolated', 'direct']) assert.deepEqual(parse({ mode }), {
+    method: 'request_access', key: 'project', cwd: 'D:\\My Repo', reason: 'inspect', mode });
+  for (const mode of ['write', 'caller', null, true, ['direct']]) assert.throws(() => parse({ mode }), /invalid-input/);
   for (const cwd of ['D:\\', 'D:\\..\\folder', 'D:\\a.\\folder', 'D:\\a\\', '\\\\host\\folder', 'D:\\dir:stream',
     'C:/a', 'D:\\a\u202efake']) assert.throws(() => parse({ cwd }), /invalid-input/);
-  for (const extra of [{ scope: 'persistent' }, { approved: true }, { reason: 'x\nhidden' }])
+  for (const extra of [{ scope: 'persistent' }, { access: 'write' }, { approved: true }, { reason: 'x\nhidden' }])
     assert.throws(() => parse(extra), /invalid-input/);
 });
 

@@ -8,6 +8,32 @@ import { discoverProviderModels, projectProviders, providerInfos, providerModelN
 import { testProvider } from '../electron/provider-diagnostic';
 import { importProviderModel } from '../src/provider-model-import';
 
+test('native Gemini uses Google model pagination, credential headers and visible candidates only', async () => {
+  const draft = providerPresetDraft(providerPresets.find(p => p.id === 'gemini-native')!, 'en');
+  const urls: string[] = [];
+  const models = await discoverProviderModels({}, draft, 'test-key', async (url, init) => {
+    urls.push(url);
+    assert.equal(new Headers(init.headers).get('x-goog-api-key'), 'test-key');
+    assert.equal(new Headers(init.headers).has('authorization'), false);
+    return Response.json({ models: [{ name: 'models/embed', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-test', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 65536, outputTokenLimit: 2048 }],
+      nextPageToken: urls.length === 1 ? 'next' : undefined });
+  });
+  assert.deepEqual(urls, [`${draft.baseUrl}/models`, `${draft.baseUrl}/models?pageToken=next`]);
+  assert.deepEqual(models.map(m => [m.id, m.contextWindow, m.maxTokens]), [['gemini-test', 65536, 2048]]);
+  draft.models = models.map(m => importProviderModel(m));
+  assert.equal(providerInfos(saveProviderAuth({}, draft, 'test-key'))[0].api, 'google-generative-ai');
+  for (const thought of [true, false]) {
+    const reply = await testProvider({}, draft, 'gemini-test', 'test-key', undefined, async (url, init) => {
+      assert.equal(url, `${draft.baseUrl}/models/gemini-test:generateContent`);
+      assert.equal(new Headers(init.headers).get('x-goog-api-key'), 'test-key');
+      assert.equal(JSON.parse(String(init.body)).contents[0].role, 'user');
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ thought, text: 'OK' }] } }] });
+    });
+    assert.equal(reply.ok, !thought);
+  }
+});
+
 test('preset choices create independent unsaved drafts with no credential or active model', () => {
   assert.deepEqual([...new Set(providerPresets.map(preset => preset.brand))],
     ['stepfun', 'deepseek', 'kimi', 'zhipu', 'bailian', 'minimax', 'openai', 'anthropic', 'gemini', 'siliconflow', 'ark', 'opencode', 'command-code']);

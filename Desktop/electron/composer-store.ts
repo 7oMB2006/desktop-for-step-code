@@ -75,8 +75,10 @@ export class ComposerStore {
   private aliases = new Map<string, ComposerOwner>();
   private receipts = new Map<string, { owner: ComposerOwner; value: ComposerValue; issuer?: number; submitting?: boolean }>();
   private pasteRecoveries = new Map<number, Set<string>>();
+  private reserved = new Map<string, ComposerValue>();
   constructor(private publish: (value: ComposerUpdate) => void,
-    private acceptsPaste: (owner: ComposerOwner, attachment: ComposerFileAttachment) => boolean = () => false) {}
+    private acceptsPaste: (owner: ComposerOwner, attachment: ComposerFileAttachment) => boolean = () => false,
+    private discardUndo?: (owner: ComposerOwner) => void) {}
   owner(input: ComposerOwner): ComposerOwner {
     const owner = parseComposerOwner(input);
     return this.aliases.get(composerKey(owner)) ?? owner;
@@ -126,15 +128,16 @@ export class ComposerStore {
   }
   private commit(owner: ComposerOwner, value: ComposerValue, patch?: Partial<ComposerValue>) {
     const previous = this.current(owner);
+    if (this.reserved.has(composerKey(previous.owner))) throw new Error('Undo in progress');
+    if (patch && !value.text && !value.attachments.length && !value.quotes.length) this.discardUndo?.(previous.owner);
     const record = { owner: previous.owner, revision: previous.revision + 1, value };
     this.records.set(composerKey(record.owner), record);
     this.publish(structuredClone(patch ? { ...record, baseRevision: previous.revision, value: patch } : record));
     return record;
   }
-  write(input: ComposerWrite) {
+  private validate(input: ComposerWrite) {
     const current = this.current(input.owner);
-    if (!Number.isSafeInteger(input.revision) || input.revision !== current.revision)
-      return { accepted: false, snapshot: this.read(current.owner) };
+    if (!Number.isSafeInteger(input.revision) || input.revision !== current.revision || this.reserved.has(composerKey(current.owner))) return;
     if (!input.value || typeof input.value !== 'object'
       || Object.keys(input.value).some(key => !['text', 'quotes', 'attachments'].includes(key)))
       throw new Error('Invalid composer patch');
@@ -146,8 +149,32 @@ export class ComposerStore {
       + value.attachments.reduce((sum, item) => sum + (item.kind === 'image' ? item.content.data!.length * 2 : 512) + item.name.length * 2, 1024);
     const total = [...this.records.values()].reduce((sum, record) =>
       sum + (composerKey(record.owner) === composerKey(current.owner) ? 0 : size(record.value)), size(value))
-      + [...this.receipts.values()].reduce((sum, receipt) => sum + size(receipt.value), 0);
+      + [...this.receipts.values()].reduce((sum, receipt) => sum + size(receipt.value), 0)
+      + [...this.reserved.values()].reduce((sum, pending) => sum + size(pending), 0);
     if (total > 128 * 1024 * 1024) throw new Error('Draft attachments exceed the shared memory limit; remove unused attachments');
+    return { current, value, patch };
+  }
+  reserveUndo(input: ComposerWrite) {
+    const prepared = this.validate(input);
+    if (!prepared) throw new Error('Draft changed before undo');
+    const { current, value } = prepared;
+    const key = composerKey(current.owner);
+    this.assertNoPasteRecovery(current.owner);
+    if ([...this.receipts.values()].some(r => composerKey(this.owner(r.owner)) === key)) throw new Error('Submission pending');
+    this.reserved.set(key, value);
+    return {
+      cancel: () => { if (this.reserved.get(key) === value) this.reserved.delete(key); },
+      publish: () => {
+        if (this.reserved.get(key) !== value || this.current(current.owner) !== current) throw new Error('Draft changed during undo');
+        this.reserved.delete(key);
+        this.commit(current.owner, value);
+      },
+    };
+  }
+  write(input: ComposerWrite) {
+    const prepared = this.validate(input);
+    if (!prepared) return { accepted: false, snapshot: this.read(input.owner) };
+    const { current, value, patch } = prepared;
     const record = this.commit(current.owner, value, patch);
     return { accepted: true, snapshot: structuredClone({ ...record, baseRevision: current.revision, value: patch }) };
   }
@@ -160,10 +187,15 @@ export class ComposerStore {
     if (this.receipts.size >= 64) throw new Error('Too many pending submissions');
     const token = randomUUID();
     // Outstanding receipts retain only in-flight input and expire after settlement.
+    const snapshot = structuredClone(this.commit(current.owner, emptyComposer()));
     this.receipts.set(token, { owner: current.owner, value: current.value, issuer });
-    return { snapshot: structuredClone(this.commit(current.owner, emptyComposer())), receipt: { owner: current.owner, token, value: current.value } };
+    return { snapshot, receipt: { owner: current.owner, token, value: current.value } };
   }
-  settle(token: string) { this.receipts.delete(token); }
+  settle(token: string) {
+    const receipt = this.receipts.get(token);
+    this.receipts.delete(token);
+    if (receipt) this.discardUndo?.(receipt.owner);
+  }
   recover(issuer: number) {
     this.pasteRecoveries.delete(issuer);
     for (const [token, receipt] of this.receipts) {

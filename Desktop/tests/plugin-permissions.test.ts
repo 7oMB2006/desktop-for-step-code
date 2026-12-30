@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { PluginPermissions, type PermissionScope } from '../electron/plugin-permissions';
+import { localScope, PluginPermissions, type PermissionScope } from '../electron/plugin-permissions';
 import { verifiedPermissionUpdate } from '../electron/plugin-permission-update';
 import { gitBytes } from '../electron/git-workbench-repo';
 import { digest, packageFingerprint } from '../electron/plugin-files.mjs';
@@ -32,6 +32,59 @@ async function fixture(t: test.TestContext) {
   };
   return { root, open, policies: await open(), nextDay: () => day++ };
 }
+
+test('local channels require bilateral permission, isolate owners and retire peer addresses', async t => {
+  const { policies } = await fixture(t);
+  const broker = new PluginFrontendBroker(async () => 'once', () => ({ description: '', invoke: async () => true }), policies);
+  async function joinPeer(instance = 'a', fingerprint = '1', pluginId = 'widget') {
+    const id = randomUUID(), events: unknown[] = [], request = randomUUID();
+    broker.bind(id, { instance, fingerprint, pluginId, viewId: id, entry: 'static:widget', label: 'Widget',
+      current: valid, surface: 'window', emit: e => events.push(e), declaration: { version: 1, permissions: ['frontend.channel'] } });
+    assert.deepEqual(broker.post(id, { to: id, text: 'hello' }), { ok: false, error: 'DENIED' });
+    const result = await broker.invoke(id, { version: 1, id: request, permission: 'frontend.channel', input: {} });
+    assert.ok(result.ok);
+    const { self, peers } = result.value as { self: { id: string }; peers: unknown[] };
+    return { id, events, request, self, peers };
+  }
+  const first = await joinPeer(), second = await joinPeer();
+  assert.deepEqual(second.peers, [first.self]);
+  for (const other of [await joinPeer('b'), await joinPeer('a', '2'), await joinPeer('a', '1', 'other')]) {
+    assert.deepEqual(other.peers, []);
+    assert.deepEqual(broker.post(other.id, { to: first.self.id, text: 'hello' }), { ok: false, error: 'UNAVAILABLE' });
+  }
+  assert.equal(broker.post(first.id, { to: second.self.id, text: 'x'.repeat(4097) }).ok, false);
+  broker.cancel(first.id, first.request);
+  assert.deepEqual(second.events.at(-1), { id: second.request, status: 'left', peer: first.self });
+  assert.deepEqual(broker.post(second.id, { to: first.self.id, text: 'hello' }), { ok: false, error: 'UNAVAILABLE' });
+});
+
+test('follow permission survives policy reload but not fingerprint change or revocation', async t => {
+  const { policies, open } = await fixture(t);
+  const local = localScope(scope, 'static:monitor', 'agent.follow');
+  await policies.change(local, 'allow');
+  const restored = await open();
+  assert.equal(restored.decision(local), 'allow');
+  assert.equal(restored.decision({ ...local, fingerprint: 'new' }), undefined);
+  assert.equal(restored.decision({ ...local, capability: 'agent.sessions' }), undefined);
+  const events: unknown[] = [], id = randomUUID();
+  let connected = false;
+  const broker = new PluginFrontendBroker(async () => 'cancel', () => ({ description: '', invoke: async () => true }), restored);
+  broker.bind(id, { ...local, viewId: id, label: 'Monitor', surface: 'floating', current: valid, emit: e => events.push(e),
+    declaration: { version: 1, permissions: ['agent.follow', 'agent.sessions'] }, snapshot: () => ({ connected, state: 'idle' }) });
+  const invoke = (permission: string) => broker.invoke(id, { version: 1, id: randomUUID(), permission, input: {} });
+  assert.deepEqual(await invoke('agent.sessions'), { ok: false, error: 'DENIED' });
+  assert.ok((await invoke('agent.follow')).ok);
+  connected = true;
+  broker.refreshActivity();
+  broker.refreshActivity();
+  assert.equal(events.filter(e => (e as { status: string }).status === 'snapshot').length, 1);
+  const revoke = restored.change(local, undefined);
+  connected = false;
+  broker.refreshActivity();
+  assert.equal(events.filter(e => (e as { status: string }).status === 'snapshot').length, 1);
+  await revoke;
+  assert.equal((await open()).decision(local), undefined);
+});
 
 test('revoke closes access synchronously even before the persistent write finishes', async t => {
   const { policies, open } = await fixture(t);
@@ -75,7 +128,10 @@ test('only matching declared routes in a locked community update are eligible', 
   const make = async (dir: string, version: string, permissions: string[]) => {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, 'step.plugin.json'), JSON.stringify({ id: 'audio', version }));
-    await writeFile(join(dir, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1, webui: {
+    await writeFile(join(dir, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1, frontends: [{
+      id: 'monitor', title: 'Monitor', entry: 'frontend/index.html', surfaces: ['window'],
+      host: { version: 1, permissions: dir === installed ? ['agent.follow'] : ['agent.follow', 'agent.sessions', 'frontend.channel'] },
+    }], webui: {
       port: 3200, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/web.mjs', host: { version: 1, permissions },
     } }));
     await writeFile(join(dir, 'README.md'), 'Reviewed guide');
@@ -94,7 +150,10 @@ test('only matching declared routes in a locked community update are eligible', 
   const tree = (await git('write-tree')).toString().trim();
   const commit = (await git('commit-tree', tree, '-m', 'Fixture')).toString().trim();
   await git('update-ref', 'refs/remotes/origin/main', commit);
-  assert.deepEqual((await verifiedPermissionUpdate(previous, next))?.routes,
+  const update = await verifiedPermissionUpdate(previous, next);
+  assert.deepEqual(update?.added.filter(id => ['agent.follow', 'agent.sessions', 'frontend.channel'].includes(id)),
+    ['agent.sessions', 'frontend.channel']);
+  assert.deepEqual(update?.routes,
     [{ entry: 'managed:webui', caller: 'frontend', capability: 'model.tts' }]);
   assert.equal(await verifiedPermissionUpdate(previous, { ...next, source: 'different' }), undefined);
   await writeFile(join(candidate, 'README.md'), 'Local edit');

@@ -1,6 +1,6 @@
 import { extname } from 'node:path';
 import { object, packageFingerprint, PluginFileError } from './plugin-files.mjs';
-import { parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
+import { localFrontendPermission, parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 
 const surfaces = new Set(['sidebar', 'window', 'floating']);
 const pathPattern = /^frontend\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
@@ -55,13 +55,17 @@ export function parseFrontends(value) {
     ids.add(id);
     const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
     if (declared?.permissions.includes('appearance.background.apply')) invalid();
-    if (host !== undefined && (!declared || floating !== undefined)) invalid();
+    if (host !== undefined && !declared) invalid();
+    const follows = declared?.permissions.some(p => p === 'agent.follow' || p === 'agent.sessions');
+    if (declared && (floating || follows) && (declared.storage || declared.bindings
+      || declared.permissions.some(p => !localFrontendPermission(p) && p !== 'frontend.open'
+        && (p !== 'agent.activity' || follows)))) invalid();
     if (floating === undefined) return { id, title: title.trim(), entry, surfaces: [...wanted],
       ...(declared && { host: declared }) };
     if (!selectedKeys(floating, ['width', 'height', 'movable', 'alwaysOnTop', 'shaped'])
       || ![floating.width, floating.height].every(size => Number.isInteger(size) && size >= 64 && size <= 512)
       || ['movable', 'alwaysOnTop', 'shaped'].some(key => floating[key] !== undefined && typeof floating[key] !== 'boolean')) invalid();
-    return { id, title: title.trim(), entry, surfaces: [...wanted], floating: {
+    return { id, title: title.trim(), entry, surfaces: [...wanted], ...(declared && { host: declared }), floating: {
       width: floating.width, height: floating.height,
       movable: floating.movable === true, alwaysOnTop: floating.alwaysOnTop === true, shaped: floating.shaped === true,
     } };

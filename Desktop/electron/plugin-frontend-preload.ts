@@ -11,6 +11,7 @@ if (process.isMainFrame && process.argv.includes('--dfsc-frontend-host-v1')) {
   contextBridge.exposeInMainWorld('dfscHost', Object.freeze({
     version: 1,
     context: () => ipcRenderer.invoke('dfsc-frontend-host-v1', 'context'),
+    post: (to: string, text: string) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'post', { to, text }),
     storage: (request: unknown) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'storage', request),
     bindings: (request?: unknown) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'bindings', request),
     requestPermission: (permission: FrontendPermission, model = '') =>
@@ -30,6 +31,10 @@ if (process.isMainFrame && process.argv.includes('--dfsc-frontend-host-v1')) {
 
 if (process.isMainFrame && location.protocol === 'dfsc-frontend:') contextBridge.exposeInMainWorld('dfscFrontend', Object.freeze({
   getWindow: () => ipcRenderer.invoke('dfsc-frontend-window'),
+  ...(process.argv.includes('--dfsc-frontend-host-v1') && {
+    setClickThrough: (enabled: boolean) => ipcRenderer.invoke('dfsc-frontend-control', 'clickThrough', enabled),
+    setAlwaysOnTop: (enabled: boolean) => ipcRenderer.invoke('dfsc-frontend-control', 'alwaysOnTop', enabled),
+  }),
   moveTo: (x: number, y: number) => {
     if (Number.isFinite(x) && Number.isFinite(y)) ipcRenderer.send('dfsc-frontend-move', x, y);
   },

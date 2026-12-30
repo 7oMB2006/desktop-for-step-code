@@ -19,6 +19,11 @@ try {
   const saved = () => page.locator('.compaction-save-status').filter({ hasText: /已保存|Saved\./u }).waitFor();
   await page.goto(base);
   await ratio().waitFor();
+  const mode = page.getByRole('combobox', { name: '工具定义加载方式' });
+  assert.equal(await mode.inputValue(), 'off');
+  await mode.selectOption('local'); await saved();
+  const reasoning = page.getByRole('switch', { name: '跨轮重复推理' });
+  await reasoning.check(); await saved();
   assert.equal(await ratio().inputValue(), '85');
   assert.match(await page.locator('#compaction-ratio-description').innerText(), /85%/u);
   assert.equal(await page.locator('.compaction-advanced').getAttribute('open'), null);
@@ -33,6 +38,10 @@ try {
   assert.equal(await ratio().inputValue(), '95');
   await page.locator('.compaction-advanced summary').click();
   await page.waitForTimeout(280);
+  await page.getByText('不会自动存为跨会话记忆', { exact: false }).waitFor();
+  await page.getByRole('combobox', { name: '生成摘要时的推理上限' }).selectOption('medium'); await saved();
+  const budget = page.getByRole('spinbutton', { name: '上下文摘要目标长度' });
+  await budget.fill('4096'); await budget.press('Enter'); await saved();
   assert.equal(await page.locator('.compaction-advanced > div').getAttribute('inert'), null);
   await page.getByRole('switch', { name: '同时限制 Token 数量', exact: true }).check(); await saved();
   const cap = page.getByRole('spinbutton', { name: '全局 Token 上限', exact: true });
@@ -55,6 +64,8 @@ try {
   await ratio().waitFor();
   assert.equal(await ratio().inputValue(), '85');
 
+  assert.equal(await mode.inputValue(), 'local');
+  assert.equal(await reasoning.isChecked(), true);
   await page.goto(`${base}?oldRuntime=1`);
   await ratio().waitFor();
   assert.equal(await ratio().inputValue(), '90');

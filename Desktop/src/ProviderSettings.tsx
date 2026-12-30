@@ -22,6 +22,7 @@ const formats: { id: ProviderApi; label: string }[] = [
   { id: 'openai-completions', label: 'Chat Completions · /chat/completions' },
   { id: 'openai-responses', label: 'Responses · /responses' },
   { id: 'anthropic-messages', label: 'Anthropic Messages · /messages' },
+  { id: 'google-generative-ai', label: 'Google Generative AI · generateContent' },
 ];
 const blank = (): ProviderInfo => ({ id: '', name: '', baseUrl: '', api: 'openai-completions', enabled: true, keyless: false, hasKey: false, models: [] });
 const model = (): ProviderModel => ({ id: '', name: '', reasoning: false, vision: false, contextWindow: 128000, maxTokens: 16384,
@@ -36,7 +37,8 @@ function capabilitySource(model: ProviderModel, field: 'contextWindow' | 'maxTok
         : source === 'default' ? zh ? '未知 · 临时值' : 'Unknown · Fallback'
           : zh ? '旧配置 · 来源未确认' : 'Legacy · Unconfirmed source';
 }
-export function ProviderSettings({ providers, language, pending, applyFailed, providerUpdate, onRetryApply, currentRuntimeId, onRestartSession, onSave, onDelete, onDiscover, onTest, onCancelTest, onCopyDiagnostic, activeModel, onBusyChange }: {
+export function ProviderSettings({ runtimeV030, providers, language, pending, applyFailed, providerUpdate, onRetryApply, currentRuntimeId, onRestartSession, onSave, onDelete, onDiscover, onTest, onCancelTest, onCopyDiagnostic, activeModel, onBusyChange }: {
+  runtimeV030?: boolean;
   providers: ProviderInfo[]; language: string; pending?: boolean; applyFailed?: boolean;
   providerUpdate?: ProviderUpdate;
   onRetryApply?: () => Promise<void>;
@@ -329,7 +331,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
         })}
         {!picker && draft?.id === '' && <button type="button" className="selected" aria-pressed="true"><ProviderPresetMark brand={preset?.brand} size={15}/><span>{draft.name || t('新供应商', 'New provider')}</span></button>}
       </nav>
-      {picker ? <ProviderPresetPicker language={language} returnBrand={returnBrand} onBack={closePicker} onSelect={selectPreset} onCustom={() => selectPreset(blank())}/>
+      {picker ? <ProviderPresetPicker runtimeV030={runtimeV030} language={language} returnBrand={returnBrand} onBack={closePicker} onSelect={selectPreset} onCustom={() => selectPreset(blank())}/>
       : !draft ? <div className="provider-empty"><Box size={26}/><span>{t('暂无自定义供应商', 'No custom providers')}</span>
         <button type="button" onClick={openPicker}><Plus size={15}/>{t('添加供应商', 'Add provider')}</button></div>
       : <form className="provider-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
@@ -345,7 +347,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
           <div className="provider-format"><span id="provider-api-label">{t('API 格式', 'API format')}</span>
             <button type="button" className="form-focus-trigger" ref={anchor} disabled={fixedPlanRoute} aria-labelledby="provider-api-label provider-api-value" aria-haspopup="menu" aria-expanded={menu}
               onClick={() => setMenu(v => !v)}><span id="provider-api-value">{draft.api === 'anthropic-messages' && (preset?.brand === 'anthropic' || preset?.brand === 'command-code') ? 'Anthropic Messages · /v1/messages' : formats.find(f => f.id === draft.api)?.label}</span><DisclosureChevron/></button>
-            <AppMenu anchor={anchor} open={menu} label={t('API 格式', 'API format')} items={formats} selected={draft.api}
+            <AppMenu anchor={anchor} open={menu} label={t('API 格式', 'API format')} items={formats.filter(f => runtimeV030 || f.id !== 'google-generative-ai')} selected={draft.api}
               onSelect={id => update({ api: id as ProviderApi })} onClose={closeMenu}/>
           </div>
           <div className="provider-format"><span id="provider-catalog-label">{t('公共模型目录', 'Public model catalog')}</span>

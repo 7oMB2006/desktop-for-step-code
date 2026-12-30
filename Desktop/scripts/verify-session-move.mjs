@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
+import { execFileSync } from 'node:child_process';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { createServer } from 'node:http';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -10,6 +12,7 @@ import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { expectCronBlockedMove } from './expect-cron-blocked-move.mjs';
 import { waitForNewSessionButton, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
+import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-move-')));
 const root = join(profile, 'step-runtime');
@@ -20,7 +23,7 @@ for (const directory of [join(root, 'sessions'), origin, ...projects.slice(0, 2)
 await mkdir('test-results', { recursive: true });
 await writeFile(join(origin, 'original.txt'), 'Never move this file\n');
 const bytes = {};
-for (const [id, cwd] of [['move-one', origin], ['move-two', projects[0]], ['move-three', projects[0]]]) {
+for (const [id, cwd] of [['move-one', origin], ['move-two', projects[0]], ['move-three', projects[0]], ['old-shell', origin]]) {
   const timestamp = new Date().toISOString();
   bytes[id] = [
     { type: 'session', version: 3, id, cwd, timestamp },
@@ -76,6 +79,7 @@ const server = createServer(async (request, response) => {
       // Relative file output proves the actual tool cwd, not just sidebar metadata.
       response.end(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `cwd-${++commandId}`, type: 'function',
         function: { name: tool.function.name, arguments: JSON.stringify({
+          cwd: '.',
           command: 'node -e "require(\'fs\').writeFileSync(\'moved-cwd.txt\', process.cwd())"',
         }) } }] }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
     } else {
@@ -90,6 +94,7 @@ const server = createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   theme: 'light', language: 'zh', workspaces: projects, sessionSort: 'updated',
+  workspaceSessionProjects: { 'old-shell': projects[0] }, workspaceSessionRedirects: { 'old-shell': origin },
 }));
 await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
@@ -101,18 +106,31 @@ delete env.ELECTRON_RUN_AS_NODE;
 let app;
 const errors = [];
 const launch = async () => {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE }
+  app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE }
     : { args: [resolve('.')] }), env, timeout: 60000 });
   const page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 900);
+    window.webContents.setBackgroundThrottling(false);
+    window.setSize(1200, 900);
   });
   await page.waitForFunction(() => window.desktop && document.querySelector('.new-chat')?.disabled === false);
   return page;
 };
 const snapshot = page => page.evaluate(() => window.desktop.snapshot());
+const capture = async name => {
+  const frame = () => app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    const image = await contents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+    if (image.isEmpty()) throw new Error('Empty session move capture');
+    return image.toPNG().toString('base64');
+  });
+  // The first hidden frame can still belong to the previous view.
+  await frame();
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  await writeFile(`test-results/session-move-${name}.png`, Buffer.from(await frame(), 'base64'));
+};
 const row = (page, id) => page.locator(`.session-row[data-reorder-id="${id}"]`);
 const project = (page, directory) => page.locator(`[data-session-workspace="${directory.replaceAll('\\', '\\\\')}"]`);
 const waitSnapshot = async (page, predicate) => {
@@ -156,7 +174,7 @@ try {
   assert.equal(await dialog().getByRole('button', { name: '关闭', exact: true }).evaluate(element => element === document.activeElement), true);
   await page.keyboard.press('Shift+Tab');
   assert.equal(await dialog().getByRole('button', { name: '确认移动', exact: true }).evaluate(element => element === document.activeElement), true);
-  await page.screenshot({ path: 'test-results/session-move-light.png', animations: 'disabled' });
+  await capture('light');
   await page.keyboard.press('Escape');
   await dialog().waitFor({ state: 'detached' });
   assert.deepEqual((await snapshot(page)).preferences.workspaceSessionRedirects, before.preferences.workspaceSessionRedirects);
@@ -199,7 +217,7 @@ try {
     await page.waitForFunction(narrow => (innerWidth <= 760) === narrow, width <= 760);
     await settleLayout(dialog());
     assert.equal(await dialog().evaluate(element => element.scrollWidth <= element.clientWidth + 1), true);
-    await page.screenshot({ path: `test-results/session-move-${theme}-${width}.png`, animations: 'disabled' });
+    await capture(`${theme}-${width}`);
     await page.keyboard.press('Escape');
     await dialog().waitFor({ state: 'detached' });
   }
@@ -387,6 +405,110 @@ try {
   assert.equal(movedOwner.state.sessionId, 'move-background');
   assert.equal(movedOwner.sessions.find(session => session.id === 'move-background').cwd, projects[0]);
   console.log('Session move: authoritative empty background registry permits movement of unresolved historical records');
+  const git = (...args) => execFileSync('git', ['-C', projects[0], ...args], { windowsHide: true });
+  git('init', '--quiet', '--template=', '--initial-branch=main');
+  git('config', '--local', 'user.name', 'Session fixture');
+  git('config', '--local', 'user.email', 'session@example.invalid');
+  git('remote', 'add', 'origin', 'https://github.com/fixture/history.git');
+  await closeDesktopFixture(app); app = undefined;
+  page = await launch();
+  await row(page, 'old-shell').locator('button').first().click();
+  const old = await waitSnapshot(page, value => value.state?.sessionId === 'old-shell');
+  assert.equal(old.sessions.find(s => s.id === 'old-shell').cwd, origin);
+  const scope = { workspace: projects[0], sessionId: 'old-shell' };
+  const status = await page.evaluate(scope => window.desktop.githubStatus(scope), scope);
+  assert.equal(status.remotes[0].repository, 'fixture/history');
+  await page.evaluate(() => window.desktop.githubSetEnabled(true));
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('.session-row.selected')?.dataset.reorderId === 'old-shell');
+  const gitPanel = page.locator('nav.right-tool-rail [aria-controls="git-panel"]');
+  await gitPanel.click();
+  const identity = page.locator('.git-identity');
+  await identity.locator('button.git-workbench-location').click();
+  await identity.getByText('GitHub API', { exact: true }).waitFor();
+  assert.equal(await identity.getByRole('alert').count(), 0);
+  await gitPanel.click();
+  console.log('Historical shell: Git Workbench resolved GitHub identity through native IPC');
+  const rail = page.locator('nav.right-tool-rail [aria-controls="collaboration-workspace"]');
+  for (const trigger of [rail, row(page, 'old-shell'), project(page, projects[0]).locator('.workspace-heading')]) {
+    if (trigger === rail) await rail.click();
+    else {
+      await trigger.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: '代码协作', exact: true }).click();
+    }
+    const remote = page.locator('.hosting-bar select').nth(1);
+    await remote.waitFor({ state: 'attached' });
+    assert.match(await remote.evaluate(el => el.selectedOptions[0].textContent), /fixture\/history/);
+    assert.equal(await page.locator('#collaboration-workspace').evaluate(el =>
+      getComputedStyle(el).backgroundColor === getComputedStyle(el.querySelector('.github-workspace')).backgroundColor
+      && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)'), true);
+    if (trigger === rail) {
+      await page.evaluate(() => {
+        document.documentElement.dataset.themeBackground = 'image-v1';
+        document.documentElement.dataset.customBackgroundSurfaces = 'true';
+        document.body.style.background = 'magenta';
+      });
+      const opaque = () => page.locator('#collaboration-workspace').evaluate(el =>
+        !['transparent', 'rgba(0, 0, 0, 0)'].includes(getComputedStyle(el).backgroundColor));
+      assert.ok(await opaque());
+      await capture('historical-collaboration');
+      git('remote', 'remove', 'origin');
+      await page.getByRole('button', { name: '重新读取远端' }).click();
+      await page.locator('.hosting-empty').getByText(/未找到 GitHub/).waitFor();
+      assert.ok(await opaque());
+      await capture('empty-collaboration');
+      git('remote', 'add', 'origin', 'https://github.com/fixture/history.git');
+    }
+    await rail.click();
+    await page.locator('#collaboration-workspace').waitFor({ state: 'detached' });
+  }
+  await row(page, 'old-shell').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '移至项目…', exact: true }).click();
+  await dialog().getByRole('radio', { name: /当前项目主目录/ }).check();
+  await dialog().getByRole('button', { name: '确认移动', exact: true }).click();
+  await dialog().waitFor({ state: 'detached' });
+  await closeDesktopFixture(app); app = undefined;
+  page = await launch();
+  const fixed = await page.evaluate(() => window.desktop.navigateSession('old-shell'));
+  assert.equal(fixed.preferences.workspaceSessionRedirects['old-shell'], projects[0]);
+  assert.equal(fixed.permissionPreset, 'ask');
+  await writeFile(join(projects[0], 'moved-cwd.txt'), 'not yet verified');
+  await page.evaluate(() => window.desktop.command('prompt', { message: 'Check repaired history' }));
+  const pending = await waitSnapshot(page, value => value.requests?.length);
+  await page.evaluate(request => window.desktop.command('extension_ui_response', {
+    id: request.id, ...(request.method === 'confirm' ? { confirmed: true } : { value: request.options?.[0] }),
+  }), pending.requests[0]);
+  await waitSnapshot(page, value => !value.state?.isStreaming && JSON.stringify(value.messages).includes('Destination verified.'));
+  assert.equal(await readFile(join(projects[0], 'moved-cwd.txt'), 'utf8'), projects[0]);
+  await assert.rejects(readFile(join(origin, 'moved-cwd.txt')), { code: 'ENOENT' });
+  console.log('Historical shell: three real collaboration entries, primary rebind and cold native command passed');
+  const authorize = async index => {
+    const start = await snapshot(page);
+    await page.evaluate(id => {
+      window.moveGrant = window.desktop.command('set_permission_preset', { preset: 'full-access' }, id);
+    }, start.runtimeId);
+    const risk = (await waitSnapshot(page, value => value.requests.some(request => request.desktopLocalOnly)))
+      .requests.find(request => request.desktopLocalOnly);
+    assert.equal(risk.options.length, 3);
+    await page.evaluate(({ id, value, runtimeId }) => window.desktop.command('extension_ui_response', { id, value }, runtimeId),
+      { id: risk.id, value: risk.options[index], runtimeId: start.runtimeId });
+    await page.evaluate(() => window.moveGrant);
+    return snapshot(page);
+  };
+  assert.equal((await authorize(2)).permissionPreset, 'ask');
+  assert.equal((await authorize(0)).permissionPreset, 'full-access');
+  assert.equal((await page.evaluate(() => window.desktop.restart())).permissionPreset, 'ask');
+  assert.equal((await authorize(1)).permissionPreset, 'full-access');
+  await closeDesktopFixture(app); app = undefined;
+  page = await launch();
+  const remembered = await page.evaluate(() => window.desktop.navigateSession('old-shell'));
+  assert.equal(remembered.permissionPreset, 'full-access');
+  assert.equal(remembered.preferences.workspaceSessionRedirects['old-shell'], projects[0]);
+  if (process.platform === 'win32' && remembered.runtimeExecution.active === 'resident') {
+    const pid = await app.evaluate(() => process.pid);
+    assert.equal(fixtureRuntimeChildren(pid, { resident: true }).length, 1);
+    assert.deepEqual(fixtureRuntimeChildren(pid), []);
+  }
   assert.deepEqual(errors, []);
   await writeFile('test-results/session-move.json', JSON.stringify({ profile, passed: true, modelRequests: requests.length }, null, 2));
   console.log('Session move: background movement preserves the viewed chat; relaunch preserves the new cwd and history');

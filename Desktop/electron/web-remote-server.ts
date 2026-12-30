@@ -426,7 +426,7 @@ export class WebRemoteServer {
   }
   private async body(request: IncomingMessage, limit = 2048) {
     if (request.headers['content-type'] !== 'application/json'
-      || request.headers['transfer-encoding'] || !/^\d{1,5}$/.test(request.headers['content-length'] ?? '')
+      || request.headers['transfer-encoding'] || !/^\d{1,7}$/.test(request.headers['content-length'] ?? '')
       || Number(request.headers['content-length']) > limit) throw new Error('body');
     const chunks: Buffer[] = []; let size = 0;
     for await (const chunk of request) {

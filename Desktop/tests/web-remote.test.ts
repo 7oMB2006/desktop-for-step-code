@@ -1749,7 +1749,7 @@ test('Android Full Access first-send consent is bound to an idempotent receipt a
 test('only writable Android workspaces can transcribe audio, without dispatching a prompt', async t => {
   const f = await fixture(t);
   const { pcmWav } = await import('../src/speech-audio');
-  const audio = Buffer.from(pcmWav(new Float32Array(1600))).toString('base64');
+  const audio = Buffer.from(pcmWav(new Float32Array(60 * 16000))).toString('base64');
   let calls = 0;
   f.host.sendMobile = async () => assert.fail('unexpected dispatch');
   f.host.mobileSpeech = async (bytes, signal, current) => {
@@ -1759,11 +1759,12 @@ test('only writable Android workspaces can transcribe audio, without dispatching
     return 'insert at caret';
   };
   const endpoint = '/api/speech/transcribe';
-  assert.equal((await f.request(endpoint, { body: { audio } })).status, 401);
+  const probe = { audio: 'AA==' };
+  assert.equal((await f.request(endpoint, { body: probe })).status, 401);
   for (const device of [await f.authorize([f.workspace], false, false, 'android'),
     await f.authorize([f.workspace], true, false, 'android'), await f.authorize([f.workspace], true)]) {
     assert.equal(device.claim.dictation, undefined);
-    assert.equal((await f.request(endpoint, { ...device, body: { audio } })).status, 403);
+    assert.equal((await f.request(endpoint, { ...device, body: probe })).status, 403);
   }
   const { candidate, browser } = await f.pair('android', true);
   await f.manager.approveAndroidWorkspace(candidate.id);
@@ -1771,8 +1772,9 @@ test('only writable Android workspaces can transcribe audio, without dispatching
   assert.equal(claim.value.dictation, 1);
   const auth = { cookie: claim.headers['set-cookie'][0].split(';')[0], csrf: claim.value.csrf };
   assert.equal((await f.request('/api/bootstrap', auth)).value.dictation, 1);
-  assert.equal((await f.request(endpoint, { ...auth, csrf: 'bad', body: { audio } })).status, 403);
+  assert.equal((await f.request(endpoint, { ...auth, csrf: 'bad', body: probe })).status, 403);
   assert.equal((await f.request(endpoint, { ...auth, body: { audio: '%' } })).status, 400);
+  assert.equal((await f.request(endpoint, { ...auth, body: { audio: audio + 'AAAA' } })).status, 400);
   assert.deepEqual((await f.request(endpoint, { ...auth, body: { audio } })).value, { text: 'insert at caret' });
   assert.equal(calls, 1);
   assert.deepEqual(f.state.sendRecords, []);

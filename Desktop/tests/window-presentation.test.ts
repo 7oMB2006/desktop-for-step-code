@@ -148,6 +148,7 @@ test('missing, malformed and future presentation revisions fail closed without m
 test('the actual renderer installer rejects late pre-transfer snapshots and restores a same-owner transfer', async () => {
   const source = await declarations('../src/main.tsx', ['installSnapshot']);
   let restored = 0, installed = 0;
+  let waitingForTurn = true;
   const errors: string[] = [];
   const refused = "Error invoking remote method 'desktop': Error: STARTUP_NOT_READY: wait for tools";
   const client = {
@@ -170,17 +171,20 @@ test('the actual renderer installer rejects late pre-transfer snapshots and rest
     viewId: { current: 'worker' }, setPreparedMarkdown: () => {},
     setWorkspaceAttemptIssue: () => {}, readingCache: { current: { retain: () => {} } },
     latestData: { current: undefined as unknown },
+    setWaitingForTurn: (value: boolean) => { waitingForTurn = value; },
     setData: () => { installed++; }, setBusy: () => {}, setRequests: () => {}, setRunMetrics: () => {},
     metricsBySession: { current: new Map() },
   };
   const install = runInNewContext(source + '\ninstallSnapshot', context);
-  const value = { runtimeId: 'worker', state: { sessionId: 'one' }, sessions: [], preferences: { language: 'en' }, windowPresentationRevision: 0 };
+  const value = { runtimeId: 'worker', state: { sessionId: 'one' }, messages: [], sessions: [], preferences: { language: 'en' }, windowPresentationRevision: 0 };
   assert.equal(install(value), false);
+  assert.equal(waitingForTurn, true);
   assert.equal(installed, 0);
   assert.equal(context.latestData.current, undefined);
   assert.equal(context.followedLayout.current, previousFollowedLayout, 'A stale snapshot does not touch the live tail');
   const transferred = { ...value, windowPresentationRevision: 2 };
   assert.equal(install(transferred), true);
+  assert.equal(waitingForTurn, false);
   assert.equal(context.latestData.current, transferred, 'same-frame panel actions see the accepted conversation');
   assert.equal(context.followedLayout.current, undefined, 'A transfer drops the previous viewport geometry');
   assert.equal(restored, 1, 'Same-session transfers still install their authoritative reading position');

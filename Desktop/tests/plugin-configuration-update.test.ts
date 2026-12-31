@@ -56,7 +56,8 @@ test('hosted migration preserves the broker boundary and only relaxes existing r
   const toolsHost = { ...routedHost, independentTools: true };
   assert.equal(compareHostedConfigurationSchemas(previous, next, routedHost, toolsHost).status, 'compatible');
   for (const [before, after, replacement] of [
-    [host, { ...routedHost, capabilities: ['model.text', 'model.asr', 'model.video'] }, next],
+    [host, { ...routedHost, capabilities: ['model.text', 'model.asr', 'model.unknown'] }, next],
+    [host, { ...routedHost, capabilities: ['model.asr', 'model.video'] }, next],
     [host, { ...routedHost, independentCapabilities: ['model.video'] }, next],
     [host, { ...routedHost, $schema: '' }, next],
     [routedHost, host, next],
@@ -71,6 +72,18 @@ test('hosted migration preserves the broker boundary and only relaxes existing r
       { status: 'unsupported', changes: [{ code: 'host-migration-unsupported' }] });
   }
   assert.equal(compareHostedConfigurationSchemas(next, previous, host, routedHost).status, 'unsupported');
+});
+test('host additions are disclosed, not inherited or allowed to become mandatory', () => {
+  const host = { schemaVersion: 1, hostApiVersion: 1, consumer: { kind: 'mcp-stdio', server: 'example' },
+    capabilities: ['model.tts'], independentTools: true };
+  const capabilities = ['model.tts', 'model.audio', 'model.music'];
+  const next = { ...host, capabilities, independentCapabilities: capabilities };
+  const report = compareHostedConfigurationSchemas(schema(), schema(), host, next);
+  assert.equal(report.status, 'compatible');
+  assert.deepEqual(report.changes.filter(item => item.code === 'capability-added').map(item => item.field),
+    ['model.audio', 'model.music']);
+  assert.equal(compareHostedConfigurationSchemas(schema(), schema(), host, { ...next, routing: { version: 1,
+    groups: [{ id: 'all', required: capabilities, optional: [], sources: ['host'] }] } }).status, 'unsupported');
 });
 test('strict schemas reject unknown and duplicate properties at each level, even escaped keys', () => {
   for (const candidate of [
@@ -102,6 +115,10 @@ test('migration copies only the verified active snapshot, keeps missing values m
   assert.equal(Object.hasOwn(migrated.values, 'optional'), false);
   assert.notEqual(migrated.revision, saved.revision);
   assert.deepEqual(saved.values, context.saved.values);
+  const linked = { ...context, receipt: { ...context.receipt, id: 'dfsc-stepaudio' },
+    saved: { ...saved, id: 'dfsc-stepaudio', hostSelection: digest('prior') } };
+  assert.equal(Object.hasOwn(migrateConfigurationSnapshot(linked, digest('after'), after), 'hostSelection'), false);
+  assert.throws(() => migrateConfigurationSnapshot({ ...linked, receipt: context.receipt }, digest('after'), after));
   assert.throws(() => migrateConfigurationSnapshot({ ...context, committed: false }, digest('after'), after));
   assert.throws(() => migrateConfigurationSnapshot({ ...context, saved: { ...saved, secrets: { key: true } } }, digest('after'), after));
   assert.throws(() => migrateConfigurationSnapshot({ ...context, saved: { ...saved, values: { injected: 'unknown' } } }, digest('after'), after));

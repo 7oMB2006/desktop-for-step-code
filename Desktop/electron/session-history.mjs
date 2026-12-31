@@ -22,7 +22,7 @@ export async function assertHistoryUnchanged(root, file, source) {
 
 // The upstream open/load helpers may migrate or repair files. Preview only reads
 // bytes and uses the upstream in-memory migration and context projection.
-export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true, cwd) {
+export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true, cwd, preview = false) {
   if (!root || typeof file !== 'string' || typeof sessionId !== 'string') throw new Error('Invalid history request');
   const [directory, canonical] = await Promise.all([realpath(root), realpath(file)]);
   const rel = relative(directory, canonical);
@@ -54,8 +54,23 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
       if (typeof upstream.hydrateSessionImageEntries !== 'function') throw new HistoryReadError('attachment-format');
       // Use the authorized requested path, not a canonicalized alias that might
       // hide a redirect. The worker receives the project from Electron main.
-      values = upstream.hydrateSessionImageEntries(values, { root, file, cwd: cwd ?? header.cwd, sessionId },
-        Math.min(maxBytes, MAX_HISTORY_RESPONSE_BYTES));
+      try {
+        values = upstream.hydrateSessionImageEntries(values, { root, file, cwd: cwd ?? header.cwd, sessionId },
+          Math.min(maxBytes, MAX_HISTORY_RESPONSE_BYTES));
+      } catch (error) {
+        if (!preview || error?.reason !== 'attachment-limit') throw error;
+        // Keep the original branch and block indices. Never send unresolved file
+        // references to the renderer or use substitutes for copy/resume.
+        for (const entry of values) {
+          const content = entry?.type === 'message' ? entry.message?.content
+            : entry?.type === 'custom_message' ? entry.content : undefined;
+          if (!Array.isArray(content)) continue;
+          for (const [index, block] of content.entries()) {
+            if (block?.type === 'dfsc_image_ref' || block?.type === 'image')
+              content[index] = { type: 'image', mimeType: 'desktop/deferred-image' };
+          }
+        }
+      }
     }
     upstream.migrateSessionEntries(values);
     const entries = values.filter(value => value.type !== 'session');
@@ -275,7 +290,7 @@ export async function prepareSelectedSessionCopy(upstream, root, { sessionPath, 
 export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES, cwd) {
   try {
     const { source, header: _header, ...result } = await readHistorySource(upstream, root, file, sessionId,
-      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES), true, cwd);
+      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES), true, cwd, true);
     await assertHistoryUnchanged(root, file, source);
     return Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_HISTORY_RESPONSE_BYTES ? result : null;
   } catch (error) {

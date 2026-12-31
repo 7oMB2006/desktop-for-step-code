@@ -1,3 +1,17 @@
+export const searchModes = ['off', 'auto', 'local', 'native'] as const;
+export const summaryLevels = ['inherit', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export interface RuntimeOptions {
+  toolSearchMode: typeof searchModes[number];
+  repeatToolCallGuard: boolean;
+  repeatReasoningGuard: boolean;
+  repeatSingleTurnGuard: boolean;
+  summaryTargetTokens: number;
+  thinkingLevel: typeof summaryLevels[number];
+}
+export type RuntimeOptionUpdate = {
+  [K in keyof RuntimeOptions]: { revision: string; option: K; value: RuntimeOptions[K] }
+}[keyof RuntimeOptions];
+
 export interface CompactionConfiguration {
   triggerRatio: number;
   tokenLimit: number | null;
@@ -5,6 +19,7 @@ export interface CompactionConfiguration {
 }
 
 export interface CompactionSettings extends CompactionConfiguration {
+  runtimeOptions?: RuntimeOptions;
   defaultTriggerRatio: number;
   revision: string;
   policy: 'v2' | 'legacy';

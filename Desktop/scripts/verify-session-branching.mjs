@@ -294,14 +294,15 @@ try {
   await input.fill('发现错子');
   await input.press('Enter');
   await pending;
-  await page.getByText('发现错子', { exact: true }).waitFor();
+  const transcript = page.locator('#conversation-scroll');
+  await transcript.getByText('发现错子', { exact: true }).waitFor();
   await page.getByRole('button', { name: '停止此轮', exact: true }).click();
   await page.locator('.message.user').last().hover();
   await editLatest.click({ timeout: 7000 });
   assert.equal(await editor.inputValue(), '发现错子');
   await editor.fill('发现错字');
   await editor.press('Enter');
-  await page.getByText('发现错字', { exact: true }).waitFor();
+  await transcript.getByText('发现错字', { exact: true }).waitFor();
   await page.getByText('分支的新回复。', { exact: true }).nth(1).waitFor();
   assert.ok(JSON.stringify(prompts.at(-1)).includes('发现错字'));
   assert.ok(!JSON.stringify(prompts.at(-1)).includes('发现错子'));

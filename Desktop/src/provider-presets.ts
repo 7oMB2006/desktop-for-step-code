@@ -99,6 +99,11 @@ export const providerPresets: readonly Preset[] = [
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', api: 'openai-completions',
   },
   {
+    id: 'gemini-native', brand: 'gemini', name: ['Gemini 原生', 'Gemini Native'],
+    label: ['原生 Generative AI', 'Native Generative AI'], billing: 'usage', officialApiOnly: true,
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta', api: 'google-generative-ai',
+  },
+  {
     id: 'siliconflow-api-cn', brand: 'siliconflow', name: ['硅基流动', 'SiliconFlow'],
     label: ['国内 · 官方 API Key', 'China · Official API key'], billing: 'usage', officialApiOnly: true,
     baseUrl: 'https://api.siliconflow.cn/v1', api: 'openai-completions',
@@ -165,12 +170,12 @@ export function providerBrandFor(provider: PresetRoute): ProviderBrandId | undef
 }
 
 export function providerRequiresOfficialKey(provider: PresetRoute) {
-  return matchingPresets(provider).some(preset => preset.officialApiOnly);
+  return provider.api === 'google-generative-ai' || matchingPresets(provider).some(preset => preset.officialApiOnly);
 }
 
 export function sameProviderCredentialScope(left: PresetRoute, right: PresetRoute) {
   return left.presetId === right.presetId && sameProviderEndpoint(left.baseUrl, right.baseUrl)
-    && (left.presetId === undefined || left.api === right.api);
+    && (left.api === right.api || (left.presetId === undefined && left.api !== 'google-generative-ai' && right.api !== 'google-generative-ai'));
 }
 
 export function providerCredentialIssue(provider: PresetRoute & { keyless: boolean }, key?: string) {

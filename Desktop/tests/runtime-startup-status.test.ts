@@ -39,14 +39,14 @@ test('Plugin cards distinguish current-session failures from enabled configurati
     new Function('startup', 'runtimeId', 'servers', 'backgroundState', 't', compiled)(
       startup, runtimeId, () => [{ name: 'fixture', enabled }], undefined, (_zh: string, en: string) => en,
     )({ id: 'plugin' }, hideToggleLabel);
-  assert.equal(present(), 'Services enabled');
-  assert.equal(present(undefined, undefined, false, false), 'Services disabled');
+  assert.deepEqual(present(), { toggle: 'Services enabled' });
+  assert.deepEqual(present(undefined, undefined, false, false), { toggle: 'Services disabled' });
   assert.equal(present(undefined, undefined, true), undefined);
   assert.equal(present(undefined, undefined, true, false), undefined);
   const failed = state({ runtimeId: 'current', tools: [{ name: 'fixture', status: 'failed', toolCount: 0, startedAt: 0 }] });
   assert.equal(present(failed, 'current'), 'Unavailable in current session');
   assert.equal(present(failed, 'current', true), 'Unavailable in current session');
-  assert.equal(present(failed, 'other'), 'Services enabled');
+  assert.deepEqual(present(failed, 'other'), { toggle: 'Services enabled' });
   assert.equal(present(failed, 'other', true), undefined);
   const cleanupUnconfirmed = state({ runtimeId: 'current', tools: [{
     name: 'fixture', status: 'connected', cleanupConfirmed: false, toolCount: 1, startedAt: 0,

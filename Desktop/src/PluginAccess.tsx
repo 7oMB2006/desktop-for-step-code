@@ -14,7 +14,7 @@ export function hasPluginPermissions(pkg: CapabilityPlugin['package']) {
   return Boolean(pkg?.provenance === 'recorded'
     && (pkg.hostSettingsAvailable || pkg.webui?.host || pkg.frontends?.some(entry => entry.host)));
 }
-const names: Record<string, [string, string]> = {
+export const pluginCapabilityNames: Record<string, [string, string]> = {
   'model.text': ['文本', 'Text'], 'model.image': ['识图', 'Vision'], 'model.video': ['视频', 'Video'],
   'model.asr': ['语音识别', 'ASR'], 'model.tts': ['语音合成', 'TTS'], 'account.voices': ['音色', 'Voices'],
   'model.audio': ['音频生成', 'Audio generation'], 'model.music': ['音乐生成', 'Music generation'],
@@ -140,15 +140,15 @@ export function PluginAccess({ plugins, language, bridge, locked, open }: {
     </section>
     <section>
       <div className="pc-section-title"><h2>{t('插件授权与用量', 'Plugin access and usage')}</h2></div>
-      <p>{t('授权按当前工作区和账户显示。每日预算由所有入口共用，按 UTC 重置。',
-        'Grants reflect the current workspace and account. Daily limits are shared across entries and reset at UTC midnight.')}</p>
+      <p>{t('模型授权按工作区和账户显示，本机状态和通信授权按安装入口显示。每日预算由所有入口共用，按 UTC 重置。',
+        'Model grants depend on workspace and account. Local activity and messaging grants are per installation entry. Daily limits are shared across entries and reset at UTC midnight.')}</p>
       {list.length ? <div className="pc-usage-grid pc-usage-head"><span>{t('插件', 'Plugin')}</span>
         <span>{t('已授权能力', 'Granted capabilities')}</span><span>{t('今日调用', 'Calls today')}</span>
         <span>{t('每日预算', 'Daily limits')}</span></div> : <p>{t('没有匹配的受管插件', 'No matching managed plugins')}</p>}
       {list.map(plugin => {
         const row = snapshots[plugin.package!.ref];
         const capabilities = new Set(row?.rows.filter(r => r.shared && (r.decision === 'allow' || r.decision === 'session'))
-          .map(r => names[r.capability]?.[zh ? 0 : 1] ?? r.capability));
+          .map(r => pluginCapabilityNames[r.capability]?.[zh ? 0 : 1] ?? r.capability));
         const limits = Object.entries(row?.usage.limits ?? {}).map(([key, amount]) => `${amount}${labels[key as keyof typeof labels]}`);
         return <button className="pc-access-row pc-usage-grid" key={plugin.id} disabled={locked}
           onClick={e => open(plugin, e.currentTarget)}>

@@ -227,7 +227,7 @@ export const TranscriptArticle = memo(function TranscriptArticle({ index, entryI
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const animation = article.current?.animate(
       [{ opacity: .45, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
-      { duration: 160, easing: 'cubic-bezier(.215, .61, .355, 1)' },
+      { id: 'user-arrival', duration: 160, easing: 'cubic-bezier(.215, .61, .355, 1)' },
     );
     return () => animation?.cancel();
   }, [arriving]);

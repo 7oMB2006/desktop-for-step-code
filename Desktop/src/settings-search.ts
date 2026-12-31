@@ -39,7 +39,9 @@ const entries = [
   ['general', 'session-title-model', '会话标题模型', 'Session title model', '供应商 step plan provider naming'],
   ['general', runtimeExecutionSetting.anchor, runtimeExecutionSetting.zh, runtimeExecutionSetting.en,
     '常驻后端 冷切 共享进程 执行模式 CLI session execution shared host'],
-  ['general', 'context-maintenance', '上下文整理', 'Context maintenance', '上下文压缩 token compaction'],
+  ['general', 'context-maintenance', '上下文整理', 'Context maintenance', '上下文压缩 token compaction 上下文摘要目标长度 生成摘要时的推理上限 摘要推理上限 context summary target length maximum reasoning effort for summarization thinking'],
+  ['general', 'tool-search', '工具搜索', 'Tool Search', '实验性 experimental 渐进式披露 按需加载 deferred tools'],
+  ['general', 'repeat-guards', '重复防护', 'Repetition guards', '跨轮 工具调用 推理 单次回复 repeat guard'],
   ['general', 'speech', '语音听写', 'Voice dictation', '语音输入 麦克风 speech microphone'],
   ['general', 'network', '网络', 'Network', '代理 proxy'],
   ['general', 'language', '语言', 'Language', '中文 英文 locale'],
@@ -51,7 +53,7 @@ const entries = [
 ] as const;
 
 export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en',
-  { runtimeExecution = false, workerLedger = false }: { runtimeExecution?: boolean; workerLedger?: boolean } = {}) {
+  { runtimeExecution = false, workerLedger = false, runtimeV030 = false }: { runtimeExecution?: boolean; workerLedger?: boolean; runtimeV030?: boolean } = {}) {
   const normalized = query.normalize('NFKC').trim().toLowerCase();
   if (!normalized) return [];
   const terms = normalized.split(/\s+/);
@@ -61,6 +63,7 @@ export function searchSettings(query: string, categories: readonly SettingsCateg
       : category === 'ssh' ? `${otherCategoryLabel} 远端主机 远端宿主 管理设备 远端项目 远端模型服务 remote host device project model services`
       : otherCategoryLabel },
       ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution)
+        && (runtimeV030 || !['tool-search', 'repeat-guards'].includes(anchor))
         && (anchor !== 'ledger' || workerLedger))
         .map(([, anchor, zh, en, aliases]) => ({
           category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,

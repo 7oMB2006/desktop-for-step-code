@@ -13,7 +13,7 @@ export function officialModelCapabilities(baseUrl: string, api: ProviderApi, id:
   try {
     const url = new URL(baseUrl);
     if (url.origin !== 'https://api.openai.com' || url.pathname.replace(/\/+$/, '') !== '/v1' ||
-        url.username || url.password || url.search || url.hash || api === 'anthropic-messages') return;
+        url.username || url.password || url.search || url.hash || !api.startsWith('openai-')) return;
   } catch { return; }
   if (!Object.hasOwn(reviewed, id)) return;
   const entry = reviewed[id];

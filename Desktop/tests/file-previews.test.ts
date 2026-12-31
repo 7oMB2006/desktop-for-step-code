@@ -143,14 +143,73 @@ test('text preview supports Unicode but refuses binary, sensitive and oversized 
   await assert.rejects(readPreview(join(root, 'large.txt')), /1 MiB/);
 });
 
+test('audio labels use embedded front art, never publisher logos, links or damaged images', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-cover-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'clip.mp3');
+  const art = (kind: number, bytes: Buffer) => {
+    const data = Buffer.concat([Buffer.from('\0image/png\0'), Buffer.from([kind, 0]), bytes]);
+    const header = Buffer.alloc(10);
+    header.write('APIC');
+    header.writeUInt32BE(data.length, 4);
+    return Buffer.concat([header, data]);
+  };
+  const preview = async (...pictures: Buffer[]) => {
+    const frames = Buffer.concat(pictures);
+    const header = Buffer.from([73, 68, 51, 3, 0, 0, 0, 0, frames.length >> 7, frames.length & 127]);
+    await writeFile(path, Buffer.concat([header, frames, Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413)]));
+    const file = await readPreview(path);
+    assert.equal(file.mode, 'audio');
+    return file.cover;
+  };
+  assert.equal(await preview(art(20, png), art(3, png)), `data:image/png;base64,${png.toString('base64')}`);
+  assert.equal(await preview(art(20, png)), undefined);
+  assert.equal(await preview(art(3, png.subarray(0, 20))), undefined);
+  assert.equal(await preview(art(3, Buffer.from('https://example.invalid/cover.png'))), undefined);
+  assert.equal(await preview(), undefined);
+});
+
+test('local media uses scoped grants and byte ranges, not whole-file IPC', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-media-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const extension of ['mp3', 'ogg', 'wav', 'flac', 'mp4', 'webm', 'mov']) {
+    assert.ok(inlineFileExtensions.includes(extension));
+    assert.equal(fileMode(`clip.${extension.toUpperCase()}`), ['mp4', 'webm', 'mov'].includes(extension) ? 'video' : 'audio');
+    assert.ok(canOpenExternally(`clip.${extension}`));
+  }
+  const previews = new FilePreviews(() => root);
+  const path = join(root, 'clip.mp3');
+  await writeFile(path, '0123456789');
+  const preview = await readPreview(path);
+  assert.equal(preview.mode, 'audio');
+  assert.ok(!('bytes' in preview) && !preview.text);
+  const { id } = await previews.grant(path);
+  const request = (grant: string, range: string) => previews.media(new Request(`dfsc-media://preview/${grant}`, { headers: { range } }), 'one');
+  const part = await request(id, 'bytes=2-5');
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get('content-range'), 'bytes 2-5/10');
+  assert.equal(part.headers.get('content-type'), 'audio/mpeg');
+  assert.equal(await part.text(), '2345');
+  assert.equal(await (await request(id, 'bytes=-3')).text(), '789');
+  assert.equal((await request(id, 'bytes=10-')).status, 416);
+  const other = join(root, 'file.txt');
+  await writeFile(other, 'private');
+  assert.equal((await request((await previews.grant(other)).id, 'bytes=0-')).status, 404);
+  previews.selectDropOwner('one');
+  const drop = await previews.acceptDrop(path, 'one', () => true);
+  assert.ok('id' in drop);
+  assert.equal(await (await request(drop.id, 'bytes=0-')).text(), '0123456789');
+  previews.selectDropOwner('two');
+  assert.equal((await request(drop.id, 'bytes=0-')).status, 404);
+});
+
 test('image formats are previewable without adding new external open permissions', async () => {
   const root = await mkdtemp(join(tmpdir(), 'file-preview-images-'));
   assert.equal(fileMode('logo.SVG'), 'image');
-  assert.equal(fileMode('movie.mp4'), 'external');
   assert.equal(fileMode('module.mjs'), 'text');
   assert.equal(canOpenExternally('module.mjs'), false);
   for (const extension of ['html', 'svg', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'md', 'tsv']) assert.ok(inlineFileExtensions.includes(extension));
-  for (const extension of ['mp4', 'exe', '*']) assert.ok(!inlineFileExtensions.includes(extension));
+  for (const extension of ['exe', '*']) assert.ok(!inlineFileExtensions.includes(extension));
   const svg = '<?xml version="1.0" encoding="UTF-16"?><svg xmlns="http://www.w3.org/2000/svg"/>';
   const svgBytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(svg, 'utf16le')]);
   const svgPath = join(root, 'logo.SVG');

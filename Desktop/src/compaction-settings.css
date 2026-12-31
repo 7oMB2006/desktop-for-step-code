@@ -24,8 +24,10 @@
 .compaction-advanced > summary > svg { transition: transform 240ms cubic-bezier(.215,.61,.355,1); }
 .compaction-advanced > summary[aria-expanded="true"] > svg { transform: rotate(180deg); }
 .compaction-advanced-content { padding: 4px; }
+.compaction-advanced-content > .compaction-description:first-child { margin: 0 0 14px; }
 .compaction-limit { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; min-height: 36px; }
 .compaction-settings .checkbox { margin: 0; gap: 9px; line-height: 1.6; cursor: pointer; }
+.compaction-fields > [data-settings-anchor="repeat-guards"] ~ .checkbox { min-height: 36px; }
 .compaction-settings input[type="checkbox"] { accent-color: var(--primary); flex-shrink: 0; margin: 0; padding: 0; }
 .compaction-token-field { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; }
 .compaction-token-field input { width: 116px; max-width: 100%; padding: 7px 8px; font-variant-numeric: tabular-nums; }

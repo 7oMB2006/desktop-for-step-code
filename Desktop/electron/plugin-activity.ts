@@ -1,14 +1,28 @@
 import type { ActivityState } from '../src/plugin-frontend-capabilities.mjs';
 import type { SessionRuntime } from './session-runtimes';
 
-const turns = new WeakMap<SessionRuntime, { tools: Set<string>; completed: boolean }>();
+const turns = new WeakMap<SessionRuntime, { rpc: SessionRuntime['rpc']; session?: string; tools: Set<string>; completed: boolean }>();
+function currentTurn(worker: SessionRuntime) {
+  const turn = turns.get(worker);
+  return turn && turn.rpc === worker.rpc && turn.session === worker.state?.sessionId ? turn : undefined;
+}
+
+export function activityState(worker: SessionRuntime): ActivityState {
+  if (worker.pendingUI.size) return 'waiting';
+  const turn = currentTurn(worker);
+  if (turn?.tools.size || worker.queued || worker.backgroundActive) return 'working';
+  if (worker.runActive) return 'thinking';
+  if (worker.interrupted) return 'idle';
+  if (worker.failed) return 'error';
+  return turn?.completed ? 'success' : 'idle';
+}
 
 export function pluginActivity(worker: SessionRuntime, event: {
   type: string; toolCallId?: string; sessionId?: string; desktopRecoverySettled?: boolean;
 }): ActivityState | undefined {
   if (event.type === 'desktop_exit') { turns.delete(worker); return 'idle'; }
   if (event.type === 'agent_start') turns.delete(worker);
-  const turn = turns.get(worker) ?? { tools: new Set<string>(), completed: false };
+  const turn = currentTurn(worker) ?? { rpc: worker.rpc, session: worker.state?.sessionId, tools: new Set<string>(), completed: false };
   turns.set(worker, turn);
   if (event.type === 'desktop_task_completed') {
     if (event.sessionId !== worker.state?.sessionId || worker.runActive || worker.queued
@@ -26,7 +40,8 @@ export function pluginActivity(worker: SessionRuntime, event: {
   }
   if (event.type === 'tool_execution_start' && event.toolCallId) turn.tools.add(event.toolCallId);
   if (event.type === 'tool_execution_end' && event.toolCallId) turn.tools.delete(event.toolCallId);
-  if (!['agent_start', 'tool_execution_start', 'tool_execution_end', 'extension_ui_request', 'desktop_ui_expired',
+  if (event.type === 'desktop_ui_expired') return activityState(worker);
+  if (!['agent_start', 'tool_execution_start', 'tool_execution_end', 'extension_ui_request',
     'message_start'].includes(event.type)) return;
   if (worker.pendingUI.size) return 'waiting';
   if (turn.tools.size || event.type === 'tool_execution_start') return 'working';

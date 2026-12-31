@@ -213,6 +213,26 @@ test('prose snapshots exclude thinking, tool payloads and images and bound their
   assert.ok(!JSON.stringify(snapshot).includes('private reasoning'));
 });
 
+test('attachment shorthand applies only to empty arguments before runtime coercion', async () => {
+  const { default: register } = await import('../electron/' + 'desktop-sessions.mjs');
+  const tools = new Map();
+  register({ registerTool(tool: { name: string }) { tools.set(tool.name, tool); }, registerCommand() {}, on() {} },
+    { url: 'http://127.0.0.1/sessions', token: 'fixture', attachments: true });
+  const tool = tools.get('desktop_session_attachments');
+  assert.equal(tool.parameters.required?.length ?? 0, 0);
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.deepEqual(tool.prepareArguments({}), { operation: 'export' });
+  const selected = { operation: 'export', messageId: 'old', imageIndex: 1 };
+  assert.deepEqual(tool.prepareArguments(selected), selected);
+  assert.deepEqual(tool.prepareArguments({ operation: 'list', messageId: 'latest', imageIndex: 1 }), { operation: 'list' });
+  assert.deepEqual(tool.prepareArguments({ operation: 'list', messageId: '', imageIndex: 0, other: 1 }),
+    { operation: 'list', other: 1 }, 'unknown fields remain visible to schema validation');
+  for (const args of [null, [], '', { operation: null }, { operation: '' }, { imageIndex: 1 }, { messageId: 'old' },
+    { operation: 'export', messageId: null }, { operation: 'export', messageId: 123 },
+    { operation: 'export', imageIndex: null }, { operation: 'export', imageIndex: '1' }])
+    assert.throws(() => tool.prepareArguments(args));
+});
+
 test('attachment IDs address saved inputs on the authenticated source branch only', async () => {
   const profile = await mkdtemp(join(tmpdir(), 'desktop-attachment-test-'));
   const cache = join(profile, 'cache');
@@ -248,16 +268,36 @@ test('attachment IDs address saved inputs on the authenticated source branch onl
     const list = async () => (await call({ operation: 'list' })).json();
     assert.equal(source.env.DESKTOP_SESSION_ATTACHMENTS, '1');
     assert.ok(source.args.includes('desktop_session_attachments=allow'));
-    assert.deepEqual(await list(), { messages: [
+    const listed = await list();
+    assert.deepEqual(listed, { messages: [
       { messageId: 'goal', timestamp: Date.parse(goal.timestamp), images: [{ imageIndex: 1, mimeType: 'image/png' }, { imageIndex: 2, mimeType: 'image/jpeg' }] },
       { messageId: 'old', timestamp: 1, images: [{ imageIndex: 1, mimeType: 'image/jpeg' }] },
     ] });
+    for (const selectors of [{ messageId: 'latest', imageIndex: 1 }, { messageId: 'old', imageIndex: 2 },
+      { messageId: '', imageIndex: 0 }, { messageId: 'sibling' }])
+      assert.deepEqual(await (await call({ operation: 'list', ...selectors })).json(), listed);
     assert.deepEqual(await readdir(cache), ['unrelated.png']);
     assert.deepEqual(await (await call({ operation: 'list' }, f.transports[1])).json(), { messages: [] });
     assert.equal((await call({ operation: 'export', messageId: 'goal' }, f.transports[1])).status, 400);
+    const historyReads = () => source.calls.filter(call => call.type === 'get_entries').length;
+    const beforeInvalid = historyReads();
+    for (const args of [{ operation: 'list', messageId: 'latest', imageIndex: 1, path: 'other.png' },
+      { operation: 'list', sessionId: 'session-1' },
+      { operation: 'export', messageId: '' }, { operation: 'export', messageId: 'latest' }]) {
+      const rejected = await call(args);
+      assert.equal(rejected.status, 400);
+      const { error } = await rejected.json();
+      assert.match(error, /\{"operation":"list"\}/);
+      if (args.operation === 'export') assert.match(error, /send \{\} or \{"operation":"export"\}/);
+    }
+    for (const args of [{}, { messageId: 'old' }, { imageIndex: 1 }, { operation: null }])
+      assert.equal((await call(args)).status, 400, 'the internal broker always needs an explicit operation');
+    assert.equal(historyReads(), beforeInvalid, 'invalid requests and reserved aliases do not load the whole conversation');
     for (const args of [{ messageId: 'sibling' }, { messageId: 'missing' }, { messageId: 'hidden' },
-      { messageId: 'hidden-user' }, { sessionId: 'session-1' }, { path: '../other.png' }, { imageIndex: 3 }])
+      { messageId: 'hidden-user' }, { sessionId: 'session-1' }, { path: '../other.png' }, { imageIndex: 3 },
+      { messageId: null }, { imageIndex: null }, { imageIndex: 0 }, { imageIndex: '1' }, { messageId: 'old', imageIndex: 2 }])
       assert.equal((await call({ operation: 'export', ...args })).status, 400);
+    assert.deepEqual(await readdir(cache), ['unrelated.png'], 'invalid requests never export an arbitrary image');
 
     source.entries.push({ type: 'message', id: 'new', parentId: 'compact', message: { role: 'user', content: [jpegImage] } });
     source.leafId = 'new';

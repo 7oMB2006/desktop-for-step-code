@@ -114,9 +114,11 @@ export class LaunchControls {
     if (worker.busy || worker.state?.isStreaming || worker.queued) throw new Error('Finish the current task before starting a new goal');
     if (typeof payload.message !== 'string' || !payload.message.trim() || payload.message.length > 16000)
       throw new Error('Goal requires 1 to 16000 characters');
-    if (payload.message.trimStart().startsWith('/')) throw new Error('Send a task description to start Goal, or disable Goal before using a command');
+    const task = payload.message.trimStart().replace(/^(?:\/skill:[^\s/]+\s+)+/u, '');
+    if (!task.trim() || task.startsWith('/')) throw new Error('Send a task description to start Goal, or disable Goal before using a command');
     if (worker.launch.goal && worker.launch.goal.status !== 'complete') throw new Error('An unfinished goal already exists');
     const ultra = (selected ?? worker.launch).ultracodeArmed;
+    if (ultra && payload.message.trimStart().startsWith('/skill:')) throw new Error('Disable Ultracode before starting a Goal with skills');
     const objective = ultra ? `ultracode: ${payload.message}` : payload.message;
     if (objective.length > 16000) throw new Error('Goal is too long for the selected launch options');
     const { commands } = await worker.rpc.request('get_commands');

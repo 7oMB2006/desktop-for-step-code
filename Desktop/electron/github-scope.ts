@@ -12,6 +12,7 @@ export async function resolveGitHubScope<T extends Session>(scope: GitHubScope, 
   primary(project: string): Promise<Target>;
   activeSession(): T | undefined;
   sessionOwner(worker: T, id: string): string | null | undefined;
+  savedDirectory(id: string): string | undefined;
   linked(id: string): Linked | undefined;
   verifyTaskSession(id: string, cwd: string, requireProject: true): Promise<Worktree | undefined>;
   samePath(a: string, b: string): Promise<boolean>;
@@ -30,10 +31,11 @@ export async function resolveGitHubScope<T extends Session>(scope: GitHubScope, 
   if (!worker) return fail('SESSION_CHANGED');
   const { cwd, rpc } = worker;
   const owner = host.sessionOwner(worker, id);
+  const saved = host.savedDirectory(id);
   const linked = host.linked(id);
   const current = () => host.activeSession() === worker && worker.status === 'connected'
     && worker.state?.sessionId === id && worker.cwd === cwd && worker.rpc === rpc
-    && host.sessionOwner(worker, id) === owner && host.linked(id) === linked;
+    && host.sessionOwner(worker, id) === owner && host.linked(id) === linked && host.savedDirectory(id) === saved;
   if (!current() || (owner !== undefined && (!owner || host.key(owner) !== projectKey)))
     return fail('SESSION_CHANGED');
 
@@ -45,7 +47,11 @@ export async function resolveGitHubScope<T extends Session>(scope: GitHubScope, 
     // Both binding formats store the physical primary, not the project handle.
     if ((linked && task) || !owner || host.key(binding.project) !== host.key(target.cwd)
       || host.key(binding.path) !== host.key(cwd)) return fail('SESSION_CHANGED');
-  } else if (!await host.samePath(cwd, target.cwd)) return fail('SESSION_CHANGED');
+  } else if (!await host.samePath(cwd, target.cwd)) {
+    // Changing the primary preserves existing shells. Only a verified ordinary
+    // session can carry its account to the same project target as Git Workbench.
+    if (!owner || host.key(saved ?? project) !== host.key(cwd)) return fail('SESSION_CHANGED');
+  }
   if (!await target.isCurrent() || !current()) return fail('SESSION_CHANGED');
-  return { project: projectKey, worktree: cwd, sessionId: id };
+  return { project: projectKey, worktree: binding ? cwd : target.cwd, sessionId: id };
 }

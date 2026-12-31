@@ -128,6 +128,18 @@ async function fixture(desktopHookBeforeSubmit?: NonNullable<ConstructorParamete
   const worker = await pool.open('node', 'step', 'workspace', {});
   return { pool, worker, calls, controls: new LaunchControls(pool), unavailable: () => available = false };
 }
+test('Goal preserves leading skill commands without admitting arbitrary slash commands', async () => {
+  const { pool, worker, controls, calls } = await fixture();
+  try {
+    await controls.set(worker, 'goal', true);
+    for (const message of ['/undo', '/skill:a /plan', '/skill:a /skill:b '])
+      await assert.rejects(controls.startGoal(worker, { message }), /task description/);
+    const message = '/skill:a /skill:b inspect both';
+    assert.equal(await controls.startGoal(worker, { message }), true);
+    assert.equal(calls.at(-1)?.message, `/goal start ${message}`);
+  } finally { await pool.stopAll(); }
+});
+
 test('Goal arming does not create history, is mutually exclusive with Plan, and preserves Ultracode', async () => {
   const { pool, worker, controls, calls } = await fixture();
   await controls.set(worker, 'plan', true);

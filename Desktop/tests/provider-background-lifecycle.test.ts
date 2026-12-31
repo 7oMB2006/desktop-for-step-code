@@ -51,9 +51,9 @@ function fixture() {
     capabilityService: { available: true, runtimeAvailable: true, recover: async () => {} }, capabilityGate: {},
     providerApplyFailed: false, undoBusy: false, admin: { stop() {}, start() {} },
     externallyOwned: () => false, providerSettingsPending: true, validateRuntimeWorkspace: () => {},
-    selectedDraft: () => undefined, projectProviders: () => effects.push('project'), authData: {},
+    selectedDraft: () => undefined, projectProviders: () => effects.push('project'), authData: {}, runtimeV030: true,
     dataRoot: 'fixture', nodePath: '', runtimeRoot: '', join: () => '', authEnvironment: () => ({}),
-    sessionEnvironment: () => ({}), workerProject: () => undefined,
+    restoreEnvironment: () => ({}), workerProject: () => undefined,
     emit: () => {}, args: ['r', 's', 'on'], text: (x: string) => x, hasBackgroundWork: () => false,
   };
   const api = runInNewContext(ts.transpile(code, { target: ts.ScriptTarget.ES2022 }), context);

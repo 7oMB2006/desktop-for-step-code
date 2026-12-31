@@ -1,20 +1,40 @@
 {
   "commit": "ed1d6c0a8b6323ec6b0053acafe8b02e1b7e7239",
   "baseTree": "ed51cf5d0a025f3d7866813519598bd7644e9b5e",
-  "tree": "b135d8b5a9b446a627aabf8c262ee001f5f32689",
+  "tree": "00b111032cfacb43f0d8ab3386f971a199e4f7a8",
   "sourceManifestSha256": "7a12a9c47025c508ef85de384c878ed3528e5e62436c691e156b4cdbfd573c15",
   "sourcesSha256": "c384ce5f4d1fbb6a4bdfc7842e6310dc9df33404bab3bead8dcde0c5c9e616fc",
   "patchIds": [
-    "desktop-async-startup", "desktop-hooks-bridge", "desktop-resident-executor-v1",
-    "desktop-subagent-redaction", "desktop-subagent-role-models", "desktop-subagent-model-only",
-    "desktop-custom-subagents", "desktop-subagent-display-names", "desktop-plugin-subagent-authority",
-    "desktop-background-reply", "desktop-background-command-state", "desktop-background-task-rpc-v1",
-    "desktop-task-resources-v1", "desktop-cli-task-jobs-v1", "desktop-cron-state",
-    "desktop-cron-session-ownership-v1", "desktop-cron-management-beta", "desktop-cron-recovery",
-    "desktop-cron-recovery-guard", "desktop-usage-ledger", "desktop-usage-recency",
-    "desktop-ultra-effort", "desktop-gemini-api", "desktop-web-search", "desktop-web-takeover",
-    "desktop-plugin-management", "desktop-plugin-host-launch", "desktop-plugin-mcp-reload",
-    "desktop-personal-policy", "desktop-project-memory"
+    "desktop-async-startup",
+    "desktop-hooks-bridge",
+    "desktop-resident-executor-v1",
+    "desktop-subagent-redaction",
+    "desktop-subagent-role-models",
+    "desktop-subagent-model-only",
+    "desktop-custom-subagents",
+    "desktop-subagent-display-names",
+    "desktop-plugin-subagent-authority",
+    "desktop-background-reply",
+    "desktop-background-command-state",
+    "desktop-background-task-rpc-v1",
+    "desktop-task-resources-v1",
+    "desktop-cli-task-jobs-v1",
+    "desktop-cron-state",
+    "desktop-cron-session-ownership-v1",
+    "desktop-cron-management-beta",
+    "desktop-cron-recovery",
+    "desktop-cron-recovery-guard",
+    "desktop-usage-ledger",
+    "desktop-usage-recency",
+    "desktop-ultra-effort",
+    "desktop-gemini-api",
+    "desktop-web-search",
+    "desktop-web-takeover",
+    "desktop-plugin-management",
+    "desktop-plugin-host-launch",
+    "desktop-plugin-mcp-reload",
+    "desktop-personal-policy",
+    "desktop-project-memory"
   ],
   "personalPolicy": {
     "tree": "92e63ff4999b726b82dc5b37a01ba3b8ab5cd494",
@@ -52,7 +72,33 @@
       "packages/providers/test/step-plan-deepseek.test.ts": "06afc86554aa8706e7911247c4a62bf8e8ab85fe"
     }
   },
+  "sessionImages": {
+    "tree": "d792dc0fa343ab78856fa6c9c1dbfcde73eb4649",
+    "patchFile": "desktop-session-images.patch",
+    "patchSha256": "237279da4b89f3bf07813e85e27d7b7e514535464557ef36dd93af9e88263682",
+    "patchedSources": {
+      "packages/coding-agent/AGENTS.md": "48737cefb3197b375eec80a80077d0b23a56c661",
+      "packages/coding-agent/docs/session-format.md": "cb9fb4f071ada735f49d276aed22d5f614f87cea",
+      "packages/coding-agent/src/core/agent-session.ts": "76ab48ae61865c93a7df86322d95dbfd6ca11e6a",
+      "packages/coding-agent/src/core/sdk.ts": "1cfa658dd81194af81decb083e34d92ca8b0e082",
+      "packages/coding-agent/src/core/session-images.ts": "b8504920066b8a44d75eaa7c5480b89c3b7d668a",
+      "packages/coding-agent/src/core/session-manager.ts": "cd23d17c09545b157fa6c18819541dd615735e31",
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "a1138c257b46b5f2cf6c85a0953b0a027b82a9f2",
+      "packages/coding-agent/src/modes/rpc/rpc-types.ts": "e8e5922d785c5c0262e7e84169f7f2c72aeb62b7",
+      "packages/coding-agent/test/desktop-storage.test.ts": "bc49ec12aaf7b463eaca09d95b90d37d572c8acb"
+    }
+  },
+  "promptUndo": {
+    "patchFile": "desktop-prompt-undo.patch",
+    "patchSha256": "bc6f673b032150f29898bf5db964b4a98c7feb038c59ff296494492c0b63c591",
+    "patchedSources": {
+      "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "6ebd09e914a39d7806b2bc0ae95c18282cd5408a",
+      "packages/coding-agent/src/modes/rpc/rpc-types.ts": "9aac94f316a0c5777a280ba1d3962262b391e081"
+    },
+    "tree": "0cb52333821ca3c6476f318b4b99dbe118cdda47"
+  },
   "projectMemory": {
+    "tree": "b135d8b5a9b446a627aabf8c262ee001f5f32689",
     "patchFile": "desktop-project-memory.patch",
     "patchSha256": "f4c6c65fdd2084591a39b0df33e558ccc3a404636d06243686f9eb480b205a76",
     "patchedSources": {
@@ -61,6 +107,14 @@
       "packages/coding-agent/src/core/sdk.ts": "1bfae7fa175347f63340bc77d683abccd008faff",
       "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "95ac127f65ac4d0ce2a573e53d8b0834edb71c79",
       "packages/coding-agent/src/modes/rpc/rpc-types.ts": "3d6472dd9c8b0898ff3456e1e8a9dbb72ad75197"
+    }
+  },
+  "childCwd": {
+    "patchFile": "desktop-resident-child-cwd.patch",
+    "patchSha256": "6e33ad4205cd27f94448475236ef0c0fb205a67eb3385d43f40635e933396c33",
+    "patchedSources": {
+      "packages/coding-agent/src/core/desktop-hooks.ts": "487e88600e03181181c12a9d7480c101d189565c",
+      "packages/coding-agent/src/server/resident-subagents.ts": "99318850fcd5649486d7c53b3a1936f5fa96caba"
     }
   }
 }

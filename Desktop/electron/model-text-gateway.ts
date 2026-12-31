@@ -79,7 +79,16 @@ async function readText(response: Response, api: ProviderApi, limit?: number,
   const data = parsed.data as Record<string, any> | null;
   if (data?.usage) reportUsage?.(textUsage(data.usage));
   let content: string | undefined;
-  if (api === 'openai-responses') {
+  if (api === 'google-generative-ai') {
+    const usage = data?.usageMetadata;
+    if (usage) reportUsage?.(textUsage({ input_tokens: usage.promptTokenCount, total_tokens: usage.totalTokenCount,
+      output_tokens: usage.candidatesTokenCount + (usage.thoughtsTokenCount ?? 0), reasoning_tokens: usage.thoughtsTokenCount }));
+    const candidate = data?.candidates?.[0];
+    if (candidate?.finishReason !== 'STOP')
+      return { stage: 'response', reason: candidate?.finishReason === 'MAX_TOKENS' ? 'output-limit' : 'incomplete' };
+    if (Array.isArray(candidate.content?.parts)) content = candidate.content.parts
+      .filter((part: any) => !part?.thought && typeof part?.text === 'string').map((part: any) => part.text).join('');
+  } else if (api === 'openai-responses') {
     if (data?.status !== 'completed')
       return { stage: 'response', reason: data?.incomplete_details?.reason === 'max_output_tokens' ? 'output-limit' : 'incomplete' };
     const messages = Array.isArray(data.output) && data.output.filter(
@@ -102,8 +111,13 @@ async function readText(response: Response, api: ProviderApi, limit?: number,
   return { text: content };
 }
 
-export function textRequestUrl(endpoint: string, api: ProviderApi) {
+export function textRequestUrl(endpoint: string, api: ProviderApi, model?: string) {
   const url = new URL(endpoint);
+  if (api === 'google-generative-ai') {
+    if (!model || !/^[\w.-]+$/.test(model)) throw new Error('Invalid Google model ID');
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/models/${model}:generateContent`;
+    return url.href;
+  }
   url.pathname = api === 'anthropic-messages' ? providerAnthropicMessagesPath(url)
     : `${url.pathname.replace(/\/+$/, '')}/${api === 'openai-responses' ? 'responses' : 'chat/completions'}`;
   return url.href;
@@ -119,7 +133,12 @@ export async function requestText(route: TextRoute, system: string, input: strin
   const systemMessages = conversation?.messages ?? [{ role: 'system', content: system }, ...messages];
   if (conversation) system = conversation.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
   let body: Record<string, unknown>;
-  if (api === 'anthropic-messages') {
+  if (api === 'google-generative-ai') {
+    if (key) headers.set('x-goog-api-key', key);
+    body = { ...(system && { systemInstruction: { parts: [{ text: system }] } }),
+      contents: messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+      generationConfig: { maxOutputTokens: maxTokens, temperature: conversation?.temperature } };
+  } else if (api === 'anthropic-messages') {
     headers.set('anthropic-version', '2023-06-01');
     if (key) headers.set('x-api-key', key);
     body = { model, system, messages, max_tokens: maxTokens };
@@ -138,8 +157,8 @@ export async function requestText(route: TextRoute, system: string, input: strin
     if (api === 'openai-responses') body.reasoning = { effort: 'low' };
     if (api === 'openai-completions') body.reasoning_effort = 'low';
   }
-  if (conversation?.temperature !== undefined) body.temperature = conversation.temperature;
-  const response = await fetch(textRequestUrl(endpoint, api), {
+  if (conversation?.temperature !== undefined && api !== 'google-generative-ai') body.temperature = conversation.temperature;
+  const response = await fetch(textRequestUrl(endpoint, api, model), {
     method: 'POST', redirect: 'error', signal, credentials: 'omit', cache: 'no-store', headers, body: JSON.stringify(body),
   });
   return readText(response, api, conversation ? 1024 * 1024 : undefined, reportUsage);

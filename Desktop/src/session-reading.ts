@@ -1,6 +1,16 @@
 import type { Message, ModelChange, Session, SessionReading } from './contracts';
 export type { SessionReading } from './contracts';
 
+export const MAX_READING_MESSAGES = 2000;
+
+// Keep original entry IDs so the live transcript can restore the visible anchor.
+export function readingTail(messages: Message[]) {
+  if (messages.length <= MAX_READING_MESSAGES) return messages;
+  const tail = messages.slice(-300);
+  const start = tail.findIndex(message => message.role === 'user');
+  return start > 0 ? tail.slice(start) : tail;
+}
+
 export interface ReadingPosition {
   follow: boolean;
   top: number;
@@ -21,8 +31,20 @@ export class SessionReadingCache {
   constructor(private maxEntries = 6, private maxBytes = 12 * 1024 * 1024) {}
   set(session: Session, messages: Message[], modelChanges?: ModelChange[]) {
     this.delete(session.id);
-    const bytes = (JSON.stringify(messages).length + JSON.stringify(modelChanges ?? []).length) * 2;
+    const modelBytes = JSON.stringify(modelChanges ?? []).length * 2;
+    // Bound serialization on the navigation path as well as retained memory.
+    // Only shorten at user turns so the first result never loses its tool call.
+    messages = readingTail(messages);
+    let bytes = JSON.stringify(messages).length * 2 + modelBytes;
+    while (bytes > this.maxBytes && messages.length > 1) {
+      const start = messages.findIndex((message, index) => index >= messages.length / 2 && message.role === 'user');
+      if (start < 0) return;
+      messages = messages.slice(start);
+      bytes = JSON.stringify(messages).length * 2 + modelBytes;
+    }
     if (bytes > this.maxBytes) return;
+    // A detached reading has no live RPC authority to resolve image selectors.
+    if (messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === 'image' && b.desktopImage && !b.data))) return;
     this.entries.set(session.id, {
       reading: { sessionId: session.id, messages: structuredClone(messages), ...(modelChanges ? { modelChanges: structuredClone(modelChanges) } : {}) },
       modified: session.modified, count: session.messageCount, bytes,

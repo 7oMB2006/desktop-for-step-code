@@ -1,0 +1,590 @@
+diff --git a/packages/coding-agent/AGENTS.md b/packages/coding-agent/AGENTS.md
+index f47008a97caf2dba8bc3568f7773e320ea837ad4..48737cefb3197b375eec80a80077d0b23a56c661 100644
+--- a/packages/coding-agent/AGENTS.md
++++ b/packages/coding-agent/AGENTS.md
+@@ -27,7 +27,7 @@ Inherits the [root rules](../../AGENTS.md). This package is `@step-harness/codin
+ | --- | --- | --- |
+ | Session execution | `agent-session.ts`, `agent-session-runtime.ts`, `agent-session-services.ts` | Compose the Agent Loop; manage product execution, events, queues, retries, and cancellation |
+ | Session storage | `session-manager.ts`, `session-manager-factory.ts`, `session-export.ts` | Persist coding sessions as JSONL, branch, resume, and export |
+-| Desktop storage | `session-images.ts`, `session-import/` | Keep Desktop references scoped to the authorized transcript, and imported history inert. See `docs/session-format.md` and `docs/session-import.md`. |
++| Desktop storage | `session-images.ts`, `session-import/` | Keep Desktop references scoped to the authorized transcript, bound image projections rather than session lifetime, and keep imported history inert. See `docs/session-format.md` and `docs/session-import.md`. |
+ | Messages and context | `messages.ts`, `system-prompt.ts`, `compaction/` | Convert model messages, construct product prompts, summarize, retain skill instructions, and recover from context overflow |
+ | Models and credentials | `model-runtime.ts`, `model-registry.ts`, `provider-composer.ts`, `auth-storage.ts` | Compose model selection, credentials, and configuration into providers; reuse lower-layer protocol implementations |
+ | Settings and resources | `settings-manager.ts`, `resource-loader.ts`, `skills.ts`, `trust-manager.ts` | Read settings, discover resources, load skills, and enforce project trust gates |
+diff --git a/packages/coding-agent/docs/session-format.md b/packages/coding-agent/docs/session-format.md
+index b98c9df7a67f7f4c8ccca3d97f24b69612946a98..cb9fb4f071ada735f49d276aed22d5f614f87cea 100644
+--- a/packages/coding-agent/docs/session-format.md
++++ b/packages/coding-agent/docs/session-format.md
+@@ -85,13 +85,20 @@ or draw those images. The text of such a session is unaffected.
+ 
+ Only `STEP_CLIENT=desktop-for-step-code` with an explicit
+ `STEP_CODING_AGENT_SESSION_DIR` uses the Desktop image format instead.
+-RPC, active messages and model input keep inline pixels. When a canonical
++Active sessions open scoped references lazily. The 64 MiB encoded budget applies
++per written entry, not to the sum of a session's images. Normal RPC history
++views inline up to 8 MiB of recent encoded images.
++An omitted RPC image carries `desktopImage: { id, index }` (entry ID and content
++index); `get_entries` accepts that selector only on the active branch. Model
++requests project the newest images within the request budget without modifying
++the transcript. Failed tool image storage records a failed result for that call.
++When a canonical
+ PNG, JPEG, GIF or WebP block (up to 12 MiB) is persisted, its bytes are
+ published first under `.dfsc-images-v1/<scope>/<sha256>` in the session
+ root. A `dfsc_image_ref` v1 block contains the digest, byte count, MIME
+ type and scope, never a path. The scope binds canonical project, session ID
+-and relative transcript path. Opening or copying verifies that identity,
+-the file and the digest; native CLI `attachment` blocks are not resolved
++and relative transcript path. Opening verifies that identity; reading or copying
++verifies the file and digest; native CLI `attachment` blocks are not resolved
+ across stores. Branches receive new scopes. A cwd override can continue an
+ inline history, still inline, but cannot move scoped references.
+ 
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 249588a643289c21869b3c94ee7648ee2df32258..76ab48ae61865c93a7df86322d95dbfd6ca11e6a 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -209,6 +209,7 @@ import { isResidentAdmissionActive } from "./resident-admission.ts";
+ import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
+ import type { AgentRunFailure, GuardStopReason } from "./run-failure.ts";
+ import { exportSessionToJsonl, serializeSessionToJsonl, snapshotSessionForExport } from "./session-export.ts";
++import { desktopRequestImages, desktopSessionImageRoot } from "./session-images.ts";
+ import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
+ import { getLatestCompactionEntry, sessionEntryToContextMessages } from "./session-manager.ts";
+ import type { SettingsManager } from "./settings-manager.ts";
+@@ -1475,6 +1476,7 @@ export class AgentSession {
+ 	 * this and every later request leave them out. Never fails a request.
+ 	 */
+ 	private _withImageOffload<T extends Context>(context: T): T {
++		if (desktopSessionImageRoot()) return { ...context, messages: desktopRequestImages(context.messages) };
+ 		try {
+ 			const hasImages = context.messages.some(
+ 				(message) =>
+@@ -2806,8 +2808,14 @@ export class AgentSession {
+ 			this._classifyAssistantTurn(event.message as AssistantMessage);
+ 		}
+ 
+-		// Notify all listeners
+-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
++		// Publish image results after storage so a failed image is reported consistently live and on reopen.
++		const imageResult =
++			event.type === "message_end" &&
++			event.message.role === "toolResult" &&
++			desktopSessionImageRoot() &&
++			event.message.content.some((block) => block.type === "image");
++		if (!imageResult)
++			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+ 
+ 		// Handle session persistence
+ 		if (event.type === "message_end") {
+@@ -2831,6 +2839,17 @@ export class AgentSession {
+ 				// Regular LLM message - persist as SessionMessageEntry
+ 				const entryId = this.sessionManager.appendMessage(event.message);
+ 				this._adoptStoredMessage(event.message, entryId);
++				if (imageResult) {
++					const stored = this.sessionManager.getEntry(entryId);
++					if (
++						stored?.type === "message" &&
++						stored.message.role === "toolResult" &&
++						stored.message.isError &&
++						!stored.message.content.some((block) => block.type === "image")
++					)
++						this._replaceMessageInPlace(event.message, stored.message);
++					this._emit(event);
++				}
+ 				// The run's own prompt has arrived: the previous input is no longer latest.
+ 				if (event.message.role === "user") {
+ 					this._runInputPending = false;
+diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
+index 1bfae7fa175347f63340bc77d683abccd008faff..1cfa658dd81194af81decb083e34d92ca8b0e082 100644
+--- a/packages/coding-agent/src/core/sdk.ts
++++ b/packages/coding-agent/src/core/sdk.ts
+@@ -27,6 +27,7 @@ import { RequestTeardowns } from "./request-teardowns.ts";
+ import { createRequestWarningHandler } from "./request-warnings.ts";
+ import type { ResourceLoader } from "./resource-loader.ts";
+ import { DefaultResourceLoader } from "./resource-loader.ts";
++import { desktopRequestImages, desktopSessionImageRoot } from "./session-images.ts";
+ import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
+ import { SettingsManager } from "./settings-manager.ts";
+ import type { SystemPromptProduct } from "./system-prompt.ts";
+@@ -567,6 +568,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 		},
+ 		sessionId: sessionManager.getSessionId(),
+ 		transformContext: async (messages) => {
++			// ExtensionRunner clones its input. Select the bounded request before cloning any lazy pixels.
++			if (desktopSessionImageRoot()) messages = desktopRequestImages(messages);
+ 			const runner = extensionRunnerRef.current;
+ 			if (!runner) return messages;
+ 			return runner.emitContext(messages);
+diff --git a/packages/coding-agent/src/core/session-images.ts b/packages/coding-agent/src/core/session-images.ts
+index 5a122e7d2785d11cf2b8c4ca2742fc463c1133bd..b8504920066b8a44d75eaa7c5480b89c3b7d668a 100644
+--- a/packages/coding-agent/src/core/session-images.ts
++++ b/packages/coding-agent/src/core/session-images.ts
+@@ -16,6 +16,9 @@ import {
+ 	writeFileSync,
+ } from "node:fs";
+ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
++import type { AgentMessage } from "@step-harness/agent-core";
++import type { Message } from "@step-harness/providers";
++import { DEFAULT_IMAGE_OFFLOAD_BUDGET } from "./image-offload.ts";
+ import { isStructurallyValidEntry } from "./session-entry-shape.ts";
+ import type { FileEntry, SessionHeader } from "./session-manager.ts";
+ 
+@@ -66,13 +69,13 @@ function blocks(entry: FileEntry): BlockHolder | undefined {
+ 	return undefined;
+ }
+ 
+-function mapBlocks(entry: FileEntry, transform: (block: Block) => Block): FileEntry {
++function mapBlocks(entry: FileEntry, transform: (block: Block, index: number) => Block): FileEntry {
+ 	const holder = blocks(entry);
+ 	if (!holder || !Array.isArray(holder.content)) return entry;
+ 	let changed = false;
+-	const content = holder.content.map((block: Block) => {
++	const content = holder.content.map((block: Block, index) => {
+ 		if (!block || typeof block !== "object") return block;
+-		const mapped = transform(block);
++		const mapped = transform(block, index);
+ 		changed ||= mapped !== block;
+ 		return mapped;
+ 	});
+@@ -182,7 +185,7 @@ function readExactly(fd: number, size: number): Buffer {
+ 	return bytes;
+ }
+ 
+-function readBlob(store: ReturnType<typeof scoped>, block: Block): Buffer {
++function validateRef(store: ReturnType<typeof scoped>, block: Block): void {
+ 	if (
+ 		block.version !== 1 ||
+ 		!block.mimeType ||
+@@ -197,9 +200,13 @@ function readBlob(store: ReturnType<typeof scoped>, block: Block): Buffer {
+ 	)
+ 		throw new SessionImageError("attachment-invalid");
+ 	if (block.scope !== store.scope) throw new SessionImageError("attachment-scope");
++}
++
++function readBlob(store: ReturnType<typeof scoped>, block: Block): Buffer {
++	validateRef(store, block);
+ 	try {
+ 		openDirectory(store.root, store.dir);
+-		const path = join(store.dir, block.sha256);
++		const path = join(store.dir, block.sha256!);
+ 		const before = lstatSync(path);
+ 		if (!before.isFile() || before.nlink !== 1 || keyPath(realpathSync(path)) !== keyPath(path))
+ 			throw new SessionImageError("attachment-scope");
+@@ -280,10 +287,19 @@ export function persistSessionImageEntry(
+ 		// Desktop Move keeps the original header and only overrides the active cwd.
+ 		// A moved inline transcript must remain portable; scoped refs cannot open there.
+ 		if (!header.cwd || keyPath(resolve(header.cwd)) !== keyPath(resolve(auth.cwd))) return block;
+-		if (typeof block.data !== "string" || block.data.length > Math.ceil(MAX_IMAGE / 3) * 4) return block;
+-		const bytes = Buffer.from(block.data, "base64");
+-		if (!bytes.length || bytes.toString("base64") !== block.data) return block; // Preserve legacy encodings.
+-		budget.reserve(block.data.length);
++		const data = block.data;
++		if (typeof data !== "string" || data.length > Math.ceil(MAX_IMAGE / 3) * 4) {
++			if (entry.type === "message" && entry.message.role === "toolResult")
++				throw new SessionImageError("attachment-limit");
++			return block;
++		}
++		const bytes = Buffer.from(data, "base64");
++		if (!bytes.length || bytes.toString("base64") !== data) {
++			if (entry.type === "message" && entry.message.role === "toolResult")
++				throw new SessionImageError("attachment-invalid");
++			return block; // Preserve legacy encodings.
++		}
++		budget.reserve(data.length);
+ 		store ??= scoped(header, auth, true);
+ 		const sha256 = digest(bytes);
+ 		const ref = {
+@@ -314,6 +330,103 @@ export function persistSessionImageEntry(
+ 	});
+ }
+ 
++// Only the session manager owns lazy blocks. Never accept a caller-provided path,
++// CLI attachment or resolver. Recheck scope, links, length and digest on each use.
++const sizes = new WeakMap<Block, number>();
++
++function lazyBlock(store: ReturnType<typeof scoped>, ref: Block): Block {
++	validateRef(store, ref);
++	const image = {
++		type: "image",
++		mimeType: ref.mimeType,
++		get data() {
++			return readBlob(store, ref).toString("base64");
++		},
++	};
++	sizes.set(image, ref.bytes!);
++	return image;
++}
++
++export function openSessionImages(entries: FileEntry[], auth: Authority): FileEntry[] {
++	if (!hasSessionImageReferences(entries)) return entries;
++	const header = entries[0];
++	if (header?.type !== "session") throw new SessionImageError("attachment-scope");
++	const store = scoped(header, auth);
++	return entries.map((entry) =>
++		mapBlocks(entry, (block) => {
++			if (block.type === "image" && "attachment" in block) throw new SessionImageError("attachment-invalid");
++			return block.type === "dfsc_image_ref" ? lazyBlock(store, block) : block;
++		}),
++	);
++}
++
++function sizeOf(block: Block): number {
++	const bytes = sizes.get(block);
++	if (bytes !== undefined) return bytes;
++	const data = block.data;
++	if (typeof data !== "string") return 0;
++	return Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
++}
++
++// Project only the request, never the stored transcript. A missing old blob
++// must not prevent text or newer images from reaching the model.
++export function desktopRequestImages(messages: Message[]): Message[];
++export function desktopRequestImages(messages: AgentMessage[]): AgentMessage[];
++export function desktopRequestImages(messages: AgentMessage[]): AgentMessage[] {
++	let { maxImages, maxBytes } = DEFAULT_IMAGE_OFFLOAD_BUDGET;
++	const result = messages.slice();
++	for (let i = messages.length - 1; i >= 0; i--) {
++		const message = messages[i];
++		if ((message.role !== "user" && message.role !== "toolResult" && message.role !== "custom") || typeof message.content === "string") continue;
++		if (!message.content.some((block) => block.type === "image")) continue;
++		const content = message.content.slice();
++		for (let j = content.length - 1; j >= 0; j--) {
++			const block = content[j];
++			if (block.type !== "image") continue;
++			const bytes = sizeOf(block);
++			if (maxImages <= 0 || bytes > maxBytes) {
++				content[j] = { type: "text", text: "[Earlier image omitted from this request: image budget.]" };
++				continue;
++			}
++			try {
++				if (sizes.has(block)) content[j] = { ...block };
++				maxBytes -= bytes;
++				maxImages--;
++			} catch (error) {
++				if (!(error instanceof SessionImageError)) throw error;
++				content[j] = { type: "text", text: `[Session image unavailable: ${error.reason}]` };
++			}
++		}
++		result[i] = { ...message, content };
++	}
++	return result;
++}
++
++export function desktopHistoryImages<T extends FileEntry>(entries: T[], selected?: { id: string; index: number }): T[] {
++	// Keep normal history refreshes small; large individual blocks remain selectable.
++	let left = selected ? MAX_TRANSCRIPT : 8 * 1024 * 1024;
++	const projected = entries.slice();
++	for (let i = entries.length - 1; i >= 0; i--) {
++		const entry = entries[i];
++		if (entry.type === "session") continue;
++		projected[i] = mapBlocks(entry, (block, index) => {
++			if (block.type !== "image") return block;
++			const cost = Math.ceil(sizeOf(block) / 3) * 4;
++			if (cost <= left && (!selected || (selected.id === entry.id && selected.index === index))) {
++				try {
++					const inline = sizes.has(block) ? { ...block } : block;
++					left -= cost;
++					return inline;
++				} catch (error) {
++					if (!(error instanceof SessionImageError) || selected) throw error;
++				}
++			}
++			return { type: "image", mimeType: block.mimeType, desktopImage: { id: entry.id, index } };
++		}) as T;
++	}
++	return projected;
++}
++
+ export function hydrateSessionImageEntries(
+ 	entries: FileEntry[],
+ 	auth?: Authority,
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index 97e3f29709ea07917f1afa5c762e3fd0d73840dd..cd23d17c09545b157fa6c18819541dd615735e31 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -38,9 +38,11 @@ import { requireLegacyRuntime } from "./resident-admission.ts";
+ import { isStructurallyValidEntry } from "./session-entry-shape.ts";
+ import {
+ 	desktopSessionImageRoot,
+-	hydrateSessionImageEntries,
++	desktopHistoryImages,
++	openSessionImages,
+ 	persistSessionImageEntry,
+ 	SessionImageBudget,
++	SessionImageError,
+ } from "./session-images.ts";
+ import { type ImportProvenance, isImportProvenance } from "./session-import/types.ts";
+ import { createSessionSummary, foldSessionSummaryEntry, resolveSessionModifiedTime } from "./session-summary.ts";
+@@ -1206,7 +1208,6 @@ export class SessionManager {
+ 	private imageStore: ImageAttachmentStore | undefined;
+ 	/** Lines the last file load skipped; see {@link getLoadDiagnostics}. */
+ 	private skippedLines = 0;
+-	private imageBudget = new SessionImageBudget();
+ 
+ 	private constructor(
+ 		cwd: string,
+@@ -1243,15 +1244,9 @@ export class SessionManager {
+ 			const first = loaded.entries[0];
+ 			if (root && first?.type === "session" && (first.version ?? 1) > CURRENT_SESSION_VERSION)
+ 				throw new Error("Unsupported future session version");
+-			const imageBudget = new SessionImageBudget();
+ 			const entries =
+ 				root && first?.type === "session"
+-					? hydrateSessionImageEntries(
+-							loaded.entries,
+-							{ root, file, cwd: this.cwd, sessionId: first.id },
+-							undefined,
+-							imageBudget,
+-						)
++					? openSessionImages(loaded.entries, { root, file, cwd: this.cwd, sessionId: first.id })
+ 					: loaded.entries;
+ 
+ 			// If file was empty, initialize it with a valid session header. If it was
+@@ -1284,7 +1279,6 @@ export class SessionManager {
+ 			}
+ 			this.sessionFile = file;
+ 			this.fileEntries = entries;
+-			this.imageBudget = imageBudget;
+ 			this.sessionId = first?.type === "session" ? first.id : createSessionId();
+ 			if (migrated) this._rewriteFile();
+ 			this.skippedLines = loaded.skippedLines;
+@@ -1323,7 +1317,6 @@ export class SessionManager {
+ 			...(systemPromptDate ? { systemPromptDate } : {}),
+ 		};
+ 		this.fileEntries = [header];
+-		this.imageBudget = new SessionImageBudget();
+ 		this.skippedLines = 0;
+ 		this.byId.clear();
+ 		this.labelsById.clear();
+@@ -1372,18 +1365,16 @@ export class SessionManager {
+ 			return;
+ 		}
+ 		const temporary = `${file}.${randomUUID()}.tmp`;
+-		const budget = new SessionImageBudget();
+ 		const fd = openSync(temporary, "wx", 0o600);
+ 		try {
+ 			try {
+-				for (const entry of this.fileEntries) writeFileSync(fd, this._serialize(entry, budget));
++				for (const entry of this.fileEntries) writeFileSync(fd, this._serialize(entry));
+ 				fsyncSync(fd);
+ 			} finally {
+ 				closeSync(fd);
+ 			}
+ 			if (replace) renameSync(temporary, file);
+ 			else linkSync(temporary, file);
+-			this.imageBudget = budget;
+ 		} finally {
+ 			if (existsSync(temporary)) unlinkSync(temporary);
+ 		}
+@@ -1476,15 +1467,45 @@ export class SessionManager {
+ 		);
+ 	}
+ 
+-	private _serialize(entry: FileEntry, budget: SessionImageBudget): string {
++	private _serialize(entry: FileEntry, append = false): string {
+ 		const root = desktopSessionImageRoot();
+ 		const header = this.getHeader();
+ 		const file = this.sessionFile;
+-		return `${JSON.stringify(
+-			root && header && file
+-				? persistSessionImageEntry(entry, header, { root, file, cwd: this.cwd, sessionId: this.sessionId }, budget)
+-				: entry,
+-		)}\n`;
++		if (!root || !header || !file) return `${JSON.stringify(entry)}\n`;
++		const auth = { root, file, cwd: this.cwd, sessionId: this.sessionId };
++		let saved: FileEntry;
++		try {
++			saved = persistSessionImageEntry(entry, header, auth, new SessionImageBudget());
++		} catch (error) {
++			// Only image preparation failed. Never retry a tool or a possibly partial JSONL write.
++			if (
++				!append ||
++				entry.type !== "message" ||
++				entry.message.role !== "toolResult" ||
++				!entry.message.content.some((block) => block.type === "image") ||
++				(!(error instanceof SessionImageError) && !(error instanceof Error && "code" in error))
++			)
++				throw error;
++			const reason = error instanceof SessionImageError ? error.reason : "attachment-write";
++			entry.message = {
++				...entry.message,
++				isError: true,
++				content: [
++					...entry.message.content.filter((block) => block.type === "text"),
++					{
++						type: "text",
++						text: `Session image: ${reason}. Image output was not saved. Do not repeat side effects.`,
++					},
++				],
++			};
++			saved = entry;
++		}
++		const line = `${JSON.stringify(saved)}\n`;
++		if (append && saved !== entry && entry.type === "message") {
++			const projected = openSessionImages([header, saved], auth)[1];
++			if (projected.type === "message") entry.message = projected.message;
++		}
++		return line;
+ 	}
+ 
+ 	_persist(entry: SessionEntry): void {
+@@ -1494,9 +1515,7 @@ export class SessionManager {
+ 			if (this.hasConversation()) this.persistNewSessionHeader();
+ 			return;
+ 		}
+-		const budget = new SessionImageBudget(this.imageBudget.used);
+-		appendFileSync(this.sessionFile, this._serialize(entry, budget));
+-		this.imageBudget = budget;
++		appendFileSync(this.sessionFile, this._serialize(entry, true));
+ 		this._notifyFilePersisted(this.sessionFile, "append");
+ 	}
+ 
+@@ -1863,8 +1882,8 @@ export class SessionManager {
+ 	 * A well-formed session has exactly one root (first entry with parentId === null).
+ 	 * Orphaned entries (broken parent chain) are also returned as roots.
+ 	 */
+-	getTree(): SessionTreeNode[] {
+-		const entries = this.getEntries();
++	getTree(projectImages = false): SessionTreeNode[] {
++		const entries = projectImages ? desktopHistoryImages(this.getEntries()) : this.getEntries();
+ 		const nodeMap = new Map<string, SessionTreeNode>();
+ 		const roots: SessionTreeNode[] = [];
+ 
+@@ -2193,7 +2212,7 @@ export class SessionManager {
+ 		// project remap must use the verified portable inline copy instead.
+ 		const sourceEntries =
+ 			root && raw[0]?.type === "session"
+-				? hydrateSessionImageEntries(raw, {
++				? openSessionImages(raw, {
+ 						root,
+ 						file: resolvedSourcePath,
+ 						cwd: resolvedTargetCwd,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 95ac127f65ac4d0ce2a573e53d8b0834edb71c79..a1138c257b46b5f2cf6c85a0953b0a027b82a9f2 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -44,7 +44,7 @@ import {
+ 	writeRawStdout,
+ } from "../../core/output-guard.ts";
+ import { listProcesses } from "../../core/process-registry.ts";
+-import { desktopSessionImageRoot } from "../../core/session-images.ts";
++import { desktopHistoryImages, desktopRequestImages, desktopSessionImageRoot } from "../../core/session-images.ts";
+ import { pendingHandoffText } from "../../features/plan-handoff.ts";
+ import {
+ 	type CronJob,
+@@ -1399,12 +1399,22 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 					}
+ 					entries = entries.slice(sinceIndex + 1);
+ 				}
++				if (desktopSessionImageRoot()) {
++					const selected = command.desktopImage;
++					if (selected !== undefined) {
++						const entry = sessionManager.getBranch().find((e) => e.id === selected?.id);
++						if (!entry || !Number.isSafeInteger(selected.index) || selected.index < 0)
++							return error(id, "get_entries", "Invalid session image");
++						entries = [entry];
++					}
++					entries = desktopHistoryImages(entries, selected);
++				}
+ 				return success(id, "get_entries", { entries, leafId: sessionManager.getLeafId() });
+ 			}
+ 
+ 			case "get_tree": {
+ 				const sessionManager = session.sessionManager;
+-				return success(id, "get_tree", { tree: sessionManager.getTree(), leafId: sessionManager.getLeafId() });
++				return success(id, "get_tree", { tree: sessionManager.getTree(!!desktopSessionImageRoot()), leafId: sessionManager.getLeafId() });
+ 			}
+ 
+ 			case "get_last_assistant_text": {
+@@ -1429,7 +1439,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// =================================================================
+ 
+ 			case "get_messages": {
+-				return success(id, "get_messages", { messages: session.messages });
++				return success(id, "get_messages", { messages: desktopSessionImageRoot() ? desktopRequestImages(session.messages) : session.messages });
+ 			}
+ 
+ 			// =================================================================
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 3d6472dd9c8b0898ff3456e1e8a9dbb72ad75197..e8e5922d785c5c0262e7e84169f7f2c72aeb62b7 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -150,7 +150,7 @@ export type RpcCommand =
+ 	  }
+ 	| { id?: string; type: "desktop_restore_retry"; sessionId: string; leafId: string; expectedLeaf: string | null }
+ 	| { id?: string; type: "get_fork_messages" }
+-	| { id?: string; type: "get_entries"; since?: string }
++	| { id?: string; type: "get_entries"; since?: string; desktopImage?: { id: string; index: number } }
+ 	| { id?: string; type: "get_tree" }
+ 	| { id?: string; type: "get_last_assistant_text" }
+ 	| { id?: string; type: "set_session_name"; name: string }
+diff --git a/packages/coding-agent/test/desktop-storage.test.ts b/packages/coding-agent/test/desktop-storage.test.ts
+index ab6bbd8018f3779d543c04ee464ef38ae12f5702..bc49ec12aaf7b463eaca09d95b90d37d572c8acb 100644
+--- a/packages/coding-agent/test/desktop-storage.test.ts
++++ b/packages/coding-agent/test/desktop-storage.test.ts
+@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+-import { exportInlineSessionImages } from "../src/core/session-images.ts";
++import { desktopHistoryImages, desktopRequestImages, exportInlineSessionImages } from "../src/core/session-images.ts";
+ import { buildSessionContext, SessionManager } from "../src/core/session-manager.ts";
+ import { wrapStepSessionManager } from "../src/step/session.ts";
+ 
+@@ -82,20 +82,49 @@ it("rejects a mixed CLI reference before create, repair, session replacement or
+ 	expect(readFileSync(file, "utf8")).toBe(original);
+ });
+ 
+-it("refuses excess references without stranding the prior transcript", () => {
++it("reopens and continues past 64 MiB while bounding each view and portable export", () => {
+ 	const session = SessionManager.create(a, root);
+ 	session.appendMessage(prompt);
+ 	const file = session.getSessionFile()!;
++	const data = Buffer.alloc(1024 * 1024, 42).toString("base64");
++	for (let i = 0; i < 49; i++) session.appendMessage({ ...prompt, content: [{ ...image, data }] });
+ 	const before = readFileSync(file);
+ 	const reopened = SessionManager.open(file, root, a);
+-	// Simulate a full store without generating 64 MiB of fixture pixels.
+-	const budget = reopened["imageBudget"];
+-	expect(budget.used).toBe(image.data.length);
+-	budget.used = 64 * 1024 * 1024;
+-	expect(() => reopened.appendMessage(prompt)).toThrow("attachment-limit");
++	const entries = reopened.getEntries();
++	const first = entries[0];
++	const view = desktopHistoryImages(entries);
++	expect(view[1]).toMatchObject({ message: { content: [{ desktopImage: { id: entries[1].id, index: 0 } }] } });
++	expect(desktopHistoryImages([entries[1]], { id: entries[1].id, index: 0 })[0]).toMatchObject({
++		message: { content: [{ data }] },
++	});
++	expect(first).toMatchObject({ message: prompt });
++	const projected = desktopRequestImages(
++		entries.flatMap((e) => (e.type === "message" && e.message.role === "user" ? [e.message] : [])),
++	);
++	expect(projected[1]).toMatchObject({ content: [{ type: "text" }] });
++	expect(projected.at(-1)).toMatchObject({ content: [{ data }] });
++	expect(() =>
++		exportInlineSessionImages({ root, file, cwd: a, sessionId: session.getSessionId() }, join(root, "out.jsonl")),
++	).toThrow("attachment-limit");
+ 	expect(readFileSync(file)).toEqual(before);
++	reopened.appendMessage(prompt);
+ 	reopened.appendMessage({ ...prompt, content: "continue" });
+-	expect(SessionManager.open(file, root, a).buildSessionContext().messages).toHaveLength(2);
++	expect(SessionManager.open(file, root, a).buildSessionContext().messages).toHaveLength(52);
++}, 30000);
++
++it("isolates a bad image result without replaying or losing sibling results", () => {
++	const session = SessionManager.create(a, root);
++	session.appendMessage(prompt);
++	const result = { role: "toolResult" as const, toolName: "read_file", timestamp: 2, isError: false };
++	session.appendMessage({ ...result, toolCallId: "bad", content: [{ ...image, data: "!" }] });
++	session.appendMessage({ ...result, toolCallId: "ok", content: [image] });
++	session.appendMessage({ ...result, toolCallId: "text", content: [{ type: "text", text: "ok" }] });
++	const reopened = SessionManager.open(session.getSessionFile()!, root, a);
++	expect(reopened.buildSessionContext().messages.slice(1)).toMatchObject([
++		{ toolCallId: "bad", isError: true, content: [{ text: expect.stringContaining("attachment-invalid") }] },
++		{ toolCallId: "ok", isError: false, content: [image] },
++		{ toolCallId: "text", isError: false, content: [{ text: "ok" }] },
++	]);
+ });
+ 
+ it("never gives imported compactions a native transcript or tool search state", () => {

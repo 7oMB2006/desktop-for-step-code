@@ -440,10 +440,22 @@ export class TaskWorkspaces {
     await this.projectRevision(project);
   }
 
-  async projectRevision(project: string) {
+  async projectRevision(project: string, authorizedRoots: readonly string[] = []) {
     await directoryIdentity(project);
     const common = join(project, '.git');
     if (!await existingPath(common)) return 'directory';
+    if (authorizedRoots.length && (await lstat(common)).isFile()) {
+      // A marker alone cannot authorize reading arbitrary external Git metadata.
+      const directory = await linkedGitDirectory(project);
+      const root = authorizedRoots.find(path => local(path) && same(dirname(directory), join(path, '.git', 'worktrees')));
+      if (!root || !local(directory)) throw new Error('Unknown worktree registration');
+      const repo = await this.choiceRepository(root);
+      const choice = await this.inspectChoice(root, repo, directory, project);
+      if (!choice.branch) throw new Error('Expected a local branch');
+      const commit = await checkedBranchCommit(repo.git, root, choice.branch);
+      await this.verifyChoice(root, choice);
+      return JSON.stringify([choice.identity, choice.branch, commit]);
+    }
     const identity = await directoryIdentity(common);
     if (await existingPath(join(common, 'commondir'))) throw new Error('External Git metadata');
     const root = (await this.root(true, project))!;

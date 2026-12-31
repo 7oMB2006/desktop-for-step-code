@@ -10,7 +10,9 @@ export function hideOrdinaryProcess<T extends ResponseItem | HistoricalToolGroup
 /** A stopped stream, a model message ending on tools, and a settled run are different boundaries. */
 export function settledTurnProcess(items: IndexedMessage[], content: ResponseItem[], active: boolean,
   awaiting: readonly string[] = []) {
-  if (active || awaiting.length) return;
+  if (active || awaiting.length && content.some(item => item.type === 'tool'
+    && (item.call?.id && awaiting.includes(item.call.id)
+      || item.result?.toolCallId && awaiting.includes(item.result.toolCallId)))) return;
   const final = [...items].reverse().find(({ message }) => message.role === 'assistant');
   const run = final?.message.desktopTiming?.run;
   if (!final || final.message.desktopImported || final.message.incomplete || final.message.stopReason !== 'stop'

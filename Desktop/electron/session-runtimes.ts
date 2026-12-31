@@ -12,6 +12,7 @@ import { projectInstructionsMessage } from './project-instructions';
 import { desktopSystemPolicy } from './workspace-policy';
 import { applyMessageEvent } from '../src/message-events';
 import { activeHistory, type BranchOperation } from './session-branching';
+import { readSessionImage, selectedImage } from './session-image-read';
 import { feedbackHistory, type FeedbackHistory } from './feedback-history';
 import { guardStopReason, lastGuardTool, sessionTranscript, sessionTranscriptState } from './session-transcript';
 import { canResumeGuard, guardPrompt } from './guard-recovery';
@@ -19,7 +20,7 @@ import type { BackgroundLaneActivity, Message, Model, ModelSelection, NativeStep
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
 import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
-import { isFullAccessRisk, isSessionAccessRisk } from '../src/full-access-risk';
+import { isFullAccessRisk, isSessionAccessRisk, movedAccessRequest } from '../src/full-access-risk';
 import { questionnaire } from '../src/questionnaire';
 import { cronState, hasScheduledCron, type CronState } from './cron-state';
 import { restoreSelectedModel, UnavailableModelError } from './model-preference';
@@ -300,6 +301,7 @@ export class SessionRuntimes {
   private launchReads = new Map<SessionRuntime, Promise<void>>();
   private launchDirty = new Set<SessionRuntime>();
   private confirmations = new Map<string, { worker: SessionRuntime; resolve: (approved: boolean) => void }>();
+  private movedAccess = new Map<UIRequest, (choice: 'session' | 'remember' | 'cancel') => void>();
   private nativeUIOwners = new WeakMap<UIRequest, WorkerTransport>();
   private restoringUpdates = new WeakSet<SessionRuntime>();
   private mobilePermissionPrompts = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionOnly?: boolean; receive(request: UIRequest): void }>();
@@ -327,6 +329,7 @@ export class SessionRuntimes {
       pluginsReady?: (worker: SessionRuntime) => Promise<void>;
       pluginsReset?: (worker: SessionRuntime) => void;
       snapshotSettled?: () => void;
+      recoverUndo?: (worker: SessionRuntime, check: () => void) => Promise<boolean | undefined>;
       language?: () => 'zh' | 'en';
       startup?: (diagnostic: RuntimeStartupDiagnostic) => void;
       desktopHookEpoch?: (worker: SessionRuntime) => number | undefined;
@@ -733,7 +736,9 @@ export class SessionRuntimes {
     if (worker.status !== 'connected' || worker.runActive || !worker.guardStop) return;
     const action = this.guardAction(worker);
     if (action === 'ignored') return;
-    return action === 'dispatched' ? { ...worker.guardStop, unconfirmed: true } : worker.guardStop;
+    if (action === 'dispatched') return { ...worker.guardStop, unconfirmed: true };
+    // Side questions block recovery, but do not change main-task activity or the stop identity.
+    return worker.btwActive ? { ...worker.guardStop, sideQuestionActive: true } : worker.guardStop;
   }
   ignoreGuard(worker: SessionRuntime, id: string) {
     if (!worker.state?.sessionId || this.visibleStop(worker)?.id !== id || worker.mutating) throw new Error('Stop changed');
@@ -749,8 +754,12 @@ export class SessionRuntimes {
       && worker.rpc === rpc && worker.state?.sessionId === sessionId && worker.permissionPreset === permissionPreset
       && worker.stopRevision === stopRevision && worker.state?.model?.id === model?.id && worker.state?.model?.provider === model?.provider
       && worker.guardStop === stop && !this.guardAction(worker) && canResumeGuard(worker, submissions);
-    if (!sessionId || !stop || stop.id !== id || worker.mutating || !valid(0)) throw new Error('Stop changed');
-    const message = guardPrompt(stop.reason, zh);
+    if (!sessionId || !stop || stop.id !== id) throw new Error('Stop changed');
+    if (worker.btwActive) throw new Error('guard:side-question');
+    if (worker.remoteAttached) throw new Error('guard:remote');
+    if (worker.mutating) throw new Error('guard:busy');
+    if (!valid(0)) throw new Error('Stop changed');
+    const message = guardPrompt(stop.reason, zh, stop.toolIndex === undefined ? undefined : worker.messages[stop.toolIndex]);
     worker.mutating = true;
     try {
       await this.assertIdle(worker, { verifyState: true });
@@ -1259,7 +1268,7 @@ export class SessionRuntimes {
         if (permissionPreset && permissionPreset !== 'full-access') {
           const { commands } = await request('get_commands');
           if (!commands?.some((command: { name: string; source: string }) => command.name === 'permissions' && command.source === 'extension')) throw new Error('Cannot preserve session permissions');
-          await request('prompt', { message: `/permissions ${permissionPreset}` });
+          await request('prompt', { message: `/permissions ${permissionPreset} --session` });
         }
         if (branch.name) await request('set_session_name', { name: branch.name });
       }
@@ -1283,6 +1292,10 @@ export class SessionRuntimes {
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
       assertSavedSession(worker.state);
+      if (sessionPath && this.hooks.recoverUndo) {
+        if (await this.hooks.recoverUndo(worker, () => this.assertStartupOwner(worker, transport))) await this.read(worker);
+        this.assertStartupOwner(worker, transport);
+      }
       if (beforeConnect && worker.state?.sessionId !== state.sessionId) throw new Error('Session changed during startup');
       worker.instructionNames = modules?.names;
       if (verifiedTask) {
@@ -1496,9 +1509,10 @@ export class SessionRuntimes {
     });
     if (!data || worker.status !== 'connected' || !ownsRead()) return;
     const [state, { models }, stats, history] = data;
-    const { messages: savedMessages, stop } = sessionTranscriptState(history.entries ?? [], history.leafId ?? null);
+    const { messages: savedMessages, stop: marker, stopOffset } = sessionTranscriptState(history.entries ?? [], history.leafId ?? null);
     if (revision === worker.revision && state.sessionId)
       worker.launch = projectLaunch(history.entries ?? [], history.leafId ?? null, state.sessionId, worker.launch);
+    const receiptSession = worker.state?.sessionId;
     const decorated = this.hooks.messages ? await this.hooks.messages(worker, savedMessages) : savedMessages;
     if (worker.status !== 'connected' || !ownsRead()) return;
     // Never replace newly received deltas with an older asynchronous snapshot.
@@ -1510,6 +1524,14 @@ export class SessionRuntimes {
     // Saved entries do not contain the in-flight assistant.
     if (transcriptRevision === this.transcriptRevision(worker) && !state.isStreaming && !worker.runActive) {
       worker.messages = decorated;
+      // Older runtimes can persist the retry without a step-task-resume marker.
+      // Only the Desktop receipt decorator can confirm a local retry on this branch.
+      const confirmedRetry = marker && this.hooks.messages && receiptSession && receiptSession === state.sessionId
+        && worker.state?.sessionId === receiptSession
+        && decorated.some((message, index) => index >= stopOffset && message.role === 'user' && !message.desktopImported
+          && message.desktopGuardRequest?.source === 'local-guard-action'
+          && message.entryId && message.entryId === savedMessages[index]?.entryId);
+      const stop = confirmedRetry ? undefined : marker;
       // The native event has no entry ID. Carry a click across its first saved snapshot only.
       if (worker.liveGuardId && worker.guardStop?.id === worker.liveGuardId && stop?.reason === worker.guardStop.reason && state.sessionId) {
         const action = this.guardActions.get(state.sessionId);
@@ -1726,7 +1748,13 @@ export class SessionRuntimes {
     assertCurrent();
     const latest = [...worker.messages].reverse().find(item => item.role === 'user');
     if (!latest?.entryId || latest.entryId !== entryId) throw new Error('Only the most recent saved message can be edited');
-    const images = typeof latest.content === 'string' ? [] : latest.content.filter(block => block.type === 'image');
+    const images = [];
+    if (Array.isArray(latest.content)) for (const [index, block] of latest.content.entries()) {
+      if (block.type !== 'image') continue;
+      if (block.desktopImage && !selectedImage(latest.content, { id: entryId, index })) throw new Error('Invalid session image');
+      images.push(block.desktopImage ? await readSessionImage(rpc, block) : block);
+      assertCurrent();
+    }
     if (!message.trim() && !images.length) throw new Error('Message is empty');
     const { commands } = await rpc.request('get_commands');
     assertCurrent();
@@ -1775,7 +1803,7 @@ export class SessionRuntimes {
           const restored = await rpc.request('switch_session', { sessionPath: sessionFile, cwdOverride: worker.cwd }, 60000);
           assertCurrent();
           if (restored.cancelled) throw new Error('Submission failed and history restoration was cancelled');
-          if (permissionPreset && permissionPreset !== 'full-access') await rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+          if (permissionPreset && permissionPreset !== 'full-access') await rpc.request('prompt', { message: `/permissions ${permissionPreset} --session` });
           assertCurrent();
           if (worker.startup) await this.bindStartup(worker);
         }
@@ -1865,7 +1893,7 @@ export class SessionRuntimes {
           const { commands } = await worker.rpc.request('get_commands');
           if (!commands?.some((command: { name: string; source: string }) => command.name === 'permissions' && command.source === 'extension'))
             throw new Error('Cannot preserve session permissions');
-          await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+          await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset} --session` });
         }
         worker.pendingModel = undefined;
         worker.modelUnavailable = error.issue;
@@ -1875,7 +1903,7 @@ export class SessionRuntimes {
         const { levels } = await worker.rpc.request('get_available_thinking_levels');
         if (levels?.includes(thinkingLevel)) await worker.rpc.request('set_thinking_level', { level: thinkingLevel });
       }
-      if (permissionPreset && permissionPreset !== 'full-access') await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+      if (permissionPreset && permissionPreset !== 'full-access') await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset} --session` });
       await this.read(worker);
       await this.modelReady(worker);
       await this.restoreClm(worker, worker.rpc, clm);
@@ -2112,6 +2140,10 @@ export class SessionRuntimes {
   }
   clearRequest(worker: SessionRuntime, id: string) {
     const request = worker.pendingUI.get(id);
+    if (request && this.movedAccess.has(request)) {
+      this.movedAccess.get(request)!('cancel');
+      this.movedAccess.delete(request);
+    }
     if (request) this.nativeUIOwners.delete(request);
     const confirmation = this.confirmations.get(id);
     if (confirmation?.worker === worker) { this.confirmations.delete(id); confirmation.resolve(false); }
@@ -2140,12 +2172,52 @@ export class SessionRuntimes {
       this.publish();
     });
   }
-  respondToRequest(worker: SessionRuntime, answer: Record<string, unknown>) {
+  async setMovedFullAccess(worker: SessionRuntime, recheck: () => Promise<void>) {
+    // A global acknowledgement can suppress the native dialog. Require a fresh
+    // local choice for this destination even when the native prompt is skipped.
+    if ([...worker.pendingUI.values()].some(isFullAccessRisk)) throw new Error('Permission confirmation pending');
+    const id = randomUUID(), request = movedAccessRequest(id, worker.id);
+    const choice = await new Promise<'session' | 'remember' | 'cancel'>(resolve => {
+      this.movedAccess.set(request, resolve);
+      worker.pendingUI.set(id, request);
+      worker.uiTimers.set(id, setTimeout(() => {
+        this.clearRequest(worker, id);
+        this.emit({ type: 'desktop_ui_expired', id, runtimeId: worker.id, runtimeRevision: ++worker.revision });
+        this.publish();
+      }, 120000).unref());
+      this.emit({ ...request, sessionId: worker.state?.sessionId, runtimeRevision: ++worker.revision });
+      this.publish();
+    });
+    if (choice === 'cancel') return 'cancel';
+    await recheck();
+    const result = await this.setPermissionPreset(worker, 'full-access', {
+      recheck, sessionOnly: choice === 'session',
+      consent: { signal: AbortSignal.timeout(125000), prompt: async () => choice },
+    });
+    if (result?.cancelled) return 'cancel';
+    await recheck();
+    if (choice === 'remember') {
+      const summary = await worker.rpc.request('get_desktop_summary', {}, 3000);
+      const trusted = summary?.status?.trusted;
+      if (summary?.sessionId !== worker.state?.sessionId || typeof trusted !== 'boolean'
+        || !await this.hooks.hasRememberedFullAccess?.(worker.cwd, trusted))
+        throw new Error('Remembered Full Access could not be verified');
+      await recheck();
+    }
+    return choice;
+  }
+  respondToRequest(worker: SessionRuntime, answer: Record<string, unknown>, local = false) {
     const id = String(answer.id);
     const request = worker.pendingUI.get(id);
     if (!request) throw new Error('This request has expired');
     const confirmation = this.confirmations.get(id);
-    if (confirmation?.worker === worker) {
+    const moved = this.movedAccess.get(request);
+    if (moved) {
+      if (!local) throw new Error('Local permission confirmation required');
+      this.movedAccess.delete(request);
+      moved(answer.cancelled ? 'cancel' : answer.value === request.options![1] ? 'remember'
+        : answer.value === request.options![0] ? 'session' : 'cancel');
+    } else if (confirmation?.worker === worker) {
       this.confirmations.delete(id);
       confirmation.resolve(answer.confirmed === true && answer.cancelled !== true);
     } else {

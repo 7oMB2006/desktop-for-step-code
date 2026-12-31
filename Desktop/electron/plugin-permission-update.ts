@@ -1,10 +1,11 @@
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { gitBytes } from './git-workbench-repo';
 import { digest, packageFingerprint } from './plugin-files.mjs';
 import { parseHostDeclaration } from './plugin-host-contract.mjs';
 import { parseFrontends } from './plugin-frontend-package.mjs';
 import { parseWebui, type PluginReferenceSnapshot } from './plugin-library.mjs';
 import type { PermissionScope } from './plugin-permissions';
+import { localFrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
 type Descriptor = PluginReferenceSnapshot['descriptor'];
 type Route = Pick<PermissionScope, 'entry' | 'caller' | 'capability'>;
@@ -32,6 +33,10 @@ async function routes(pkg: Descriptor, locked?: Map<string, string>) {
     if (metadata.schemaVersion !== 1) throw new Error('permission:unverified');
     const frontend = (entry: string, target: string, permissions: readonly string[] = []) => {
       for (const capability of permissions) {
+        if (localFrontendPermission(capability)) {
+          add(entry, target, 'frontend', capability);
+          continue;
+        }
         if (!/^(account|model)\./.test(capability)) continue;
         add(entry, target, 'frontend', capability);
         if (permissions.includes('agent.frontend')) add(entry, target, 'agent', capability);
@@ -44,27 +49,40 @@ async function routes(pkg: Descriptor, locked?: Map<string, string>) {
       frontend('managed:webui', web.managedEntry, web.host?.permissions);
     }
   }
-  if (declarations.has('dfsc.host.json')) {
-    const host = parseHostDeclaration(read('dfsc.host.json'), manifest);
+  const host = declarations.has('dfsc.host.json') ? parseHostDeclaration(read('dfsc.host.json'), manifest) : undefined;
+  if (host) {
     const server = host.consumer.server;
     for (const capability of host.capabilities) for (const caller of ['agent', 'background'] as const)
       add(`mcp:${server}`, manifest.mcpServers[server], caller, capability);
   }
-  return { result, repository: manifest.repository };
+  return { result, repository: manifest.repository, host };
 }
 
-export async function verifiedPermissionUpdate(installed: Descriptor, candidate: Descriptor): Promise<PermissionUpdate | undefined> {
+function additions(before: Map<string, Route>, after: Map<string, Route>) {
+  return [...new Set([...after].filter(([key]) => !before.has(key)).map(([, route]) => route.capability))];
+}
+
+export async function addedPluginCapabilities(installed: Descriptor, candidate: Descriptor) {
+  const before = await routes(installed);
+  const after = await routes(candidate);
+  return additions(before.result, after.result);
+}
+
+export async function verifiedPermissionUpdate(installed: Descriptor, candidate: Descriptor) {
   if (!installed.instance || !installed.source || installed.source !== candidate.source
     || installed.marketplace !== 'dfsc-community' || candidate.marketplace !== installed.marketplace
     || installed.id !== candidate.id || installed.name !== candidate.name || installed.name !== installed.id
     || installed.provenance !== 'recorded' || candidate.provenance !== 'recorded') return;
-  const market = resolve(candidate.root, '../..');
-  if (resolve(candidate.root) !== resolve(market, 'plugins', installed.id)) return;
+  const snapshot = resolve(candidate.root, '../..');
+  if (resolve(candidate.root) !== resolve(snapshot, 'plugins', installed.id)) return;
+  const managed = basename(resolve(snapshot, '../../..')) === '.dfsc';
+  if (managed && basename(resolve(snapshot, '..')) !== installed.source) return;
+  const market = managed ? resolve(snapshot, '../objects.git') : snapshot;
   // Never trust a working-tree lock edited alongside a local package. No network access.
   const origin = await gitBytes(market, ['config', '--local', '--get', 'remote.origin.url']);
   if (!/^https:\/\/github\.com\/7oMB2006\/dfsc-community-plugins(?:\.git)?\/?$/iu.test(origin.toString().trim())) return;
   const commit = (await gitBytes(market, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'])).toString().trim();
-  if (!/^[a-f0-9]{40}$/.test(commit)) return;
+  if (!/^[a-f0-9]{40}$/.test(commit) || managed && basename(snapshot) !== commit) return;
   const lock = JSON.parse((await gitBytes(market, ['cat-file', 'blob', `${commit}:registry.lock.json`],
     { maxBuffer: 4 * 1024 * 1024 })).toString('utf8'));
   if (lock.schemaVersion !== 1) return;
@@ -78,6 +96,15 @@ export async function verifiedPermissionUpdate(installed: Descriptor, candidate:
   const before = await routes(installed);
   const after = await routes(candidate, locked);
   if (before.repository !== after.repository) return;
+  // Local frontend consent is fingerprint-specific, even for unchanged declarations.
+  const retained = [...after.result].filter(([key, route]) => before.result.has(key)
+    && !localFrontendPermission(route.capability)).map(([, route]) => route);
+  // Only explicit per-model launches can retain a selection without exposing the whole new declaration.
+  const host = before.host;
+  const retainSelection = Boolean(host?.independentTools && after.host?.independentTools
+    && !host.routing && !after.host.routing && after.host.capabilities.length > host.capabilities.length
+    && host.capabilities.every(capability => retained.some(route => route.entry === `mcp:${host.consumer.server}`
+      && route.capability === capability)));
   return { instance: installed.instance, previous: installed.fingerprint, fingerprint: candidate.fingerprint,
-    routes: [...after.result].filter(([key]) => before.result.has(key)).map(([, route]) => route) };
+    routes: retained, retainSelection, added: additions(before.result, after.result) };
 }

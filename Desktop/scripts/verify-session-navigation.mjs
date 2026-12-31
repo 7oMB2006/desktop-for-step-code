@@ -172,6 +172,8 @@ try {
     assert.ok(await page.getByRole('button', { name: '访问权限', exact: true }).isDisabled());
     assert.ok(await page.getByRole('button', { name: '添加附件', exact: true }).isDisabled());
     assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '运行时连接中'));
+    if (!failed) assert.equal(await page.locator('.session-reading-status').evaluate(node => getComputedStyle(node).position),
+      'absolute', 'Connecting must not reserve a row above the conversation');
     const { box, layout } = await placeholder.evaluate(element => {
       const button = element.querySelector('.model-effort-trigger');
       const control = button.getBoundingClientRect();

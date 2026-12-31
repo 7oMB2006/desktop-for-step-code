@@ -7,11 +7,10 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GITHUB_MARKETPLACE_SHA = 'b3889e82d40be7b84efdfffa501e2bf6be7368bd';
+export const GITHUB_MARKETPLACE_SHA = '58ed9217c803565de2d825ffcfde10bde5a8fc32';
 export const GITHUB_MARKETPLACE_ORIGIN = 'https://github.com/7oMB2006/dfsc-community-plugins.git';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixturePath = 'integration/verify-dfsc-github.mjs';
-const clientPatch = fileURLToPath(new URL('./built-in-workspace.patch', import.meta.url));
 const launchEnvironmentKeys = /^(?:path|pathext|systemroot|windir|comspec|tmp|tmpdir|temp|lang|lc_all)$/iu;
 const fullSha = /^[a-f0-9]{40}$/u;
 
@@ -76,12 +75,7 @@ async function run() {
     assert.equal(git(checkout, 'rev-parse', 'FETCH_HEAD'), GITHUB_MARKETPLACE_SHA);
     git(checkout, 'checkout', '--detach', GITHUB_MARKETPLACE_SHA);
     assert.equal(git(checkout, 'rev-parse', 'HEAD'), GITHUB_MARKETPLACE_SHA);
-    // Adapt only the pinned verifier to the client's built-in workspace; never
-    // patch the market metadata or any of the bytes the native UI installs.
-    const patchArgs = ['--index', `--include=${fixturePath}`, clientPatch];
-    git(checkout, 'apply', '--check', ...patchArgs);
-    git(checkout, 'apply', ...patchArgs);
-    assert.equal(git(checkout, 'diff', '--cached', '--name-only', 'HEAD'), fixturePath);
+    assert.equal(git(checkout, 'status', '--porcelain'), '');
 
     const output = requestedOutput ?? await mkdtemp(join(base, 'dfsc-marketplace-https-'));
     await mkdir(output, { recursive: true });
@@ -111,7 +105,7 @@ async function run() {
     assert.equal(result.executableSha256, executableHash);
     assert.equal(result.appArchiveSha256, archiveHash);
     assert.equal(result.realGitHubAccount, false);
-    for (const field of ['nativeDiscovery', 'nativeUiInstallAndUninstall', 'installedBytesMatched',
+    for (const field of ['nativeDiscovery', 'nativeUiInstallAndUninstall', 'installedBytesMatched', 'packageIconDecoded',
       'nativeSettingsToggle', 'settingsPersistedAcrossRestart', 'builtInDisabledWithoutPackage',
       'marketInstallDidNotEnableWorkspace', 'marketUninstallPreservedWorkspace', 'nativeDisableAfterUninstall'])
       assert.equal(result[field], true, field);

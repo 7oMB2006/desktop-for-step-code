@@ -1,10 +1,11 @@
 export const FRONTEND_API_VERSION = 1;
+export const localFrontendPermission = value => ['agent.follow', 'agent.sessions', 'frontend.channel'].includes(value);
 export const FRONTEND_PERMISSIONS = Object.freeze([
   'account.voices', 'account.models', 'account.usage',
   'model.text', 'model.asr', 'model.tts', 'model.image',
   'model.audio', 'model.music', 'model.transcription', 'model.realtime', 'model.audiochat',
   'agent.message', 'agent.task', 'agent.files', 'agent.context', 'agent.frontend',
-  'agent.activity', 'frontend.open', 'appearance.background.apply',
+  'agent.activity', 'frontend.open', 'appearance.background.apply', 'agent.follow', 'agent.sessions', 'frontend.channel',
 ]);
 
 export function frontendPermission(value) {

@@ -325,7 +325,9 @@ test('actual admin transports only sanitized Git details into main-process diagn
 export class CapabilityError extends Error {}
 export function createCapabilitySettings(_upstream, options) {
   return { catalog: async () => ({}),
-    mutate: (_input, signal) => options.refreshMarketplace('private-fixture-path', signal) };
+    mutate: (_input, signal) => options.refreshMarketplace('private-fixture-path', signal, {
+      origin: 'file:///private-fixture-path', cache: 'private-fixture-cache', checkPath: async path => path
+    }) };
 }
 `);
   });

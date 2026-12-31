@@ -31,6 +31,9 @@ test('Simple only folds verified, same-run process, including ordinary tool fail
   assert.deepEqual(content, before);
   assert.equal(settledTurnProcess(items, content, true), undefined, 'streaming final text does not settle the turn');
   assert.equal(settledTurnProcess(items, content, false, ['missing']), undefined);
+  assert.deepEqual(settledTurnProcess(items, content, false, ['other-turn', 'project-trust']),
+    settledTurnProcess(items, content, false), 'unrelated approvals must not reopen settled history');
+  assert.equal(settledTurnProcess(items, [...content, { ...failed, call: undefined }], false, ['failed']), undefined);
   for (const message of [{ ...final, stopReason: 'aborted' }, { ...final, desktopTiming: timing },
     { ...final, desktopTiming: { ...final.desktopTiming!, run: { startedAt: 1000 } } }]) {
     assert.equal(settledTurnProcess([...items.slice(0, -1), { message, index: 2 }], content, false), undefined);

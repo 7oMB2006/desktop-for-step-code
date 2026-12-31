@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import type { Readable } from 'node:stream';
+import { mediaResponse } from './media-response';
 import { setTimeout as delay } from 'node:timers/promises';
 import { workspaceBackgroundScheme, type BackgroundOptions, type PluginBackgroundState } from '../src/custom-background';
 import { FrontendFailure, isFrontendId } from './plugin-frontend-broker';
@@ -276,29 +277,7 @@ export class PluginBackground {
     if (!current?.asset.video || path.href !== `${backgroundScheme}://active/${current.state.revision}`)
       return new Response(null, { status: 404 });
     const { size, video } = current.asset;
-    const headers = new Headers({ 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff', 'Accept-Ranges': 'bytes' });
-    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers });
-    let start = 0, end = size - 1, status = 200;
-    const range = request.headers.get('range');
-    if (range !== null) {
-      const pair = /^bytes=(\d{0,10})-(\d{0,10})$/u.exec(range);
-      if (pair?.[1]) {
-        start = Number(pair[1]);
-        if (pair[2]) end = Math.min(end, Number(pair[2]));
-      } else if (pair?.[2]) start = Math.max(0, size - Number(pair[2]));
-      if (!pair || !(pair[1] || pair[2]) || start > end) {
-        headers.set('Content-Range', `bytes */${size}`);
-        return new Response(null, { status: 416, headers });
-      }
-      status = 206;
-      headers.set('Content-Range', `bytes ${start}-${end}/${size}`);
-    }
-    headers.set('Content-Length', String(end - start + 1));
-    if (request.method === 'HEAD') return new Response(null, { status, headers });
-    try {
-      const stream = await video(AbortSignal.any([request.signal, current.lifetime.signal]), start, end);
-      return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers });
-    } catch { return new Response(null, { status: 404 }); }
+    return mediaResponse(request, 'video/mp4', size, (start, end) =>
+      video(AbortSignal.any([request.signal, current.lifetime.signal]), start, end));
   }
 }

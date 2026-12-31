@@ -446,7 +446,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       try {
         if (nativeUpdates) {
           const preflight = await bridge.pluginUpdatePreflight!({ id: pluginId, ref: plugin.package.ref, candidate: candidate.ref });
-          const setup = preflight.changes.some(change => change.code === 'configuration-added' || change.code === 'host-reconfigure');
+          const setup = preflight.changes.some(change => ['configuration-added', 'host-reconfigure', 'host-retained', 'capability-added'].includes(change.code));
           const local = catalog.available.some(item => item.localSource && item.package?.ref === candidate.ref);
           if (preflight.readiness === 'ready' && !preflight.frontendRunning && !setup && !local)
             return await applyPreflight(pluginId, plugin.name, preflight);
@@ -458,7 +458,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                 : local && preflight.readiness === 'ready' && !setup
                 ? t('确认安装本地变更', 'Confirm local changes') : preflight.status === 'compatible' && !setup
                 ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
-                : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));
+                : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh', change.field)).join('; ') } }));
             setUpdatePanelId(pluginId);
           }
           return false;
@@ -800,8 +800,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     if (observed.some(tool => tool.cleanupConfirmed === false)) return t('当前会话清理未确认', 'Current session cleanup unconfirmed');
     if (observed.some(tool => tool.status === 'failed')) return t('当前会话不可用', 'Unavailable in current session');
     if (!owned.length) return compactCard ? undefined : t('无 MCP 服务', 'No MCP services');
-    if (owned.every(server => server.enabled)) return hideToggleLabel || compactCard ? undefined : t('服务已启用', 'Services enabled');
-    if (owned.every(server => !server.enabled)) return hideToggleLabel ? undefined : t('服务已停用', 'Services disabled');
+    if (owned.every(server => server.enabled)) return hideToggleLabel || compactCard ? undefined : { toggle: t('服务已启用', 'Services enabled') };
+    if (owned.every(server => !server.enabled)) return hideToggleLabel ? undefined : { toggle: t('服务已停用', 'Services disabled') };
     return t('部分服务启用', 'Some services enabled');
   };
   const renderStatus = (plugin: CapabilityPlugin, inCard = false, compactCard = false) => {
@@ -811,6 +811,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     if (!label) return null;
     const failed = startup?.runtimeId === runtimeId
       && startup?.tools.some(tool => tool.status === 'failed' && servers(plugin).some(server => server.name === tool.name));
+    if (typeof label !== 'string') return <span className="pc-status" lang={language} data-toggle-label>{label.toggle}</span>;
     return <span className={failed ? 'pc-status pc-status-unavailable' : 'pc-status'}>{label}</span>;
   };
   const confirmInstall = (item: Entry) => {

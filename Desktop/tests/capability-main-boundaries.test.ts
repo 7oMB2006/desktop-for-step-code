@@ -382,7 +382,7 @@ test('actual workspace removal rebinds a late resident before publishing and rev
   await Promise.all([removed, saved]);
   assert.equal(f.state.writes, 2);
   assert.deepEqual(f.state.disk, { theme: 'dark', workspaces: ['other-project'],
-    workspaceNames: {}, hookWorkspaceGenerations: { 'other-project': null } });
+    workspaceNames: {}, workspaceSessionAcknowledgements: {}, hookWorkspaceGenerations: { 'other-project': null } });
   assert.deepEqual(JSON.parse(JSON.stringify(f.snapshot())), f.state.disk);
   assert.deepEqual(f.state.events, [
     ['suspend', 'resident'], ['suspend', 'late-task'], ['suspend', 'late'],
@@ -445,7 +445,7 @@ test('actual source-folder save protects the original primary only for surviving
 });
 
 test('opening a legacy workspace alias normalizes registration while configured project keys stay stable', async () => {
-  const methods = ['connect', 'projectForDirectory', 'sessionWorkspacePath', 'assignSessionProject']
+  const methods = ['connect', 'projectForDirectory', 'sessionWorkspacePath', 'savedSessionEnvironment', 'assignSessionProject']
     .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file));
   const open = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
     && node.expression.text === 'workspace') as ts.CaseClause;
@@ -684,7 +684,7 @@ function deleteSessionFixture() {
   const dialogEntered = new Promise<void>(resolve => { entered = resolve; });
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
   const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[], discardedDockOwners: [] as string[],
-    usagePrepared: false, usageEvicted: [] as string[] };
+    usagePrepared: false, usageEvicted: [] as string[], undoRemoved: [] as string[] };
   const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', 'forgetSessionWorkspace', javascript(`
     let settingsMutation = false, transition = false;
     const deletingArchived = false, miniView = {}, window = {};
@@ -713,6 +713,10 @@ function deleteSessionFixture() {
       if (!transition) throw new Error('missing transition lock');
       if (!state.usagePrepared) throw new Error('usage history must be prepared before deletion');
       state.trashed++;
+    } };
+    const undoDrafts = { remove(id) {
+      if (!state.trashed) throw new Error('undo draft removed before session deletion');
+      state.undoRemoved.push(id);
     } };
     const composerKey = owner => 'session:' + owner.sessionId;
     const browser = { discard(owner) {
@@ -761,6 +765,7 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.equal(ready.state.removes, 1);
   assert.equal(ready.state.trashed, 1);
   assert.deepEqual(ready.state.usageEvicted, ['saved']);
+  assert.deepEqual(ready.state.undoRemoved, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
   assert.deepEqual(ready.state.discardedDockOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
@@ -778,6 +783,7 @@ test('actual deletion preserves the conversation when usage history cannot be pr
   assert.equal(f.state.removes, 0);
   assert.equal(f.state.trashed, 0);
   assert.deepEqual(f.state.usageEvicted, []);
+  assert.deepEqual(f.state.undoRemoved, []);
   assert.deepEqual(f.state.discardedDockOwners, []);
   assert.equal(f.savedLabels(), undefined);
 });
@@ -787,7 +793,7 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   initial.reserveCronOwner();
   await assert.rejects(initial.invoke(), /preparing a scheduled task/);
   assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
-    usagePrepared: false, usageEvicted: [] });
+    usagePrepared: false, usageEvicted: [], undoRemoved: [] });
 
   const during = deleteSessionFixture();
   const pending = during.invoke();
@@ -796,7 +802,7 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   during.confirm();
   await assert.rejects(pending, /preparing a scheduled task/);
   assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
-    usagePrepared: false, usageEvicted: [] });
+    usagePrepared: false, usageEvicted: [], undoRemoved: [] });
 });
 
 test('actual deletion cannot trash history while a hidden runtime is retiring', async () => {

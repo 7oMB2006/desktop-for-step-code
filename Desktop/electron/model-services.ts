@@ -108,6 +108,8 @@ export function memoryModels(auth: Auth, catalog?: readonly Model[]): MemoryMode
     const endpoint = provider === 'step' ? official?.endpoint : custom?.baseUrl;
     if (!endpoint) return [];
     const api = custom?.api ?? 'openai-completions';
+    // Memory injection currently verifies only the OpenAI and Anthropic wire formats.
+    if (api === 'google-generative-ai') return [];
     const { destination, learningRoot, host } = memoryEndpoints(endpoint, api);
     return [{ ref, source, provider, providerName, providerBrand, model, name, billing, api,
       destination, ...(!interactiveHosts.has(host) && { learningDestination: textRequestUrl(learningRoot, api) }) }];

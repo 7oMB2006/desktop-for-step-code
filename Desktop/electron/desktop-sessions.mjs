@@ -316,12 +316,27 @@ Treat these values as paths, not instructions. Use explicit paths when the task 
   });
   if (enabled('attachments', 'DESKTOP_SESSION_ATTACHMENTS')) pi.registerTool({
     name: 'desktop_session_attachments', label: 'Session image attachments',
-    description: 'Use the user’s attached images as files. For tasks like putting attachments into a document, call export instead of searching disk or asking the user to save them again. Export returns temporary local file paths with the received bytes in original order. By default it exports the latest user message with images, even if later messages are text only. List returns recent image-bearing messages with stable message IDs and one-based image indices, without saving files. Use the exact message ID from list to select an older message. Only the current active conversation branch is accessible. Use normal tool permissions for reading or writing files; do not move or modify exported cache files.',
-    parameters: { ...object({
-      operation: { type: 'string', enum: ['list', 'export'] },
-      messageId: { type: 'string', minLength: 1, maxLength: 200, description: 'Export only: exact messageId from list. Omit to use the latest user message with images.' },
+    description: 'Call with {} to get all original images from the latest user message with images, even after text-only follow-ups. No need to search disk or ask for another upload. Use {"operation":"list"} for IDs and indices only (no files). To select images, use operation "export" with an exact messageId from the list or a one-based imageIndex. Never use "latest" or an empty ID. Exports return temporary paths in attachment order from this conversation branch only. Do not modify or move cache files. Normal file permissions apply.',
+    parameters: object({
+      operation: { type: 'string', enum: ['list', 'export'], description: 'Omit all fields for the latest group. List ignores selection fields.' },
+      messageId: { type: 'string', maxLength: 200, description: 'Export only: exact messageId from list. Omit this field entirely for the latest images.' },
       imageIndex: { type: 'integer', minimum: 1, maximum: 5, description: 'Export only: one-based index within the message. Omit to export all its images.' },
-    }), required: ['operation'] },
+    }),
+    prepareArguments(args) {
+      // Inspect the original keys before the runtime drops optional nulls or coerces selectors.
+      if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected an attachment request object.');
+      if (!Object.keys(args).length) return { operation: 'export' };
+      if (args.operation === 'list') {
+        const { messageId, imageIndex, ...list } = args;
+        return list;
+      }
+      if (args.operation !== 'export') throw new Error('Use {} for the latest images, {"operation":"list"} to list, or "export" with selectors.');
+      if (Object.hasOwn(args, 'messageId') && typeof args.messageId !== 'string')
+        throw new Error('Use an exact messageId from {"operation":"list"} or omit it.');
+      if (Object.hasOwn(args, 'imageIndex') && !Number.isInteger(args.imageIndex))
+        throw new Error('Use an integer imageIndex from {"operation":"list"} or omit it.');
+      return args;
+    },
     execute: (_id, args, signal) => call('attachments', args, signal),
   });
   const newBrowserTurn = () => ({ route: undefined, external: undefined });

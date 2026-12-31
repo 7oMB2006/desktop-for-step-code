@@ -27,6 +27,13 @@ test('remote device aliases only lead to SSH in windows with the SSH bridge', ()
   }
 });
 
+test('only v030 surfaces deferred tool search and guard settings', () => {
+  for (const [query, anchor] of [['渐进式披露', 'tool-search'], ['repeat guard', 'repeat-guards']]) {
+    assert.equal(searchSettings(query, categories, 'zh', { runtimeV030: true })[0]?.anchor, anchor);
+    assert.deepEqual(searchSettings(query, categories, 'zh'), []);
+  }
+});
+
 test('experimental memory search leads to the opt-in switch only where memory is available', () => {
   const desktop: SettingsCategory[] = [...categories, ['memory', '记忆', 'Memory']];
   assert.equal(searchSettings('实验性', desktop, 'zh')[0]?.anchor, 'memory-policy');

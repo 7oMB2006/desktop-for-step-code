@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ConnectorJsonStore, directoryIdentity, assertDirectory, type DirectoryIdentity } from './external-connector-gateway';
-import { workerBuiltins, workerColors, type WorkerAppearance, type WorkerBuiltin, type WorkerAccess } from '../src/worker-management';
+import { directoryModes, type DirectoryMode, workerBuiltins, workerColors, type WorkerAppearance, type WorkerBuiltin, type WorkerAccess } from '../src/worker-management';
 import { WorkerJournal } from './worker-journal';
 import { bindWorkerLaunch } from './worker-launch';
 import { RetentionApprovals } from './worker-approval';
@@ -53,14 +53,15 @@ type Client = {
   id: string; name: string; preset: WorkerPreset; projects: WorkerProject[]; model: string;
   account: string; channel: WorkerAccount['channel']; revision: string; endpoint: string; host: WorkerIdentity; cert: string;
 };
-type Access = Omit<WorkerAccess, 'check'> & { revision: string; directory?: DirectoryIdentity };
+type Access = Omit<WorkerAccess, 'check'> & { revision: string; directory?: DirectoryIdentity; approvedRevision?: string };
 type Template = Omit<WorkerTemplate, 'affected'> & { account: string; channel: WorkerAccount['channel'] };
-type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[]; templates?: Template[] };
+type Config = { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15; enabled: boolean; clients: Client[]; appearances?: Record<string, WorkerAppearance>; inventoryKey?: string; inhibitStartup?: boolean; summaries?: boolean; proposals?: WorkerProposal[]; access?: Access[]; templates?: Template[] };
 const validCleanup = (v: Client['cleanup']) => !!v && exact(v, 'days', 'caller') && typeof v.caller === 'boolean'
   && Number.isInteger(v.days) && v.days >= 1 && v.days <= 365;
 const validRoutes = (v: unknown) => Array.isArray(v) && v.length > 0 && v.length <= 16 && new Set(v).size === v.length
   && Array.from(v).every(id => typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id));
-const settingsVersion = ({ clients, templates }: Config) => clients.some(c => c?.existing?.attachments) ? 14
+const settingsVersion = ({ clients, templates, access }: Config) => Array.isArray(access) && access.some(r => r?.mode) ? 15
+  : clients.some(c => c?.existing?.attachments) ? 14
   : clients.some(c => c?.location) ? 13 : clients.some(c => c?.trustedAccess) ? 12 : clients.some(c => c?.existing) ? 11 : templates?.length || clients.some(c =>
   c?.authorizationRevision || c?.customTemplates?.length || c?.disabledProposals?.length || c?.builtins?.length === 0) ? 10
   : clients.some(c => c?.poolDefault) ? 9
@@ -138,6 +139,13 @@ const validTemplateRevisions = (a: WorkerAuthorization) => !!a.templateRevisions
 const validAuthorizationRef = (r: WorkerAuthorizationRef) => exact(r, 'id', 'revision', 'authorizationRevision')
   && uuid(r.id) && uuid(r.revision) && uuid(r.authorizationRevision);
 const authorizationRevision = (c: Client) => c.authorizationRevision ?? c.revision;
+function requestModes(c: Client): DirectoryMode[] {
+  if (!c.onDemand) return [];
+  if (c.location) return c.location.readOnly ? ['read'] : c.location.workspace === 'caller'
+    ? [...directoryModes] : ['read', c.location.workspace];
+  if (c.trustedAccess === 'repair') return [...directoryModes];
+  return c.projects.some(p => p.repairs) ? ['read', 'isolated'] : ['read'];
+}
 const validLocation = (v: WorkerLocation) => typeof v?.readOnly === 'boolean' && ['direct', 'isolated', 'caller'].includes(v.workspace);
 const validExecution = (v?: ExecutionSettings) => !!v && exact(v, 'workspace', 'readOnly', 'createProjects', 'preset', 'reviewer')
   && validLocation(v) && typeof v.createProjects === 'boolean' && validWorkerPolicy({ preset: v.preset, reviewer: v.reviewer });
@@ -205,7 +213,8 @@ function parseAction(value: unknown): WorkerAction {
     && typeof a.approve === 'boolean') return a;
   if (a.type === 'access' && exact(a, 'type', 'id', 'request', 'decision') && uuid(a.id) && uuid(a.request)
     && ['inspect', 'reject', 'revoke'].includes(a.decision)) return a;
-  if (a.type === 'grant' && exact(a, 'type', 'id', 'request', 'scope', 'check') && uuid(a.id) && uuid(a.request)
+  if (a.type === 'grant' && exact(a, 'type', 'id', 'request', 'scope', 'check',
+    ...(a.mode && directoryModes.includes(a.mode) ? ['mode'] : [])) && uuid(a.id) && uuid(a.request)
     && uuid(a.check) && ['task', 'session', 'persistent'].includes(a.scope)) return a;
   if (a.type === 'decide' && exact(a, 'type', 'taskId', 'attemptId', 'request', 'approve')
     && uuid(a.taskId) && uuid(a.attemptId) && typeof a.approve === 'boolean'
@@ -327,7 +336,11 @@ function validateConfig(config: Config) {
         || !['pending', 'rejected', 'revoked', 'task', 'session', 'persistent'].includes(r.state)
         || !!r.directory !== ['task', 'session', 'persistent'].includes(r.state)
         || r.directory && (r.directory.path !== r.cwd || !r.directory.dev || !r.directory.ino)) return fail('storage');
-      parseWorkerOperation({ protocol: workerProtocol, method: 'request_access', params: { key: r.key, cwd: r.cwd, reason: r.reason } });
+      const client = config.clients.find(c => c.revision === r.revision)!;
+      if (r.mode !== undefined && r.mode !== 'isolated' && r.mode !== 'direct'
+        || (r.mode && r.directory ? r.approvedRevision !== authorizationRevision(client) || !requestModes(client).includes(r.mode)
+          : r.approvedRevision !== undefined)) return fail('storage');
+      parseWorkerOperation({ protocol: workerProtocol, method: 'request_access', params: { key: r.key, cwd: r.cwd, reason: r.reason, mode: r.mode } });
       ids.add(r.id); keys.add(key);
     }
   }
@@ -493,7 +506,9 @@ export class WorkerHost {
           applyEdit: (directory, edit, current) => applyWorkerEdit(join(this.options.runtime, 'windows-worker-edit.exe'),
             directory, edit, () => current() && this.options.available()),
           prepareScratch: (task, previous) => taskScratch(this.options.root, task, previous),
-          projectRevision: path => isolated.projectRevision(path),
+          projectRevision: path => isolated.projectRevision(path,
+            projects.some(p => p.directory.path === path && p.approvedRepair === 'direct')
+              ? client.projects.map(p => p.directory.path) : []),
           isolationReadiness,
           hasWriter: task => this.runners.has(task),
           releaseExpired: task => this.release(task),
@@ -554,13 +569,18 @@ export class WorkerHost {
   private async save(config: Config) {
     // Older Worker hosts ignore unfamiliar client fields. Refuse downgrade
     // while any active pairing depends on a ceiling or template restriction.
-    config.version = settingsVersion(config);
     // Keep ownership verifiable after disconnect, even when disabling deletes
     // every credential. This secret is never part of a connection descriptor.
     config.inventoryKey ??= this.config.inventoryKey ?? randomBytes(32).toString('hex');
     if (config.appearances) config.appearances = Object.fromEntries(Object.entries(config.appearances)
       .filter(([id]) => config.clients.some(c => c.id === id)));
-    if (config.access) config.access = config.access.filter(r => config.clients.some(c => c.revision === r.revision));
+    if (config.access) config.access = config.access.filter(r => config.clients.some(c => c.revision === r.revision)).map(r => {
+      const client = config.clients.find(c => c.revision === r.revision)!;
+      return r.mode && r.directory && (r.approvedRevision !== authorizationRevision(client)
+        || !requestModes(client).includes(r.mode) || client.projects.some(p => p.directory.path.toLowerCase() === r.cwd.toLowerCase()))
+        ? { ...r, state: 'revoked', directory: undefined, approvedRevision: undefined } : r;
+    });
+    config.version = settingsVersion(config);
     if (config.proposals) config.proposals = config.proposals.filter(p => config.clients.some(c => c.revision === p.revision));
     const sealed = this.options.encrypt(JSON.stringify(validateConfig(config))).toString('base64');
     await this.store.save({ sealed });
@@ -808,7 +828,9 @@ export class WorkerHost {
       if (r.directory && this.options.eligible?.(r.cwd)
         && !client.projects.some(p => p.directory.path.toLowerCase() === r.cwd.toLowerCase())
         && (r.state === 'task' || r.state === 'session' || r.state === 'persistent'))
-        projects.push({ id: r.id, directory: r.directory, access: 'read', isolated: false, scope: r.state });
+        projects.push({ id: r.id, directory: r.directory, access: 'read', isolated: r.mode === 'isolated', scope: r.state,
+          ...(r.mode === 'isolated' && { approvedRepair: 'isolated', direct: false, repairs: true }),
+          ...(r.mode === 'direct' && { approvedRepair: 'direct', directRepairs: true }) });
     }
     return projects;
   }
@@ -839,11 +861,13 @@ export class WorkerHost {
       const requests = this.requestsFor(client);
       const old = requests.find(r => r.key === op.key);
       if (old) {
-        if (old.cwd !== op.cwd || old.reason !== op.reason) return fail('key-conflict');
+        if (old.cwd !== op.cwd || old.reason !== op.reason || (old.mode ?? 'read') !== (op.mode ?? 'read')) return fail('key-conflict');
         return { id: old.id, state: old.state };
       }
       if (requests.length >= 16 || (this.config.access?.length ?? 0) >= 64) return fail('limit');
+      if (!requestModes(client).includes(op.mode ?? 'read')) return fail('scope');
       const access: Access = { id: randomUUID(), revision: client.revision, key: op.key,
+        ...(op.mode && op.mode !== 'read' && { mode: op.mode }),
         cwd: op.cwd, reason: op.reason, state: 'pending' };
       await this.save({ ...this.config, access: [...this.config.access ?? [], access] });
       return { id: access.id, state: access.state };
@@ -862,26 +886,31 @@ export class WorkerHost {
       // credential reconnects to its remaining grants.
       const next = { ...client };
       await this.save({ ...this.config, clients: this.config.clients.map(c => c === client ? next : c),
-        access: this.config.access?.map(r => r === row ? { ...r, state: 'revoked', directory: undefined } : r) });
+        access: this.config.access?.map(r => r === row ? { ...r, state: 'revoked', directory: undefined, approvedRevision: undefined } : r) });
       await this.listen(next);
       return;
     }
     if (row.state !== 'pending') return fail('stale');
     if (a.type === 'access' && a.decision === 'reject') return update({ ...row, state: 'rejected' });
-    if (!this.options.eligible?.(row.cwd)
+    if (!requestModes(client).includes(row.mode ?? 'read') || !this.options.eligible?.(row.cwd)
       || this.grants(client).some(p => p.directory.path.toLowerCase() === row.cwd.toLowerCase())) return fail('scope');
     if (a.type === 'access') {
       const directory = await directoryIdentity(row.cwd).catch(() => fail('scope'));
+      if (row.mode === 'isolated' && await isolationReadiness(directory) !== 'candidate') return fail('isolation-unavailable');
+      if (row.mode === 'direct') await new TaskWorkspaces(this.options.root)
+        .projectRevision(row.cwd, client.projects.map(p => p.directory.path)).catch(() => fail('directory-baseline'));
       if (directory.path !== row.cwd || directory.ino === '0' || !ready() || !this.current(client)) return fail('scope');
       this.inspections.set(row.id, { token: randomUUID(), directory, expires: Date.now() + 120000 });
       return;
     }
+    if ((a.mode ?? 'read') !== (row.mode ?? 'read')) return fail('scope');
     const verified = this.inspections.get(row.id);
     if (!verified || verified.token !== a.check || Date.now() >= verified.expires) return fail('stale');
     this.inspections.delete(row.id);
     await assertDirectory(verified.directory).catch(() => fail('scope'));
     if (!ready() || !this.current(client) || !this.options.eligible(row.cwd)) return fail('revoked');
-    await update({ ...row, directory: verified.directory, state: a.scope });
+    await update({ ...row, directory: verified.directory, state: a.scope,
+      ...(row.mode && { approvedRevision: authorizationRevision(client) }) });
   }
   private propose(client: Client, op: Extract<WorkerOperation, { method: 'propose' }>) {
     return this.serialize(async () => {
@@ -1181,9 +1210,10 @@ export class WorkerHost {
         execution: c.location && { ...c.location, ...c.policy!, createProjects: !!c.createProjects },
         createProjects: c.createProjects,
         onDemand: !!c.onDemand,
-        requests: this.requestsFor(c).map(({ id, key, cwd, reason, state }) => {
+        directoryModes: requestModes(c),
+        requests: this.requestsFor(c).map(({ id, key, cwd, reason, state, mode }) => {
           const check = this.inspections.get(id);
-          return { id, key, cwd, reason, state, check: check && check.expires > Date.now() ? check.token : undefined };
+          return { id, key, cwd, reason, state, mode, check: check && check.expires > Date.now() ? check.token : undefined };
         }),
         scratch: !!c.scratch,
         expireReplies: !!c.expireReplies,
@@ -1222,6 +1252,8 @@ export class WorkerHost {
             && ['inspect', 'send', 'model', 'history'].includes(op.action)))
           await this.serialize(() => this.syncWorkspace(client));
         if (!this.current(client) || caller !== client.id || !this.tasks) return fail('revoked');
+        // Authenticate without discovering projects or recording a first connection.
+        if (op.method === 'probe') return { active: true };
         this.requests++;
         try {
           const existing = async (request: Extract<WorkerOperation, { method: 'session' }>) => {
@@ -1280,8 +1312,11 @@ export class WorkerHost {
             ...(client.requestLimit && { requestLimit: client.requestLimit, remainingRequests: this.remainingRequests(client) }),
             ...(this.approvals.trusted(caller, client.revision) && { retentionApproval: 1 }),
             onDemand: !!client.onDemand,
+            ...(client.onDemand && { directoryRequest: { defaultMode: 'read', modes: requestModes(client), repairReview: 'local',
+              durations: ['task', 'session', 'persistent'], approvedBy: 'local' } }),
+            projectScope: client.trustedAccess ? 'dfsc-projects' : 'selected',
             ...(client.createProjects && { createProjects: true }),
-            ...(op.view !== 'brief' && { requests: this.requestsFor(client).map(({ id, state }) => ({ id, state })),
+            ...(op.view !== 'brief' && { requests: this.requestsFor(client).map(({ id, state, mode }) => ({ id, state, mode })),
               proposals: this.proposals(client).map(({ id, name, state }) => ({ id, name, state })) }) };
           if (op.method === 'accept' || op.method === 'dispose' && result && typeof result === 'object' && 'release' in result
             && result.release === 'pending') {
@@ -1500,7 +1535,7 @@ export class WorkerHost {
       || execution.project.mode === 'scratch' && !client.scratch
       || execution.project.mode === 'direct' && !this.grants(client).some(p => p.id === execution.project.projectId
         && p.direct !== false && (!execution.directRepair || p.directRepairs))
-      || execution.project.mode === 'isolated' && !client.projects.some(p => p.id === execution.project.projectId && p.isolated))
+      || execution.project.mode === 'isolated' && !this.grants(client).some(p => p.id === execution.project.projectId && p.isolated))
       return fail('scope');
     const taskId = execution.taskId;
     let entry = this.runners.get(taskId);
@@ -1600,7 +1635,7 @@ export class WorkerHost {
             ? undefined : c.existing, projects: c.projects.filter(p => !removed.has(p.directory.path.toLowerCase())),
       }).filter(c => c.projects.length || c.scratch || c.onDemand || c.createProjects || c.authorizationRevision);
       await this.save({ ...this.config, clients, access: this.config.access?.map(r => r.directory && removed.has(r.cwd.toLowerCase())
-        ? { ...r, state: 'revoked', directory: undefined } : r) });
+        ? { ...r, state: 'revoked', directory: undefined, approvedRevision: undefined } : r) });
       for (const client of clients) if (!this.listeners.has(client.id)) await this.listen(client);
     });
   }

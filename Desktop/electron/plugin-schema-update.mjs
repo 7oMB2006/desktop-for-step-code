@@ -124,28 +124,37 @@ export function compareHostedConfigurationSchemas(previous, next, oldHost, newHo
         && value.$schema.length > 0 && value.$schema.length <= 512 && !value.$schema.includes('\0'))
       && equal(value.consumer, { kind: 'mcp-stdio', server: consumer.server })
       && list(value.capabilities) && value.capabilities.length > 0
+      && value.capabilities.every(item => ['model.text', 'model.video', 'model.asr', 'model.tts', 'model.image',
+        'model.audio', 'model.music', 'model.transcription', 'model.realtime', 'model.audiochat'].includes(item))
       && (value.independentTools === undefined || value.independentTools === true)
-      && (value.independentCapabilities === undefined || list(value.independentCapabilities)
+      && (value.independentCapabilities === undefined || list(value.independentCapabilities) && value.independentCapabilities.length
         && value.independentCapabilities.every(item => value.capabilities.includes(item)));
   };
   const unsupported = { status: 'unsupported', changes: [{ code: 'host-migration-unsupported' }] };
   try {
     if (!compatible(oldHost, strictConfigurationSchema(previous).consumer)
       || !compatible(newHost, strictConfigurationSchema(next).consumer)
-      || !equal([...oldHost.capabilities].sort(), [...newHost.capabilities].sort())
+      || oldHost.capabilities.some(item => !newHost.capabilities.includes(item))
       || oldHost.independentTools && !newHost.independentTools
       || oldHost.independentCapabilities?.some(item => !newHost.independentCapabilities?.includes(item))) return unsupported;
     const comparison = compareSchemas(previous, next, true);
     if (comparison.status !== 'compatible'
       || comparison.changes.some(({ code }) => !['presentation', 'required-relaxed'].includes(code))) return unsupported;
-    return { status: 'compatible', changes: [...comparison.changes, { code: 'host-reconfigure' }] };
+    const added = newHost.capabilities.filter(item => !oldHost.capabilities.includes(item));
+    if (added.some(item => newHost.routing?.groups.some(group => group.required.includes(item)))) return unsupported;
+    return { status: 'compatible', changes: [...comparison.changes,
+      ...added.map(field => ({ code: 'capability-added', field })), { code: 'host-reconfigure' }] };
   } catch { return unsupported; }
 }
 
 export function validateConfigurationSnapshot(context, nextSchema) {
   const { saved, receipt, schema } = context;
   if (!saved || !context.committed) throw new PluginFileError('stale-configuration');
-  keys(saved, ['version', 'instance', 'id', 'schemaHash', 'revision', 'values', 'secrets']);
+  const fieldsAllowed = ['version', 'instance', 'id', 'schemaHash', 'revision', 'values', 'secrets'];
+  // This revision link belongs to the old package only. Never copy it to the migrated snapshot.
+  if (receipt.id === 'dfsc-stepaudio' && typeof saved.hostSelection === 'string'
+    && /^[a-f0-9]{64}$/u.test(saved.hostSelection)) fieldsAllowed.push('hostSelection');
+  keys(saved, fieldsAllowed);
   const fields = schema.groups.flatMap(group => group.fields);
   if (Object.keys(saved.values).some(id => !fields.some(field => field.id === id && field.type !== 'secret'))
     || Object.keys(saved.secrets).some(id => !fields.some(field => field.id === id && field.type === 'secret')))

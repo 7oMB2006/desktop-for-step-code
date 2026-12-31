@@ -1,4 +1,5 @@
 import { isUltracodeInput } from '../src/ultracode-input';
+import { directoryModes, type DirectoryMode } from '../src/worker-management';
 import { sessionIdFromReference } from '../src/session-reference';
 import { MAX_ATTACHMENTS, MAX_IMAGE_BYTES } from '../src/attachment-limits';
 import { IMAGE_MIMES, MAX_FILE_BYTES } from './attachment-utils';
@@ -56,7 +57,8 @@ export type WorkerOperation =
   | { method: 'retention_response'; taskId: string; attemptId: string; nonce: string; approve: boolean; signature: string }
   | { method: 'handoff'; taskId: string; attemptId: string; cwd?: string }
   | { method: 'resume_check'; taskId: string; attemptId: string; cwd: string }
-  | { method: 'request_access'; key: string; cwd: string; reason: string }
+  | { method: 'request_access'; key: string; cwd: string; reason: string; mode?: DirectoryMode }
+  | { method: 'probe' }
   | { method: 'discover'; afterInstance?: string; view?: 'brief' }
   | { method: 'propose'; key: string; name: string; instructions: string }
   | { method: 'dispatch'; route?: string; effort?: string; key: string; worker: string; title?: string; profileRevision?: string; authorizationRevision?: string; workspace: WorkerWorkspace; message: string; lease?: 'wait' }
@@ -234,13 +236,15 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
       return { method, taskId: id(p.taskId), attemptId: id(p.attemptId), cwd: target.cwd };
     }
     case 'request_access': {
-      const p = object(params, 'key', 'cwd', 'reason');
+      const p = object(params, 'key', 'cwd', 'reason', 'mode');
+      const mode = directoryModes.find(m => m === p.mode);
+      if (p.mode !== undefined && !mode) invalid();
       if (typeof p.cwd !== 'string' || p.cwd.length > 512 || !/^[a-z]:\\[^\\]/iu.test(p.cwd)
         || /[\p{Cf}\p{Cc}<>:"/|?*]/u.test(p.cwd.slice(2))
         || p.cwd.slice(3).split('\\').some(part => !part || /[. ]$/u.test(part))
         || typeof p.reason !== 'string' || !p.reason.trim() || p.reason.length > 300 || /[\p{Cf}\p{Cc}]/u.test(p.reason))
         invalid();
-      return { method, key: id(p.key), cwd: p.cwd, reason: p.reason };
+      return { method, key: id(p.key), cwd: p.cwd, reason: p.reason, ...(mode && { mode }) };
     }
     case 'propose': {
       const p = object(params, 'key', 'name', 'instructions');
@@ -249,6 +253,9 @@ export function parseWorkerOperation(value: unknown): WorkerOperation {
         || /[\p{Bidi_Control}\x00-\x09\x0b-\x1f\x7f]/u.test(p.instructions)) invalid();
       return { method, key: id(p.key), name: p.name, instructions: message(p.instructions) };
     }
+    case 'probe':
+      object(params);
+      return { method };
     case 'discover': {
       const p = object(params, 'afterInstance', 'view');
       if (p.view !== undefined && (p.view !== 'brief' || p.afterInstance !== undefined)) invalid();

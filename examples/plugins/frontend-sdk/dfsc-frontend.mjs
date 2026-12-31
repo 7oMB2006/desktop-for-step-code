@@ -27,6 +27,9 @@ export async function connectFrontendHost(bridge = globalThis.dfscHost) {
   return Object.freeze({
     version: 1,
     context,
+    ...(permissions.has('frontend.channel') && typeof bridge.post === 'function' && {
+      post: (to, text) => unwrap(() => bridge.post(to, text)),
+    }),
     ...(typeof bridge.bindings === 'function' && { bindings: Object.freeze({
       read: () => unwrap(() => bridge.bindings()),
       request: proposal => unwrap(() => bridge.bindings(proposal)),

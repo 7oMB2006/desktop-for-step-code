@@ -86,6 +86,9 @@ test('the next mutation cannot reuse a visible diagnostic from the preceding act
 
 test('both in-flight market manifest checks use the narrow refresh reader', async () => {
   const source = await readFile(new URL('../scripts/verify-capability-diagnostics.mjs', import.meta.url), 'utf8');
-  assert.equal((source.match(/poll\(\(\) => readJsonDuringRefresh\(/g) ?? []).length, 2);
+  assert.deepEqual([...source.matchAll(/poll\(\(\) => publishedManifest\((\w+)\.name\)/g)].map(match => match[1]),
+    ['healthyMarket', 'market']);
+  const reader = source.match(/async function publishedManifest\(name\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.match(reader, /return readJsonDuringRefresh\(join\(cache, active, '\.step-plugin\/marketplace\.json'\)\);/);
   assert.doesNotMatch(source, /poll\(async \(\) => JSON\.parse\(await readFile/);
 });

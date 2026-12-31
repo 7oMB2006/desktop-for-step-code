@@ -9,8 +9,11 @@ export type WorkerAppearance = {
 };
 export type WorkerIdentitySnapshot = WorkerAppearance & { preset: WorkerPreset };
 export type WorkerScope = 'task' | 'session' | 'persistent';
+export const directoryModes = ['read', 'isolated', 'direct'] as const;
+export type DirectoryMode = typeof directoryModes[number];
 export interface WorkerAccess {
   id: string; key: string; cwd: string; reason: string;
+  mode?: DirectoryMode;
   state: 'pending' | 'rejected' | 'revoked' | WorkerScope;
   check?: string;
 }
@@ -71,7 +74,7 @@ export type WorkerAction =
   | { type: 'clear-timeline'; taskId: string; attemptId: string; viewAttempt: string; binding: string }
   | { type: 'edit'; taskId: string; attemptId: string; digest: string; approve: boolean }
   | { type: 'access'; id: string; request: string; decision: 'inspect' | 'reject' | 'revoke' }
-  | { type: 'grant'; id: string; request: string; scope: WorkerScope; check: string }
+  | { type: 'grant'; id: string; request: string; scope: WorkerScope; mode?: DirectoryMode; check: string }
   | { type: 'decide'; taskId: string; attemptId: string; request: 'retain' | 'recycle'; approve: boolean }
   | { type: 'summaries'; enabled: boolean }
   | { type: 'stop'; taskId: string; attemptId: string }
@@ -129,6 +132,7 @@ export interface WorkerManagementState {
     requestLimit?: number; remainingRequests?: number; builtins?: WorkerBuiltin[];
     dailyLimit?: number; dailyRemaining?: number;
     onDemand: boolean;
+    directoryModes?: DirectoryMode[];
     requests: WorkerAccess[];
     proposals: WorkerProposal[];
   }[];
@@ -143,6 +147,7 @@ export interface WorkerRow {
   title?: string;
   topic?: 'ci' | 'tests' | 'review' | 'build';
   policy?: SessionPolicy;
+  localReviewOnly?: boolean;
   preset?: WorkerPreset;
   edit?: { digest: string; path: string; paths?: string[]; before: string; after: string;
     state: 'pending' | 'applying' | 'applied' | 'rejected' | 'stale' | 'unknown' };
@@ -285,6 +290,7 @@ export interface NativeReading {
 export type WorkerRoute = { id: string; model: string; provider: string; efforts: string[]; preferred?: boolean };
 export type NativeRef = { binding: string; taskId: string; attemptId: string; generation: string };
 export type PanelRequest =
+  | { action: 'image'; sessionId: string; selection: import('./contracts').SessionImageSelection }
   | { action: 'context' | 'summary' | 'agents' }
   | { action: 'stopAgent'; laneId: string }
   | { action: 'diff'; base: string }
@@ -295,6 +301,7 @@ export type PanelRequest =
   | { action: 'cancel'; scopeId: string; requestId: string }
   | { action: 'clear'; scopeId: string };
 export interface PanelValues {
+  image: string | undefined;
   context: import('./contracts').Message[];
   summary: import('./contracts').SessionSummary;
   agents: import('./background-agents').BackgroundAgentSnapshot;

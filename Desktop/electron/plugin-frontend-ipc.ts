@@ -30,6 +30,7 @@ export class PluginFrontendIpc {
       const view = this.sender(event);
       if (!view) return stale;
       if (action === 'context') return this.broker.context(view.id);
+      if (action === 'post') return this.broker.post(view.id, value);
       if (action === 'invoke') return this.broker.invoke(view.id, value);
       if (action === 'cancel') return this.broker.cancel(view.id, value);
       if (action === 'storage') return this.preferences.request(view.binding, value,
@@ -91,7 +92,7 @@ export class PluginFrontendIpc {
     if (!context.ok) return;
     const zh = this.lang() === 'zh';
     const items: Electron.MenuItemConstructorOptions[] = context.value.permissions.map(({ permission, state }) => {
-      const action = state === 'granted' ? (zh ? '已允许，只读 · 撤销' : 'Read allowed · Revoke')
+      const action = state === 'granted' ? (zh ? '已允许 · 撤销' : 'Allowed · Revoke')
         : state === 'denied' ? (zh ? '已拒绝 · 重置' : 'Denied · Reset')
         : permission.startsWith('account.') ? (zh ? '未授权' : 'Not granted')
         : permission.startsWith('model.') ? (zh ? '按模型管理' : 'Managed per model')

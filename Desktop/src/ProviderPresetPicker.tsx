@@ -5,8 +5,6 @@ import { ProviderPresetMark } from './ProviderBrand';
 import { providerBillingLabels, providerPresetDraft, providerPresets, type ProviderBrandId } from './provider-presets';
 import type { ProviderInfo } from './contracts';
 
-const brands = [...new Set(providerPresets.map(p => p.brand))].map(id => ({ id, presets: providerPresets.filter(p => p.brand === id) }));
-const brandRows = Array.from({ length: Math.ceil(brands.length / 2) }, (_, i) => brands.slice(i * 2, i * 2 + 2));
 const brandHeadings: Partial<Record<ProviderBrandId, { name?: readonly [string, string]; summary: readonly [string, string] }>> = {
   stepfun: { name: ['阶跃星辰', 'StepFun'], summary: ['开放平台 · 中国大陆 / 海外', 'Open Platform · Mainland China / International'] },
   kimi: { name: ['Kimi', 'Kimi'], summary: ['开放平台 / Kimi Code', 'Open Platform / Kimi Code'] },
@@ -15,11 +13,15 @@ const brandHeadings: Partial<Record<ProviderBrandId, { name?: readonly [string, 
   'command-code': { name: ['Command Code', 'Command Code'], summary: ['GOAT 及以上 / 按量余额', 'GOAT and up / Prepaid credits'] },
 };
 
-export function ProviderPresetPicker({ language, returnBrand, onBack, onSelect, onCustom }: {
+export function ProviderPresetPicker({ language, returnBrand, onBack, onSelect, onCustom, runtimeV030 }: {
+  runtimeV030?: boolean;
   language: string; returnBrand?: ProviderBrandId; onBack: () => void;
   onSelect: (draft: ProviderInfo) => void; onCustom: () => void;
 }) {
   const labels = language === 'en' ? 1 : 0;
+  const presets = providerPresets.filter(p => runtimeV030 || p.api !== 'google-generative-ai');
+  const brands = [...new Set(presets.map(p => p.brand))].map(id => ({ id, presets: presets.filter(p => p.brand === id) }));
+  const brandRows = Array.from({ length: Math.ceil(brands.length / 2) }, (_, i) => brands.slice(i * 2, i * 2 + 2));
   const [expanded, setExpanded] = useState<ProviderBrandId | undefined>(() =>
     brands.some(brand => brand.id === returnBrand && brand.presets.length > 1) ? returnBrand : undefined);
   const panelId = useId();

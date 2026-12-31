@@ -1,7 +1,8 @@
 import type { SessionReading } from '../src/contracts';
+import { MAX_READING_MESSAGES } from '../src/session-reading';
+export { MAX_READING_MESSAGES, readingTail } from '../src/session-reading';
 
 export const MAX_READING_BYTES = 24 * 1024 * 1024;
-export const MAX_READING_MESSAGES = 2000;
 export const MAX_READING_BLOCKS = 10000;
 
 export function assertReadingBudget(reading: SessionReading) {

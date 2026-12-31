@@ -54,9 +54,10 @@ const fixture = {
   schemaVersion: 1,
   frontends: [
     { id: 'tasks', title: 'Task workbench', entry: 'frontend/a.html', surfaces: ['sidebar', 'window'],
-      ...(withActivity && { host: { version: 1, permissions: ['agent.activity', 'frontend.open'] } }) },
+      ...(withActivity && { host: { version: 1, permissions: ['agent.activity', 'frontend.open', 'frontend.channel'] } }) },
     ...(withActivity ? [{ id: 'details', title: 'Details', entry: 'frontend/b.html', surfaces: ['window'] }] : []),
-    { id: 'progress', title: 'Task progress', entry: 'frontend/b.html', surfaces: ['floating'],
+    { id: 'progress', title: 'Task progress', entry: withActivity ? 'frontend/progress.html' : 'frontend/b.html', surfaces: ['floating'],
+      ...(withActivity && { host: { version: 1, permissions: ['agent.follow', 'agent.sessions', 'frontend.channel'] } }),
       floating: { width: 180, height: 128, movable: true, alwaysOnTop: true, shaped: true } },
     ...(withRightRailUpdate ? [notes] : []),
   ],
@@ -86,6 +87,7 @@ async function prepareFixture() {
   await json(join(source, 'dfsc.plugin.json'), fixture);
   await writeFile(join(source, 'frontend/a.html'), taskPage('Task workbench', 'workbench'));
   await writeFile(join(source, 'frontend/b.html'), taskPage('Task progress', 'floating'));
+  if (withActivity) await writeFile(join(source, 'frontend/progress.html'), taskPage('Progress', 'floating'));
   if (withRightRailUpdate) {
     await writeFile(join(source, notes.entry), taskPage(notes.title, 'workbench'));
     await mkdir(join(source, 'assets'));
@@ -730,7 +732,7 @@ async function verifyActivity() {
     dialog.showMessageBox = async (_parent, options) => {
       if (options.title !== 'Plugin frontend permission') return { response: 0 };
       globalThis.fixturePrompts.push(options.message.split(' · ').at(-1));
-      return { response: 1 };
+      return { response: options.message.endsWith('agent.follow') ? 3 : 1 };
     };
   });
   const shortcut = main.locator(`[data-plugin-action="${id}:tasks"]`);
@@ -739,11 +741,14 @@ async function verifyActivity() {
   await guest.locator('#advance').waitFor();
   const subscribed = await guest.evaluate(async () => {
     const id = crypto.randomUUID();
+    window.events = [];
+    window.dfscHost.subscribe(event => window.events.push(event));
     const answer = await window.dfscHost.invoke(id, 'agent.activity', {});
     const cancelled = await window.dfscHost.cancel(id);
     return { answer, cancelled };
   });
   assert.deepEqual(subscribed, { answer: { ok: true, value: { subscribed: true } }, cancelled: { ok: true, value: true } });
+  await until('initial local activity', () => guest.evaluate(() => window.events.some(e => e.status === 'activity')));
   for (let i = 0; i < 2; i++) {
     await guest.evaluate(() => {
       window.openResult = undefined;
@@ -756,6 +761,62 @@ async function verifyActivity() {
   }
   assert.deepEqual((await list()).map(run => run.entry).sort(), ['details', 'tasks']);
   assert.deepEqual(await desktop.evaluate(() => globalThis.fixturePrompts), ['agent.activity', 'frontend.open', 'frontend.open']);
+  if (windows) {
+    await control({ action: 'open', entry: 'progress', surface: 'floating' });
+    const floating = observe(await until('independent floating guest', () => desktop.windows().find(p => isEntry(p, 'progress.html'))));
+    const subscribe = (page, name) => page.evaluate(async permission => {
+      const id = crypto.randomUUID();
+      const result = await window.dfscHost.invoke(id, permission, {});
+      if (!result.ok) throw new Error(`${permission}: ${result.error}`);
+      return { id, ...result.value };
+    }, name);
+    await floating.evaluate(() => {
+      window.events = [];
+      window.dfscHost.subscribe(event => window.events.push(event));
+    });
+    const a = await subscribe(guest, 'frontend.channel'), b = await subscribe(floating, 'frontend.channel');
+    assert.deepEqual(b.peers, [a.self]);
+    for (const [sender, target, receiver] of [[guest, b, floating], [floating, a, guest]]) {
+      assert.deepEqual(await sender.evaluate(to => window.dfscHost.post(to, 'ping'), target.self.id), { ok: true, value: true });
+      await until('authenticated peer event', () => receiver.evaluate(() => window.events.some(e => e.status === 'message' && e.text === 'ping')));
+    }
+    assert.equal(await floating.evaluate(() => window.dfscFrontend.setClickThrough(true)), true);
+    const follow = await subscribe(floating, 'agent.follow');
+    assert.equal(follow.snapshot.connected, true);
+    assert.deepEqual(Object.keys(follow.snapshot).sort(), ['connected', 'state']);
+    await selectSession(sessionIds[1]);
+    await until('peer retired', () => floating.evaluate(() => window.events.some(e => e.status === 'left')));
+    await until('original bound page retired', () => guest.isClosed());
+    await control({ action: 'open', entry: 'tasks', surface: 'window' });
+    const reopened = await until('reopened workbench', () => desktop.windows().find(p => isEntry(p, 'a.html')));
+    const peer = await subscribe(reopened, 'frontend.channel');
+    assert.deepEqual(peer.peers, [b.self]);
+    await reopened.evaluate(() => { setTimeout(() => window.dfscFrontend.close(), 0); });
+    await until('workbench closed independently', () => reopened.isClosed());
+    await until('explicit peer exit', () => floating.evaluate(key =>
+      window.events.some(e => e.status === 'left' && e.peer.id === key), peer.self.id));
+    const latestFollow = () => floating.evaluate(id => window.events.findLast(e => e.id === id && e.status === 'snapshot')?.snapshot, follow.id);
+    await main.locator('.new-chat').click();
+    await until('floating follower sees draft after workbench closes', async () => (await latestFollow())?.connected === false);
+    await selectSession(sessionIds[1]);
+    await until('floating follower reconnects after workbench closes', async () => (await latestFollow())?.connected === true);
+    assert.equal((await floating.evaluate(id => window.dfscHost.cancel(id), follow.id)).value, true);
+    const all = await subscribe(floating, 'agent.sessions');
+    assert.equal(all.snapshot.sessions.filter(s => s.active).length, 1);
+    assert.ok(all.snapshot.sessions.every(s => Object.keys(s).sort().join() === 'active,key,state'));
+    assert.ok(sessionIds.every(id => !JSON.stringify(all).includes(id)));
+    await selectSession(sessionIds[0]);
+    await until('new active session snapshot', () => floating.evaluate(id => window.events.some(e =>
+      e.id === id && e.status === 'snapshot' && e.snapshot.connected), all.id));
+    await floating.evaluate(id => window.dfscHost.cancel(id), all.id);
+    await subscribe(floating, 'agent.follow');
+    assert.equal((await desktop.evaluate(() => globalThis.fixturePrompts)).filter(p => p === 'agent.follow').length, 1);
+    const rows = await main.evaluate(ref => window.desktop.pluginPermissions({ action: 'read', ref }), ref);
+    assert.ok(rows.rows.some(row => row.capability === 'agent.follow' && row.decision === 'allow'));
+    await main.evaluate(input => window.desktop.pluginPermissions(input), { action: 'revoke', ref, revision: rows.revision });
+    await until('revoked floating guest closed', () => floating.isClosed());
+    console.log('Verified hidden floating Host, peer messaging and exit, following after workbench close, anonymous states and global revocation.');
+  }
   await selectSession(sessionIds[1]);
   await until('subscription page retired on session change', () => guest.isClosed());
   await control({ action: 'close-all' });

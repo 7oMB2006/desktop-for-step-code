@@ -4,6 +4,9 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
+import { createPatch } from 'diff';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'desktop-interface-'));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ theme: 'light', language: 'zh', workspaces: [], autoCheckUpdates: false }));
@@ -13,18 +16,35 @@ delete env.ELECTRON_RUN_AS_NODE;
 let app;
 const errors = [];
 async function launch() {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000,
+    args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'] });
   const page = await app.firstWindow();
+  page.setDefaultTimeout(30000);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
-    win.setOpacity(0); win.setIgnoreMouseEvents(true); win.showInactive(); win.setSize(1280, 900);
+    win.webContents.setBackgroundThrottling(false);
+    win.setSize(1280, 900);
   });
   await page.waitForFunction(() => document.querySelector('.new-chat') && !document.querySelector('.new-chat').disabled);
   return page;
 }
 const settings = page => page.getByRole('region', { name: '界面复杂度', exact: true });
+async function capture(page, file, target) {
+  const bounds = target ? await target.boundingBox() : undefined;
+  if (target) assert.ok(bounds?.width && bounds.height, `Missing screenshot target: ${file}`);
+  const win = await app.browserWindow(page);
+  const png = await win.evaluate(async (window, rect) => {
+    const area = rect && Object.fromEntries(Object.entries(rect).map(([k, v]) => [k, Math.round(v)]));
+    const image = await window.webContents.capturePage(area, { stayHidden: true });
+    if (image.isEmpty()) throw new Error('Empty interface screenshot');
+    return image.toPNG().toString('base64');
+  }, bounds);
+  await writeFile(`test-results/${file}.png`, Buffer.from(png, 'base64'));
+}
 async function openSettings(page) {
   await page.locator('.sidebar-settings').click();
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '界面复杂度', exact: true }).click();
@@ -78,7 +98,44 @@ const history = [
     { type: 'toolCall', id: 'interface-wait', name: 'run_command', arguments: { command: 'fixture-awaiting' } },
   ] },
 ];
-try {
+async function verifySendBoundary(page, load) {
+  const run = { startedAt: 1000, endedAt: 17000 };
+  const timing = { run, thinking: {} };
+  const previous = [history[0],
+    { role: 'assistant', desktopTiming: timing, stopReason: 'toolUse', content: [
+      { type: 'text', text: 'Checking' }, { type: 'toolCall', name: 'edit_file', id: 'edit', arguments: { path: 'a.ts' } }] },
+    { role: 'toolResult', toolName: 'edit_file', toolCallId: 'edit', content: 'Done', details: { patch: createPatch('a.ts', 'a', 'b') } },
+    { role: 'toolResult', toolName: 'exit_plan_mode', content: 'Approved', details: {
+      outcome: 'approved', planFilePath: 'plan.md', planContents: '# Test' } },
+    { role: 'assistant', stopReason: 'stop', desktopTiming: { ...timing, completed: true }, content: 'Final answer' }];
+  const emit = event => app.evaluate(({ BrowserWindow }, payload) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', payload);
+  }, event);
+  const check = async () => {
+    const slots = await page.locator('.messages .turn-process-slot[data-folded]').evaluateAll(nodes =>
+      nodes.map(node => node.offsetHeight === 0 && node.inert));
+    assert.ok(slots.length && slots.every(Boolean), 'the previous process remains folded');
+    assert.equal(await page.locator('.live-turn-context').count(), 0);
+    assert.equal(await page.locator('.plan-execution-status').getAttribute('data-state'), 'completed');
+  };
+  await load(previous);
+  await page.locator('.messages .turn-process-trigger').waitFor();
+  await check();
+  // Start separately so React cannot batch it with the next prompt.
+  await emit({ type: 'agent_start' });
+  await page.locator('.working:not(.working-idle)').waitFor();
+  await check();
+  await emit({ type: 'message_start', message: { role: 'user', content: 'Next prompt' } });
+  await page.locator('.messages').getByText('Next prompt', { exact: true }).waitFor();
+  await check();
+  await emit({ type: 'extension_ui_request', method: 'confirm', id: 'trust', projectTrust: { cwd: 'D:/fixture' } });
+  await page.locator('.permission-approval').waitFor();
+  await check();
+  await load(history);
+  await page.locator('.permission-approval').waitFor({ state: 'detached' });
+  console.log('Send boundary: folded heights, file changes, completed plan and unrelated approval passed.');
+}
+async function verify() {
   let page = await launch();
   const saved = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(saved.preferences.interfaceSettings.preset, 'simple', 'missing profile preference defaults to Simple');
@@ -103,7 +160,8 @@ try {
       state: { ...fixture.snapshot.state, sessionId: 'interface-session', isStreaming: data.active } };
     BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_sessions_changed' });
   }, { messages, active, requests });
-  await load(history);
+  await verifySendBoundary(page, load);
+  if (process.argv.includes('--send-boundary')) return;
   const messages = page.locator('.messages');
   await messages.getByText('正文一：先确认项目结构。', { exact: true }).waitFor();
   await openSettings(page);
@@ -112,8 +170,10 @@ try {
   assert.equal(await messages.locator('.compact-process').count(), 1, 'Standard combines thinking and tools');
   assert.equal(await messages.locator('.process-tool[open]').count(), 0);
   assert.equal(await messages.locator('.thinking[open]').count(), 0);
-  await page.screenshot({ path: 'test-results/interface-mapped-standard-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-standard-detail.png' });
+  console.log('Interface preferences: standard layout and process expansion');
+  const response = messages.locator('.response-content');
+  await capture(page, 'interface-mapped-standard-light');
+  await capture(page, 'interface-mapped-standard-detail', response);
   await openSettings(page);
   await preset(page, '详细');
   await closeSettings(page);
@@ -154,7 +214,8 @@ try {
   assert.equal(await messages.locator('.process-tool.missing > summary').isVisible(), true);
   assert.equal(await page.evaluate(() =>
     globalThis.interfaceNodes.prose === document.querySelector('.messages .response-text')), true, 'Simple retains the original prose node');
-  await page.screenshot({ path: 'test-results/interface-mapped-simple-light.png' });
+  console.log('Interface preferences: simple layout and live progress');
+  await capture(page, 'interface-mapped-simple-light');
   await openSettings(page);
   await preset(page, '标准');
   await closeSettings(page);
@@ -205,7 +266,7 @@ try {
   assert.equal(await simpleTrigger.getAttribute('aria-expanded'), 'false');
   assert.equal(await simpleGroup.locator('.process-tool').count(), 3, 'Simple groups both reads and the failure between prose blocks');
   assert.match(await simpleTrigger.innerText(), /1 项工具操作失败/, 'a collapsed running group reports completed failures');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-simple-running.png' });
+  await capture(page, 'interface-simple-running', response);
   await simpleTrigger.press('Enter');
   await simpleGroup.locator('.process-tool.failed > summary').waitFor();
   await load(simpleHistory, true, [awaiting]);
@@ -245,7 +306,7 @@ try {
     return slots.length > 0 && slots.every(slot => slot.offsetHeight === 0 && slot.inert);
   };
   await page.waitForFunction(foldedHeights);
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-simple-settled.png' });
+  await capture(page, 'interface-simple-settled', response);
   await elapsed.press('Enter');
   await commentary.waitFor();
   assert.equal(await elapsed.getAttribute('aria-expanded'), 'true');
@@ -260,7 +321,7 @@ try {
   await elapsed.press('Enter');
   await page.waitForFunction(foldedHeights);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-simple-detail.png' });
+  await capture(page, 'interface-mapped-simple-detail', response);
   await load(history);
   await openSettings(page);
   await preset(page, '标准');
@@ -277,8 +338,8 @@ try {
   assert.equal(await messages.locator('.process-tool-group').count(), 1);
   assert.equal(await messages.locator('.process-tool[open]').count(), 0);
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/interface-mapped-detailed-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-detailed-detail.png' });
+  await capture(page, 'interface-mapped-detailed-light');
+  await capture(page, 'interface-mapped-detailed-detail', response);
   await messages.locator('.tool-group-trigger').click();
   await messages.locator('.process-tool > summary').first().click();
   assert.equal(await messages.locator('.process-tool[open]').count(), 1);
@@ -299,8 +360,8 @@ try {
   await messages.getByText('后续输出不会覆盖手动折叠。', { exact: true }).waitFor({ state: 'detached' });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 1900));
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/interface-mapped-custom-light.png' });
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-mapped-custom-detail.png' });
+  await capture(page, 'interface-mapped-custom-light');
+  await capture(page, 'interface-mapped-custom-detail', response);
   const before = (await page.evaluate(() => window.desktop.snapshot())).preferences;
   const error = await page.evaluate(async () => {
     try { await window.desktop.preferences({ interfaceSettings: { preset: 'custom', toolsExpanded: 'yes' } }); }
@@ -337,7 +398,7 @@ try {
     return Math.abs(row.left - prose.left) <= 1 && Math.abs(row.right - prose.right) <= 1
       && preview.scrollWidth > preview.clientWidth && preview.getBoundingClientRect().right <= row.right + 1;
   }), true, 'Detailed thinking and its long preview stay aligned with prose at narrow width');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-thinking-aligned-narrow.png' });
+  await capture(page, 'interface-thinking-aligned-narrow', response);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 900));
   await load(thinkingHistory.map((message, index) => index === 1 ? {
     ...message, content: [...message.content.slice(0, 1), { type: 'thinking', thinking: '第一段思考。\n\n继续思考，手动折叠保持。' }],
@@ -356,7 +417,7 @@ try {
   await messages.locator('.process-tool[data-tool-state="running"]').waitFor();
   await liveThinking.locator('xpath=self::*[@data-expanded="false" and not(@data-running)]').waitFor();
   assert.equal(await liveThinking.locator('.tool-summary-shimmer').evaluate(element => getComputedStyle(element, '::before').animationPlayState), 'paused', 'completed thinking stops its label animation when tools start');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-thinking-unified.png' });
+  await capture(page, 'interface-thinking-unified', response);
   await liveThinking.locator('summary').click();
   await load([...withTool, { role: 'toolResult', toolCallId: 'live-tool', toolName: 'read_file', content: 'ok' }], true);
   await messages.locator('.process-tool[data-tool-state="done"]').waitFor();
@@ -370,7 +431,7 @@ try {
   assert.equal(await compact.locator('.thinking-preview').evaluate(element =>
     getComputedStyle(element).whiteSpace === 'nowrap' && element.scrollWidth > element.clientWidth
     && element.getBoundingClientRect().right <= element.parentElement.getBoundingClientRect().right), true, 'long live detail stays inside a single clipped row');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-compact-process-live.png' });
+  await capture(page, 'interface-compact-process-live', response);
   assert.equal(await compact.locator('.thinking').getAttribute('data-expanded'), 'false');
   assert.equal(await compact.locator('.tool-group-trigger').isVisible(), false, 'a singleton has only its own disclosure');
   assert.equal(await compact.locator('.tool-group-disclosure > div').evaluate(element => getComputedStyle(element).paddingLeft), '0px');
@@ -390,7 +451,7 @@ try {
   await compact.getByRole('button', { name: /已完成：读取文件 1 项/ }).waitFor();
   await compact.locator('.tool-group-trigger').click();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'test-results/interface-compact-process-light.png' });
+  await capture(page, 'interface-compact-process-light');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await compact.locator('.tool-group-disclosure').evaluate(element => getComputedStyle(element).transitionDuration), '0s');
   assert.equal(await compact.locator('.thinking .tool-summary-shimmer').evaluate(element => getComputedStyle(element, '::before').animationName), 'none');
@@ -401,7 +462,7 @@ try {
   assert.equal(await compact.locator('.thinking > summary').evaluate(element => getComputedStyle(element).listStyleType), 'none', 'nested thought uses the designed chevron, not the native marker');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.evaluate(() => document.documentElement.dataset.theme = 'dark');
-  await messages.locator('.response-content').screenshot({ path: 'test-results/interface-compact-process-dark.png' });
+  await capture(page, 'interface-compact-process-dark', response);
   await page.evaluate(() => document.documentElement.dataset.theme = 'light');
   const olderHistory = Array.from({ length: 8 }, (_, index) => [
     { role: 'user', content: `历史问题 ${index}`, timestamp: index + 1 },
@@ -452,13 +513,13 @@ try {
     viewport.scrollTop += button.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 210;
   });
   const beforeCollapse = (await followingText.boundingBox()).y;
-  await page.screenshot({ path: 'test-results/interface-process-collapse-expanded.png' });
+  await capture(page, 'interface-process-collapse-expanded');
   await collapse.click();
   await page.waitForFunction(() => !document.querySelector('[data-process-collapse-scroll]'));
   assert.equal(await groupHeading.getAttribute('aria-expanded'), 'false');
   assert.ok(Math.abs((await followingText.boundingBox()).y - beforeCollapse) <= 2, 'main window keeps visible prose in place');
   assert.equal(await page.locator('.jump-to-bottom').isVisible(), true, 'footer collapse does not rearm tail following');
-  await page.screenshot({ path: 'test-results/interface-process-collapse-closed.png' });
+  await capture(page, 'interface-process-collapse-closed');
   await load(olderHistory);
   await followingText.waitFor({ state: 'detached' });
   await openSettings(page);
@@ -466,7 +527,7 @@ try {
   await enableToolDetails(page);
   await closeSettings(page);
   assert.equal(await messages.locator('.process-tool[open]').count(), 12, 'custom expansion also applies to every historical round');
-  await app.close(); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   const persisted = JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8'));
   assert.equal(persisted.interfaceSettings.toolsExpanded, true);
   assert.equal(persisted.interfaceSettings.preset, 'custom');
@@ -480,6 +541,10 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.preset, 'simple');
   assert.deepEqual(errors, []);
   console.log('Interface preferences: real renderer mapping, history reapplication without remount, stream-safe overrides, anchored collapse without tail following, safe grouping, approval/error visibility, custom expansion, IPC validation, persistence and reset passed.');
+}
+try {
+  await verify();
+  assert.deepEqual(errors, []);
 } finally {
-  if (app) await app.close();
+  if (app) await closeDesktopFixtureAndWait(app);
 }

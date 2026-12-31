@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { googleModelPage } from './provider-discovery';
 import { readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SPEECH_FIELD } from './speech';
@@ -15,7 +16,7 @@ export { THINKING_LEVELS, discoverModelMetadata } from './provider-discovery';
 
 const FIELD = '__desktopCustomProviders';
 const PREFIX = 'desktop-custom-';
-const APIS: ProviderApi[] = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+const APIS: ProviderApi[] = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'];
 type AuthData = Record<string, unknown>;
 const MODALITIES = ['text', 'image', 'audio', 'video', 'file'];
 export function validateProviderCredential(provider: Pick<CustomProvider, 'baseUrl' | 'api' | 'presetId' | 'keyless'>, credential?: string) {
@@ -46,15 +47,30 @@ export async function discoverProviderModels(auth: AuthData, raw: unknown, key?:
   if (brand === 'siliconflow') listing.url.searchParams.set('sub_type', 'chat');
   const timeout = AbortSignal.timeout(15000);
   try {
-    const response = await request(listing.url.href, { headers: listing.headers, redirect: 'error', signal: timeout, credentials: 'omit', cache: 'no-store' });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`Model discovery HTTP ${response.status}`);
+    const page = async () => {
+      const response = await request(listing.url.href, { headers: listing.headers, redirect: 'error', signal: timeout, credentials: 'omit', cache: 'no-store' });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Model discovery HTTP ${response.status}`);
+      }
+      return readModelJson(response, 2 * 1024 * 1024);
+    };
+    if (p.api === 'google-generative-ai') {
+      const found = new Map<string, DiscoveredProviderModel>(), seen = new Set<string>();
+      while (found.size < 1000) {
+        const { models, token } = googleModelPage(await page());
+        for (const model of models) if (found.size < 1000 && !found.has(model.id)) found.set(model.id, model);
+        if (!token) break;
+        if (seen.has(token) || seen.size >= 19) throw new Error('Invalid Google pagination');
+        seen.add(token);
+        listing.url.searchParams.set('pageToken', token);
+      }
+      return catalog ? await catalog.enrich(p, [...found.values()]) : [...found.values()];
     }
     const include = brand === 'ark' ? isArkChatModel : brand === 'stepfun' ? isStepFunChatModel
       : brand === 'command-code' ? (entry: Record<string, unknown>) => isCommandCodeModel(entry, p.api)
         : isOpenCodeGoEndpoint(url) ? (entry: Record<string, unknown>) => entry.type === undefined || entry.type === 'chat' : undefined;
-    const models = parseModelListing(await readModelJson(response, 2 * 1024 * 1024), include)
+    const models = parseModelListing(await page(), include)
       .map(model => enrichDiscoveredModel(p.baseUrl, p.api, model));
     return catalog ? await catalog.enrich(p, models) : models;
   } catch (error) {
@@ -79,6 +95,7 @@ export function validateProvider(raw: unknown): CustomProvider {
   const url = new URL(text(p.baseUrl, 2048, 'Base URL'));
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Use an HTTP(S) base address without credentials, query or fragment');
   if (!APIS.includes(p.api)) throw new Error('Unsupported API format');
+  if (p.api === 'google-generative-ai' && p.keyless) throw new Error('Google API key is required');
   if (p.presetId !== undefined && !providerPresetFor(p)) throw new Error('Provider preset does not match the API endpoint');
   if (typeof p.enabled !== 'boolean' || typeof p.keyless !== 'boolean') throw new Error('Invalid provider state');
   if (p.catalogProvider !== undefined && p.catalogProvider !== 'none' && !catalogProviders.some(item => item.id === p.catalogProvider)) throw new Error('Invalid catalog provider');
@@ -86,6 +103,7 @@ export function validateProvider(raw: unknown): CustomProvider {
   const ids = new Set<string>();
   const models = p.models.map(m => {
     const modelId = text(m?.id, 300, 'model ID');
+    if (p.api === 'google-generative-ai' && !/^[a-zA-Z0-9][\w.-]*$/.test(modelId)) throw new Error('Invalid Google model ID');
     if (ids.has(modelId)) throw new Error('Duplicate model ID');
     ids.add(modelId);
     const official = officialModelCapabilities(p.baseUrl, p.api, modelId);
@@ -93,7 +111,7 @@ export function validateProvider(raw: unknown): CustomProvider {
     if (catalog && (catalog.provider !== resolveCatalogProvider(p.baseUrl, p.api, p.catalogProvider) ||
         catalog.modelId !== modelId || typeof catalog.retrievedAt !== 'string' ||
         !Number.isFinite(Date.parse(catalog.retrievedAt)) || catalog.retrievedAt.length > 40 || typeof catalog.stale !== 'boolean')) throw new Error('Invalid catalog metadata');
-    if (catalog?.thinkingMapping && (p.api === 'anthropic-messages' || typeof catalog.thinkingMapping !== 'object' || Array.isArray(catalog.thinkingMapping) ||
+    if (catalog?.thinkingMapping && (p.api === 'anthropic-messages' || p.api === 'google-generative-ai' || typeof catalog.thinkingMapping !== 'object' || Array.isArray(catalog.thinkingMapping) ||
         Object.entries(catalog.thinkingMapping).some(([level, wire]) => !THINKING_LEVELS.includes(level) || wire !== level && !(level === 'off' && wire === 'none')))) throw new Error('Invalid catalog thinking mapping');
     if (typeof m.reasoning !== 'boolean' || typeof m.vision !== 'boolean') throw new Error('Invalid model capabilities');
     const contextWindow = integer(m.contextWindow, 10000000);
@@ -123,6 +141,8 @@ export function validateProvider(raw: unknown): CustomProvider {
       if (thinkingControl.defaultLevel !== undefined && !levels.includes(thinkingControl.defaultLevel)) throw new Error('Invalid default thinking level');
       thinkingControl = { source: thinkingControl.source, levels, ...(thinkingControl.defaultLevel !== undefined ? { defaultLevel: thinkingControl.defaultLevel } : {}), ...(thinkingControl.adaptive !== undefined ? { adaptive: thinkingControl.adaptive } : {}), ...(mapping ? { mapping: Object.fromEntries(levels.map(level => [level, mapping[level]])) } : {}) };
     }
+    if (p.api === 'google-generative-ai' && thinkingLevels?.some(level => level !== 'off'
+      && !/^(minimal|low|medium|high)$/i.test(thinkingControl?.mapping?.[level] ?? level))) throw new Error('Invalid Google thinking level');
     const declaredInput = m.declaredInput === undefined ? undefined : stringSubset(m.declaredInput, MODALITIES);
     const declaredOutput = m.declaredOutput === undefined ? undefined : stringSubset(m.declaredOutput, MODALITIES);
     if ((m.declaredInput !== undefined && !declaredInput) || (m.declaredOutput !== undefined && !declaredOutput)) throw new Error('Invalid modalities');
@@ -268,8 +288,8 @@ export function projectedProvider(p: CustomProvider) {
       contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
   };
 }
-export async function projectProviders(root: string, auth: AuthData) {
-  const providers = providerList(auth);
+export async function projectProviders(root: string, auth: AuthData, nativeGoogle = true) {
+  const providers = providerList(auth).filter(p => nativeGoogle || p.api !== 'google-generative-ai');
   const path = join(root, 'models.json');
   let config: Record<string, any> = {};
   try { config = JSON.parse(await readFile(path, 'utf8')); }

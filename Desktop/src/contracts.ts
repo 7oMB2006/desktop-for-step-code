@@ -30,7 +30,9 @@ export interface RuntimeSummary {
   awaitingCallerInput?: boolean;
 }
 export interface Message { desktopInput?: { version: 1; text: string } }
-export interface Content { historical?: boolean }
+export interface Message { skills?: { name: string; location: string; start: number; end: number; digest: string }[] }
+export interface SessionImageSelection { id: string; index: number }
+export interface Content { historical?: boolean; desktopImage?: SessionImageSelection }
 export interface Snapshot { browserOwner?: string }
 export interface Snapshot { suggestionRound?: number; suggestions?: { revision: number; next: boolean; draft: boolean } }
 export interface Snapshot { startupWorkspaceIssue?: string }
@@ -92,6 +94,7 @@ export interface Message { role: string; content: string | Content[]; customType
 export interface Message { incomplete?: 'no_visible_output' | 'missing_tool_call' }
 export interface RuntimeState { desktopCompletionReview?: 1; isStreaming: boolean; isCompacting?: boolean; sessionId?: string; sessionName?: string; sessionFile?: string; model?: Model; thinkingLevel?: string; messageCount?: number; pendingMessageCount?: number }
 export interface RuntimeState { desktopStartup?: import('./runtime-startup').RuntimeStartup }
+export interface RuntimeState { desktopPromptUndo?: 1 }
 export interface ModelAvailabilityIssue {
   model: Pick<Model, 'provider' | 'id' | 'name'>;
   reason: 'not-listed' | 'not-confirmed';
@@ -110,7 +113,7 @@ export interface Message { desktopGuardRequest?: { version: 1; source: 'local-gu
 export interface RuntimeSummary {
   runtimeId: string; sessionId: string; cwd: string; name?: string; automaticTitle?: string; firstMessage?: string;
   backgroundCount?: number; background?: BackgroundLaneActivity;
-  guardStop?: { id: string; reason: GuardStopReason; toolIndex?: number; unconfirmed?: boolean };
+  guardStop?: { id: string; reason: GuardStopReason; toolIndex?: number; unconfirmed?: boolean; sideQuestionActive?: boolean };
   status: 'idle' | 'running' | 'waiting' | 'failed' | 'completed' | 'interrupted';
 }
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
@@ -129,6 +132,7 @@ export interface TaskWorkspaceInfo { project: string; path: string; branch: stri
 export interface Preferences {
   workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
   workspaceSessionProjects?: Record<string, string | null>;
+  workspaceSessionAcknowledgements?: Record<string, string>;
   workspaceSessionWorktrees?: Record<string, { project: string; path: string; identity: string }>;
 }
 export type DraftWorkspaceChoices = {
@@ -164,7 +168,8 @@ export interface StepPagePreparation {
   installed: boolean; version?: string;
   error?: 'download' | 'integrity' | 'validation' | 'storage' | 'configuration';
 }
-export type ProviderApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages';
+export type ProviderApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
+export interface Settings { runtimeV030?: boolean }
 export type CapabilitySource = 'upstream' | 'official' | 'catalog' | 'manual' | 'default';
 export type CapabilitySources = Partial<Record<'contextWindow' | 'maxTokens' | 'vision' | 'thinking', CapabilitySource>>;
 export interface Model { capabilitySources?: CapabilitySources; officialDocumentation?: { url: string; verifiedAt: string }; providerBilling?: import('./provider-presets').ProviderBilling; providerBrand?: import('./provider-presets').ProviderBrandId }
@@ -327,7 +332,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   releaseFilePreviewDrops?(ids: string[]): Promise<void>;
   browserOpenLink(address: string, context?: number): Promise<BrowserSnapshot>;
   artifactFiles(runtimeId: string, paths: string[]): Promise<ArtifactFile[]>;
-  conversationImage(runtimeId: string, sessionId: string, reference: string): Promise<string | null>;
+  conversationImage(runtimeId: string, sessionId: string, reference: string | SessionImageSelection): Promise<string | null>;
   artifactAction(runtimeId: string, path: string, action: 'open' | 'reveal' | 'copy'): Promise<void>;
   linkPreview(url: string): Promise<LinkPreview>;
   summary(runtimeId: string): Promise<SessionSummary>;
@@ -427,6 +432,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   branchSession(kind: 'clone' | 'fork', entryId: string, runtimeId: string): Promise<Snapshot>;
   cloneSession(id: string): Promise<Snapshot>;
   retryMessage(entryId: string, message: string, runtimeId: string): Promise<void>;
+  undoPrompt(runtimeId: string, sessionId: string, entryId: string, slash: boolean): Promise<void>;
   deleteSession(id: string): Promise<boolean>;
   deleteArchivedSessions(ids: string[]): Promise<boolean>;
   restart(runtimeId?: string): Promise<Snapshot | null>;
@@ -438,7 +444,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   removeSubagentDefinition(input: { slug: string; revision: string }): Promise<null>;
   revokePluginSubagentRole(runtimeId: string, sessionId: string, roleId: string): Promise<void>;
   saveSubagentRole(role: import('./subagent-role-models').SubagentRole, model: import('./subagent-role-models').SubagentRoleModel | null): Promise<import('./subagent-role-models').SubagentRoleModels>;
-  saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate): Promise<import('./compaction-settings').CompactionSettings>;
+  saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate | import('./compaction-settings').RuntimeOptionUpdate): Promise<import('./compaction-settings').CompactionSettings>;
   accountAllowance(refresh?: boolean, savedRevision?: string): Promise<import('./account-allowance').AccountAllowance>;
   cancelAccountAllowance(savedRevision?: string): Promise<void>;
   estimateSettings(): Promise<import('./usage-estimates').EstimateSettings>;
@@ -517,7 +523,8 @@ export type DocxBlock =
   | { kind: 'table'; rows: { cells: { span: number; blocks: DocxBlock[] }[] }[] };
 export interface DocxContent { blocks: DocxBlock[]; images: Record<string, string> }
 export type FilePreviewContent = { path: string; name: string; size: number; pastedText?: true } & (
-  { mode: 'markdown' | 'text'; text: string; language?: string }
+  | { mode: 'audio' | 'video'; format: string; revision: string; cover?: string; text?: never; language?: never }
+  | { mode: 'markdown' | 'text'; text: string; language?: string }
   | { mode: 'table'; text: string; format: 'CSV' | 'TSV'; language?: never }
   | { mode: 'image'; image: string; format: string; text?: string; language?: string }
   | { mode: 'pdf'; bytes: Uint8Array; text?: never; language?: never }

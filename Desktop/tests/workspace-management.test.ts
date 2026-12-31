@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { moveSessionToWorkspace, relocatedWorkspace, relocateWorkspace as relocate, removeWorkspace as remove } from '../electron/workspace-management';
+import { acknowledgeMove, needsMoveApproval, moveSessionToWorkspace, relocatedWorkspace, relocateWorkspace as relocate, removeWorkspace as remove } from '../electron/workspace-management';
 import type { Preferences } from '../src/contracts';
 
 const removeWorkspace = (p: Preferences, path: string) => remove(p, path, 'win32');
@@ -9,6 +9,20 @@ const relocateWorkspace = (p: Preferences, from: string, to: string, sessions: r
 const base = (): Preferences => ({ theme: 'light', language: 'zh', workspaces: ['D:\\Old', 'D:\\Other'],
   workspace: 'D:\\Old', workspaceNames: { 'd:/old': 'My project' }, pinnedWorkspaces: ['d:/old'] });
 const sessions = [{ id: 'old-session', cwd: 'D:\\Old' }, { id: 'unrelated-session', cwd: 'D:\\Old\\unrelated' }];
+
+test('move confirmation belongs to this destination and cannot survive a round trip', () => {
+  const session = { ...sessions[0], path: 'saved.jsonl' };
+  const [a, b] = base().workspaces;
+  const moved = moveSessionToWorkspace(base(), session, b);
+  assert.equal(needsMoveApproval(moved, session.id, b), true);
+  assert.throws(() => acknowledgeMove(moved, session.id, a, true));
+  const accepted = acknowledgeMove(moved, session.id, b, true);
+  assert.equal(needsMoveApproval(accepted, session.id, b), false);
+  assert.equal(needsMoveApproval(accepted, session.id, a), true);
+  assert.equal(needsMoveApproval(acknowledgeMove(accepted, session.id, b, false), session.id, b), true);
+  const back = moveSessionToWorkspace(accepted, { ...session, cwd: b }, a);
+  assert.equal(needsMoveApproval(moveSessionToWorkspace(back, session, b), session.id, b), true);
+});
 
 test('removal only removes the registered grouping and metadata', () => {
   const source = base();
@@ -104,6 +118,17 @@ test('moving an independent history changes only its durable cwd association', (
   assert.deepEqual(result.workspaceNames, source.workspaceNames);
   assert.equal(session.path, 'D:\\Profile\\sessions\\history.jsonl', 'history file is not relocated');
   assert.deepEqual(source.workspaceSessionRedirects, { unrelated: 'D:\\Elsewhere' });
+});
+
+test('a historical session can explicitly move to its current project primary without moving siblings', () => {
+  const source = { ...base(), workspaceSourceFolders: { 'd:/old': { primary: 'D:\\Repo', additional: ['D:\\Scratch'] } },
+    workspaceSessionProjects: { one: 'D:\\Old', two: 'D:\\Old' },
+    workspaceSessionRedirects: { one: 'D:\\Scratch', two: 'D:\\Scratch' } };
+  const history = { id: 'one', path: 'history', cwd: 'D:\\Scratch', workspacePath: 'D:\\Old' };
+  const moved = moveSessionToWorkspace(source, history, 'D:\\Old', 'win32');
+  assert.deepEqual(moved.workspaceSessionRedirects, { one: 'D:\\Repo', two: 'D:\\Scratch' });
+  assert.deepEqual(moved.workspaceSessionProjects, source.workspaceSessionProjects);
+  assert.throws(() => moveSessionToWorkspace(moved, { ...history, cwd: 'D:\\Repo' }, 'D:\\Old', 'win32'), /already in/);
 });
 
 test('repeated single-session moves overwrite the same redirect and survive project removal', () => {

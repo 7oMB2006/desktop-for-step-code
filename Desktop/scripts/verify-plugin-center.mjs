@@ -255,6 +255,41 @@ try {
           await crowded.screenshot({ path: `${output}/updates-crowded-${theme}-${width}.png` });
       }
     }
+    await crowded.setViewportSize({ width: 1440, height: 900 });
+    for (const reload of ['empty', 'active']) {
+      await crowded.goto(`${base}/tests/fixtures/plugin-center-live.html?updates=1&details=1&crowded=${reload}`);
+      await crowded.getByRole('tab', { name: '发现', exact: true }).click();
+      const footer = card.locator('.pc-card-footer');
+      await footer.locator(reload === 'active' ? '.lc-instance-ring' : '.pc-reload-status[data-empty]').waitFor({ state: 'attached' });
+      for (const language of ['zh', 'en']) {
+        await crowded.evaluate(language => {
+          window.pluginCenterTest.language(language);
+          window.pluginCenterTest.theme('dark');
+        }, language);
+        await footer.getByRole('button', { name: language === 'zh' ? /更新详情/ : /update details/ }).waitFor();
+        for (const width of [345, 285, 294, 389, 440]) {
+          await card.evaluate((el, width) => { el.style.width = `${width}px`; }, width);
+          const layout = await footer.evaluate(el => {
+            const bounds = el.getBoundingClientRect();
+            const boxes = [...el.querySelectorAll('button, a')].map(e => e.getBoundingClientRect()).filter(b => b.width);
+            const center = b => b.top + b.height / 2;
+            return {
+              count: boxes.length,
+              aligned: boxes.every((b, i) => Math.abs(center(b) - center(boxes[0])) < 1
+                && b.left >= (i ? boxes[i - 1].right : bounds.left) - 0.5 && b.right <= bounds.right + 0.5),
+              label: el.querySelector('[data-toggle-label]').offsetWidth > 0,
+              fits: el.scrollWidth <= el.clientWidth,
+            };
+          });
+          assert.ok(layout.count === (reload === 'active' ? 7 : 6) && layout.aligned && layout.fits,
+            `Discover ${language}/${width}/${reload}: ${JSON.stringify(layout)}`);
+          if (width === 345 && reload === 'empty' && language === 'zh') {
+            assert.ok(layout.label);
+            await card.screenshot({ path: `${output}/discover-footer.png` });
+          }
+        }
+      }
+    }
   } finally { await crowded.close(); }
   const native = await browser.newPage({ viewport: { width: 1440, height: 980 } });
   const nativeErrors = [];

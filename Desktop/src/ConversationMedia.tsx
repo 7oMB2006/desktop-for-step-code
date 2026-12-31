@@ -5,6 +5,7 @@ import { MermaidRenderError, renderConversationMermaid, renderConversationSvg, s
 import { isMermaidFailure, mermaidDiagnosticText, parseMermaidSyntaxDetail, type MermaidFailure, type MermaidSyntaxDetail } from './mermaid-diagnostics';
 import { fencedSelection, quoteDiagramKind, type ChatQuote } from './chat-quotes';
 import { conversationImageReference, isConversationRasterUrl } from './conversation-media';
+import type { SessionImageSelection } from './contracts';
 import './conversation-media.css';
 
 export type OpenConversationImage = (src: string, name: string, anchor: HTMLElement, kind?: 'diagram') => void;
@@ -14,6 +15,7 @@ type ImageProps = {
   openImage: OpenConversationImage;
 };
 export const ConversationImageScope = createContext<{ runtimeId: string; sessionId: string } | undefined>(undefined);
+export const PrivateImageReader = createContext<((selection: SessionImageSelection) => Promise<string | null>) | undefined>(undefined);
 export const ConversationDiagramQuote = createContext<((anchor: HTMLElement) => void) | undefined>(undefined);
 export const diagramQuoteLabel = (language: ImageProps['language']) =>
   language === 'zh' ? '\u5f15\u7528\u8fd9\u5f20\u56fe\u8ffd\u95ee' : 'Quote this diagram';
@@ -71,13 +73,13 @@ export function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = tr
   return near;
 }
 
-export function PreviewImage({ src, alt, reference, onError, openImage, language, diagram }: ImageProps & {
-  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedDiagram;
+export function PreviewImage({ src, alt, reference, onError, openImage, language, diagram, eager }: ImageProps & {
+  src: string; alt: string; reference?: string; onError?: () => void; diagram?: RenderedDiagram; eager?: boolean;
 }) {
   const show = (anchor: HTMLElement) => diagram
     ? openImage(standaloneDiagramUrl(diagram), alt, anchor, 'diagram')
     : openImage(src, alt, anchor);
-  return <img src={src} alt={alt} loading={diagram ? undefined : 'lazy'} decoding="async" role="button" tabIndex={0}
+  return <img src={src} alt={alt} loading={diagram ? undefined : eager ? 'eager' : 'lazy'} decoding="async" role="button" tabIndex={0}
     width={diagram?.width} height={diagram?.height} draggable={diagram ? false : undefined}
     className={diagram ? 'message-mermaid-image previewable-image' : 'attachment previewable-image'}
     data-conversation-image-reference={reference} onError={onError}
@@ -95,36 +97,55 @@ function drainImageQueue() {
   while (activeImageReads < 2 && imageQueue.length) imageQueue.shift()!();
 }
 
-export function ConversationMarkdownImage({ reference, alt, ...props }: ImageProps & { reference?: string; alt?: string }) {
-  const scope = useContext(ConversationImageScope);
+export function ConversationMarkdownImage({ reference, selection, alt, ...props }: ImageProps & {
+  reference?: string; selection?: SessionImageSelection; alt?: string;
+}) {
+  const privateReader = useContext(PrivateImageReader);
+  const liveScope = useContext(ConversationImageScope);
+  const scope = privateReader ?? liveScope;
   const anchor = useRef<HTMLSpanElement>(null);
-  const local = !!scope && conversationImageReference(reference);
+  const local = !!scope && (!!selection || (!privateReader && conversationImageReference(reference)));
+  const key = selection ? JSON.stringify([selection.id, selection.index]) : reference;
   const near = useNearViewport(anchor, local);
   const [result, setResult] = useState<{ reference: string; scope: typeof scope; src: string | null }>();
-  const src = result && result.scope === scope && result.reference === reference ? result.src : null;
+  const current = result && result.scope === scope && result.reference === key ? result : undefined;
+  const src = current?.src;
   const name = alt || (props.language === 'zh' ? '\u56fe\u7247' : 'Image');
   useEffect(() => {
     const bridge = window.desktop;
-    if (!scope || !reference || !local || !near || !bridge?.conversationImage) return;
+    const target = selection ?? reference;
+    if (!scope || !target || !key || !local || !near || (typeof scope !== 'function' && !bridge?.conversationImage)) return;
     let disposed = false;
-    const save = (src: string | null) => { if (!disposed) setResult({ reference, scope, src }); };
+    let retries = 0, timer: ReturnType<typeof setTimeout> | undefined;
+    const save = (src: string | null) => { if (!disposed) setResult({ reference: key, scope, src }); };
     const job = () => {
       if (disposed) return;
       activeImageReads++;
-      void bridge.conversationImage(scope.runtimeId, scope.sessionId, reference).then(value => save(value && isConversationRasterUrl(value) ? value : null), () => save(null))
+      const read = typeof scope === 'function' ? scope(selection!) : bridge!.conversationImage(scope.runtimeId, scope.sessionId, target);
+      void read.then(value => save(value && (selection
+        ? value.length <= 16 * 1024 * 1024 + 32 && /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z\d+/]+={0,2}$/.test(value)
+        : isConversationRasterUrl(value)) ? value : null), error => {
+          if (!disposed && privateReader && /worker:busy\b/.test(String(error)) && retries < 4) {
+            timer = setTimeout(() => {
+              if (!disposed) { imageQueue.push(job); drainImageQueue(); }
+            }, 250 * 2 ** retries++);
+          } else save(null);
+        })
         .finally(() => { activeImageReads--; drainImageQueue(); });
     };
     imageQueue.push(job);
     drainImageQueue();
     return () => {
       disposed = true;
+      clearTimeout(timer);
       const index = imageQueue.indexOf(job);
       if (index >= 0) imageQueue.splice(index, 1);
     };
-  }, [local, near, reference, scope]);
+  }, [local, near, reference, scope, key]);
   return <span ref={anchor} className={src ? 'conversation-image' : undefined}>
     {src ? <PreviewImage src={src} alt={name} reference={reference} {...props}
-      onError={() => setResult({ reference: reference!, scope, src: null })}/> : alt || (local ? name : undefined)}
+      onError={() => setResult({ reference: key!, scope, src: null })}/> : selection && current
+        ? (props.language === 'zh' ? '历史图片无法读取' : 'History image unavailable') : alt || (local ? name : undefined)}
   </span>;
 }
 

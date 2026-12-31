@@ -1,5 +1,5 @@
 import { WorkerAcp } from './worker-acp';
-import { acpChannel, readWorkerConnection } from './worker-client';
+import { acpChannel, probeConnections, readWorkerConnection } from './worker-client';
 import { requestWorker } from './worker-channel';
 import { WorkerMcp, workerError } from './worker-mcp';
 import { parseWorkerOperation, workerProtocol } from './worker-protocol';
@@ -10,13 +10,18 @@ async function main() {
   const [mode, ...args] = process.argv.slice(2);
   if (mode === 'run' && args.shift() !== '--json') throw new Error('worker:usage');
   const [option, path, ...extra] = args;
-  if (!['acp', 'mcp', 'run'].includes(mode) || option !== '--connection' || !path || extra.length)
-    throw new Error('worker:usage');
   const write = (packet: object) => {
     if (process.stdout.writableLength > 1024 * 1024) throw new Error('worker:slow-peer');
     process.stdout.write(JSON.stringify(packet) + '\n');
   };
   const decode = new TextDecoder('utf-8', { fatal: true });
+  if (mode === 'probe' && option === '--json' && path) {
+    const result = await probeConnections([path, ...extra]);
+    write({ protocol: workerProtocol, ok: true, result });
+    return;
+  }
+  if (!['acp', 'mcp', 'run'].includes(mode) || option !== '--connection' || !path || extra.length)
+    throw new Error('worker:usage');
   if (mode === 'run') {
     try {
       const connection = await readWorkerConnection(path);

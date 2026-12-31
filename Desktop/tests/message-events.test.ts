@@ -1,8 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyMessageEvent, applyToolResult } from '../src/message-events';
+import { applyMessageEvent, applyToolResult, awaitingTurnMessage } from '../src/message-events';
 import { backgroundSubagentStates, conversationEntries, responsePresentation, subagentTasks } from '../src/conversation-presentation';
 import type { Message } from '../src/contracts';
+
+test('a new run waits for its own visible transcript before taking over the last response', () => {
+  assert.equal(awaitingTurnMessage({ type: 'agent_start' }), true);
+  assert.equal(awaitingTurnMessage({ type: 'turn_start' }), undefined);
+  assert.equal(awaitingTurnMessage({ type: 'message_start', message: { role: 'user', display: false } }), undefined);
+  assert.equal(awaitingTurnMessage({ type: 'message_start', message: { role: 'user', content: 'next' } }), false);
+  assert.equal(awaitingTurnMessage({ type: 'message_start', message: { role: 'assistant', content: [] } }), false);
+  assert.equal(awaitingTurnMessage({ type: 'message_update', assistantMessageEvent: { type: 'text_delta' } }), false);
+  assert.equal(awaitingTurnMessage({ type: 'agent_start', desktopReviewContinuation: true }), false);
+  assert.equal(awaitingTurnMessage({ type: 'agent_start', desktopRecoveryContinuation: true }), false);
+  assert.equal(awaitingTurnMessage({ type: 'agent_end' }), false);
+});
 
 test('hidden discovery and lane messages remain hidden throughout live events and replay', () => {
   const hidden: Message = {

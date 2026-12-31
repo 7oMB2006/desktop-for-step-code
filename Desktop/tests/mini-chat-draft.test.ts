@@ -35,7 +35,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
-    'stepPlan', 'activeDefaultModel', 'externallyOwned',
+    'stepPlan', 'activeDefaultModel', 'externallyOwned', 'savedSessionEnvironment', 'restoreEnvironment',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
     'selectedDraft', 'draftHasContent', 'parkDraft', 'selectDraft', 'selectedRuntime', 'selectRuntime',
     'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace',
@@ -131,6 +131,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
       models: current?.models ?? selected?.models ?? [], sessions: [] };
   };
   const context = {
+    frontendBroker: { refreshActivity() {} }, runtimeV030: true,
     readingSelections: new Map<string, { sessionId: string }>(),
     rendererGenerations: new Map([[1, 0], [2, 0]]),
     window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } },

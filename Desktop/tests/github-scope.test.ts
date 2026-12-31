@@ -13,6 +13,7 @@ function fixture() {
   const worker = { cwd: primary, rpc: {}, status: 'connected', state: { sessionId } };
   const context = {
     worker, owner: project as string | null | undefined,
+    saved: undefined as string | undefined,
     registered: true, targetCurrent: true, active: true,
     linked: undefined as typeof linked | undefined, task: undefined as typeof task | undefined,
     duringVerification: () => {},
@@ -23,6 +24,7 @@ function fixture() {
     primary: async () => ({ cwd: primary, isCurrent: async () => context.targetCurrent }),
     activeSession: () => context.active ? context.worker : undefined,
     sessionOwner: () => context.owner,
+    savedDirectory: () => context.saved,
     linked: () => context.linked,
     async verifyTaskSession(id, cwd, requireProject) {
       assert.deepEqual([id, cwd, requireProject], [sessionId, worker.cwd, true]);
@@ -40,11 +42,25 @@ test('project and unbound primary session scopes keep their existing targets', a
   assert.deepEqual(await resolve(), { project, worktree: primary, sessionId });
   worker.cwd = '/legacy-alias';
   context.owner = undefined;
-  assert.deepEqual(await resolve(), { project, worktree: '/legacy-alias', sessionId });
+  assert.deepEqual(await resolve(), { project, worktree: primary, sessionId });
   context.targetCurrent = false;
   await assert.rejects(resolve({ workspace: project }), { code: 'WORKSPACE_REQUIRED' });
   context.registered = false;
   await assert.rejects(resolve(), { code: 'WORKSPACE_REQUIRED' });
+});
+
+test('ordinary history keeps its session account but uses the current project repository', async () => {
+  const { context, worker, resolve } = fixture();
+  worker.cwd = project;
+  assert.deepEqual(await resolve(), { project, worktree: primary, sessionId });
+  context.saved = worker.cwd = '/old-shell';
+  assert.deepEqual(await resolve(), { project, worktree: primary, sessionId });
+  assert.equal(worker.cwd, '/old-shell');
+  context.owner = undefined;
+  await assert.rejects(resolve(), { code: 'SESSION_CHANGED' });
+  context.owner = project;
+  context.duringVerification = () => { context.saved = '/changed'; };
+  await assert.rejects(resolve(), { code: 'SESSION_CHANGED' });
 });
 
 test('linked and managed bindings use the active worktree under its physical primary', async () => {

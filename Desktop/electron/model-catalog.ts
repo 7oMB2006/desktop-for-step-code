@@ -66,7 +66,7 @@ export class ModelCatalog {
       // Boolean reasoning and Anthropic token budgets do not imply usable controls.
       const effort = Array.isArray(entry.reasoning_options) ? entry.reasoning_options.find((v: unknown) => record(v) && v.type === 'effort') : undefined;
       const values: unknown = effort?.values;
-      if (!next.thinkingLevels && next.reasoning !== false && entry.reasoning !== false && provider.api !== 'anthropic-messages' &&
+      if (!next.thinkingLevels && next.reasoning !== false && entry.reasoning !== false && provider.api.startsWith('openai-') &&
           Array.isArray(values) && values.length && values.every(v => typeof v === 'string' && (v === 'none' || THINKING_LEVELS.includes(v))) &&
           !(values.includes('none') && values.includes('off'))) {
         const levels = THINKING_LEVELS.filter(level => values.includes(level === 'off' && values.includes('none') ? 'none' : level));

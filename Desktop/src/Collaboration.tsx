@@ -7,7 +7,7 @@ import { CollaborationBusy } from './CollaborationWorkspace';
 import { GitHubWorkspace } from './GitHubWorkspace';
 import { GitLabSettings } from './GitLabSettings';
 import { GitLabWorkspace } from './GitLabWorkspace';
-import { githubTranslate } from './github-workspace-ui';
+import { gitHubError, githubTranslate } from './github-workspace-ui';
 import type { DesktopBridge } from './contracts';
 import type { GitHubScope } from './github-contract';
 import './collaboration.css';
@@ -43,7 +43,9 @@ async function discover(bridge: DesktopBridge, scope: GitHubScope) {
   if (lab.status === 'fulfilled') for (const remote of lab.value.remotes)
     destinations.push({ ...remote, provider: 'gitlab' });
   const failed = [hub.status === 'rejected' && 'GitHub', lab.status === 'rejected' && 'GitLab'].filter(Boolean);
-  return { destinations, failed };
+  const sessionChanged = [hub, lab].some(result => result.status === 'rejected'
+    && /(?:^|:)\s*SESSION_CHANGED\b/u.test(String(result.reason)));
+  return { destinations, failed, sessionChanged };
 }
 
 type Props = Omit<ComponentProps<typeof GitHubWorkspace>, 'bridge' | 'onSettings'> & {
@@ -108,7 +110,7 @@ export function Collaboration({ bridge, projects, target, language, revision, bu
         onClick={() => setSetup(JSON.stringify([workspace, sessionId]))}><Plus size={16}/></IconButton>}
       <IconButton disabled={busy} title={t('重新读取远端', 'Reload remotes')} onClick={() => setRefresh(n => n + 1)}><RotateCw size={15}/></IconButton>
     </div>
-    {result?.failed.length && workspace ? <p className="github-error" role="alert">{result.failed.join(' / ')}
+    {options.length && result?.failed.length && workspace ? <p className="github-error" role="alert">{result.failed.join(' / ')}
       {t('：无法读取项目远端。', ': Could not read project remotes.')}</p> : null}
     {provider && chosen ? provider === 'github'
       ? <GitHubWorkspace key={settingUp ? setup : current && identity(current)} bridge={bridge} language={language} resolvePullTemplate={resolvePullTemplate}
@@ -122,11 +124,14 @@ export function Collaboration({ bridge, projects, target, language, revision, bu
           : !workspace ? t('选择一个项目', 'Select a project')
           : !result ? t('正在读取远端…', 'Reading remotes…')
           : options.length ? t('选择要打开的远端', 'Select a remote to open')
+          : result.sessionChanged ? gitHubError('SESSION_CHANGED', t)
+          : result.failed.length ? result.failed.join(' / ') + t('：无法读取项目远端。', ': Could not read project remotes.')
           : t('未找到 GitHub 或已知 GitLab 实例的远端。', 'No remote found for GitHub or a known GitLab instance.')}</p>
-        <div className="github-row">{(['github', 'gitlab'] as const).map(id =>
+        {result?.failed.length && !options.length ? <button className="github-button" disabled={busy} onClick={() => setRefresh(n => n + 1)}>
+          <RotateCw size={15}/>{t('重试', 'Retry')}</button> : <div className="github-row">{(['github', 'gitlab'] as const).map(id =>
           <button key={id} className="github-button" type="button" onClick={() => onSettings(id)}>
             <Settings2 size={15}/>{platforms[id]} {t('设置', 'settings')}
-          </button>)}</div>
+          </button>)}</div>}
       </section>}
   </CollaborationBusy.Provider>;
 }

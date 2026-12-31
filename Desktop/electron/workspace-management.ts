@@ -41,6 +41,23 @@ export function relocatedWorkspace(path: string, preferences: Preferences, sessi
   return preferences.workspaceSessionRedirects?.[sessionId] ?? path;
 }
 
+export function needsMoveApproval(preferences: Preferences, id: string, cwd: string) {
+  const destination = preferences.workspaceSessionRedirects?.[id];
+  if (!destination) return false;
+  const acknowledged = preferences.workspaceSessionAcknowledgements?.[id];
+  return typeof acknowledged !== 'string' || workspaceKey(destination) !== workspaceKey(cwd)
+    || workspaceKey(acknowledged) !== workspaceKey(cwd);
+}
+
+export function acknowledgeMove(preferences: Preferences, id: string, cwd: string, remember: boolean) {
+  const destination = preferences.workspaceSessionRedirects?.[id];
+  if (!destination || workspaceKey(destination) !== workspaceKey(cwd)) throw new Error('Session destination changed');
+  const records = { ...preferences.workspaceSessionAcknowledgements };
+  if (remember) records[id] = destination;
+  else delete records[id];
+  return { ...preferences, workspaceSessionAcknowledgements: records };
+}
+
 export function forgetSessionWorkspace(preferences: Preferences, id: string) {
   if (preferences.workspaceSessionProjects?.[id] === undefined && preferences.workspaceSessionRedirects?.[id] === undefined
     && preferences.workspaceSessionWorktrees?.[id] === undefined)
@@ -48,6 +65,7 @@ export function forgetSessionWorkspace(preferences: Preferences, id: string) {
   delete preferences.workspaceSessionWorktrees?.[id];
   delete preferences.workspaceSessionProjects?.[id];
   delete preferences.workspaceSessionRedirects?.[id];
+  delete preferences.workspaceSessionAcknowledgements?.[id];
   return true;
 }
 
@@ -58,13 +76,18 @@ export function moveSessionToWorkspace(preferences: Preferences, session: Pick<S
   if (!registered) throw new Error('Unknown destination project');
   if (!session.id || !session.path) throw new Error('Save this conversation before moving it');
   const owner = sessionProject(preferences, session.id, session.workspacePath ?? session.cwd, platform);
-  if (owner && workspaceKey(owner, platform) === key) throw new Error('Conversation is already in this project');
+  const primary = projectSourceFolders(preferences, registered, platform).primary;
+  if (owner && workspaceKey(owner, platform) === key && (preferences.workspaceSessionWorktrees?.[session.id]
+    || workspaceKey(session.cwd, platform) === workspaceKey(primary, platform))) throw new Error('Conversation is already in this project');
   const linked = preferences.workspaceSessionWorktrees && { ...preferences.workspaceSessionWorktrees };
   if (linked) delete linked[session.id];
+  const acknowledgements = { ...preferences.workspaceSessionAcknowledgements };
+  delete acknowledgements[session.id];
   return { ...preferences,
+    workspaceSessionAcknowledgements: acknowledgements,
     ...(linked ? { workspaceSessionWorktrees: linked } : {}),
     workspaceSessionProjects: { ...preferences.workspaceSessionProjects, [session.id]: registered },
-    workspaceSessionRedirects: { ...preferences.workspaceSessionRedirects, [session.id]: projectSourceFolders(preferences, registered, platform).primary },
+    workspaceSessionRedirects: { ...preferences.workspaceSessionRedirects, [session.id]: primary },
     collapsedWorkspaces: preferences.collapsedWorkspaces?.filter(value => value !== key) };
 }
 
@@ -83,6 +106,8 @@ export function removeWorkspace(preferences: Preferences, path: string, platform
   return { ...preferences, workspaces: preferences.workspaces.filter(value => identity(value) !== key),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? undefined : preferences.workspace,
     workspaceNames: names, workspaceSourceFolders: sourceFolders, workspaceSessionProjects: owners, ...(git ? { git } : {}),
+    workspaceSessionAcknowledgements: Object.fromEntries(Object.entries(preferences.workspaceSessionAcknowledgements ?? {})
+      .filter(([id]) => owners?.[id] !== null)),
     pinnedWorkspaces: preferences.pinnedWorkspaces?.filter(value => identity(value) !== key),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.filter(value => identity(value) !== key) };
 }
@@ -132,6 +157,8 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
   return { ...preferences, workspaces: preferences.workspaces.map(value => identity(value) === key ? nextProject : value),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? nextProject : preferences.workspace,
     workspaceNames: names, workspaceSessionRedirects: redirects,
+    workspaceSessionAcknowledgements: Object.fromEntries(Object.entries(preferences.workspaceSessionAcknowledgements ?? {})
+      .filter(([id]) => redirects[id] === preferences.workspaceSessionRedirects?.[id] && !belongs(id, project))),
     workspaceSessionProjects: owners, workspaceSourceFolders: sourceFolders, ...(git ? { git } : {}),
     pinnedWorkspaces: preferences.pinnedWorkspaces?.map(value => identity(value) === key ? nextKey : value),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.map(value => identity(value) === key ? nextKey : value) };

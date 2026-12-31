@@ -27,6 +27,45 @@ const messages: Message[] = [
   { role: 'assistant', content: [{ type: 'thinking', thinking: 'hidden thinking' }, { type: 'text', text: 'Two files changed' }] },
 ];
 const reply = (content: string) => Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
+const assistantOffer = '你打算用哪个音频编辑软件做延长呀？我可以给你推荐适合Prog House无缝衔接的工具哦';
+test('next-message suggestions speak as the user, not an assistant asking a question and offering help', async () => {
+  const exchange = [{ role: 'user', content: 'music能扩写吗' }, { role: 'assistant', content: '可以用音频编辑软件手动延长。' }];
+  for (const [candidate, expected] of [
+    [assistantOffer, 'filtered'],
+    ['我可以帮你挑一个合适的工具。', 'filtered'],
+    ['你用的什么软件？我来帮你看看。', 'filtered'],
+    ['助手：你想先试哪个？', 'filtered'],
+    ['Which editor do you use? I can recommend a tool for you.', 'filtered'],
+    ['Sure, let me walk you through that.', 'filtered'],
+    ['你能给我推荐适合 Prog House 的工具吗？', 'generated'],
+    ['你打算用哪个音频编辑软件做延长呀？', 'generated'],
+    ['我可以给你发一段参考音频吗？', 'generated'],
+    ['我帮你测过了，还是不行。', 'generated'],
+    ['那我可以自己做吗？你教我一下', 'generated'],
+    ['Can you recommend an editor? I can send a sample.', 'generated'],
+  ] as const) {
+    const outcomes: string[] = [];
+    let calls = 0;
+    const result = await promptSuggestion(configured, exchange, '', async () => {
+      calls++;
+      return reply(candidate);
+    }, signal, live, value => outcomes.push(value));
+    assert.equal(result, expected === 'generated' ? candidate : undefined, candidate);
+    assert.deepEqual(outcomes, [expected]);
+    assert.equal(calls, 1);
+  }
+});
+test('a cached assistant offer from an earlier version is suppressed without another model request', async () => {
+  const cache = new ReplyCache('unused', {
+    isEncryptionAvailable: () => false, encryptString: () => assert.fail(), decryptString: () => assert.fail(),
+  });
+  cache.get = () => assistantOffer;
+  const predictions = new ReplyPredictions(cache), worker = {};
+  await predictions.startup('enabled');
+  const round = predictions.snapshot(worker, 'a', messages, true)!;
+  assert.ok(round);
+  assert.equal(await predictions.read(worker, round, async () => assert.fail('unexpected retry')), undefined);
+});
 test('only the first selected conversation gets a cold miss; cached replies and dismissals survive restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'reply-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -9,6 +9,9 @@ export function PluginPermissionPanel({ pkgRef, pluginName, request, language }:
   pkgRef: string; pluginName: string; request: DesktopBridge['pluginPermissions']; language: string;
 }) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
+  const localLabel = (name: string) => name === 'agent.follow' ? t('跨工作区跟随当前本地会话状态', 'Follow local activity across workspaces')
+    : name === 'agent.sessions' ? t('所有工作区的本地会话匿名状态和当前选择', 'Anonymous local states and selection across workspaces')
+    : name === 'frontend.channel' ? t('同一安装内已授权页面间的文本和连接事件', 'Text and presence between authorized pages of this installation') : undefined;
   const [state, setState] = useState<PluginPermissionSnapshot>();
   const [pending, setPending] = useState(false), [error, setError] = useState('');
   const [caller, setCaller] = useState<PluginCaller>();
@@ -74,14 +77,17 @@ export function PluginPermissionPanel({ pkgRef, pluginName, request, language }:
     : review?.action === 'clear-data' ? t('删除托管数据', 'Delete managed data')
     : t('清除偏好', 'Clear preferences');
   return <div className="pc-host-form">
-    <div className="pc-section-title"><h3>{t('模型和账户权限', 'Model and account permissions')}</h3>
+    <div className="pc-section-title"><h3>{state?.rows.some(row => localLabel(row.capability))
+      ? t('插件权限', 'Plugin permissions') : t('模型和账户权限', 'Model and account permissions')}</h3>
       <button className="icon-button" disabled={pending} aria-label={t('刷新权限', 'Refresh permissions')} onClick={read}>
         <RefreshCw size={14}/></button></div>
     {error && <p role="alert" className="cap-error">{error}</p>}
     {state && <>
-      <p className="pc-host-runtime">{state.channel ? `${state.channel === 'plan' ? 'Step Plan' : 'Step API'} · ${state.region}`
+      {state.rows.some(row => localLabel(row.capability)) && <p className="pc-host-runtime">
+        {t('本机状态和窗口通信按安装入口授权，不依赖模型共享。', 'Local status and messaging are granted per installed entry, independently of model sharing.')}</p>}
+      {(!state.rows.length || state.rows.some(row => !localLabel(row.capability))) && <p className="pc-host-runtime">{state.channel ? `${state.channel === 'plan' ? 'Step Plan' : 'Step API'} · ${state.region}`
         : t('未连接账户', 'No account connected')}
-        <span>{state.shared ? t('当前工作区', 'Current workspace') : t('未共享该来源', 'Source not shared')}</span></p>
+        <span>{state.shared ? t('当前工作区', 'Current workspace') : t('未共享该来源', 'Source not shared')}</span></p>}
       <dialog ref={confirmation} className="pc-dialog" aria-label={reviewTitle}
         onCancel={event => { event.preventDefault(); setReview(undefined); }}>
         {review && <>
@@ -89,8 +95,9 @@ export function PluginPermissionPanel({ pkgRef, pluginName, request, language }:
         <p><strong>{pluginName}</strong></p>
         {reviewed ? <>
           <p>{callers[reviewed.caller]} · {reviewed.entry}<br/>
-            {reviewed.capability} · {reviewed.destination || reviewed.model || t('只读', 'Read only')}</p>
-          <p>{t('允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}</p>
+            {reviewed.capability} · {localLabel(reviewed.capability) || reviewed.destination || reviewed.model || t('只读', 'Read only')}</p>
+          <p>{localLabel(reviewed.capability) ? t('允许此入口自动连接，独立窗口在工作台关闭后仍可使用此权限。', 'This entry may connect automatically. Separate windows can stay connected after the workbench closes.')
+            : t('允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}</p>
         </> : <p>{review.action === 'change' ? t('权限已变化，请刷新。', 'Permissions changed. Refresh to continue.')
           : review.action === 'clear' ? state.backgroundAdjustments
             ? t('清除此插件的所有偏好和壁纸调节记录？当前壁纸保持不变。此操作无法撤销。',
@@ -115,7 +122,7 @@ export function PluginPermissionPanel({ pkgRef, pluginName, request, language }:
         <ul className="pc-host-routes">{state.rows.filter(row => row.caller === source).map(row =>
           <li className="pc-host-route-grid" key={row.id}>
             <strong>{row.entry}</strong><strong>{row.capability}</strong>
-            <div className="pc-host-route-state">{row.destination || row.model || t('只读', 'Read only')}</div>
+            <div className="pc-host-route-state">{localLabel(row.capability) || row.destination || row.model || t('只读', 'Read only')}</div>
             <div className="pc-host-route-field"><PluginConfigurationEnumField
               field={{ label: `${row.entry} · ${row.capability} ${row.model}`, options: choices }}
               disabled={pending || !row.shared} value={row.decision ?? 'reset'} onChange={value => {

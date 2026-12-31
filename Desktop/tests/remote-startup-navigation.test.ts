@@ -20,7 +20,7 @@ function find(predicate: (node: ts.Node) => boolean): ts.Node {
 }
 const prepare = ['prepareRemoteSession', 'withRemotePreparation', 'prepareRemoteWorker']
   .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join('\n');
-const prepareLocal = ['trackSessionOpening', 'prepareSession'].map(name =>
+const prepareLocal = ['savedSessionEnvironment', 'trackSessionOpening', 'prepareSession'].map(name =>
   find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join('\n');
 const cronGuard = find(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
   declaration.name.getText(file) === 'assertCronOwnerNotOpening')).getText(file);

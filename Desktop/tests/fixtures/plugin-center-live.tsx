@@ -459,7 +459,7 @@ const bridge: PluginCenterBridge = {
     },
   } : {}),
   ...(crowdedUpdate ? {
-    pluginReloadState: async ({ id }: { id: string }) => id === 'bilibili-video-research' ? {
+    pluginReloadState: async ({ id }: { id: string }) => id === 'bilibili-video-research' && new URLSearchParams(location.search).get('crowded') !== 'empty' ? {
       pluginId: id, name: 'Bilibili Video Research', mode: 'plugin-mcp' as const,
       sessions: [{ runtimeId: 'fixture-runtime', name: '当前研究会话', phase: 'applied' as const }],
     } : null,

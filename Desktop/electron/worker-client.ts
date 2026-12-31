@@ -17,6 +17,12 @@ function record(value: unknown): value is Record<string, unknown> {
 // Explicit, private pairing material only. Never infer a connection from cwd,
 // the most recent desktop project, or a v1 connector descriptor.
 export async function readWorkerConnection(path: string): Promise<WorkerConnection> {
+  const config = await readDescriptor(path, join(__dirname, 'windows-worker-key.exe'));
+  if (config.background) await ensureWorkerHost(config);
+  return config;
+}
+
+async function readDescriptor(path: string, helper: string): Promise<WorkerConnection> {
   if (!isAbsolute(path) || /^[/\\]{2}/u.test(path)) throw new Error('worker:invalid-config');
   const file = await open(path, 'r');
   try {
@@ -25,16 +31,29 @@ export async function readWorkerConnection(path: string): Promise<WorkerConnecti
     const bytes = Buffer.alloc(info.size + 1);
     const { bytesRead } = await file.read(bytes);
     if (bytesRead !== info.size) throw new Error('worker:invalid-config');
-    const config = await unsealConnection(join(__dirname, 'windows-worker-key.exe'), JSON.parse(bytes.toString('utf8', 0, bytesRead)));
+    const config = await unsealConnection(helper, JSON.parse(bytes.toString('utf8', 0, bytesRead)));
     if (config?.protocol !== workerProtocol || typeof config.endpoint !== 'string'
       || typeof config.hostCert !== 'string' || typeof config.identity?.cert !== 'string'
       || typeof config.identity.key !== 'string') throw new Error('worker:invalid-config');
     workerPipe(config.endpoint);
-    const connection = { endpoint: config.endpoint, hostCert: config.hostCert,
+    return { endpoint: config.endpoint, hostCert: config.hostCert, background: config.background === true,
       identity: { cert: config.identity.cert, key: config.identity.key } };
-    if (config.background === true) await ensureWorkerHost(connection);
-    return connection;
   } finally { await file.close(); }
+}
+
+// Only examine caller-supplied candidates. Never wake a background host or
+// expose pairing material. An unanswered probe is not proof of revocation.
+export async function probeConnections(paths: string[], helper = join(__dirname, 'windows-worker-key.exe')) {
+  if (!paths.length || paths.length > 64) throw new Error('worker:limit');
+  const active: number[] = [];
+  for (const [index, path] of paths.entries()) {
+    try {
+      const connection = await readDescriptor(path, helper);
+      const reply = await requestWorker(connection, { method: 'probe' });
+      if (record(reply) && reply.active === true) active.push(index);
+    } catch { /* Offline, invalid or unsupported: not verified. */ }
+  }
+  return { active, selected: active.length === 1 ? active[0] : null };
 }
 
 async function ensureWorkerHost(connection: WorkerConnection) {

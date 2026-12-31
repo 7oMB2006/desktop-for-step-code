@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { ArrowUpRight, Check, CircleAlert, Clock, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react';
 import { capabilityErrorText, capabilityWarningText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
+import { pluginCapabilityNames } from './PluginAccess';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
 import { pluginRemovalInProgress, pluginUpdateSessionRecovered, type PluginUpdateOperation, type PluginUpdatePreflight,
   type PluginUpdateRestorationFailure, type PluginUpdateSession, type PluginUpdateSessionReason } from './plugin-update';
@@ -12,7 +13,11 @@ export interface PluginUpdatePanel {
   operation?: PluginUpdateOperation; running: boolean; error?: string;
   version?: string; checkUnavailable?: boolean; automatic?: boolean;
 }
-export function pluginUpdateChangeText(code: string, zh: boolean) {
+export function pluginUpdateChangeText(code: string, zh: boolean, field?: string) {
+  if (code === 'capability-added' && field) {
+    const name = pluginCapabilityNames[field]?.[zh ? 0 : 1] ?? field;
+    return zh ? `新增${name}，需单独授权` : `New: ${name}. Requires separate approval.`;
+  }
   const labels: Record<string, [string, string]> = {
     'presentation': ['显示信息调整，保留配置', 'Presentation changes; settings retained'],
     'options-extended': ['枚举选项扩展，保留原选择', 'Options extended; existing selection retained'],
@@ -20,6 +25,7 @@ export function pluginUpdateChangeText(code: string, zh: boolean) {
     'configuration-added': ['首次提供配置，更新后需设置，不继承旧秘密或授权', 'First configuration added; configure after updating, without inheriting legacy secrets or authorization'],
     'required-relaxed': ['必填改为选填，保留已保存的值', 'Required setting is now optional; saved values are retained'],
     'host-reconfigure': ['保留独立配置；更新后须重新选择调用来源并重新授权', 'Independent settings are retained; select sources and authorize again after updating'],
+    'host-retained': ['保留原有模型选择和匹配的长期授权', 'Existing model selections and matching persistent permissions are retained'],
     'input-required': ['新增必填设置，本轮暂不支持补填升级', 'Required setting added; fill-in upgrades are not supported yet'],
     'default-changed': ['默认值发生变化，需要单独确认旧用户行为', 'Default changed; existing behavior needs separate review'],
     'field-removed': ['删除或重命名字段，暂不支持自动迁移', 'Removed or renamed field; automatic migration is unsupported'],
@@ -109,6 +115,7 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
   const blocked = preflight?.readiness === 'blocked';
   const canWait = removing && preflight?.canWaitForIdle && onWait;
   const ready = preflight?.readiness === 'ready';
+  const confirmRemoval = removing && ready && !operation && !running;
   const closeFrontend = preflight?.frontendRunning;
   const sessions: (PluginUpdateSession | PluginUpdateOperation['sessions'][number])[] = operation?.sessions ?? preflight?.sessions ?? [];
   const backgroundCommandsRunning = sessions.some(item => item.reason === 'background-commands-running');
@@ -165,13 +172,15 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
   </li>)}</ul>;
   return <dialog ref={dialog} className="pc-dialog pc-update-dialog" aria-label={removing ? t('卸载插件', 'Uninstall plugin') : t('插件更新', 'Plugin update')}
     onCancel={event => { event.preventDefault(); onClose(); }}>
-    <header><h2>{panel.name}</h2><button className="icon-button" aria-label={removing ? t('关闭卸载详情', 'Close removal details') : t('关闭更新详情', 'Close update details')}
+    <header><h2>{confirmRemoval ? title : panel.name}</h2><button className="icon-button" aria-label={removing ? t('关闭卸载详情', 'Close removal details') : t('关闭更新详情', 'Close update details')}
       onClick={onClose}><X size={16}/></button></header>
-    <div className="pc-update-dialog-status" role="status" aria-live="polite">
+    {confirmRemoval ? <div className="pc-removal-target" role="status">
+      <strong>{panel.name}</strong>{version && <span>v{version}</span>}
+    </div> : <div className="pc-update-dialog-status" role="status" aria-live="polite">
       {running ? <LoaderCircle size={17} className="pc-spin"/> : waiting ? <Clock size={17}/>
         : operation?.phase === 'done' ? <Check size={17}/> : <CircleAlert size={17}/>}
       <strong>{running ? stage : title}</strong>{version && <span>v{version}</span>}
-    </div>
+    </div>}
     {!operation && removing && <p>{preflight?.readiness === 'needs-release' ? t(
       '将暂停以下空闲会话，卸载插件后恢复原会话。运行时临时状态会重置，会话记录不会删除。',
       'Pause these idle sessions, uninstall the plugin, then restore the conversations. Runtime-only state resets; conversation history is not deleted.')
@@ -181,7 +190,7 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
         : t('DFSC 会等任务结束，再释放占用、卸载插件并恢复相关会话。运行时临时状态会重置，会话记录不会删除。',
           'DFSC will wait for work to finish, release affected sessions, uninstall the plugin, and restore those sessions. Runtime-only state resets; conversation history is not deleted.')
       : preflight?.readiness === 'blocked' ? t('请按下方原因处理后重新检查。不会强行停止任务或删除会话记录。', 'Review the reasons below, then check again. Work will not be forcibly stopped and history will not be deleted.')
-        : t('卸载后将不再加载此插件，会话记录不会删除。', 'The plugin will no longer load. Conversation history is not deleted.')}</p>}
+        : t('卸载后将不再加载此插件，已有会话记录会保留。', 'The plugin will no longer load. Conversation history is not deleted.')}</p>}
     {!operation && closeFrontend && !removing && <p>{blocked
       ? t('此插件的后台服务正在运行。更新条件满足前，不会关闭服务。', 'This plugin’s background service will keep running while the update is blocked.')
       : t('更新前需要关闭此插件的后台服务和已打开的插件界面。请先保存工作。其他插件的服务不会停止。',
@@ -192,10 +201,12 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
       : t('卸载前需要关闭此插件的前端服务，已打开的前端面板也会关闭。其他插件的服务不会停止。',
         'This plugin’s frontend service must stop before uninstalling. Its open frontend panels will close. Other plugin services will keep running.')}</p>}
     {open && removing && preflight?.canClearStorage && !running && (ready || needsRelease || canWait) &&
-      <label className="pc-check-row" key={preflight.token}>
+      <label className="pc-removal-cleanup" key={preflight.token}>
         <input type="checkbox" ref={cleanup} disabled={busy}/>
-        {t('同时永久删除本次安装的偏好、托管数据和缓存（保留旧版目录）',
-          'Also permanently delete preferences, managed data and cache for this installation. Legacy files are kept.')}
+        <span>{t('同时删除插件数据', 'Also delete plugin data')}
+          <small>{t('永久删除本次安装的偏好、托管数据和缓存，保留旧版目录。',
+            'Permanently delete preferences, managed data and cache for this installation. Legacy directories are kept.')}</small>
+        </span>
       </label>}
     {waiting && <p>{t('关闭此窗口仍会继续等待。退出 DFSC 或等待超过 30 分钟将取消自动卸载。',
       'Closing this dialog keeps the request active. Quitting DFSC or waiting more than 30 minutes cancels automatic uninstall.')}</p>}
@@ -219,10 +230,13 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
       </span>}>
       {sessionList}</CapabilityDisclosure>)}
     {!operation && preflight && !canWait && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
-      <li key={index}>{'field' in change && typeof change.field === 'string' && <code>{change.field}: </code>}{pluginUpdateChangeText(change.code, zh)}</li>)}</ul>}
+      <li key={index}>{'field' in change && typeof change.field === 'string' && change.code !== 'capability-added' && <code>{change.field}: </code>}
+        {pluginUpdateChangeText(change.code, zh, 'field' in change && typeof change.field === 'string' ? change.field : undefined)}</li>)}</ul>}
     {operation?.error && <p role="alert">{(removing ? capabilityErrorText : pluginUpdateErrorText)(operation.error, zh)}</p>}
     {!removing && operation?.warnings.includes('capability:plugin-permissions-unavailable') &&
       <p role="alert">{capabilityWarningText('capability:plugin-permissions-unavailable', zh)}</p>}
+    {!removing && operation?.warnings.includes('capability:plugin-selection-unavailable') &&
+      <p role="alert">{capabilityWarningText('capability:plugin-selection-unavailable', zh)}</p>}
     {removing && operation?.warnings.includes('capability:plugin-storage-incomplete') &&
       <p role="alert">{capabilityWarningText('capability:plugin-storage-incomplete', zh)}</p>}
     {!removing && operation?.frontendStopped && operation.installation !== 'committed' && <p>{operation.installation === 'unknown'

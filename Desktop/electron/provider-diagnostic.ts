@@ -22,7 +22,7 @@ export async function testProvider(auth: Record<string, unknown>, raw: unknown, 
   try {
     if (!raw || typeof raw !== 'object') return finish('invalid-config');
     const p = raw as CustomProvider;
-    if (!['openai-completions', 'openai-responses', 'anthropic-messages'].includes(p.api)) return finish('invalid-config');
+    if (!['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'].includes(p.api)) return finish('invalid-config');
     api = p.api;
     url = new URL(p.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || p.baseUrl.length > 2048) return finish('invalid-config');
@@ -36,24 +36,29 @@ export async function testProvider(auth: Record<string, unknown>, raw: unknown, 
     if (!p.keyless && !credential) return finish('invalid-config');
     validateProviderCredential(p, credential);
     const brand = providerBrandFor(p);
-    const route = api === 'openai-completions' ? 'chat/completions' : api === 'openai-responses' ? 'responses' : 'messages';
+    if (api === 'google-generative-ai' && !/^[a-zA-Z0-9][\w.-]*$/.test(model)) return finish('invalid-config');
+    const route = api === 'google-generative-ai' ? `models/${model}:generateContent`
+      : api === 'openai-completions' ? 'chat/completions' : api === 'openai-responses' ? 'responses' : 'messages';
     url.pathname = api === 'anthropic-messages' ? providerAnthropicMessagesPath(url) : `${url.pathname.replace(/\/$/, '')}/${route}`;
     // Custom path segments may contain secrets; report only the origin and known route.
-    endpoint = `${url.origin}/.../${route}`;
+    endpoint = `${url.origin}/.../${api === 'google-generative-ai' ? 'models/:generateContent' : route}`;
     if (credential) endpoint = endpoint.split(credential).join('[redacted]');
     headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
     if (isOpenCodeGoEndpoint(url)) {
       headers['x-opencode-session'] = randomUUID();
       headers['User-Agent'] = 'Desktop-for-Step-Code';
     }
-    if (api === 'anthropic-messages') {
+    if (api === 'google-generative-ai' && credential) headers['x-goog-api-key'] = credential;
+    else if (api === 'anthropic-messages') {
       headers['anthropic-version'] = '2023-06-01';
       if (credential) headers['x-api-key'] = credential;
     } else if (credential) headers.Authorization = `Bearer ${credential}`;
     const prompt = 'Reply with OK only.';
     const useMaxTokens = api === 'anthropic-messages' || brand === 'gemini' ||
       brand === 'zhipu' || brand === 'bailian' || brand === 'siliconflow' || brand === 'ark' || brand === 'minimax';
-    body = api === 'openai-responses'
+    body = api === 'google-generative-ai'
+      ? { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: 256 } }
+      : api === 'openai-responses'
       ? { model, input: prompt, stream: false, store: false, max_output_tokens: 256 }
       : { model, messages: [{ role: 'user', content: prompt }], stream: false,
         ...(useMaxTokens ? { max_tokens: 256 } : { max_completion_tokens: 256 }) };
@@ -85,7 +90,10 @@ export async function testProvider(auth: Record<string, unknown>, raw: unknown, 
     catch { return finish('invalid-response'); }
     const validText = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
     const validParts = (value: unknown, type: string) => Array.isArray(value) && value.some(p => p?.type === type && validText(p.text));
-    const valid = !data?.error && (api === 'openai-completions'
+    const valid = !data?.error && (api === 'google-generative-ai'
+      ? Array.isArray(data?.candidates) && data.candidates.some((c: any) => c?.finishReason === 'STOP'
+        && Array.isArray(c.content?.parts) && c.content.parts.some((part: any) => !part?.thought && validText(part?.text)))
+      : api === 'openai-completions'
       ? Array.isArray(data?.choices) && data.choices.some((c: any) => c?.message?.role === 'assistant' && (validText(c.message.content) || validParts(c.message.content, 'text')))
       : api === 'anthropic-messages'
         ? data?.type === 'message' && data?.role === 'assistant' && validParts(data.content, 'text')

@@ -3,10 +3,10 @@ import { publicTextOption } from './plugin-text-resources';
 import { stepHostModels } from '../src/step-host-catalog';
 import type { PluginHostCapability } from '../src/capabilities';
 import type { PluginDecision, PluginLimits } from '../src/plugin-permissions';
-import { permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
+import { localScope, permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
 import type { BackgroundSource } from './plugin-background';
 import {
-  FRONTEND_API_VERSION, frontendPermission,
+  FRONTEND_API_VERSION, frontendPermission, localFrontendPermission, type ActivitySnapshot, type FrontendPeer,
   type FrontendCapabilities, type FrontendError, type FrontendEvent,
   type FrontendInstruction, type FrontendPermission, type FrontendReply, type FrontendRequest,
 } from '../src/plugin-frontend-capabilities.mjs';
@@ -16,6 +16,8 @@ export class FrontendFailure extends Error {
 }
 
 export type FrontendBinding = {
+  readonly surface?: string;
+  readonly snapshot?: (multi: boolean) => ActivitySnapshot;
   readonly activityCurrent?: () => boolean;
   readonly viewId: string;
   readonly pluginId: string;
@@ -57,12 +59,16 @@ export type FrontendOperation = {
 export function frontendScope(binding: FrontendBinding, capability: FrontendPermission, model = '',
   caller: PermissionScope['caller'] = 'frontend'): PermissionScope | undefined {
   const { pluginId, instance, fingerprint, entry, readScope } = binding;
+  if (localFrontendPermission(capability) && caller === 'frontend' && !model && entry.startsWith('static:'))
+    return localScope(binding, entry, capability);
   const choice = capability === 'model.text' && binding.textChoices?.().find(c => c.selector === model);
   if (choice) return { ...choice.target, pluginId, instance, fingerprint, entry, caller, capability, workspace: binding.workspace ?? '' };
   if (!readScope || !(capability.startsWith('account.') || capability.startsWith('model.') && model)) return;
   return { ...readScope, pluginId, instance, fingerprint, entry, caller, capability, model };
 }
 type View = {
+  stream?: { id: string; permission: 'agent.follow' | 'agent.sessions'; last: string };
+  channel?: { id: string; peer: FrontendPeer; next: number };
   activity?: { id: string; last?: import('../src/plugin-frontend-capabilities.mjs').ActivityState };
   binding: FrontendBinding;
   audio: Map<string, { capability: FrontendPermission; exact?: string; agent?: string; release(): void }>;
@@ -126,6 +132,10 @@ export class PluginFrontendBroker {
     policies?.onRevoke((pluginId, instance, capability, exact) => {
       for (const view of this.views.values()) {
         if (view.binding.pluginId !== pluginId || instance && view.binding.instance !== instance) continue;
+        const matches = (name: string) => !capability || capability === name
+          && (!exact || permissionId(localScope(view.binding, view.binding.entry, name)) === exact);
+        if (view.stream && matches(view.stream.permission)) view.stream = undefined;
+        if (view.channel && matches('frontend.channel')) this.leave(view);
         for (const [key, audio] of view.audio) {
           if (capability && audio.capability !== capability || exact && audio.exact !== exact) continue;
           view.audio.delete(key);
@@ -173,6 +183,7 @@ export class PluginFrontendBroker {
     const { permission, model } = value as { permission?: unknown; model?: unknown };
     if (!frontendPermission(permission) || !view.binding.declaration.permissions.includes(permission))
       return reject('UNDECLARED');
+    if (localFrontendPermission(permission)) return reject('UNAVAILABLE');
     if (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{0,160}$/.test(model)) return reject('INVALID_REQUEST');
     if (permission.startsWith('model.') && !stepHostModels(permission as PluginHostCapability).includes(model)
       && !(permission === 'model.text' && view.binding.textChoices?.().some(c => c.selector === model)))
@@ -220,6 +231,7 @@ export class PluginFrontendBroker {
     } };
   }
   private permission(view: View, permission: FrontendPermission) {
+    if (view.stream?.permission === permission || permission === 'frontend.channel' && view.channel) return true;
     if (permission === 'agent.activity' && view.activity) return true;
     const target = frontendScope(view.binding, permission, '', view.response ? 'agent' : 'frontend');
     if (target && this.policies) {
@@ -270,6 +282,7 @@ export class PluginFrontendBroker {
     const view = this.views.get(id);
     if (!view) return;
     this.views.delete(id);
+    this.leave(view);
     view.lifetime.abort(new FrontendFailure('STALE_CONTEXT'));
     for (const audio of view.audio.values()) audio.release();
     view.audio.clear();
@@ -324,6 +337,47 @@ export class PluginFrontendBroker {
   invalidate(match: (binding: FrontendBinding) => boolean = () => true) {
     for (const [id, view] of this.views) if (match(view.binding)) this.revoke(id);
   }
+  private *peers(view: View) {
+    const owner = view.binding;
+    for (const [id, other] of this.views) {
+      const b = other.binding;
+      if (other !== view && other.channel && b.pluginId === owner.pluginId && b.instance === owner.instance
+        && b.fingerprint === owner.fingerprint && this.lookup(id) === other)
+        yield { other, channel: other.channel };
+    }
+  }
+  private leave(view: View) {
+    const old = view.channel;
+    if (!old) return;
+    view.channel = undefined;
+    for (const { other, channel } of this.peers(view))
+      emit(other, { id: channel.id, status: 'left', peer: old.peer });
+  }
+  post(id: string, value: unknown): FrontendReply {
+    const view = this.lookup(id);
+    if (!view?.channel) return reject('DENIED');
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2
+      || !('to' in value) || !isFrontendId(value.to) || !('text' in value) || typeof value.text !== 'string'
+      || !value.text || Buffer.byteLength(value.text) > 4096) return reject('INVALID_REQUEST');
+    if (view.channel.next > Date.now()) return reject('BUSY');
+    view.channel.next = Date.now() + 50;
+    for (const { other, channel } of this.peers(view)) if (channel.peer.id === value.to) {
+      emit(other, { id: channel.id, status: 'message', peer: view.channel.peer, text: value.text });
+      return { ok: true, value: true };
+    }
+    return reject('UNAVAILABLE');
+  }
+  refreshActivity() {
+    for (const [id, view] of this.views) {
+      const stream = view.stream;
+      if (!stream || !view.binding.snapshot || this.lookup(id) !== view) continue;
+      const snapshot = view.binding.snapshot(stream.permission === 'agent.sessions');
+      const key = JSON.stringify(snapshot);
+      if (stream.last === key) continue;
+      stream.last = key;
+      emit(view, { id: stream.id, status: 'snapshot', snapshot });
+    }
+  }
   activity(state: import('../src/plugin-frontend-capabilities.mjs').ActivityState) {
     for (const [id, view] of this.views) {
       const active = view.activity;
@@ -338,6 +392,8 @@ export class PluginFrontendBroker {
     if (!isFrontendId(request)) return reject('INVALID_REQUEST');
     const view = this.lookup(id);
     if (!view) return reject('STALE_CONTEXT');
+    if (view.channel?.id === request) { this.leave(view); return { ok: true, value: true }; }
+    if (view.stream?.id === request) { view.stream = undefined; return { ok: true, value: true }; }
     if (view.activity?.id === request) {
       view.activity = undefined;
       return { ok: true, value: true };
@@ -353,6 +409,15 @@ export class PluginFrontendBroker {
     if (!request) return reject('INVALID_REQUEST');
     if (!view.binding.declaration.permissions.includes(request.permission)) return reject('UNDECLARED');
     if (view.seen.has(request.id)) return reject('REPLAY');
+    if (localFrontendPermission(request.permission)) {
+      const channel = request.permission === 'frontend.channel';
+      if (!this.policies || !view.binding.entry.startsWith('static:') || view.response
+        || !view.binding.surface || (!channel && !view.binding.snapshot)) return reject('UNAVAILABLE');
+      if (!request.input || typeof request.input !== 'object' || Array.isArray(request.input)
+        || Object.keys(request.input).length) return reject('INVALID_REQUEST');
+      if ((channel ? view.channel : view.stream) || [...view.permissions.values()].some(p =>
+        localFrontendPermission(p.capability) && (p.capability === 'frontend.channel') === channel)) return reject('BUSY');
+    }
     if (request.permission === 'agent.activity') {
       if (view.activity || [...view.permissions.values()].some(p => p.capability === 'agent.activity')) return reject('BUSY');
       if (!view.binding.activityCurrent?.()) return reject('UNAVAILABLE');
@@ -422,7 +487,7 @@ export class PluginFrontendBroker {
       deadline(180_000);
       assertCurrent();
       emit(view, { id: request.id, status: 'running' });
-      const result = await withAbort(() => {
+      let result = await withAbort(() => {
         assertCurrent();
         if (prepared.audio) view.audio.set(prepared.audio.owner, {
           capability: request.permission, exact: scope && permissionId(scope), agent, release: prepared.audio.release,
@@ -434,7 +499,22 @@ export class PluginFrontendBroker {
       assertCurrent();
       if (request.permission === 'agent.activity') {
         if (!view.binding.activityCurrent?.()) throw new FrontendFailure('STALE_CONTEXT');
-        view.activity = { id: request.id };
+        const state = view.binding.snapshot?.(false).state;
+        view.activity = { id: request.id, last: state };
+        if (state) emit(view, { id: request.id, status: 'activity', state });
+      } else if (request.permission === 'agent.follow' || request.permission === 'agent.sessions') {
+        const snapshot = view.binding.snapshot!(request.permission === 'agent.sessions');
+        view.stream = { id: request.id, permission: request.permission, last: JSON.stringify(snapshot) };
+        result = { subscribed: true, snapshot };
+      } else if (request.permission === 'frontend.channel') {
+        const peer = { id: randomUUID(), entry: view.binding.entry.slice(7), surface: view.binding.surface! };
+        view.channel = { id: request.id, peer, next: 0 };
+        const peers = [];
+        for (const { other, channel } of this.peers(view)) {
+          peers.push(channel.peer);
+          emit(other, { id: channel.id, status: 'joined', peer });
+        }
+        result = { self: peer, peers };
       }
       emit(view, { id: request.id, status: 'succeeded' });
       if (waiter && view.response === waiter && !waiter.signal.aborted

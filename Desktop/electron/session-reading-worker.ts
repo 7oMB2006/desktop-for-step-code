@@ -5,7 +5,7 @@ import { sessionTranscript } from './session-transcript';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections } from './model-selection';
 import { WorkflowBindings, hydrateWorkflowHistory } from './workflow-history';
-import { assertReadingBudget } from './session-reading-budget';
+import { assertReadingBudget, readingTail } from './session-reading-budget';
 // @ts-expect-error The read-only native adapter is staged beside this bundle.
 import { readHistorySource, assertHistoryUnchanged, MAX_HISTORY_SOURCE_BYTES } from './session-history.mjs';
 
@@ -22,10 +22,10 @@ lines.once('line', async line => {
     if (![root, profile, file, sessionId, cwd].every(value => typeof value === 'string' && value.length > 0))
       throw new Error('Invalid reading request');
     const upstream = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'step/dist/bundle/index.js')).href);
-    const history = await readHistorySource(upstream, root, file, sessionId, MAX_HISTORY_SOURCE_BYTES, false, cwd);
+    const history = await readHistorySource(upstream, root, file, sessionId, MAX_HISTORY_SOURCE_BYTES, false, cwd, true);
     // Desktop project redirects leave the original header cwd intact. Managed
     // file/session identity is verified above; decoration uses the current cwd.
-    const messages = sessionTranscript(history.entries, history.leafId);
+    const messages = readingTail(sessionTranscript(history.entries, history.leafId));
     const timing = new ConversationTiming(join(profile, 'conversation-timing'));
     const bindings = new WorkflowBindings(join(profile, 'workflow-bindings'));
     const models = new ModelSelections(join(profile, 'model-changes'), () => {});

@@ -104,12 +104,13 @@
           "items": { "enum": ["plugin", "workspace", "account"] }
         },
         "permissions": {
-          "type": "array", "maxItems": 20, "uniqueItems": true,
+          "type": "array", "maxItems": 23, "uniqueItems": true,
           "items": { "enum": [
             "account.voices", "account.models", "account.usage",
             "model.text", "model.asr", "model.tts", "model.image",
             "model.audio", "model.music", "model.transcription", "model.realtime", "model.audiochat",
-            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend", "agent.activity", "frontend.open", "appearance.background.apply"
+            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend", "agent.activity", "frontend.open", "appearance.background.apply",
+            "agent.follow", "agent.sessions", "frontend.channel"
           ] }
         }
       }
@@ -126,7 +127,10 @@
         "guide": { "type": "string", "maxLength": 256, "pattern": "\\.[mM][dD](?![\\s\\S])" },
         "auth": { "const": "local-ticket-v1" },
         "managedEntry": { "type": "string", "pattern": "^dist/[A-Za-z0-9_-]{1,100}\\.mjs(?![\\s\\S])" },
-        "host": { "$ref": "#/definitions/frontendHost" }
+        "host": { "allOf": [
+          { "$ref": "#/definitions/frontendHost" },
+          { "properties": { "permissions": { "not": { "contains": { "enum": ["agent.follow", "agent.sessions", "frontend.channel"] } } } } }
+        ] }
       }
     },
     "frontend": {
@@ -149,12 +153,20 @@
         "host": {
           "allOf": [
             { "$ref": "#/definitions/frontendHost" },
+            {
+              "if": { "properties": { "permissions": { "contains": { "enum": ["agent.follow", "agent.sessions"] } } } },
+              "then": { "properties": { "bindings": false, "storage": false,
+                "permissions": { "items": { "enum": ["agent.follow", "agent.sessions", "frontend.channel", "frontend.open"] } } } }
+            },
             { "properties": { "permissions": { "not": { "contains": { "const": "appearance.background.apply" } } } } }
           ]
         }
       },
       "if": { "properties": { "surfaces": { "contains": { "const": "floating" } } } },
-      "then": { "required": ["floating"], "not": { "required": ["host"] } },
+      "then": { "required": ["floating"], "properties": { "host": { "properties": {
+        "bindings": false, "storage": false,
+        "permissions": { "items": { "enum": ["agent.activity", "agent.follow", "agent.sessions", "frontend.channel", "frontend.open"] } }
+      } } } },
       "else": { "not": { "required": ["floating"] } }
     },
     "floatingFrontend": {

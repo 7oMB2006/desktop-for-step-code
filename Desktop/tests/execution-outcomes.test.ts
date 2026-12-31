@@ -89,6 +89,12 @@ test('failed, cancelled and unknown commands remain visible outside successful p
 });
 
 test('incomplete response notices follow the final assistant, not hidden recovery prompts or old failures', () => {
+  const limit: Message = { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Session image: attachment-limit' };
+  assert.match(incompleteResponse([limit], false, 'zh')!, /图片.*容量限制/);
+  assert.match(incompleteResponse([limit], false, 'en')!, /Image storage limit/);
+  assert.equal(incompleteResponse([limit], true, 'en'), undefined);
+  assert.equal(incompleteResponse([limit, { role: 'assistant', content: 'done' }], false, 'zh'), undefined);
+  assert.equal(incompleteResponse([{ ...limit, errorMessage: 'private path' }], false, 'zh'), undefined);
   const empty: Message = { role: 'assistant', content: [{ type: 'thinking', thinking: 'Example thought' }],
     stopReason: 'stop', incomplete: 'no_visible_output' };
   const hidden: Message = { role: 'custom', customType: 'step-incomplete-turn-recovery', display: false, content: 'INTERNAL PROMPT' };

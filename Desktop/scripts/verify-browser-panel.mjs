@@ -289,14 +289,15 @@ try {
   const sendFixture = event => app.evaluate(({ BrowserWindow }, value) =>
     BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', value), event);
   const path = 'human-loop.html';
+  await sendFixture({ type: 'desktop_history', messages: [] });
   await sendFixture({ type: 'agent_start' });
-  await sendFixture({ type: 'desktop_history', messages: [
+  for (const message of [
     { role: 'user', content: 'Edit preview', timestamp: Date.now() },
     { role: 'assistant', content: [{ type: 'toolCall', name: 'edit_file', id: 'edit', arguments: { path,
       edits: [{ oldText: 'old', newText: 'new' }] } }], timestamp: Date.now() },
     { role: 'toolResult', toolCallId: 'edit', toolName: 'edit_file', content: [{ type: 'text', text: 'OK' }],
       details: { patch: createPatch(path, 'old\n', 'new\n') }, timestamp: Date.now() },
-  ] });
+  ]) await sendFixture({ type: 'message_end', message });
   const scroll = await webPage.evaluate(() => { window.scrollTo(0, 120); return window.scrollY; });
   assert.ok(scroll > 0);
   const assertBesidePage = async selector => {

@@ -8,7 +8,9 @@ import bvrUpdateLogo from './plugin-center-assets/bvr-update.png?inline';
 
 const bvrId = 'bilibili-video-research';
 const initialUpdates = (): Record<string, PluginUpdateState> => ({
-  [bvrId]: { phase: 'available', version: '0.1.1', summary: '更换插件图标，修正外侧白边；研究能力与配置方式保持不变。' },
+  [bvrId]: new URLSearchParams(location.search).has('details')
+    ? { phase: 'updated', version: '0.1.1', detailsAvailable: true }
+    : { phase: 'available', version: '0.1.1', summary: '更换插件图标，修正外侧白边；研究能力与配置方式保持不变。' },
   playwright: { phase: 'current', version: '1.0.0' },
   'fixture-long-name': { phase: 'unavailable', version: '0.1.0', error: '此安装没有已确认的市场来源，不会自动选择同名插件覆盖。' },
 });

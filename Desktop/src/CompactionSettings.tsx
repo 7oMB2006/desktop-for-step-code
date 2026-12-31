@@ -4,7 +4,7 @@ import { DisclosureChevron } from './DisclosureChevron';
 import { SettingsModelPicker, type PickerProps } from './ModelRoutingSettings';
 import './model-picker-list.css';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
-import { compactionModelKey, defaultCompactionConfiguration,
+import { compactionModelKey, defaultCompactionConfiguration, summaryLevels, type RuntimeOptionUpdate, type RuntimeOptions,
   type CompactionConfiguration, type CompactionSettings as SettingsValue, type CompactionSettingsUpdate } from './compaction-settings';
 import type { DesktopBridge, Model } from './contracts';
 import './compaction-settings.css';
@@ -63,6 +63,7 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
   const confirmed = useRef(value);
   const saving = useRef(false);
   const retryUseRatioPolicy = useRef(false);
+  const pendingOption = useRef<RuntimeOptionUpdate | null>(null);
   const focusAfterSave = useRef<HTMLElement | null>(null);
   const alive = useRef(false);
   const generation = useRef(0);
@@ -79,6 +80,7 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
   }, [busy]);
   const stage = (next: CompactionConfiguration) => { draftRef.current = next; setDraft(next); };
   const install = (next: SettingsValue) => {
+    pendingOption.current = null;
     retryUseRatioPolicy.current = false;
     confirmed.current = next; setValue(next); stage(configuration(next));
     setShownModels(current => [...new Set([...current, ...Object.keys(next.modelTriggerRatios)])]);
@@ -94,11 +96,12 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
     alive.current = true; void load();
     return () => { alive.current = false; generation.current++; };
   }, [bridge]);
-  const persist = async (next: CompactionConfiguration, useRatioPolicy = false) => {
+  const persist = async (next: CompactionConfiguration, useRatioPolicy = false, option?: RuntimeOptionUpdate) => {
     const current = confirmed.current;
     if (!current || saving.current) return;
     retryUseRatioPolicy.current = useRatioPolicy;
-    if (!useRatioPolicy && !current.invalidConfiguration && equal(next, current)) {
+    pendingOption.current = option ?? null;
+    if (!option && !useRatioPolicy && !current.invalidConfiguration && equal(next, current)) {
       stage(next); setError(''); setSaved(false);
       return;
     }
@@ -109,7 +112,7 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
     const update: CompactionSettingsUpdate = { revision: current.revision, configuration: next,
       ...(useRatioPolicy ? { useRatioPolicy: true } : {}) };
     try {
-      const result = await bridge.saveCompactionSettings(update);
+      const result = await bridge.saveCompactionSettings(option ?? update);
       if (alive.current && generation.current === request) { install(result); setSaved(true); }
     } catch (failure) {
       if (alive.current && generation.current === request)
@@ -120,6 +123,13 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
     }
   };
   const disabled = busy || value?.policy === 'legacy';
+  const pending = pendingOption.current;
+  const options = value?.runtimeOptions && pending
+    ? { ...value.runtimeOptions, [pending.option]: pending.value } : value?.runtimeOptions;
+  const change = <K extends keyof RuntimeOptions,>(option: K, next: RuntimeOptions[K]) => {
+    if (value && options && options[option] !== next)
+      void persist(draftRef.current, false, { revision: value.revision, option, value: next } as RuntimeOptionUpdate);
+  };
   const available = new Map(models.map(item => [compactionModelKey(item), item]));
   if (model) available.set(compactionModelKey(model), model);
   const keys = [...new Set([...(model ? [compactionModelKey(model)] : []), ...shownModels, ...Object.keys(draft.modelTriggerRatios)])];
@@ -149,7 +159,7 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
         'Automatic maintenance is disabled. Changing thresholds does not enable it.')}</p>}
       {value.invalidConfiguration && <p className="compaction-description">{t('原配置含无效阈值，以下显示回退值；保存时会修正这些阈值。',
         'Invalid thresholds are shown as fallback values and will be corrected on save.')}</p>}
-      <fieldset disabled={disabled} className="compaction-fields" aria-label={t('上下文整理阈值', 'Context maintenance thresholds')}>
+      <fieldset disabled={disabled || !!pending} className="compaction-fields" aria-label={t('上下文整理阈值', 'Context maintenance thresholds')}>
         <div className="compaction-ratio-heading">
           <label htmlFor="compaction-ratio">{t('自动整理触发比例', 'Automatic maintenance threshold')}</label>
           <span className="compaction-percent">
@@ -181,6 +191,20 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
           <div className="compaction-scale" aria-hidden="true"><span>50%</span><span>95%</span></div>
         </div>
         <AdvancedSettings label={t('高级设置', 'Advanced settings')}>
+              {options && <>
+                <p className="compaction-description">{t('整理上下文时，系统会将较早的对话压缩成摘要，供当前会话继续使用，不会自动存为跨会话记忆。',
+                  'When compacting context, the system summarizes earlier messages for this session without automatically saving them as memory across sessions.')}</p>
+                <label className="compaction-limit">{t('上下文摘要目标长度（Token）', 'Context summary target length (tokens)')}
+                  <span className="compaction-token-field"><NumberField label={t('上下文摘要目标长度', 'Context summary target length')}
+                    value={options.summaryTargetTokens} min={1} max={Number.MAX_SAFE_INTEGER} integer
+                    onCommit={n => change('summaryTargetTokens', n)}/></span>
+                </label>
+                <label className="compaction-limit">{t('生成摘要时的推理上限', 'Maximum reasoning effort for summarization')}
+                  <Select value={options.thinkingLevel} onChange={e => change('thinkingLevel', e.target.value as RuntimeOptions['thinkingLevel'])}>
+                    {summaryLevels.map(level => <option key={level} value={level}>{level === 'inherit' ? t('跟随会话', 'Inherit session') : level}</option>)}
+                  </Select>
+                </label>
+              </>}
               <div className="compaction-limit">
                 <label className="checkbox"><input type="checkbox" role="switch" checked={draft.tokenLimit !== null}
                   onChange={event => void persist({ ...draftRef.current, tokenLimit: event.target.checked ? 100000 : null })}/>
@@ -228,6 +252,26 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
                 onChange={key => setShownModels(current => [...new Set([...current, key])])}/>}
         </AdvancedSettings>
       </fieldset>
+      {options && <fieldset disabled={busy || !!error} className="compaction-fields">
+        <h3 data-settings-anchor="tool-search">{t('工具搜索', 'Tool Search')} <small className="workbench-count">{t('实验性', 'Experimental')}</small></h3>
+        <label className="compaction-limit">{t('工具定义加载方式', 'Tool definition loading')}
+          <Select value={options.toolSearchMode} onChange={e => change('toolSearchMode', e.target.value as RuntimeOptions['toolSearchMode'])}>
+            <option value="off">{t('关闭（完整加载）', 'Off (load all)')}</option>
+            <option value="auto">{t('自动', 'Automatic')}</option>
+            <option value="local">{t('本地搜索', 'Local search')}</option>
+            <option value="native">{t('服务商原生', 'Provider native')}</option>
+          </Select>
+        </label>
+        <p className="compaction-description">{options.toolSearchMode === 'native'
+          ? t('仅适用于支持工具引用的 Anthropic Messages 模型。不支持时请求会失败。', 'Requires Anthropic Messages with tool references. Unsupported requests will fail.')
+          : t('按需加载可缩短工具清单，但可能增加请求和审批次数。自动模式按模型能力选择。', 'On-demand loading can shorten the tool list but add requests and approvals. Automatic mode uses model capabilities.')}</p>
+        <h3 data-settings-anchor="repeat-guards">{t('重复防护', 'Repetition guards')}</h3>
+        {([['repeatToolCallGuard', t('跨轮重复工具调用', 'Repeated tool calls across turns')],
+          ['repeatReasoningGuard', t('跨轮重复推理', 'Repeated reasoning across turns')],
+          ['repeatSingleTurnGuard', t('单次回复内重复', 'Repetition within a response')]] as const).map(([key, label]) =>
+          <label className="checkbox" key={key}><input type="checkbox" role="switch" checked={options[key]}
+            onChange={e => change(key, e.target.checked)}/><span>{label}</span></label>)}
+      </fieldset>}
       <p className="compaction-application">{t('全局配置在会话运行时下次启动时生效，已打开的会话需手动重启。项目配置可覆盖。',
         'Global settings apply when a session runtime next starts. Restart open sessions manually. Project settings may override them.')}</p>
       <div className="compaction-save-status" role={error ? 'alert' : 'status'} aria-live="polite">
@@ -237,7 +281,7 @@ export function CompactionSettings({ bridge, language, models, model, ...favorit
           : error ? t('保存未确认，当前修改仍保留。', 'Save was not confirmed. Your changes are retained.')
           : saved ? t('已保存，现有会话未更改。', 'Saved. Existing sessions were not changed.') : ''}
         {error && <div className="compaction-retry-actions">
-          {error === 'save' && <button disabled={busy} onClick={() => void persist(draftRef.current, retryUseRatioPolicy.current)}>{t('重试保存', 'Retry save')}</button>}
+          {error === 'save' && <button disabled={busy} onClick={() => void persist(draftRef.current, retryUseRatioPolicy.current, pendingOption.current ?? undefined)}>{t('重试保存', 'Retry save')}</button>}
           <button disabled={busy} onClick={() => void load()}>{t('重新读取', 'Reload settings')}</button>
         </div>}
       </div>

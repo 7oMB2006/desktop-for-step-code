@@ -15,7 +15,7 @@ import { bindWorkerProject } from '../electron/worker-projects';
 import { editDigest, editPatch } from '../electron/worker-edit';
 import { unsealConnection } from '../electron/worker-key';
 import { requestWorker } from '../electron/worker-channel';
-import { acpChannel } from '../electron/worker-client';
+import { acpChannel, probeConnections } from '../electron/worker-client';
 import { WorkerAcp } from '../electron/worker-acp';
 import type { WorkerSource } from '../electron/worker-routes';
 
@@ -255,6 +255,23 @@ test('original repair requires explicit location, checks live authority, and ser
   project.directRepairs = true;
   project.scope = 'persistent';
   await assert.rejects(start('temporary'), /scope/);
+  project.approvedRepair = 'direct';
+  const scoped = await start('scoped', 'on-demand');
+  await tasks.flush();
+  const held = await call({ method: 'result', ...scoped }, 'on-demand');
+  assert.equal(held.edit.state, 'pending');
+  assert.equal(held.policy.preset, 'ask');
+  assert.equal(held.policy.reviewer, 'local');
+  assert.equal(held.review, undefined);
+  assert.equal(writes, 0);
+  await assert.rejects(tasks.setPolicy({ type: 'worker-policy', ...scoped, binding: 'fixture',
+    version: held.policy.version, policy: { preset: 'full-access', reviewer: 'caller' } }, () => true), /scope/);
+  const decision = { type: 'edit' as const, ...scoped, digest: editDigest(edit), approve: true };
+  for (const source of ['automatic', 'caller'] as const)
+    await assert.rejects(tasks.decideEdit(decision, () => true, { source, caller: 'on-demand', version: held.policy.version }), /scope/);
+  delete project.approvedRepair;
+  await assert.rejects(tasks.decideEdit(decision, () => true), /scope/);
+  assert.equal(writes, 0);
   delete project.scope;
   project.direct = false;
   await assert.rejects(start('isolated-only'), /scope/);
@@ -1518,9 +1535,18 @@ test('pending paths do not probe disk; approval binds the inspected identity and
   const [client] = (await host.action({ type: 'pair', binding: host.snapshot().binding, name: 'test', preset: 'custom',
     model: 'step-5', onDemand: true, projects: [], background: false })).clients;
   const connection = await unsealConnection(keyHelper, JSON.parse(await readFile(client.connection, 'utf8')));
+  for (const view of [undefined, 'brief'] as const) {
+    const catalog = await requestWorker(connection, { method: 'discover', view }) as any;
+    assert.equal(catalog.projectScope, 'selected');
+    assert.deepEqual(catalog.directoryRequest, { defaultMode: 'read', modes: ['read'], repairReview: 'local',
+      durations: ['task', 'session', 'persistent'], approvedBy: 'local' });
+  }
   const request = { method: 'request_access', key: 'once', cwd, reason: 'inspect' } as const;
+  for (const mode of ['direct', 'isolated'] as const)
+    await assert.rejects(requestWorker(connection, { ...request, mode }), /scope/);
   const pending = await requestWorker(connection, request) as { id: string; state: string };
   assert.equal(pending.state, 'pending');
+  await assert.rejects(requestWorker(connection, { ...request, mode: 'direct' }), /key-conflict/);
   assert.equal(host.index().pendingAccess, 1);
   assert.equal(checks, 0);
   assert.equal(host.idle(0), false);
@@ -1550,7 +1576,7 @@ test('pending paths do not probe disk; approval binds the inspected identity and
   assert.equal(host.index().pendingAccess, 0);
   assert.deepEqual(await requestWorker(connection, request), { id: pending.id, state: 'persistent' });
   const discover = async () => (await requestWorker(connection, { method: 'discover' }) as any).projects;
-  assert.equal((await discover())[0].id, pending.id);
+  assert.deepEqual(await discover(), [{ id: pending.id, cwd, access: 'read', isolated: false, scope: 'persistent' }]);
   await host.action({ ...action, decision: 'revoke' });
   assert.deepEqual(await discover(), []);
   assert.deepEqual(await requestWorker(connection, request), { id: pending.id, state: 'revoked' });
@@ -1574,8 +1600,13 @@ test('limited pairing uses a fail-closed settings version until the last limited
   const pair = () => ({ type: 'pair', binding: host.snapshot().binding, name: 'test', preset: 'custom',
     model: 'step-5', projects: [], scratch: true, background: false });
   const [plain] = (await host.action(pair())).clients;
+  const broken = join(root, 'broken.json');
+  await writeFile(broken, 'not JSON');
+  assert.deepEqual(await probeConnections([broken, plain.connection], keyHelper), { active: [1], selected: 1 });
+  assert.equal(host.snapshot().clients[0].connected, false);
   assert.equal(await version(), 1);
   const limited = (await host.action({ ...pair(), requestLimit: 96 })).clients[1];
+  assert.deepEqual(await probeConnections([plain.connection, limited.connection], keyHelper), { active: [0, 1], selected: null });
   assert.equal(await version(), 2);
   for (const builtins of [[], ['repair'], ['explorer', 'explorer'], ['unknown'], 'default', null])
     await assert.rejects(host.action({ ...pair(), builtins }), /invalid-input/);
@@ -1605,10 +1636,14 @@ test('limited pairing uses a fail-closed settings version until the last limited
   assert.equal(host.snapshot().clients[1].remainingRequests, 96);
   assert.deepEqual(host.snapshot().clients[2].builtins, ['explorer']);
   const rotated = (await host.action({ type: 'rotate', id: restricted.id })).clients[2];
+  const candidates = [restricted.connection, rotated.connection];
+  assert.deepEqual(await probeConnections(candidates, keyHelper), { active: [1], selected: 1 });
   const connection = await unsealConnection(keyHelper, JSON.parse(await readFile(rotated.connection, 'utf8')));
   assert.deepEqual((await requestWorker(connection, { method: 'discover' }) as any).workers, ['explorer']);
   assert.equal(await version(), 3);
   await host.action({ type: 'revoke', id: restricted.id });
+  assert.deepEqual(await probeConnections(candidates, keyHelper), { active: [], selected: null });
+  for (const path of candidates) assert.ok((await readFile(path)).length);
   assert.equal(await version(), 2);
   await host.action({ type: 'rotate', id: limited.id });
   assert.equal(await version(), 2);

@@ -259,7 +259,11 @@ for (const host of ['none', 'added', 'existing'] as const) test(`first configura
     const input = { id: installed.id, ref: candidate.package!.ref, candidate: candidate.update!.ref! };
     const checked = await service.preflightUpdate(input);
     assert.equal(checked.status, 'compatible');
-    assert.deepEqual(checked.changes, [{ code: 'configuration-added' }]);
+    // Removing the legacy MCP environment changes the target even for an existing host.
+    assert.deepEqual(checked.changes, [
+      { code: 'configuration-added' },
+      ...(host === 'none' ? [] : [{ code: 'capability-added', field: 'model.text' }]),
+    ]);
     assert.deepEqual(await readFile(receiptPath), receiptsBefore);
     assert.deepEqual(await readFile(hostBindingPath).catch(() => undefined), hostBindingBefore);
     await assert.rejects(readFile(join(root, 'plugins', previous.folder, 'dfsc.settings.json')), { code: 'ENOENT' });

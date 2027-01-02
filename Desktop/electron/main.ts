@@ -1482,7 +1482,7 @@ const projectMemory: ProjectMemory = new ProjectMemory(new ProjectMemoryStore(ap
     && !worker.nativeStepExtension?.market && !worker.mobileProposal && !worker.stopping && !worker.remoteAttached && !externallyOwned(worker)
     && !worker.cronGated && !hasScheduledCron(worker.cron) && worker.launch?.goal?.status !== 'active'
     && !frontendAgent.fromFrontend(worker) && !providerSettingsPending && !providerApplyFailed && !settingsMutation,
-  models: () => memoryModels(appliedAuthData, memoryCatalog(sessionDraft?.models ?? runtimes.active?.models)),
+  models: worker => memoryModels(appliedAuthData, memoryCatalog(worker ? worker.models : sessionDraft?.models ?? runtimes.active?.models)),
   chat: worker => {
     const selected = worker ? worker.state?.model : sessionDraft ? sessionDraft.model : runtimes.active?.state?.model;
     if (!selected || selected.catalogFallback) return;
@@ -1609,7 +1609,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   backgroundCommandsAvailable: () => runtimeManifest.patches?.includes('desktop-background-command-state') === true,
   retain: worker => worker.mobileProposal || worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
     || miniNavigation.pending(worker.state?.sessionId) || externalPreparing.has(worker) || externalTasks.retains(worker)
-    || workerSessions.retains(worker),
+    || workerSessions.retains(worker) || projectMemory.learningFrom(worker),
   event: (worker, event) => {
     if (worker.nativeStepExtension?.market) return conversationTiming.event(worker, event);
     event = workerSessions.event(worker, event);

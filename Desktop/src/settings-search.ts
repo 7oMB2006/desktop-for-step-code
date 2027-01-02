@@ -19,7 +19,7 @@ const entries = [
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
   ['browser', 'browser-profiles', '浏览器资料', 'Browser profiles', 'Cookie 登录 站点数据 sign-in storage'],
   ['browser', 'browser-presets', 'Agent 打开预设', 'Agent opening presets', '匿名 会话 站点 anonymous website'],
-  ['memory', 'memory-policy', '跨会话记忆（实验性）', 'Cross-session memory (Experimental)', '项目 召回 个人偏好 自动整理 隐私 recall learn preferences'],
+  ['memory', 'memory-policy', '跨会话记忆（实验性）', 'Cross-session memory (Experimental)', '项目 召回 个人偏好 自动整理 识别日常约定 记忆与隐私 recall learn from conversation preferences'],
   ['memory', 'memory-entries', '管理记忆', 'Manage memories', '更正 忘记 清空 决策 删除 forget clear decisions'],
   ['integrations', 'github-accounts', 'GitHub 账户', 'GitHub accounts', '代码协作 令牌 连接 断开 重连 token credentials connect reconnect disconnect'],
   ['integrations', 'gitlab-accounts', 'GitLab 账户', 'GitLab accounts', '代码协作 自托管 私有部署 令牌 连接 token credentials self-managed connect'],

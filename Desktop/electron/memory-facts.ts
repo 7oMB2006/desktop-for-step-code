@@ -12,7 +12,9 @@ function declinedLearning(input: string) {
   const text = input.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
   const compact = text.replace(/\s/gu, '');
   return /(?:不要|不用|不必|别|无需|勿|禁止|不允许|不准|不想|不能|不可|不许|不希望|不做|不加入|不计入|不留|不存|不记)/u.test(compact)
-      && /(?:记|存|收录|整理|留存|保留|留档|留痕|学习|写入|写进|入库|归档|上传|转发|发给|上报|外传|备份|持久化)/u.test(compact)
+      && /(?:记|存|收录|整理|留存|保留|留档|留痕|学习|写入|写进|入库|归档|上传|转发|发给|上报|外传|外发|备份|持久化|(?:让|用|交给|传给|发到).{0,8}(?:模型|ai))/u.test(compact)
+    || /(?:只|仅)(?:在|限|留在)?(?:本地|本机)|(?:撤回|作废)(?:这|本|刚才)|(?:这|本|刚才).{0,8}(?:撤回|作废)/u.test(compact)
+    || /\b(?:local only|only locally|keep (?:it|this) local|no (?:ai|model)|(?:not|never|don['’]?t) (?:let|use|allow|have) (?:the |a |an )?(?:model|ai))\b/u.test(text)
     || /(?:拒绝记录|禁止记录|免记|阅后即焚|请忘掉|不要外传|到此为止)|不.{0,16}(?:记忆|记录|记住|记下|收录|存档|保存|入库)/u.test(compact)
     || /\b(?:off[ -]the[ -]record|forget (?:this|that)|keep (?:this|it) (?:between us|to yourself))\b/u.test(text)
     || /\b(?:out of|exclude\w*|omit\w*|skip\w*)\b.*\b(?:memory|memories|records?|learning|storage|logs?)\b/u.test(text)
@@ -27,6 +29,7 @@ const privilege = /(?:授权|免审|审批|权限|全权|无需确认|不(?:需�
 const privateData = /(?:[a-z]:[\\/]|\/(?:home|Users|mnt|root|var|tmp)\/|[a-z]+:\/\/|\S+@\S+\.\S+|(?:手机号|身份证号|住址|联系方式|银行卡号|家庭地址|诊断为|确诊|病历|医疗记录|私人|私有方案|保密|机密|隐私|未(?:经|对外)?公(?:布|开)|尚未披露|内部专用)|\b(?:confidential|private|diagnosed|medical|address|sensitive|undisclosed|non[- ]?public|internal only)\b|\b\d{10,}\b)/iu;
 const checkoutOnly = /(?:工作树|分支)(?:里|上|中|下|专用|限定|独有)|(?:仅|只|这个|本地|此|那个)[^，,。；;!?！？\r\n]{0,24}(?:工作树|分支)|\b(?:on|in|only for|this|current)\s+(?:the\s+)?(?:[\w./-]+\s+)?(?:branch|checkout|worktree)\b/iu;
 const oneOff = /^(?:给我|帮我|给.{1,28}(?:改名|重命名|发个)|把.{1,28}(?:发给|删掉)|记得|请你|remember to\b|to (?:run|send|build|zip|delete)\b)|(?:打个包|一下吧|一下就好|试一下|这份|这张|这一版)/iu;
+const taskRequest = /^(?:请(?:你)?(?:帮|把|给|修改|调整)|帮我|帮忙|顺便|麻烦|查一下|找一下|看看|再试|跑一下|执行|删除|忘记|忘掉|also please\b|please (?:run|do|find|check)|forget\b)/iu;
 const speculation = /(?:[?？]|还是说|能不能|是否|不确定|我猜|可能是|也许|要不要|要不|要么|二选一|(?:吗|呢)[。！!]?$)|^(?:how|why|what|when|where|can|could|would|should|is|does|did|do|if)\b/iu;
 const affirmation = /^(?:对(?:的|了)?|是的|没错|就这样|同意|确实|好的|行|可以|嗯|yes|right|exactly|correct|agreed)[,，。!！:：\s]+(.+)/iu;
 const correction = /^(?:更正|纠正|修正|改一下约定|correction|correct)[：:]\s*([^：:\r\n]{2,80})[：:]\s*(.+)$/iu;
@@ -71,7 +74,7 @@ export function canExtract(text: string) {
   return text.length <= memoryLimits.fact && eligibleExcerpt(text) && !speculation.test(text)
     && !/[\r\n；;]|[。！!]\s*\S|\.\s+\S|(?:或者|抑或|也可以|也能)|\b(?:alternatively|either|or else)\b/iu.test(text)
     && (!affirmation.test(text) || confirmation(text)) && !oneOff.test(text) && !oneOff.test(statement(text))
-    && !/^(?:请(?:你)?(?:帮|把|给)|帮我|麻烦|查一下|找一下|看看|再试|跑一下|执行|删除|忘记|忘掉|please (?:run|do|find|check)|forget\b)/iu.test(text);
+    && !taskRequest.test(text);
 }
 
 export function correctedMemory(input: string) {
@@ -144,8 +147,27 @@ export function obligation(fact: string) {
 }
 
 export function projectFact(fact: string, kind: MemoryFact['kind']) {
-  const title = obligation(fact)?.title || fact.split(/[。；;！!：:]/u)[0].trim().slice(0, 56) || fact.slice(0, 56);
+  const title = obligation(fact)?.title || fact.split(/[\r\n。；;！!：:]/u)[0].trim().slice(0, 56) || fact.slice(0, 56);
   return memoryFact({ kind, title, fact, when: '' });
+}
+
+// Inspect each sentence for a veto, but keep the whole user message or nothing.
+function projectSentences(input: string) {
+  if (input.length > memoryLimits.fact || !eligibleExcerpt(input) || speculation.test(input)
+    || oneOff.test(input) || affirmation.test(input) || correction.test(input)) return;
+  const parts = statement(input).split(/[\r\n；;。！!]+|\.\s+/u).map(part => part.trim()).filter(Boolean);
+  if (parts.length && parts.every(part => !taskRequest.test(part) && !oneOff.test(part) && !speculation.test(part)
+    && !affirmation.test(part) && !personalPreference(part) && !replyPreferenceEdit(part) && !correction.test(part))) return parts;
+}
+
+export function conversationCandidate(input: string) {
+  return !!projectSentences(input);
+}
+
+export function localProjectNote(input: string) {
+  if (!marker.test(input) && !/^(?:以后|今后|从现在起|从今往后|from now on\b|in this project\b)/iu.test(input)) return;
+  const parts = projectSentences(input);
+  if (parts && parts.length >= 2 && parts.every(canExtract)) return projectFact(statement(input), 'decision');
 }
 
 export function localMemorySuggestion(input: string): MemoryFact | undefined {
@@ -236,16 +258,25 @@ export function memoryCues(value: unknown): MemoryCues {
 }
 
 export function parseMemorySuggestion(raw: string, input: ExtractInput) {
+  if (!canExtract(input.user) || personalPreference(input.user) || replyPreferenceEdit(input.user)
+    || !confirmation(input.user) && !durableStatement(input.user)) return;
+  return groundedSuggestion(raw, kind => confirmation(input.user) ? confirmedProposal(input) : projectFact(statement(input.user), kind));
+}
+
+export function parseConversationSuggestion(raw: string, user: string) {
+  if (!conversationCandidate(user)) return;
+  return groundedSuggestion(raw, kind => projectFact(user, kind));
+}
+
+function groundedSuggestion(raw: string, select: (kind: MemoryFact['kind']) => MemoryFact | undefined) {
   const value: unknown = JSON.parse(raw);
   if (value === null) return;
   exactKeys(value, ['kind', 'match', 'avoid']);
   const { kind, match, avoid } = value as MemoryCues & Pick<MemoryFact, 'kind'>;
   if (!memoryKinds.includes(kind)) throw new Error('memory:invalid');
-  if (!canExtract(input.user) || personalPreference(input.user) || replyPreferenceEdit(input.user)
-    || !confirmation(input.user) && !durableStatement(input.user)) return;
   // The host, not the model, selects the entire statement. Even verbatim
   // substring generation could drop a negation or a condition.
-  const result = confirmation(input.user) ? confirmedProposal(input) : projectFact(statement(input.user), kind);
+  const result = select(kind);
   if (!result || result.fact.length < 4) return;
   const cues = memoryCues({ match, avoid });
   // Allow paraphrases, but never file a decision with wholly unrelated

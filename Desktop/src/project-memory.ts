@@ -41,6 +41,7 @@ export type MemoryModel = Pick<import('./model-services').TextResource,
   'ref' | 'source' | 'provider' | 'providerName' | 'providerBrand' | 'model' | 'name' | 'billing' | 'destination'> & {
     api: import('./contracts').ProviderApi;
     learningDestination?: string;
+    conversationRef?: string;
   };
 export interface MemoryView {
   ref: string;
@@ -51,7 +52,7 @@ export interface MemoryView {
   session?: SessionMemoryPolicy & { id: string };
   draft?: SessionMemoryPolicy & { id: string };
   entries: ManagedMemory[];
-  last?: { at: number; event: 'brief' | 'saved' | 'unavailable' | 'skipped'; count: number };
+  last?: { at: number; event: 'brief' | 'saved' | 'unavailable' | 'skipped' | 'learning' | 'unchanged'; count: number };
 }
 export type MemoryEdit =
   | { action: 'policy'; policy: MemoryPolicy }

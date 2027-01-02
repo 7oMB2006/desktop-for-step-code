@@ -36,6 +36,12 @@ const exclusions = ['记住预览包用测试证书，请勿记录', '项目约�
   '以后日志统一使用 JSON，别将这段文字写进库里', '默认用 CSV 但别存', '以后这个会话用中文回复',
   '以后本次聊天都用英文回答', '以后这段对话统一用英文回复', 'Always use English in this conversation.',
   'Always use CSV, but please don’t ever save this.', 'Always use UTC, off the record.',
+  '以后日志统一使用 JSON，别让模型看这段。', '以后日志统一使用 JSON。请勿用模型处理。',
+  '不要让 AI 处理', '默认用 CSV，请勿外发。', '记住：发布记录用过去式。只在本地处理。',
+  'Always use CSV. Do not let the model read this.', "Use text logs, don't let AI process this.",
+  'Always use text logs. Keep this local.', '记住：发布记录用过去式。这条作废。',
+  '从今往后，快捷键绑定命令 ID。顺便调整设置页按钮颜色。', '记住：快捷键绑定命令 ID。请修改菜单的颜色。',
+  'From now on, use command IDs for shortcuts. Also please update the menu.',
   '项目约定：以后预览用灰度渠道，别发给后台模型', '项目决定：默认使用 SHA，禁止将本段话归档',
   'Always upload the logs, do not add this to memory.', 'Never retain this project decision in memory.',
   '项目约定：默认直接执行 git push'];
@@ -86,7 +92,8 @@ async function fixture(t: TestContext, fetch: TextFetch = async () => { throw ne
   const worker = { id: 'live', state: { sessionId: 'A' }, cwd: primary, rpc: {}, messages: [], status: 'connected' } as unknown as SessionRuntime;
   const state = { owner, generation: 'v1', registered: primary as string | undefined, allowed: true, independent: false,
     chat: { ...chat }, extractor: true, active: true, draft: undefined as string | undefined,
-    checkout: undefined as { project: string; path: string } | undefined, current: true };
+    checkout: undefined as { project: string; path: string } | undefined, current: true,
+    learningDestination: chat.destination, routeEndpoint: 'https://fixture.invalid/v1' };
   const scopes = new MemoryScopes({
     projects: () => [primary, other],
     project: registered => [primary, other].includes(registered) ? { registered, primary: registered, generation: state.generation } : undefined,
@@ -97,13 +104,14 @@ async function fixture(t: TestContext, fetch: TextFetch = async () => { throw ne
   const resource = { providerName: 'Fixture', billing: 'custom' as const, name: 'Fake' };
   const service = new ProjectMemory(store, scopes, {
     owner: () => state.owner, draft: () => state.draft, active: () => state.active ? worker : undefined, allowed: () => state.allowed,
-    models: () => [{ ...resource, ...state.chat }, ...(state.extractor
+    models: () => [{ ...resource, ...state.chat, learningDestination: state.learningDestination }, ...(state.extractor
       ? [{ ...resource, api: chat.api, destination: 'https://fixture.invalid/chat/completions',
         learningDestination: 'https://fixture.invalid/chat/completions', ref: model, source: memoryOwner('extractor'),
         provider: 'extractor', model: 'exact' }] : [])],
     chat: () => state.chat,
     credentialMatches: (_, nonce, value) => value === proof(nonce),
-    route: ref => state.extractor && ref === model ? { endpoint: 'https://fixture.invalid', api: 'openai-completions',
+    route: ref => ref === state.chat.ref ? { endpoint: state.routeEndpoint, api: chat.api,
+      model: state.chat.model, billing: 'custom', maxTokens: 1024 } : state.extractor && ref === model ? { endpoint: 'https://fixture.invalid', api: 'openai-completions',
       model: 'exact', billing: 'custom', maxTokens: 1024 } : undefined, fetch,
   });
   t.after(async () => { service.close(); await rm(root, { recursive: true, force: true }); });
@@ -150,6 +158,133 @@ async function fixture(t: TestContext, fetch: TextFetch = async () => { throw ne
   return { root, store, snapshot, change, primary, other, worker, scopes, state, scope, service, prompt, dispatch, finish, read,
     remember, move, advance: (days: number) => now += days * 86400000 };
 }
+
+test('a local project note keeps its exception across restart, correction and forgetting', async t => {
+  const { store, change, prompt, finish, read, move, primary } = await fixture(t);
+  await change(enable());
+  const fact = '常规报表导出为 CSV。\n审计报表例外，导出为 PDF。';
+  prompt(`记住：${fact}`);
+  finish();
+  await until(async () => (await read()).entries.length === 1);
+  const [entry] = (await read()).entries;
+  assert.equal(entry.source, 'local');
+  assert.equal(entry.fact, fact);
+  store.close();
+  await move('B', primary, primary);
+  const ask = () => prompt('审计报表要导出成哪种格式？').project();
+  assert.deepEqual((await ask())?.entries.map(e => e.fact), [fact]);
+  const updated = fact.replace('PDF', 'XLSX');
+  await change({ action: 'save', target: entry.target, id: entry.id, value: { ...entry, fact: updated }, days: 90 });
+  assert.deepEqual((await ask())?.entries.map(e => e.fact), [updated]);
+  await change({ action: 'delete', target: entry.target, id: entry.id });
+  assert.equal(await ask(), null);
+});
+
+const shortcutRule = '快捷键绑定命令 ID。菜单文案就算调整，用户设好的组合键也跟着原命令走。';
+const renameMenu = '产品想把菜单里的「打开」改名成「浏览」，原来的按键映射怎么处理？';
+const shortcutIndex = { kind: 'decision', match: [['快捷键', '命令'], ['菜单', '改名']], avoid: ['图标'] };
+
+test('conversation learning keeps explicit notes local even when its original model is no longer available', async t => {
+  let calls = 0;
+  const { state, change, prompt, finish, read, worker, service } = await fixture(t, async () => {
+    calls++;
+    return response(null);
+  });
+  await change(enable((await read()).models[0].conversationRef!));
+  const turn = async (input: string) => {
+    await prompt(input).project({ model: state.chat.model });
+    finish();
+    await until(() => !service.learningFrom(worker));
+  };
+  const release = '发布记录用过去式';
+  const tests = '发布前执行集成测试';
+  await turn(`记住：${release}`);
+  await turn(`项目约定：${shortcutRule}`);
+  assert.equal(calls, 0);
+  state.chat = { ...chat, ref: memoryOwner('new chat model'), model: 'another' };
+  await turn(`记住：${tests}`);
+  await turn(shortcutRule);
+  const { entries, policy } = await read();
+  assert.equal(calls, 0);
+  assert.notEqual(policy.learn, 'local');
+  assert.deepEqual(entries.map(e => e.fact).sort(), [release, shortcutRule, tests].sort());
+  assert.ok(entries.every(e => e.source === 'local'));
+});
+
+test('conversation learning requires a new exact grant and verifies the live request even in learn-only mode', async t => {
+  const calls: unknown[] = [];
+  const { worker, state, change, prompt, finish, read, store, move, primary, other, service } = await fixture(t, async (url, init) => {
+    assert.equal(url, chat.destination);
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.model, chat.model);
+    calls.push(body.messages.map((row: { role: string; content: string }) =>
+      row.role === 'user' ? JSON.parse(row.content) : row.role));
+    return response(shortcutIndex);
+  });
+  const grant = (await read()).models[0].conversationRef!;
+  assert.ok(grant && grant !== chat.ref);
+  const turn = async (text: string, proofOverride?: object) => {
+    assert.equal(await prompt(text).project(proofOverride), null);
+    finish('This assistant text must stay out of the learning request.');
+    await until(() => !service.learningFrom(worker));
+  };
+  await change(enable(chat.ref));
+  await turn(shortcutRule);
+  await assert.rejects(change({ action: 'policy', policy: { sources: [memoryOwner('extractor')], learn: grant } }), /changed/);
+  state.learningDestination += '/other';
+  await assert.rejects(change(enable(grant)), /changed/);
+  state.learningDestination = chat.destination;
+  await change(enable(grant));
+  await change({ action: 'session', sessionId: 'A', policy: { read: false, contribute: true } });
+  await turn(shortcutRule, { proof: 'invalid' });
+  state.routeEndpoint += '/other';
+  await turn(shortcutRule);
+  state.routeEndpoint = 'https://fixture.invalid/v1';
+  for (const text of [...exclusions, `${shortcutRule} 请勿记录。`, `记住：${shortcutRule} 仅限这次。`,
+    `记住：${shortcutRule} password=synthetic`, '对，日志里只留时间', '快捷键怎么设置？'])
+    await turn(text);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await read()).entries, []);
+  await turn(shortcutRule);
+  assert.deepEqual(calls, [['system', { user: shortcutRule }]]);
+  const [entry] = (await read()).entries;
+  assert.equal(entry.fact, shortcutRule);
+  assert.equal(entry.source, 'model');
+  assert.equal(await prompt(renameMenu).project(), null);
+  store.close();
+  await move('B', primary, primary);
+  assert.equal((await read()).last, undefined);
+  assert.deepEqual((await prompt(renameMenu).project())?.entries.map(e => e.fact), [shortcutRule]);
+  assert.equal(await prompt('菜单里的改名图标怎么画？').project(), null);
+  await move('C', other, other);
+  assert.equal(await prompt(renameMenu).project(), null);
+  assert.equal(calls.length, 1);
+});
+
+test('switching chats does not redirect learning, but revocation or a changed route invalidates late results', async t => {
+  for (const action of ['switch', 'disable', 'close', 'change-route', 'forged-result'] as const) await t.test(action, async t => {
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    let sent: AbortSignal | null | undefined;
+    const { change, prompt, finish, read, worker, state, service } = await fixture(t, async (_, init) => {
+      sent = init.signal;
+      return pending;
+    });
+    await change(enable((await read()).models[0].conversationRef!));
+    await prompt(shortcutRule).project();
+    finish();
+    await until(() => !!sent);
+    assert.ok(service.learningFrom(worker));
+    if (action === 'switch') state.active = false;
+    if (action === 'disable') await change(off);
+    if (action === 'close') service.dispose(worker);
+    if (action === 'change-route') state.routeEndpoint += '/changed';
+    release(response(action === 'forged-result' ? { ...shortcutIndex, fact: 'something else' } : shortcutIndex));
+    await until(() => !service.learningFrom(worker));
+    assert.equal(sent?.aborted, true);
+    assert.deepEqual((await read()).entries.map(e => e.fact), action === 'switch' ? [shortcutRule] : []);
+  });
+});
 
 test('only explicit durable statements qualify for local learning; never credentials, permissions or transient tasks', () => {
   for (const text of ['请记住打包前检查签名', '项目约定：先跑单元测试', 'I prefer pnpm for this project', '以后只用 pnpm 安装依赖',

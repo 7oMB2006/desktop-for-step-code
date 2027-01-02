@@ -9,7 +9,7 @@ import { memoryKinds, memoryLimits, personalChoices, type ManagedMemory, type Me
 import './project-memory.css';
 
 type Localize = (zh: string, en: string) => string;
-type Action = { type: 'edit' | 'delete'; entry: ManagedMemory } | { type: 'clear' | 'consent' };
+type Action = { type: 'edit' | 'delete'; entry: ManagedMemory } | { type: 'clear' | 'consent' | 'conversation' };
 type DialogProps = { busy: boolean; error: string; save: (edit: MemoryEdit) => void; close: () => void; t: Localize };
 const date = (time: number, t: Localize) => new Date(time).toLocaleDateString(t('zh-CN', 'en-US'));
 const category = (kind: MemoryKind, t: Localize) => ({
@@ -45,15 +45,22 @@ function MemoryDialog({ title, close, children }: { title: string; close: () => 
   </dialog>;
 }
 
-function Consent({ data, busy, error, save, close, t, ...favorites }: DialogProps & PickerProps & { data: MemoryView }) {
+function Consent({ data, conversation, busy, error, save, close, t, ...favorites }: DialogProps & PickerProps & {
+  data: MemoryView; conversation: boolean;
+}) {
   const destinations = [...new Map(data.models.map(model => [model.source, model])).values()];
   const current = data.models.find(model => model.ref === data.currentModel);
   const enabled = data.policy.sources.length > 0;
   const [sources, setSources] = useState(() => enabled
     ? data.policy.sources.filter(source => destinations.some(model => model.source === source)) : current ? [current.source] : []);
-  const [learn, setLearn] = useState(data.policy.learn);
+  const [learn, setLearn] = useState(conversation && current?.conversationRef || data.policy.learn);
   const learners = data.models.filter(item => item.learningDestination);
-  const model = learners.find(item => item.ref === learn);
+  const model = learners.find(item => item.ref === learn || item.conversationRef === learn);
+  const natural = !!model && model.conversationRef === learn;
+  const choices: Record<string, string> = { local: t('仅在本机整理', 'Local only') };
+  const offer = natural ? model : current;
+  if (offer?.conversationRef && (natural || sources.includes(offer.source)))
+    choices[offer.conversationRef] = t(`日常对话 · ${offer.name}`, `Conversation · ${offer.name}`);
   const local = learn === 'local';
   return <MemoryDialog title={enabled ? t('记忆与隐私', 'Memory and privacy') : t('开启记忆', 'Enable memory')} close={close}>
     <p>{t('从新对话内容中自动记录明确的约定，明文保存在这台设备。回复偏好可跨项目使用，项目约定只在同一项目及关联工作树间共享。',
@@ -77,22 +84,30 @@ function Consent({ data, busy, error, save, close, t, ...favorites }: DialogProp
     <div className="memory-route">
       <span>{t('后台整理', 'Background learning')}</span>
       <RoutePicker {...favorites} label={t('后台整理', 'Background learning')} value={!local && !model ? t('原整理模型', 'Previous model') : learn}
-        resources={learners} choices={{ local: t('仅在本机整理', 'Local only') }}
+        resources={learners} choices={choices}
         language={t('zh', 'en') as 'zh' | 'en'} onChange={setLearn}/>
     </div>
-    {local ? <p>{t('在本机识别“以后用中文回复”“记住：…”等约定，不另发请求。',
-      'Recognizes explicit choices like “I prefer short replies” and “Remember…” locally. No extra requests.')}</p>
+    {local ? <p>{t('明确说出的偏好和项目约定保存在本机，不另发请求。',
+      'Explicit preferences and project decisions are saved locally. No extra requests.')}</p>
       : model ? <>
         <p><strong>{model.providerName} / {model.model}</strong><br/>{model.learningDestination}</p>
-        <p>{t(`对话成功后，允许发送本轮输入，确认上一轮提议时还会附上紧邻的一问一答。整理结果自动生效。每小时最多 ${memoryLimits.requestsPerHour} 次，可能额外计费。`,
-          `After successful turns, send your message and, for confirmations, the preceding exchange. Results apply automatically. Up to ${memoryLimits.requestsPerHour} additional requests per hour. Charges may apply.`)}</p>
+        {natural ? <>
+          <p>{t('项目对话成功后，即使没说“记住”，也可能将你本轮的整条消息再次发给上面的聊天模型。不会附上其他对话、助手回复或工具输出。',
+            'After a successful project turn, your entire message may be sent again to this chat model, even without “remember”. No other messages, replies or tool output are included.')}</p>
+          <p>{t(`模型判断为长期约定时，原文自动保存在本机。换模型后暂停此整理。每小时最多 ${memoryLimits.requestsPerHour} 次，可能额外计费。`,
+            `Messages identified as lasting decisions are saved verbatim on this device. Switching models pauses this mode. Up to ${memoryLimits.requestsPerHour} extra requests per hour. Charges may apply.`)}</p>
+          {!sources.includes(model.source) && <p role="alert">{t('请允许此聊天服务或改为仅在本机整理。',
+            'Allow this chat service or select Local only.')}</p>}
+        </> : <p>{t(`只整理明确约定。对话成功后，允许发送本轮输入，确认上一轮提议时还会附上紧邻的一问一答。整理结果自动生效。每小时最多 ${memoryLimits.requestsPerHour} 次，可能额外计费。`,
+          `Explicit decisions only. After successful turns, send your message and, for confirmations, the preceding exchange. Results apply automatically. Up to ${memoryLimits.requestsPerHour} additional requests per hour. Charges may apply.`)}</p>}
       </> : <p role="alert">{t('原模型已失效，请重新选择。', 'Previous model unavailable. Choose a new option.')}</p>}
     </>}
     {error && <p role="alert">{error}</p>}
     <footer><button type="button" autoFocus disabled={busy} onClick={close}>{t('取消', 'Cancel')}</button>
-      <button type="button" className="primary" disabled={busy || !sources.length || !local && !model}
+      <button type="button" className="primary" disabled={busy || !sources.length || !local && !model || natural && !sources.includes(model.source)}
         onClick={() => save({ action: 'policy', policy: { sources, learn } })}>
-        {model ? t('允许后台整理', 'Allow background learning') : enabled ? t('保存', 'Save') : t('开启记忆', 'Enable memory')}
+        {natural ? t('允许整理日常对话', 'Allow conversation learning')
+          : model ? t('允许后台整理', 'Allow background learning') : enabled ? t('保存', 'Save') : t('开启记忆', 'Enable memory')}
       </button></footer>
   </MemoryDialog>;
 }
@@ -170,7 +185,9 @@ export function ProjectMemorySettings({ bridge, language, onReady, location, ...
   const sequence = useRef(0);
   const enabled = !!data?.policy.sources.length;
   const current = data?.models.find(model => model.ref === data.currentModel);
-  const extractor = data?.models.find(model => model.ref === data.policy.learn && model.learningDestination);
+  const extractor = data?.models.find(model => model.learningDestination
+    && (model.ref === data.policy.learn || model.conversationRef === data.policy.learn));
+  const natural = !!extractor && extractor.conversationRef === data?.policy.learn;
   const session = data?.draft ?? data?.session;
   const close = () => { if (!busy) { setAction(undefined); setError(''); } };
   async function update(edit?: MemoryEdit) {
@@ -196,6 +213,20 @@ export function ProjectMemorySettings({ bridge, language, onReady, location, ...
     return () => { sequence.current++; onReady(false); };
   }, [bridge, onReady, library]);
   useEffect(() => { if (data) onReady(true); }, [data, onReady]);
+  useEffect(() => {
+    if (data?.last?.event !== 'learning' || busy || action) return;
+    const request = sequence.current;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await bridge.projectMemory(library ? 'library' : undefined);
+        if (!cancelled && sequence.current === request) setData(next);
+      } catch (error) {
+        if (!cancelled && sequence.current === request) setError(problem(error, t));
+      }
+    }, 1000);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [action, bridge, busy, data, library]);
   const label = (entry: ManagedMemory) => entry.status === 'blocked' ? t('内容已隐藏，不会用于对话', 'Content hidden and excluded from chat')
     : entry.personal ? translate(entry.title, t) : entry.title;
   const content = (entry: ManagedMemory) => entry.personal ? translate(entry.fact, t) : entry.fact;
@@ -231,12 +262,26 @@ export function ProjectMemorySettings({ bridge, language, onReady, location, ...
           <button type="button" disabled={busy || !data.models.length} onClick={() => setAction({ type: 'consent' })}>
             {t('记忆与隐私', 'Memory and privacy')}</button>
           <small>{data.policy.learn === 'local' ? t('仅在本机整理', 'Local only')
+            : natural ? extractor.ref === current?.ref ? t(`日常对话 · ${extractor.name}`, `Conversation · ${extractor.name}`)
+              : t(`日常对话整理已暂停，仅限 ${extractor.name}`, `Conversation learning paused. Only available with ${extractor.name}.`)
             : extractor ? t(`由 ${extractor.name} 自动整理`, `Background learning: ${extractor.name}`)
             : t('整理模型已失效', 'Learning model unavailable')}</small>
+          {data.policy.learn === 'local' && current?.conversationRef && data.policy.sources.includes(current.source)
+            && <button type="button" disabled={busy} onClick={() => setAction({ type: 'conversation' })}>
+              {t('识别日常约定', 'Learn from conversation')}</button>}
         </div>
         {current && !data.policy.sources.includes(current.source) && <p role="status">
           {t('当前聊天服务未获允许，记忆已暂停。', 'Memory is paused for this chat service.')}</p>}
         {!current && session && <p role="status">{t('当前聊天模型不支持记忆。', 'This chat model is unavailable for memory.')}</p>}
+        {data.last && <p role="status">{t('本次会话最近活动：', 'Last activity in this chat: ')}{{
+          brief: t(`已为请求准备 ${data.last.count} 条参考`,
+            data.last.count === 1 ? 'Prepared 1 reference for this request' : `Prepared ${data.last.count} references for this request`),
+          saved: t('已保存记忆', 'Memory saved'),
+          learning: t('正在整理', 'Learning'),
+          unchanged: t('没有新增记忆', 'No new memory'),
+          skipped: t('整理繁忙或已达上限，已跳过', 'Learning skipped: busy or at capacity'),
+          unavailable: t('整理未完成，请检查模型', 'Learning failed. Check the model'),
+        }[data.last.event]}</p>}
         {session && <MemoryDetails title={data.draft ? t('新会话', 'New conversation') : t('当前会话', 'This conversation')} open={sessionOpen} setOpen={setSessionOpen}
           note={session.read && session.contribute ? undefined : session.read ? t('只读取', 'Read only')
             : session.contribute ? t('只学习', 'Learn only') : t('已暂停', 'Paused')}>
@@ -258,7 +303,6 @@ export function ProjectMemorySettings({ bridge, language, onReady, location, ...
           <button type="button" className="icon-button" aria-label={refresh} data-tooltip={refresh}
             disabled={busy} onClick={() => void update()}><RefreshCw size={15}/></button>
         </div>
-        {data.last?.event === 'unavailable' && <p role="status">{t('上次整理未完成，请检查模型。', 'Last learning request failed. Check the model.')}</p>}
         {rows.length ? <ul className="memory-list">
           {rows.map(entry => <li key={entry.id}>
             <div className="memory-copy">
@@ -280,7 +324,8 @@ export function ProjectMemorySettings({ bridge, language, onReady, location, ...
         {(enabled || data.entries.length > 0) && <button type="button" className="memory-danger" disabled={busy}
           onClick={() => setAction({ type: 'clear' })}><Trash2 size={14}/>{t('清空并关闭记忆', 'Clear and turn off memory')}</button>}
       </MemoryDetails>
-      {action?.type === 'consent' && <Consent {...modal} {...favorites} data={data}/>}
+      {(action?.type === 'consent' || action?.type === 'conversation')
+        && <Consent {...modal} {...favorites} data={data} conversation={action.type === 'conversation'}/>}
       {action?.type === 'edit' && <EditMemory {...modal} entry={action.entry}/>}
       {action && (action.type === 'clear' || action.type === 'delete') && <MemoryDialog close={close}
         title={action.type === 'clear' ? t('清空并关闭记忆？', 'Clear and turn off memory?') : t('忘记这条记忆？', 'Forget this memory?')}>

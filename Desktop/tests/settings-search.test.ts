@@ -37,6 +37,8 @@ test('only v030 surfaces deferred tool search and guard settings', () => {
 test('experimental memory search leads to the opt-in switch only where memory is available', () => {
   const desktop: SettingsCategory[] = [...categories, ['memory', '记忆', 'Memory']];
   assert.equal(searchSettings('实验性', desktop, 'zh')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('日常约定', desktop, 'zh')[0]?.anchor, 'memory-policy');
+  assert.equal(searchSettings('learn from conversation', desktop, 'en')[0]?.anchor, 'memory-policy');
   assert.equal(searchSettings('experimental memory', desktop, 'en')[0]?.anchor, 'memory-policy');
   assert.equal(searchSettings('跨会话记忆', desktop, 'zh')[0]?.label, '跨会话记忆（实验性）');
   assert.deepEqual(searchSettings('experimental', categories, 'en'), []);

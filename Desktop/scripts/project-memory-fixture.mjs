@@ -44,7 +44,12 @@ const rephrased = '这个聊天里能换到 main 吗？';
 const afterRestart = '能切到 `topic/frost-23` 吗？';
 const preference = '以后用中文回复我';
 const explicit = '记住：离线打包：使用离线配置';
+const keyboard = '快捷键绑定命令 ID。菜单文案就算调整，用户设好的组合键也跟着原命令走。';
+const renameCommand = '产品想把菜单里的「打开」改名成「浏览」，原来的按键映射怎么处理？';
+const reports = '常规报表导出为 CSV。审计报表例外，导出为 PDF。';
+const askReports = '审计报表要导出成哪种格式？';
 const tasks = new Map([[question, 'TASK-PROPOSAL'], [confirmed, 'TASK-AGREE'], [rephrased, 'TASK-REPHRASE'],
+  [keyboard, 'TASK-KEYBOARD'], [renameCommand, 'TASK-RENAME'], [`记住：${reports}`, 'TASK-REPORTS'], [askReports, 'TASK-FORMAT'],
   [logQuestion, 'TASK-LOG'], [logAgreed, 'TASK-LOGCONFIRM'], [logRecall, 'TASK-LOGRECALL'], [logNoise, 'TASK-LOGNOISE'],
   [reportQuestion, 'TASK-REPORT'], [extractInput, 'TASK-FIELDS'], [partial, 'TASK-PARTIAL'], [excluded, 'TASK-EXCLUDED'], [veto, 'TASK-VETO'],
   ['文档导出', 'TASK-APPROVED'], [encodingQuestion, 'TASK-ENCODING'],
@@ -92,6 +97,18 @@ const server = createServer(async (request, response) => {
     }
     assert.equal(request.headers.authorization, 'Bearer local-only');
     assert.equal(request.url, '/v1/chat/completions');
+    if (payload.stream !== true) {
+      assert.equal(payload.model, 'fixture');
+      assert.deepEqual(payload.messages.map(row => row.role), ['system', 'user']);
+      assert.deepEqual(JSON.parse(payload.messages[1].content), { user: keyboard });
+      assert.ok(!raw.includes(marker) && !raw.includes('TASK-') && !raw.includes(reports));
+      extractions.push(payload.model);
+      const index = { kind: 'decision', match: [['快捷键', '命令'], ['菜单', '改名']], avoid: ['图标'] };
+      await new Promise(resolve => { held = resolve; });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(index) } }] }));
+      return;
+    }
     const messages = payload.messages, input = messages.findLast(m => m.role === 'user' && !text(m).startsWith(marker)
       && taskId(text(m)));
     assert.ok(input, 'A request must include a synthetic task');
@@ -342,6 +359,57 @@ async function verify(mode) {
     assert.equal(entry.fact, report);
     await local();
   }
+  async function verifyConversationLearning() {
+    await prompt(`记住：${reports}`);
+    await learned(e => e.fact === reports && e.source === 'local', 'local rule with an exception');
+    const panel = await settings();
+    const dialog = page.locator('.memory-dialog');
+    const open = panel.getByRole('button', { name: t('识别日常约定', 'Learn from conversation'), exact: true });
+    await open.click();
+    await dialog.getByText('Chat fixture / fixture', { exact: true }).waitFor();
+    await dialog.getByText(t(/可能额外计费/u, /Charges may apply/u)).waitFor();
+    await capture('conversation-consent');
+    await dialog.getByRole('button', { name: t('取消', 'Cancel'), exact: true }).click();
+    assert.equal((await memory()).policy.learn, 'local');
+    await open.click();
+    await dialog.getByRole('button', { name: t('允许整理日常对话', 'Allow conversation learning'), exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const view = await memory();
+    const model = view.models.find(item => item.ref === view.currentModel);
+    assert.ok(model.conversationRef && model.conversationRef !== model.ref);
+    assert.equal(view.policy.learn, model.conversationRef);
+    await closeSettings();
+    await prompt(veto);
+    await prompt(keyboard);
+    await waitForSessionFixtureSnapshot(page, () => !!held, 'conversation learning started');
+    await settings();
+    await panel.getByText(t(/正在整理/u, /Last activity in this chat: Learning$/u)).waitFor();
+    held(); held = undefined;
+    await learned(e => e.fact === keyboard && e.source === 'model', 'whole user message on the original chat route');
+    assert.deepEqual(extractions, ['decision-helper', 'fixture']);
+    await panel.getByText(t(/已保存记忆/u, /Memory saved/u)).waitFor();
+    await capture('conversation-saved');
+    await closeSettings();
+  }
+  async function verifyConversationRecall() {
+    assert.ok((await prompt(renameCommand))[0].notes[0]?.includes(keyboard));
+    const panel = await settings();
+    await panel.getByText(t(/已为请求准备 1 条参考/u, /Prepared 1 reference for this request/u)).waitFor();
+    await panel.locator('[data-settings-anchor=memory-entries]').click();
+    await panel.getByRole('searchbox').fill('快捷键');
+    await panel.getByText(keyboard, { exact: true }).waitFor();
+    await capture('conversation-recalled');
+    await panel.getByRole('button', { name: t('记忆与隐私', 'Memory and privacy'), exact: true }).click();
+    const dialog = page.locator('.memory-dialog');
+    await dialog.locator('.routing-trigger').click();
+    const modes = dialog.locator('.routing-modes');
+    await modes.getByRole('button', { name: t(/日常对话/u, /Conversation/u), pressed: true }).waitFor();
+    await modes.getByRole('button', { name: t('仅在本机整理', 'Local only'), exact: true }).click();
+    await dialog.getByRole('button', { name: t('保存', 'Save'), exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal((await memory()).policy.learn, 'local');
+    await closeSettings();
+  }
   async function background() {
     assert.deepEqual(await app.evaluate(({ BrowserWindow }) => ({
       exposed: BrowserWindow.getAllWindows().some(w => w.isVisible() || w.isFocused() || w.isFocusable()),
@@ -561,8 +629,11 @@ async function verify(mode) {
     assert.deepEqual(revoked[1].notes, [], 'A retry must not reuse an authorized request body after revocation');
     await change({ action: 'session', sessionId: (await memory()).session.id, policy: { read: true, contribute: true } });
     await enableBackgroundLearning();
+    await verifyConversationLearning();
     const second = await start(primary);
     assert.notEqual(first.state.sessionId, second.state.sessionId);
+    await verifyConversationRecall();
+    assert.ok((await prompt(askReports))[0].notes[0]?.includes(reports));
     const [brief] = await prompt('TASK-BRIEF 如何离线打包？');
     assert.ok(brief.notes[0]?.includes(fact.fact), 'New session should see the edited fact');
     assert.ok(brief.source, 'Project source folders still work');
@@ -619,6 +690,7 @@ async function verify(mode) {
     const personal = await learned(e => e.personal === 'language', 'language preference');
     assert.equal(personal.fact, '中文');
     await start(other);
+    assert.deepEqual((await prompt(renameCommand))[0].notes.filter(note => note.includes(keyboard)), []);
     const [otherProject] = await prompt('TASK-OTHER 离线打包');
     assert.ok(otherProject.notes[0]?.includes('中文'));
     assert.ok(!otherProject.notes[0].includes(next), 'No project facts across different roots of the same name');
@@ -650,6 +722,8 @@ async function verify(mode) {
     const resumed = await page.evaluate(id => window.desktop.switchSession(id), first.state.sessionId);
     assert.equal(resumed.state.sessionId, first.state.sessionId);
     await waitForSessionFixtureTools(page, resumed.runtimeId);
+    assert.ok((await prompt(renameCommand))[0].notes[0]?.includes(keyboard));
+    assert.deepEqual(extractions, ['decision-helper', 'fixture']);
     assert.ok((await prompt(afterRestart))[0].notes[0]?.includes(proposal),
       'Resolve a newly created local branch after a cold restart without selecting a draft');
     await start(primary);
@@ -679,7 +753,7 @@ async function verify(mode) {
     await close();
     const db = join(profile, 'project-memory.sqlite');
     const bytes = await readFile(db);
-    for (const value of [ports.fact, swapped, fact.fact, next]) assert.ok(!bytes.includes(Buffer.from(value)));
+    for (const value of [ports.fact, swapped, fact.fact, next, keyboard, reports]) assert.ok(!bytes.includes(Buffer.from(value)));
     await rename(db, `${db}.fixture`);
     const corrupt = 'Not a SQLite database'.repeat(12);
     await writeFile(db, corrupt, { flag: 'wx' });
@@ -693,7 +767,7 @@ async function verify(mode) {
     assert.equal(await readFile(db, 'utf8'), corrupt, 'Never overwrite a damaged library');
     assert.deepEqual(observers.filter(row => row.leak), []);
     assert.deepEqual(errors, []);
-    assert.deepEqual(extractions, ['decision-helper']);
+    assert.deepEqual(extractions, ['decision-helper', 'fixture']);
     console.log(`${mode}: ${traffic.length} chat requests, ${extractions.length} extraction, ${files.length} persisted sessions; project memory checks passed.`);
   } catch (error) {
     console.error(mode, 'memory fixture failure', traffic.map(({ tag, tool, notes, trailing, source }) =>
